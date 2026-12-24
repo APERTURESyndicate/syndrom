@@ -1,0 +1,550 @@
+// The lines of one function: how values are read, computed and put into their places.
+use diag
+use table
+use wide
+use llvm/layout as lay
+use llvm/module as m
+use parse/ast
+use sema/defs as d
+use sema/program as p
+use sema/solve
+use sema/types as t
+use sir/glue as g
+use sir/sir as mid
+
+// Where a value lies: a pointer and a known distance from it.
+struct:pub Address
+	base(str):pub
+	offset(int):pub
+	align(int):pub
+
+fn:pub mono e(m.Emitter) type(t.Type) -> t.Type
+	ret t.substitute type e.code.subst
+
+fn:pub mono_all e(m.Emitter) types(list<t.Type>) -> list<t.Type>
+	made(list<t.Type>) []
+	for type:ref in types
+		made add (mono e type)
+	ret made
+
+fn:pub layout_of e(m.Emitter):mut s(p.Program) type(t.Type) -> shared<lay.Layout>
+	ret lay.of e.layouts:mut s.defs type
+
+fn:pub scalar_of e(m.Emitter):mut s(p.Program) type(t.Type) -> option<str>
+	ret (layout_of e:mut s type).scalar clone
+
+// The same for a type that is known to be one number.
+fn:pub number_of e(m.Emitter):mut s(p.Program) type(t.Type) -> str
+	match (scalar_of e:mut s type)
+		some ll -> ret ll
+		none -> ret lost "{d.show s.defs type} is not a single number"
+
+fn:pub lost why(str) -> str
+	print "bug in the compiler: {why}"
+	ret exit 70
+
+// Lines.
+
+fn:pub line e(m.Emitter):mut text(str)
+	e.code.lines add "  "
+	e.code.lines add text
+	e.code.lines add "\n"
+
+fn:pub temp e(m.Emitter):mut instruction(str) -> str
+	name "%t{e.code.names}"
+	e.code.names += 1
+	e.code.lines add "  "
+	e.code.lines add name
+	e.code.lines add " = "
+	e.code.lines add instruction
+	e.code.lines add "\n"
+	ret name
+
+fn:pub alloca e(m.Emitter):mut size(int) align(int) -> Address
+	name "%m{e.code.names}"
+	e.code.names += 1
+	e.code.allocas add "  {name} = alloca [{size} x i8], align {align}\n"
+	ret Address name 0 align
+
+fn:pub label e(m.Emitter):mut -> str
+	name "x{e.code.names}"
+	e.code.names += 1
+	ret name
+
+fn:pub start_block e(m.Emitter):mut name(str)
+	e.code.lines add name
+	e.code.lines add ":\n"
+
+// Memory.
+
+fn:pub at_base base(str):own align(int) -> Address
+	ret Address base:own 0 align
+
+fn:pub further address(Address) offset(int) -> Address
+	ret Address (address.base clone) (address.offset + offset) address.align
+
+fn:pub pointer e(m.Emitter):mut address(Address) -> str
+	if address.offset == 0
+		ret address.base clone
+	ret temp e:mut "getelementptr inbounds i8, ptr {address.base}, i64 {address.offset}"
+
+fn:pub load e(m.Emitter):mut ll(str) address(Address) -> str
+	from pointer e:mut address
+	ret temp e:mut "load {ll}, ptr {from}{alignment ll address}"
+
+fn:pub store e(m.Emitter):mut ll(str) value(str) address(Address)
+	to pointer e:mut address
+	line e:mut "store {ll} {value}, ptr {to}{alignment ll address}"
+
+// Said only where it is less than usual, in packed structures.
+fn alignment ll(str) address(Address) -> str
+	if address.align >= 8 or address.align >= (bytes_of ll)
+		ret ""
+	ret ", align {address.align}"
+
+fn bytes_of ll(str) -> int
+	match ll
+		"ptr" -> ret 8
+		"i64" -> ret 8
+		"i8" -> ret 1
+		"i32" -> ret 4
+		"i16" -> ret 2
+		"double" -> ret 8
+		"float" -> ret 4
+		"<2 x float>" -> ret 8
+		_ -> ret 0
+
+fn:pub copy_memory e(m.Emitter):mut s(p.Program) to(Address) from(Address) type(t.Type)
+	layout layout_of e:mut s type
+	if layout.size == 0 or (to.offset == from.offset and to.base == from.base)
+		ret unit
+	target pointer e:mut to
+	source pointer e:mut from
+	m.declare e:mut "llvm.memcpy.p0.p0.i64" "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)"
+	one "ptr align {layout.align min to.align} {target}"
+	other "ptr align {layout.align min from.align} {source}"
+	line e:mut "call void @llvm.memcpy.p0.p0.i64({one}, {other}, i64 {layout.size}, i1 false)"
+
+fn:pub place_address e(m.Emitter):mut s(p.Program):mut place(mid.Place) -> Address
+	type (table.at e.code.types place.local) clone
+	address at_base ((table.at e.code.places place.local) clone) (layout_of e:mut s type).align
+	for step:ref in place.proj
+		match step
+			mid.Proj.Field variant index _
+				if (is_packed s.defs type)
+					address.align = 1
+				address.offset += lay.offset_of e.layouts:mut s.defs type variant index
+				type = d.part_type s.defs type variant index
+			mid.Proj.Deref to
+				inner mono e to
+				base load e:mut "ptr" address
+				address = at_base base:own (layout_of e:mut s inner).align
+				// The counter of the owners lies beside a shared value.
+				if (t.is_adt type t.Lang.Shared)
+					address.offset += shared_offset e:mut s type
+				type = inner:own
+			mid.Proj.Item index to
+				inner mono e to
+				address = item_address e:mut s:mut address inner index
+				type = inner:own
+	ret address
+
+fn is_packed defs(d.Defs) type(t.Type) -> bool
+	match (d.adt_of defs type)
+		some adt -> ret adt.markers has "packed"
+		none -> ret false
+
+fn shared_offset e(m.Emitter):mut s(p.Program) type(t.Type) -> int
+	match (d.part_type s.defs type 0 0)
+		t.Type.Ptr data -> ret lay.offset_of e.layouts:mut s.defs data 0 1
+		_ -> ret 0
+
+fn item_address e(m.Emitter):mut s(p.Program):mut address(Address) item(t.Type) index(mid.Operand) -> Address
+	layout layout_of e:mut s item
+	match (whole_in index)
+		some at -> ret further address (layout.size * at)
+		none -> pass
+	from pointer e:mut address
+	at value_of e:mut s:mut index
+	ret at_base (temp e:mut "getelementptr inbounds [{layout.size} x i8], ptr {from}, i64 {at}") layout.align
+
+// The number that the operand is, when it is known.
+fn whole_in arg(mid.Operand) -> option<int>
+	match arg.kind
+		mid.OperandKind.Const value
+			match value
+				t.Scalar.Int number -> ret some (wide.low_int number)
+				_ -> ret none
+		_ -> ret none
+
+// Values.
+
+fn:pub type_of e(m.Emitter) arg(mid.Operand) -> t.Type
+	ret mono e arg.type
+
+// Numbers, addresses and the like, as LLVM computes with them: a bool is one bit.
+fn:pub value_of e(m.Emitter):mut s(p.Program):mut arg(mid.Operand) -> str
+	type type_of e arg
+	match arg.kind
+		mid.OperandKind.Const value -> ret constant value type
+		mid.OperandKind.StrRef text -> ret m.str_of e:mut text
+		mid.OperandKind.Static data -> ret m.static_of e:mut s.statics data
+		_ -> pass
+	match (mid.place_of arg)
+		some place
+			from place_address e:mut s:mut place
+			ret load_value e:mut s from type
+		none -> ret lost "{d.show s.defs type} is not a single number"
+
+fn:pub load_value e(m.Emitter):mut s(p.Program) address(Address) type(t.Type) -> str
+	ll number_of e:mut s type
+	value load e:mut ll address
+	if (t.is_bool type)
+		ret temp e:mut "trunc nuw i8 {value} to i1"
+	ret value
+
+fn:pub store_value e(m.Emitter):mut s(p.Program) value(str) type(t.Type) address(Address)
+	if (t.is_bool type)
+		byte widened e:mut value
+		store e:mut "i8" byte address
+	else
+		ll number_of e:mut s type
+		store e:mut ll value address
+
+// A bool as it lies in memory and travels to functions.
+fn:pub widened e(m.Emitter):mut bit(str) -> str
+	if bit == "true"
+		ret "1"
+	if bit == "false"
+		ret "0"
+	ret temp e:mut "zext i1 {bit} to i8"
+
+fn:pub address_of e(m.Emitter):mut s(p.Program):mut arg(mid.Operand) -> Address
+	match (mid.place_of arg)
+		some place -> ret place_address e:mut s:mut place
+		none -> pass
+	match arg.kind
+		mid.OperandKind.Str text -> ret at_base (m.str_of e:mut text) 8
+		_ -> pass
+	layout layout_of e:mut s (type_of e arg)
+	address alloca e:mut layout.size layout.align
+	put e:mut s:mut address arg
+	ret address
+
+fn:pub put e(m.Emitter):mut s(p.Program):mut dest(Address) arg(mid.Operand)
+	type type_of e arg
+	layout layout_of e:mut s type
+	if layout.size == 0
+		ret unit
+	if layout.scalar.is_some
+		value value_of e:mut s:mut arg
+		store_value e:mut s value type dest
+		ret unit
+	from address_of e:mut s:mut arg
+	copy_memory e:mut s dest from type
+
+// The number of the variant that is there.
+fn:pub tag_of e(m.Emitter):mut s(p.Program) address(Address) type(t.Type) -> str
+	layout layout_of e:mut s type
+	match layout.tag
+		lay.Tag.None -> ret "0"
+		lay.Tag.Number offset size
+			ll lay.int_ll size
+			value load e:mut ll (further address offset)
+			if size == 4
+				ret value
+			ret temp e:mut "zext {ll} {value} to i32"
+		lay.Tag.Niche offset empty
+			value load e:mut "ptr" (further address offset)
+			isEmpty temp e:mut "icmp eq ptr {value}, null"
+			ret temp e:mut "select i1 {isEmpty}, i32 {empty}, i32 {1 - empty}"
+
+fn:pub constant value(t.Scalar) type(t.Type) -> str
+	match type
+		t.Type.Float bits
+			number 0.0
+			match value
+				t.Scalar.Int whole -> number = wide.to_float whole
+				t.Scalar.Float given -> number = given
+				t.Scalar.Bool _ -> pass
+			if bits == 32
+				number = number.to_f32.to_float
+			ret float_bits number
+		_ -> pass
+	match value
+		t.Scalar.Int whole -> ret wide.show whole
+		t.Scalar.Bool answer -> ret "{answer}"
+		t.Scalar.Float number -> ret wide.show_float number
+
+// The exact bits: LLVM reads both widths as a double.
+fn float_bits value(float) -> str
+	if value is_nan
+		ret "0x7FF8000000000000"
+	left value.to_bits
+	digits(list<str>) []
+	for _ in 1..16
+		digits add ("0123456789ABCDEF" get ((left % 16).to_int or 0) or "")
+		left = left / 16
+	digits reverse
+	ret "0x{digits join ""}"
+
+// Release.
+
+fn:pub release e(m.Emitter):mut s(p.Program):mut address(Address) type(t.Type)
+	if !(solve.needs_drop s.facts:mut s.defs type)
+		ret unit
+	match type
+		t.Type.Fn _ _
+			from pointer e:mut address
+			line e:mut "call void @syn_drop_fn(ptr {from})"
+		t.Type.Dyn _ _
+			data load e:mut "ptr" address
+			operations load e:mut "ptr" (further address 8)
+			code load e:mut "ptr" (at_base operations:own 8)
+			line e:mut "call void {code}(ptr {data})"
+		_
+			to m.glue e:mut s:mut g.Glue.Drop type
+			from pointer e:mut address
+			line e:mut "call void {to.symbol}(ptr {from})"
+
+// Arithmetic.
+
+fn:pub intrinsic e(m.Emitter):mut name(str) ll(str) given(list<str>) gives(str) -> str
+	kind ll clone
+	if ll == "double"
+		kind = "f64"
+	elif ll == "float"
+		kind = "f32"
+	full "llvm.{name}.{kind}"
+	types(list<str>) []
+	texts(list<str>) []
+	for one:ref in given
+		types add (ll clone)
+		texts add "{ll} {one}"
+	m.declare e:mut full "declare {gives} @{full}({types join ", "})"
+	ret temp e:mut "call {gives} @{full}({texts join ", "})"
+
+fn:pub math e(m.Emitter):mut s(p.Program) op(ast.BinaryOp) left(str) right(str) type(t.Type) isProved(bool) span(diag.Span) -> str
+	ll number_of e:mut s type
+	isSigned true
+	match type
+		t.Type.Float _ -> ret temp e:mut "{float_op op} {ll} {left}, {right}"
+		t.Type.Int _ hasSign -> isSigned = hasSign
+		_ -> ret lost "arithmetic with {d.show s.defs type}"
+	sign "u"
+	if isSigned
+		sign = "s"
+	name "add"
+	match op
+		ast.BinaryOp.Div
+			if e.code.isChecked
+				check_division e:mut s left right type span
+			ret temp e:mut "{sign}div {ll} {left}, {right}"
+		ast.BinaryOp.Rem
+			if e.code.isChecked
+				check_division e:mut s left right type span
+			ret temp e:mut "{sign}rem {ll} {left}, {right}"
+		ast.BinaryOp.Sub -> name = "sub"
+		ast.BinaryOp.Mul -> name = "mul"
+		_ -> pass
+	if isProved
+		ret temp e:mut "{name} n{sign}w {ll} {left}, {right}"
+	if !e.code.isChecked
+		ret temp e:mut "{name} {ll} {left}, {right}"
+	pair intrinsic e:mut "{sign}{name}.with.overflow" ll [(left clone), (right clone)] "{{ {ll}, i1 }}"
+	made temp e:mut "extractvalue {{ {ll}, i1 }} {pair}, 0"
+	isOver temp e:mut "extractvalue {{ {ll}, i1 }} {pair}, 1"
+	trap_if e:mut s isOver "integer overflow" span
+	ret made
+
+fn float_op op(ast.BinaryOp) -> str
+	match op
+		ast.BinaryOp.Add -> ret "fadd"
+		ast.BinaryOp.Sub -> ret "fsub"
+		ast.BinaryOp.Mul -> ret "fmul"
+		ast.BinaryOp.Div -> ret "fdiv"
+		_ -> ret "frem"
+
+fn check_division e(m.Emitter):mut s(p.Program) left(str) right(str) type(t.Type) span(diag.Span)
+	ll number_of e:mut s type
+	isKnown !(right starts "%")
+	if !isKnown or right == "0"
+		isZero temp e:mut "icmp eq {ll} {right}, 0"
+		trap_if e:mut s isZero "division by zero" span
+	match type
+		t.Type.Int bits isSigned
+			if !isSigned or (isKnown and right != "-1")
+				ret unit
+			isLeast temp e:mut "icmp eq {ll} {left}, {wide.show (t.int_range bits true).min}"
+			isMinusOne temp e:mut "icmp eq {ll} {right}, -1"
+			isOver temp e:mut "and i1 {isLeast}, {isMinusOne}"
+			trap_if e:mut s isOver "integer overflow" span
+		_ -> pass
+
+fn:pub compare e(m.Emitter):mut s(p.Program) op(ast.BinaryOp) left(str) right(str) type(t.Type) -> str
+	order "eq"
+	isOrder true
+	match op
+		ast.BinaryOp.Lt -> order = "lt"
+		ast.BinaryOp.Gt -> order = "gt"
+		ast.BinaryOp.Le -> order = "le"
+		ast.BinaryOp.Ge -> order = "ge"
+		ast.BinaryOp.Ne
+			order = "ne"
+			isOrder = false
+		_ -> isOrder = false
+	ll number_of e:mut s type
+	match type
+		t.Type.Float _
+			if order == "ne"
+				ret temp e:mut "fcmp une {ll} {left}, {right}"
+			ret temp e:mut "fcmp o{order} {ll} {left}, {right}"
+		t.Type.Bool -> ll = "i1"
+		_ -> pass
+	sign ""
+	if isOrder
+		sign = "u"
+		if (is_signed type)
+			sign = "s"
+	ret temp e:mut "icmp {sign}{order} {ll} {left}, {right}"
+
+fn:pub is_signed type(t.Type) -> bool
+	match type
+		t.Type.Int _ isSigned -> ret isSigned
+		_ -> ret false
+
+// Between numbers of any kinds: too long ones are cut, too big fractional ones become the nearest whole.
+fn:pub convert e(m.Emitter):mut s(p.Program) value(str) from(t.Type) to(t.Type) -> str
+	target number_of e:mut s to
+	if (t.is_bool from)
+		ret temp e:mut "zext i1 {value} to {target}"
+	source number_of e:mut s from
+	match from
+		t.Type.Int bits isSigned
+			match to
+				t.Type.Int other _
+					if bits == other
+						ret value clone
+					if bits > other
+						ret temp e:mut "trunc {source} {value} to {target}"
+					if isSigned
+						ret temp e:mut "sext {source} {value} to {target}"
+					ret temp e:mut "zext {source} {value} to {target}"
+				_ -> pass
+			if isSigned
+				ret temp e:mut "sitofp {source} {value} to {target}"
+			ret temp e:mut "uitofp {source} {value} to {target}"
+		t.Type.Float bits
+			match to
+				t.Type.Float other
+					if bits == other
+						ret value clone
+					if bits > other
+						ret temp e:mut "fptrunc {source} {value} to {target}"
+					ret temp e:mut "fpext {source} {value} to {target}"
+				_ -> pass
+			sign "u"
+			if (is_signed to)
+				sign = "s"
+			name "llvm.fpto{sign}i.sat.{target}.f{bits}"
+			m.declare e:mut name "declare {target} @{name}({source})"
+			ret temp e:mut "call {target} @{name}({source} {value})"
+		_ -> ret lost "{d.show s.defs from} does not turn into {d.show s.defs to}"
+
+// Limits.
+
+fn:pub limited e(m.Emitter):mut s(p.Program) value(str) type(t.Type) limit(t.Limit) span(diag.Span) -> str
+	match limit.mode
+		t.LimitMode.Wrap
+			match limit.min
+				some min
+					match limit.max
+						some max -> ret wrapped e:mut s value type (bound min) (bound max)
+						none -> pass
+				none -> pass
+		t.LimitMode.Clamp -> ret clamped e:mut s value type limit
+		t.LimitMode.Strict -> pass
+	tests(list<str>) []
+	match limit.min
+		some min -> tests add (compare e:mut s ast.BinaryOp.Ge value (constant min type) type)
+		none -> pass
+	match limit.max
+		some max -> tests add (compare e:mut s ast.BinaryOp.Le value (constant max type) type)
+		none -> pass
+	if tests.is_empty
+		ret value clone
+	isInside (table.at tests 0) clone
+	if tests.len == 2
+		isInside = temp e:mut "and i1 {isInside}, {table.at tests 1}"
+	isOutside temp e:mut "xor i1 {isInside}, true"
+	trap_if e:mut s isOutside "value out of {t.show_limit limit}" span
+	ret value clone
+
+fn bound value(t.Scalar) -> wide.Wide
+	match value
+		t.Scalar.Int number -> ret number
+		_ -> ret wide.of 0
+
+// A NaN becomes the border.
+fn clamped e(m.Emitter):mut s(p.Program) value(str) type(t.Type) limit(t.Limit) -> str
+	ll number_of e:mut s type
+	made value clone
+	match limit.min
+		some min
+			border constant min type
+			isInside compare e:mut s ast.BinaryOp.Ge made border type
+			made = temp e:mut "select i1 {isInside}, {ll} {made}, {ll} {border}"
+		none -> pass
+	match limit.max
+		some max
+			border constant max type
+			isInside compare e:mut s ast.BinaryOp.Le made border type
+			made = temp e:mut "select i1 {isInside}, {ll} {made}, {ll} {border}"
+		none -> pass
+	ret made
+
+// Goes round: one more than the greatest is the least again. Distances from the least value are taken without a sign, so
+// that they fit even when the range takes up almost the whole type.
+fn wrapped e(m.Emitter):mut s(p.Program) value(str) type(t.Type) min(wide.Wide) max(wide.Wide) -> str
+	bits 64
+	match type
+		t.Type.Int width _ -> bits = width
+		_ -> pass
+	ll number_of e:mut s type
+	one wide.of 1
+	size wide.add (wide.sub max min) one
+	if (wide.cmp size (wide.shift_left one bits)) == 0
+		ret value clone
+	least wide.show min
+	count wide.show size
+	isAbove compare e:mut s ast.BinaryOp.Ge value least type
+	far temp e:mut "sub {ll} {value}, {least}"
+	over temp e:mut "urem {ll} {far}, {count}"
+	near temp e:mut "sub {ll} {least}, {value}"
+	below temp e:mut "sub {ll} {near}, 1"
+	rest temp e:mut "urem {ll} {below}, {count}"
+	under temp e:mut "sub {ll} {wide.show (wide.sub size one)}, {rest}"
+	from temp e:mut "select i1 {isAbove}, {ll} {over}, {ll} {under}"
+	ret temp e:mut "add {ll} {from}, {least}"
+
+// Traps.
+
+// The place that a trap names: the one of the caller in a function that speaks for it.
+fn:pub location e(m.Emitter):mut s(p.Program) span(diag.Span) -> str
+	if e.code.to.signature.isTracked
+		ret "%place"
+	ret m.spot_of e:mut s.files span
+
+fn:pub trap e(m.Emitter):mut s(p.Program) reason(str) span(diag.Span)
+	text m.text_of e:mut reason
+	place location e:mut s span
+	line e:mut "call void @syn_trap_at(ptr {text}, i64 {reason.bytes}, ptr {place})"
+	line e:mut "unreachable"
+
+fn:pub trap_if e(m.Emitter):mut s(p.Program) condition(str) reason(str) span(diag.Span)
+	bad label e:mut
+	good label e:mut
+	line e:mut "br i1 {condition}, label %{bad}, label %{good}"
+	start_block e:mut bad
+	trap e:mut s reason span
+	start_block e:mut good

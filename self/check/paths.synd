@@ -1,0 +1,105 @@
+// What names in front of values stand for: modules, types, functions and the fields of values.
+use diag
+use table
+use parse/ast
+use sema/defs as d
+use sema/hir
+use sema/program as p
+use sema/scope as names
+use sema/types as t
+use check/cx
+
+fn:pub path_of it(ast.Expr) -> str
+	match it.kind
+		ast.ExprKind.Name name -> ret name clone
+		ast.ExprKind.Field base name -> ret "{path_of base}.{name.name}"
+		_ -> ret "…"
+
+// The module or the type that a path names, if it is not a value; a number in `Defs.defs`.
+fn:pub path_def s(p.Program):mut it(ast.Expr) -> result<option<int>, diag.Wrong>
+	match it.kind
+		ast.ExprKind.Generic base _ -> ret path_def s:mut base
+		ast.ExprKind.Name name
+			if (cx.lookup s name).is_some or (is_element_field s name)
+				ret ok none
+			found cx.find s:mut name
+			match found
+				some id -> cx.note_def s:mut id it.span
+				none -> pass
+			ret ok found
+		ast.ExprKind.Field base name
+			match (path_def:pass s:mut base)
+				some id
+					match (d.def_at s.defs id).kind
+						d.DefKind.Module module
+							inner names.member:pass s.defs module name s.cx.types.module
+							cx.note_def s:mut inner name.span
+							ret ok (some inner)
+						_ -> pass
+				none -> pass
+		_ -> pass
+	ret ok none
+
+fn is_element_field s(p.Program) name(str) -> bool
+	match s.cx.element
+		some id
+			type t.deref_type (cx.local_at s id).type
+			ret (cx.field_index s type name).is_some
+		none -> ret false
+
+fn:pub names_fn s(p.Program):mut it(ast.Expr) -> result<bool, diag.Wrong>
+	match (path_def:pass s:mut it)
+		some id
+			match (d.def_at s.defs id).kind
+				d.DefKind.Fns set_
+					all table.at s.defs.overloads set_
+					for fn_id in all
+						if (d.fn_at s.defs fn_id).params.len == 0
+							ret ok false
+					ret ok (all.len > 0)
+				_ -> pass
+		none -> pass
+	ret ok false
+
+// `len` in `print len xs`: a name that is no value, so it can only begin a call.
+fn:pub begins_call s(p.Program):mut it(ast.Expr) -> option<str>
+	match it.kind
+		ast.ExprKind.Marked base _ -> ret begins_call s:mut base
+		ast.ExprKind.Name name
+			if (cx.lookup s name).is_some
+				ret none
+			match (cx.find s:mut name)
+				some id
+					match (d.def_at s.defs id).kind
+						d.DefKind.Fns _ -> pass
+						_ -> ret none
+				none -> pass
+			ret some (name clone)
+		_ -> ret none
+
+// The field of the element inside `filter <age >= 18>`.
+fn:pub element_field s(p.Program):mut name(str) span(diag.Span) -> result<option<hir.Hir>, diag.Wrong>
+	element s.cx.element or cx.BROKEN
+	if element < 0 or (cx.local_at s element).name == name or !(is_element_field s name)
+		ret ok none
+	if (cx.lookup s name).is_some
+		ret err (diag.wrong "E2001" span "`{name}` is both a field of the element and a variable: write `x.{name}` or rename the variable")
+	it cx.read_local s:mut element span
+	made field_place s (cx.strip it:own) name span
+	match made
+		some place -> cx.note_field s:mut place span
+		none -> pass
+	ret ok made:own
+
+// Nothing when there is no such field or it is closed for this module.
+fn:pub field_place s(p.Program) place(hir.Hir):own name(str) span(diag.Span) -> option<hir.Hir>
+	index (cx.field_index s place.type name) or cx.BROKEN
+	if index < 0 or !(is_visible s place.type index)
+		ret none
+	type d.part_type s.defs place.type 0 index
+	ret some (hir.make (hir.HirKind.Field (shared (cx.in_place place:own)) 0 index) type:own span)
+
+fn is_visible s(p.Program) type(t.Type) index(int) -> bool
+	match (d.adt_of s.defs type)
+		some adt -> ret (table.at (table.at adt.variants 0).fields index).isPub or (d.sees_inside s.defs s.cx.types.module adt.module)
+		none -> ret false

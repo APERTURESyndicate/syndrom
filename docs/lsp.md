@@ -1,0 +1,56 @@
+# The language server
+
+`synd lsp` talks to an editor by the [Language Server Protocol](https://microsoft.github.io/language-server-protocol/) over standard input and output. The server is a part of the built compiler (`self/lsp`): parsing, types, ownership, `fmt` and `lint` are shared, so the errors in the editor are the same as those of `synd check`. The TypeScript version refuses this command.
+
+## Connecting
+
+- **VS Code**: the folder [`editors/vscode`](../editors/vscode/README.md), with highlighting and a client without dependencies.
+- **Another editor**: the command `synd lsp` (the `--stdio` flag is accepted and changes nothing), the language `syndrom`, `.synd` files, the root is the folder with `project.synx`. Highlighting comes from the TextMate grammar `editors/vscode/syntaxes/syndrom.tmLanguage.json` or from the server's own `semanticTokens`.
+
+## What it can do
+
+| Request | Answer |
+|---|---|
+| `publishDiagnostics` | errors, warnings (when there are no errors, as in `synd check`) and the remarks of `synd lint` about open files, as information |
+| `hover` | the declaration or the type and the comment above it, as in `synd doc` |
+| `definition` | local names, functions, fields, types, variants, constants, modules, `.synx` keys; for the library, its file |
+| `references`, `rename`, `prepareRename` | across all the files of the program |
+| `completion` | after `name.` and `name ` fields and methods, after `module.` and `Type.` the public names and variants, after `:` markers, after `use ` modules, otherwise the names around and the words of the language |
+| `signatureHelp` | the signature and the argument being typed |
+| `documentSymbol`, `formatting`, `semanticTokens/full` | the list of declarations, `synd fmt`, the kinds of names |
+
+Edits are accepted as a whole text and in pieces. Positions are counted in UTF-16 or, if the editor puts it first in `positionEncodings`, in UTF-8.
+
+## How it works
+
+- **Which program.** A file is checked together with its program: the entry of the project from the nearest `project.synx`; without a project, the nearest `main.synd` above, if it really uses this file; otherwise the file on its own. The open text takes priority over the file on disk for everyone who refers to it.
+- **When.** A check starts 200 ms after the last edit. First names, types and ownership in the open files, then ownership in the rest, in pieces of 15 ms so that a question does not wait. A small program (up to 100 ms) is rechecked before every answer, a large one answers from the last state, and positions are carried over to the new text.
+- **Unfinished text.** If a file does not parse, the lines with errors are replaced by `pass` and names are learned from the rest; if that does not work either, the last good state stays. For `completion` and `signatureHelp` one function under the cursor is checked with a question in place of the line being typed, without changing anything in the program.
+- **Where names are known from.** The type check itself records what each name means (`self/sema/notes.synd`), only for the editor; nothing changes for ordinary commands.
+- **`rename`** first tries the new name: the program is checked with it again, and if an error has appeared or a name has come to mean something else somewhere, there is no edit, but an explanation. The names of the library, of modules and the words of the language are not changed; with errors in the program `rename` refuses.
+
+## What is not there
+
+- `rename` sees the files of its own program. Another program that takes the same module, and keys in `.synx`, are up to you.
+- The files of the standard library open and answer `hover` and `definition`, but are not checked themselves.
+- There are no quick fixes, `inlayHint`, search for names across the whole project (`workspace/symbol`) or formatting of a selected piece.
+- `$/cancelRequest` is supported just enough not to break the conversation: answers take milliseconds and are not interrupted.
+
+## Speed
+
+`bun tools/lsp-speed.ts [synd] [edits]` edits `self/check/calls.synd` inside the whole compiler and prints times and memory.
+
+200 edits in a row, release, an ordinary Windows desktop (2026-12):
+
+| What | Median | 90 % | Worst |
+|---|---|---|---|
+| the first check | 1107 ms | | |
+| edit → errors, including the pause of 200 ms | 840 ms | 1033 ms | 1271 ms |
+| `hover` | 32 ms | 45 ms | 72 ms |
+| `completion` | 11 ms | 17 ms | 20 ms |
+| `signatureHelp` | 15 ms | 15 ms | 15 ms |
+| `definition` | 16 ms | 16 ms | 17 ms |
+
+Memory: 547 MB after the twentieth edit, 622 MB after the hundredth and the same after the two hundredth.
+
+The check of names and types is not interrupted: a question that comes in the middle of it waits for its end (on the whole compiler, a little over a second). When the processor is busy with other programs, the tails are longer: 90 % of edits take 1453 ms, the worst 2467 ms, with the same median.

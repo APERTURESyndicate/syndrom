@@ -1,0 +1,110 @@
+// Descriptions of files, of programs and of the standard library.
+use std/fs
+use std/text as letters
+use diag
+use table
+use driver/library as lib
+use driver/listing
+use driver/systems
+use driver/trouble
+use lex/lexer
+use parse/ast
+use parse/parser
+use sema/program as p
+use doc/collect
+
+CORE:const "std/core/"
+
+fn parse source(str) -> result<ast.Program, list<diag.Diag>>
+	code shared (lexer.lex_file:pass 0 (source clone))
+	ret parser.parse_program 0 code
+
+fn read path(str) source(str) isLibrary(bool) -> result<collect.ModuleDoc, trouble.Trouble>
+	match (parse source):own
+		ok tree -> ret ok (collect.of_module path source tree isLibrary)
+		err diags -> ret err (trouble.Trouble.Mistakes diags (diag.Files [path clone]))
+
+fn:pub file path(str) -> result<collect.ModuleDoc, trouble.Trouble>
+	ret read (path replace "\\" "/") (trouble.kept:pass (listing.read_text:safe path)) false
+
+// What a program is made of, without the library and without files of data.
+fn:pub program state(p.Program) -> result<list<collect.ModuleDoc>, trouble.Trouble>
+	made(list<collect.ModuleDoc>) []
+	for module:ref in state.defs.modules
+		if module.isStd or module.data.is_some or module.writtenFor.is_some
+			next
+		source trouble.kept:pass (listing.read_text:safe (table.at state.files.names module.file))
+		one collect.of_module module.path source (table.at state.trees module.id) false
+		if one.about != "" or !one.items.is_empty
+			made add one:own
+	ret ok made
+
+fn source_of library(lib.Library) place(str) -> result<str, trouble.Trouble>
+	ret trouble.kept (read_file:safe (fs.join [library.root clone, place clone]))
+
+// Every module that a program can `use` on this system.
+fn:pub all library(lib.Library) -> result<list<collect.ModuleDoc>, trouble.Trouble>
+	made(list<collect.ModuleDoc>) []
+	paths(list<str>) []
+	match library.sets get systems.host.files
+		some files
+			for path, _ in files
+				if !(path starts CORE) and !(path starts "std/_")
+					paths add (path clone)
+			paths sort
+			for path:ref in paths
+				made add (read:pass path (source_of:pass library (files get_clone path or "")) true)
+		none -> pass
+	ret ok made
+
+fn is_word_in text(str) name(str) -> bool
+	parts text split name
+	for at in 1..(parts.len - 1)
+		before(str) parts get_clone (at - 1) or ""
+		after(str) parts get_clone at or ""
+		isStart before == "" or !(letters.is_name_part ((before.get (before.len - 1) or "").code 0 or 0))
+		if isStart and !(letters.is_name_part (after.code 0 or 0))
+			ret true
+	ret false
+
+// A module of the library by its path, or a type that every program knows: `list`, `str`, `option`.
+fn:pub named library(lib.Library) name(str) -> result<option<collect.ModuleDoc>, trouble.Trouble>
+	if name == ""
+		ret ok none
+	match library.sets get systems.host.files
+		some files
+			if name starts "std/" and !(name starts CORE)
+				match files get name
+					some path
+						one read:pass name (source_of:pass library path) true
+						ret ok (some one:own)
+					none -> pass
+			found(option<collect.DocItem>) none
+			for path, place:ref in files
+				if !(path starts CORE)
+					next
+				text source_of:pass library place
+				// Reading the whole core takes a while; most of it does not have the name at all.
+				if !(is_word_in text name)
+					next
+				match (read:pass path text true):own
+					collect.ModuleDoc _ _ items
+						for item:own in items:own
+							if item.name == name
+								found = some (joined found:own item:own)
+			match found:own
+				some item -> ret ok (some (collect.ModuleDoc (name clone) "" [item:own]))
+				none -> pass
+		none -> pass
+	ret ok none
+
+fn joined whole(option<collect.DocItem>):own more(collect.DocItem):own -> collect.DocItem
+	match whole:own
+		none -> ret more
+		some first
+			match more:own
+				collect.DocItem _ _ heads members does
+					first.heads add heads:own
+					first.members add members:own
+					first.does add does:own
+			ret first

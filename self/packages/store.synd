@@ -1,0 +1,108 @@
+// The cache of packages: `~/.synd/packages/@ann/colors/1.2.0`.
+use std/crypto
+use std/fs
+use std/io
+use std/tar
+use std/time
+use std/zip
+use driver/paths
+use driver/temp
+use packages/home
+use packages/registry
+use packages/spec
+use voice
+
+MOST_FILES:const:pub 4096
+MOST_UNPACKED:const:pub 67108864
+DAY_S:const 86400
+
+fn:pub integrity_of archive(list<u8>) -> str
+	ret "sha256-{crypto.sha256 archive}"
+
+// Whether the package is in the cache; one that came from another archive is an error.
+fn:pub:safe is_here name(str) version(str) integrity(str) -> bool
+	place home.folder_of:pass name version
+	match home.mark_of:pass place
+		some mark
+			if mark != integrity
+				fail voice.wrong "{name} {version} in {paths.slashed place} is not the one that is asked for: remove that folder and run synd install"
+			ret true
+		none -> ret false
+
+// The package unpacked in a folder of its own, where nobody looks for it: `keep` gives it its place.
+fn:pub:safe download from(registry.Registry) name(str) version(str) integrity(str) -> temp.Folder
+	title "{name} {version}"
+	voice.complain "downloading {title}"
+	archive registry.archive_of:pass from name version
+	found integrity_of archive
+	if found != integrity
+		fail voice.wrong "{title}: the archive is not the one that was promised and has not been unpacked: its hash is {found}, and it has to be {integrity}"
+	files unpack:pass title archive
+	rooms fs.join [home.folder:pass, "tmp"]
+	fs.mkdir:pass:safe rooms
+	sweep rooms
+	room temp.Folder (fs.join [rooms clone, crypto.random_hex:pass:safe 8])
+	fs.mkdir:pass:safe room.path
+	for file:ref in files
+		path fs.join [room.path clone, file.0 clone]
+		fs.mkdir:pass:safe (fs.parent path)
+		write_bytes:pass path file.1
+	ret room
+
+fn:safe write_bytes path(str) data(list<u8>)
+	file io.create:pass:safe path
+	file.write:pass:safe (data clone).to_buf
+	file.close:pass:safe
+
+// A folder gets its name in one step, so nobody ever sees half of a package. When two commands bring the same one, the
+// second finds it there. On Windows an antivirus may hold the new files for a moment.
+fn:pub:safe keep room(temp.Folder) name(str) version(str) integrity(str)
+	write_file:pass:safe (fs.join [room.path clone, home.MARK]) "{integrity}\n"
+	place home.folder_of:pass name version
+	fs.mkdir:pass:safe (fs.parent place)
+	tries 1
+	loop
+		match fs.move:safe room.path place
+			ok _ -> ret
+			err why
+				if is_here:pass name version integrity
+					ret
+				if tries == 20
+					fail why
+		tries += 1
+		sleep 50
+
+// What commands that were killed have left behind.
+fn sweep rooms(str)
+	now time.now.unix
+	for room:ref in fs.list:safe rooms or []
+		match fs.modified:safe room
+			ok made
+				if now - made.unix > DAY_S
+					fs.remove_all:safe room or unit
+			err _ -> pass
+
+fn:safe unpack title(str) archive(list<u8>) -> list<tuple<str, list<u8>>>
+	tooBig "{title}: the archive is not gzip, is broken or holds more than 64 MB"
+	// The heads of the files come on top of what they hold.
+	packed zip.gunzip:safe archive (MOST_UNPACKED + (MOST_FILES + 2) * 1024)
+		on_fail _
+			fail voice.wrong tooBig:own
+	files(list<tuple<str, list<u8>>>) []
+	match tar.read:safe packed MOST_FILES
+		ok all -> files = all
+		err why -> fail voice.wrong "{title}: {why.message}"
+	size 0
+	hasManifest false
+	for file:ref in files
+		size += file.1.len
+		if file.0 == "project.synx"
+			hasManifest = true
+	if size > MOST_UNPACKED
+		fail voice.wrong tooBig:own
+	for file:ref in files
+		if (((file.0.lower) split "/").0 or "") == home.MARK
+			fail voice.wrong "{title}: the archive has a file {home.MARK}, and that name is for synd itself"
+	if !hasManifest
+		fail voice.wrong "{title}: the archive has no project.synx"
+	ret files

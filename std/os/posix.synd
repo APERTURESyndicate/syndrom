@@ -1,0 +1,277 @@
+// The calls to a system with the interface of POSIX that the core of the library needs.
+extern "c" "libc"
+	fn read file(i32) to(ptr<u8>) size(int) -> int
+	fn write file(i32) from(ptr<u8>) size(int) -> int
+	fn close file(i32) -> i32
+	fn clock_gettime clock(i32) to(ptr<int>) -> i32
+	fn nanosleep time(ptr<int>) left(ptr<int>) -> i32
+	fn getenv name(ptr<u8>) -> ptr<u8>
+	fn getentropy to(ptr<u8>) size(int) -> i32
+	fn strlen text(ptr<u8>) -> int
+	fn poll waits(ptr<int>) count(int) ms(i32) -> i32
+
+extern "c" "runtime"
+	fn syn_argument_count -> i32
+	fn syn_argument_list -> ptr<ptr<u8>>
+
+// A file is kept as a pointer, as on Windows: its number plus one, so that nothing is null.
+fn:inline _os_file number(i32) -> ptr<u8>
+	ret _bit_cast<ptr<u8>, int> ((_cast<int, i32> number) + 1)
+
+fn:inline _os_number file(ptr<u8>) -> i32
+	ret _cast<i32, int> ((_bit_cast<int, ptr<u8>> file) - 1)
+
+fn _os_is_absent file(ptr<u8>) -> bool
+	ret (_bit_cast<int, ptr<u8>> file) <= 0
+
+// The text with a zero at its end.
+fn _os_path text(str):ref -> buf<u8>
+	made _buf_new<u8> (text.len + 1)
+	_copy_mem made.items.data text.data text.len
+	_store (_at made.items.data text.len) 0
+	made.items.len = text.len + 1
+	ret made
+
+// The text at an address up to its zero; bytes that are no text become the sign of a lost character.
+fn _os_text from(ptr<u8>) -> str
+	if _is_null from
+		ret ""
+	ret _clean_text from (strlen from)
+
+fn _os_error what(str):ref code(u32) -> Error
+	room _alloc<u8> 512
+	_store room 0
+	text _os_text (_sys_strerror (_cast<i32, u32> code) room 512)
+	_free room 512
+	ret Error.IO "{what}: {text}"
+
+// The code of the last call that has failed.
+fn:inline _os_code -> u32
+	ret _cast<u32, i32> _sys_errno
+
+fn _os_args -> list<str>
+	count _cast<int, i32> syn_argument_count
+	from syn_argument_list
+	found(list<str>) []
+	at 1
+	while at < count
+		found._push (_os_text (_load (_at from at)))
+		at += 1
+	ret found
+
+fn _os_env name(str):ref -> option<str>
+	if name has "\u{0}"
+		ret none
+	found _os_env_raw name
+	if _is_null found
+		ret none
+	ret some (_os_text found)
+
+// The value as it lies in the environment, or null: a path must not be changed even when it is no text.
+fn _os_env_raw name(str):ref -> ptr<u8>
+	named _os_path name
+	ret getenv named.items.data
+
+fn _os_sleep ms(int)
+	_os_sleep_for ((ms min 9000000000000) * 1000000)
+
+// A signal does not end the sleep before its time.
+fn _os_sleep_for ns(int)
+	until _sat_add _os_now ns
+	loop
+		left until - _os_now
+		if left <= 0
+			ret
+		time(array<int, 2>)
+		_store time._first (left / 1000000000)
+		_store (_at time._first 1) (left % 1000000000)
+		nanosleep time._first (_null<int>)
+
+fn _os_time_of clock(i32) -> int
+	time(array<int, 2>)
+	clock_gettime clock time._first
+	ret (_load time._first) * 1000000000 + (_load (_at time._first 1))
+
+fn _os_now -> int
+	ret _os_time_of _sys_CLOCK_MONOTONIC
+
+// Nanoseconds since the first of January 1970.
+fn _os_clock -> int
+	ret _os_time_of 0
+
+fn _os_entropy -> u64
+	made(u64) 0
+	getentropy (_ptr_cast<u8, u64> (_addr made)) 8
+	ret made
+
+// Fills the block from the input; zero at its end.
+fn _os_read_input to(ptr<u8>) size(int) -> int
+	loop
+		got read 0 to size
+		if got >= 0
+			ret got
+		if !(_os_may_repeat 0 false)
+			ret 0
+
+// What to do after a failure: a signal has come in the middle, or somebody has made the file one that does not wait.
+// A task that has been cancelled does not begin anew.
+fn _os_may_repeat number(i32) isWriting(bool) -> bool
+	code _sys_errno
+	if _has_tasks and _must_leave
+		ret false
+	if code == _sys_AGAIN
+		_os_poll number isWriting (-1)
+		ret true
+	ret code == 4
+
+// Waits until the file can be read or written; false when the time has run out.
+fn _os_poll number(i32) isWriting(bool) ms(int) -> bool
+	wait _os_poll_word number isWriting
+	ret (poll (_addr wait) 1 (_cast<i32, int> (ms min 0x7FFFFFFF))) != 0
+
+fn _os_poll_word number(i32) isWriting(bool) -> int
+	if isWriting
+		ret (_cast<int, i32> number) + 4 * 4294967296
+	ret (_cast<int, i32> number) + 4294967296
+
+fn _os_poll_all waits(list<int>):ref ms(int)
+	poll waits.data waits.len (_cast<i32, int> (ms min 0x7FFFFFFF))
+
+extern "c" "libdl"
+	fn dlopen name(ptr<u8>) mode(i32) -> ptr<u8>
+
+// Whether one of the libraries is there: those that a program can do without.
+fn _os_has_library names(str):ref -> bool
+	for name in names split " or "
+		path _os_path name
+		if !(_is_null (dlopen path.items.data 2))
+			ret true
+	ret false
+
+// The terminal itself gives whole lines of text, so nothing about it is special.
+fn:inline _os_is_console -> bool
+	ret false
+
+fn _os_console_line -> option<str>
+	ret none
+
+// `access`: 0x80000000 - reading, 0x40000000 - writing, 4 - adding to the end. `mode`: 1 - a new file, 2 - a new or an
+// emptied one, 3 - one that is there, 4 - one that is there or a new one, 5 - one that is there, emptied.
+fn:safe _os_open path(str):ref access(u32) mode(u32) -> ptr<u8>
+	ret _os_open_for:pass path access mode 438
+
+// `rights` are those of a file that is made: who may read it and who may write.
+fn:safe _os_open_for path(str):ref access(u32) mode(u32) rights(u32) -> ptr<u8>
+	if path has "\u{0}"
+		fail Error.IO "there is a zero character in the path"
+	reads (_and<u32> access 0x80000001) != 0
+	writes (_and<u32> access 0x40000004) != 0
+	flags(int) _sys_CLOSE_ON_EXEC
+	if writes and reads
+		flags += 2
+	elif writes
+		flags += 1
+	if (_and<u32> access 4) != 0
+		flags += _sys_APPEND
+	if mode == 1
+		flags += _sys_CREATE + _sys_EXCLUSIVE
+	elif mode == 2
+		flags += _sys_CREATE + _sys_TRUNCATE
+	elif mode == 4
+		flags += _sys_CREATE
+	elif mode == 5
+		flags += _sys_TRUNCATE
+	named _os_path path
+	loop
+		number _sys_open named.items.data (_cast<i32, int> flags) rights
+		if number >= 0
+			ret _os_file number
+		code _os_code
+		if !(_os_may_repeat 0 false)
+			fail _os_error path code
+
+// Whether the open file is the one that has this path.
+fn _os_is_at file(i32) path(str):ref -> bool
+	named _os_path path
+	here _sys_stat_file file
+	there _sys_stat _sys_HERE named.items.data true
+	ret here.mode != 0 and here.device == there.device and here.number == there.number
+
+// How many bytes a file has; below zero after a failure.
+fn _os_size_of file(i32) -> int
+	found _sys_stat_file file
+	if found.mode == 0
+		ret -1
+	ret found.size
+
+fn _os_close file(ptr<u8>)
+	close (_os_number file)
+
+// Up to `size` bytes; zero at the end of the file.
+fn:safe _os_read file(ptr<u8>) path(str):ref to(ptr<u8>) size(int) -> int
+	loop
+		got read (_os_number file) to (size min 1073741824)
+		if got >= 0
+			ret got
+		code _os_code
+		if !(_os_may_repeat (_os_number file) false)
+			fail _os_error path code
+
+fn:safe _os_write file(ptr<u8>) path(str):ref data(ptr<u8>) size(int)
+	done 0
+	while done < size
+		put write (_os_number file) (_at data done) ((size - done) min 1073741824)
+		if put > 0
+			done += put
+			next
+		if put == 0
+			fail Error.IO "{path}: could not write"
+		code _os_code
+		if !(_os_may_repeat (_os_number file) true)
+			fail _os_error path code
+
+fn:safe:cut _os_read_file path(str):ref -> buf<u8>
+	if _has_tasks
+		ret _blocking<result<buf<u8>, Error>>:pass (fn => _os_read_now:safe path)
+	ret _os_read_now:pass path
+
+fn:safe _os_read_now path(str):ref -> buf<u8>
+	file _os_open:pass path 0x80000000 3
+	match _os_read_whole:safe file path
+		ok made
+			_os_close file
+			ret made:own
+		err wrong
+			_os_close file
+			fail wrong
+
+fn:safe _os_read_whole file(ptr<u8>) path(str):ref -> buf<u8>
+	made _buf_new<u8> 0
+	size _os_size_of (_os_number file)
+	if size > 0
+		made.items._reserve (size + 1)
+	loop
+		if made.items.cap == made.items.len
+			made.items._reserve (made.items.len max 65536)
+		got _os_read:pass file path (_at made.items.data made.items.len) (made.items.cap - made.items.len)
+		if got == 0
+			ret made
+		made.items.len += got
+
+// Never cut short: half a file helps nobody.
+fn:safe _os_write_file path(str):ref data(ptr<u8>) size(int)
+	if _has_tasks
+		_blocking<result<unit, Error>>:pass (fn => _os_write_now:safe path data size)
+		ret
+	_os_write_now:pass path data size
+
+fn:safe _os_write_now path(str):ref data(ptr<u8>) size(int)
+	file _os_open:pass path 0x40000000 2
+	match _os_write:safe file path data size
+		// Some disks say only now that there was no room.
+		ok _
+			if (close (_os_number file)) != 0 and _sys_errno != 4
+				fail _os_error path _os_code
+		err wrong
+			_os_close file
+			fail wrong

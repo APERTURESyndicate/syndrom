@@ -1,0 +1,246 @@
+// The text of a program for LLVM becomes a program: clang makes machine code of it, a linker puts it together with stubs
+// of the libraries that it needs.
+use std/fs
+use std/proc
+use std/text
+use driver/bytes
+use driver/elf_stub
+use driver/import_lib
+use driver/js_glue
+use driver/library as lib
+use driver/package
+use driver/paths
+use driver/tbd
+use driver/temp
+use driver/toolchain
+use driver/trouble
+use llvm/output as made
+use system as sys
+
+// What a module of functions `:hot` takes from the program that it is for, and the file name of that.
+struct:pub Borrowed
+	from(str):pub
+	names(list<str>):pub
+
+struct:pub Options
+	system(sys.System):pub
+	isRelease(bool):pub
+	plugin(option<package.PluginInfo>):pub
+	borrowed(option<Borrowed>):pub
+
+fn:pub plain_options system(sys.System) isRelease(bool) -> Options
+	ret Options (system clone) isRelease none none
+
+// ---- What a program takes from the system ----
+
+// What the runtime itself and the code that LLVM makes call: a library and its names.
+fn runtime_imports family(sys.Family) -> list<tuple<str, str>>
+	match family
+		sys.Family.Windows
+			kernel "GetStdHandle GetConsoleMode WriteFile ExitProcess SetConsoleOutputCP GetConsoleOutputCP "
+			kernel add "AddVectoredExceptionHandler SetThreadStackGuarantee GetProcessHeap EncodePointer HeapAlloc HeapReAlloc HeapFree"
+			ret [("kernel32.dll", kernel), ("ntdll.dll", "memcpy memmove memset memcmp strlen wcslen")]
+		sys.Family.Linux
+			libc "__libc_start_main _exit write isatty fcntl open poll malloc realloc free sigaltstack sigaction signal kill raise fflush "
+			libc add "getauxval __errno_location mmap munmap memcpy memmove memset memcmp bcmp strlen"
+			ret [
+				("libc.so.6", libc),
+				("libpthread.so.0", "pthread_create pthread_detach pthread_attr_init pthread_attr_setdetachstate"),
+				("libdl.so.2", "dlopen dlsym"),
+			]
+		sys.Family.Macos
+			all "_exit write isatty fcntl open poll malloc realloc free sigaltstack sigaction signal kill raise fflush getentropy dlopen dlsym "
+			all add "strlen __error _tlv_bootstrap clock_gettime_nsec_np pthread_create pthread_attr_init pthread_attr_setdetachstate "
+			all add "pthread_attr_setstacksize memcpy memmove memset memcmp bcmp bzero memset_pattern4 memset_pattern8 memset_pattern16"
+			ret [("/usr/lib/libSystem.B.dylib", all)]
+		// A module names its imports itself.
+		sys.Family.Wasm -> ret []
+
+// What LLVM turns into calls: `%` of fractional numbers, and a joined multiplication and addition, for which the oldest
+// processors that programs have to run on have no instruction.
+MATH:const "fmod fmodf fma fmaf"
+
+fn add_names all(map<str, set<str>>):mut library(str) names(list<str>) family(sys.Family)
+	key library clone
+	// Windows does not tell the letters of a file name apart.
+	if family == sys.Family.Windows
+		key = library.lower
+	known all get_clone key or (set_of [])
+	for name:ref in names
+		known add (name clone)
+	all set key:own known:own
+
+fn set_of names(list<str>) -> set<str>
+	all(set<str>)
+	for name:ref in names
+		all add (name clone)
+	ret all
+
+fn imports_of output(made.Output) system(sys.System) -> map<str, set<str>>
+	all(map<str, set<str>>)
+	if system.family == sys.Family.Wasm
+		ret all
+	for one:ref in runtime_imports system.family
+		add_names all:mut one.0 (one.1 split " ") system.family
+	if (output.text has " = frem ") or (output.text has "@llvm.fma.")
+		libm(str) system.libraries get_clone "libm" or ""
+		add_names all:mut libm (MATH split " ") system.family
+	for one:ref in output.imports
+		add_names all:mut one.library one.names system.family
+	ret all
+
+// ---- What the linker reads ----
+
+// The name of a library as the name of a file.
+fn file_of library(str) -> str
+	out ""
+	for char in library
+		if (char.bytes == 1 and ((char is_letter) or (char is_digit))) or char == "_" or char == "."
+			out add char
+		else
+			out add "_"
+	ret out
+
+// What the linker reads in place of a library. The answer is the file.
+fn:safe write_stub dir(str) library(str) names(set<str>) family(sys.Family) -> str
+	sorted names.to_list
+	sorted sort
+	path fs.join [dir clone, file_of library]
+	match family
+		sys.Family.Windows
+			path add ".lib"
+			bytes.write_file:pass path (import_lib.make library sorted)
+		sys.Family.Linux -> bytes.write_file:pass path (elf_stub.make library sorted)
+		_
+			path add ".tbd"
+			write_file:pass:safe path (tbd.make library sorted)
+	ret path
+
+fn clang_args output(made.Output) options(Options) source(str) object(str) -> list<str>
+	level "-O0"
+	if options.isRelease
+		level = "-O2"
+	line(list<str>) ["-c", "-Wno-override-module", "--target={options.system.triple}", level]
+	if options.system.family == sys.Family.Linux
+		// A program for Linux is loaded at an address that nobody can guess, and what it does not use is left out.
+		if output.role == made.Role.Module
+			line add "-fPIC"
+		else
+			line add "-fPIE"
+		line add ["-ffunction-sections", "-fdata-sections"]
+	line add [source clone, "-o", object clone]
+	ret line
+
+// The first clang that reads the text as it is written.
+WHOLE_CLANG:const 21
+
+// Two words that only help to optimize, for a clang that does not know them.
+fn older_text text(str) -> str
+	lines(list<str>) []
+	for one:own in text split "\n"
+		if one starts "  %"
+			lines add (one replace " = trunc nuw " " = trunc ")
+		elif one starts "declare " or one starts "define "
+			lines add (one replace "captures(none)" "nocapture")
+		else
+			lines add one:own
+	ret lines join "\n"
+
+fn compiled clang(str) child(proc.Child):mut line(list<str>) output(made.Output) source(str) -> result<unit, trouble.Trouble>
+	match toolchain.finish clang child:mut
+		ok _ -> ret ok unit
+		err why
+			match why
+				trouble.Trouble.Refused _ _ -> pass
+				_ -> ret err why:own
+			version toolchain.version_of:pass clang
+			if version == 0 or version >= WHOLE_CLANG
+				ret err why:own
+	trouble.kept:pass (write_file:safe source (older_text output.text))
+	ret toolchain.run clang line
+
+fn linker_args output(made.Output) family(sys.Family) isGnu(bool) out(str) -> list<str>
+	line(list<str>) []
+	isModule output.role == made.Role.Module
+	match family
+		sys.Family.Windows
+			if isModule
+				line add ["/dll", "/noentry"]
+			else
+				line add ["/entry:syn_start", "/subsystem:console"]
+			if output.role != made.Role.Whole
+				line add "/noimplib"
+			// The same source gives the same file: no time in its header.
+			line add ["/nodefaultlib", "/opt:ref,icf", "/Brepro"]
+			if output.text has "@_tls_used = "
+				line add "/include:_tls_used"
+			line add "/out:{out}"
+		sys.Family.Linux
+			if isModule
+				line add "-shared"
+			else
+				line add ["-pie", "--dynamic-linker=/lib64/ld-linux-x86-64.so.2", "--entry=syn_start"]
+			if output.role == made.Role.Program
+				line add "--export-dynamic"
+			if !isGnu
+				line add "--icf=all"
+			line add ["--gc-sections", "--as-needed", "--hash-style=gnu", "-znow", "-zrelro", "-znoexecstack", "-o", out clone]
+		// The system starts only what is signed; a signature without a name is enough for that.
+		sys.Family.Macos
+			line add ["-arch", "arm64", "-platform_version", "macos", "13.0", "13.0", "-dead_strip", "--icf=all", "-adhoc_codesign", "-o", out clone]
+		// The stack comes first in memory, so that its end is the end of memory and meets a trap there. The host puts the
+		// pointer back after an exception.
+		sys.Family.Wasm
+			line add ["--no-entry", "--stack-first", "-zstack-size=1048576", "--export=__stack_pointer", "--gc-sections", "-o", out clone]
+	ret line
+
+// ---- The work ----
+
+fn:pub link library(lib.Library) output(made.Output) out(str) options(Options) -> result<unit, trouble.Trouble>
+	match temp.new_folder:safe "syndrom-"
+		ok folder -> ret link_in library output out options folder.path
+		err why -> ret err (trouble.failed why)
+
+// The same with a folder for the files on the way: they stay there.
+fn:pub link_in library(lib.Library) output(made.Output) out(str) options(Options) dir(str) -> result<unit, trouble.Trouble>
+	system options.system clone
+	tools toolchain.find:pass system.family
+	source fs.join [dir clone, "program.ll"]
+	object fs.join [dir clone, "program.obj"]
+	trouble.kept:pass (write_file:safe source output.text)
+	line clang_args output options source object
+	clang toolchain.start:pass tools.clang line
+	inputs [object]
+	imports imports_of output system
+	match options.borrowed
+		some borrowed
+			if system.family == sys.Family.Windows
+				imports set (borrowed.from clone) (set_of borrowed.names)
+		none -> pass
+	for name, names:ref in imports
+		inputs add (trouble.kept:pass (write_stub:safe dir name names system.family))
+	compiled:pass tools.clang clang:mut line output source
+	isPlugin system.name == "wasm-plugin"
+	linked trouble.kept:pass (fs.absolute:safe out)
+	if isPlugin
+		linked = fs.join [dir clone, "plugin.wasm"]
+	parts linker_args output system.family tools.isGnu linked
+	parts add inputs:own
+	toolchain.run:pass tools.linker parts
+	match output.host
+		some host
+			if isPlugin
+				plain package.PluginInfo (paths.stem out) "0.0.0" [] "." []
+				info options.plugin clone or plain:own
+				code trouble.kept:pass (package.read_bytes:safe linked)
+				ret trouble.kept (package.write:safe out code:own host info)
+			ret trouble.kept (write_host:safe library out host)
+		none -> ret ok unit
+
+fn:safe write_host library(lib.Library) wasm(str) host(made.Host)
+	base wasm clone
+	if wasm ends ".wasm"
+		base = wasm cut 0 (wasm.bytes - 5) or ""
+	template lib.glue:pass library
+	write_file:pass:safe "{base}.js" (js_glue.write_js wasm host template)
+	write_file:pass:safe "{base}.d.ts" (js_glue.write_types host)

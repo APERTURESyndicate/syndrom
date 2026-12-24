@@ -1,0 +1,72 @@
+// All that can be wrong with a program is found here: names and types first, then who owns what.
+use std/mem
+use diag
+use table
+use interp/evaluate as ev
+use interp/purity
+use sema/defs as d
+use sema/hir
+use sema/loaded
+use sema/program as p
+use sema/types as t
+use check/analyze
+use sir/lower
+use sir/sir as mid
+use sir/store
+
+// Mistakes are in `state.diags`; the middle forms are whole only when there are none.
+struct:pub Checked
+	state(p.Program):pub
+	start(option<shared<hir.Body>>):pub
+	startSir(option<shared<mid.SirFn>>):pub
+	tests(list<analyze.Test>):pub
+	testSirs(list<shared<mid.SirFn>>):pub
+
+fn:pub parts -> p.Late
+	late p.no_late
+	late.sir_of = fn s(mut p.Program) id(int) => store.sir_of s:mut id
+	late.evaluate = fn s(mut p.Program) it(ref hir.Hir) module(int) => ev.evaluate s:mut it module
+	ret analyze.late_of late:own
+
+fn:pub check from(loaded.Loaded):own why(analyze.Purpose) -> Checked
+	made typed from:own why
+	if made.state.diags.is_empty
+		add_owners made:mut
+	ret made
+
+// Names and types only.
+fn:pub typed from(loaded.Loaded):own why(analyze.Purpose) -> Checked
+	match (analyze.analyze from:own why (parts)):own
+		analyze.Analysis state start tests -> ret Checked state:own start:own none tests:own []
+
+// Who owns what, when there is nothing wrong with the types.
+fn:pub add_owners it(Checked):mut
+	got(result<unit, diag.Wrong>) find_owners it:mut
+	drop (p.keep it.state:mut got:own)
+	found mem.take it.state.sirDiags:mut
+	it.state.diags add found:own
+
+// The same for one function; `add_owners` does not look at it again.
+fn:pub own_fn it(Checked):mut id(int) -> result<unit, diag.Wrong>
+	if !(d.fn_at it.state.defs id).isStd and (table.at it.state.bodies id).is_some
+		drop (store.sir_of:pass it.state:mut id)
+	ret ok
+
+fn find_owners it(Checked):mut -> result<unit, diag.Wrong>
+	for id in 0..(it.state.defs.fns.len - 1)
+		own_fn:pass it:mut id
+	entry d.entry_of it.state.defs
+	match it.start
+		some body
+			source store.source_of "main" entry t.int_type body.value.span
+			source.isMain = true
+			source.cancel = some (lower.first_task it.state.defs)
+			it.startSir = some (store.lower_body:pass it.state:mut (body clone) source:own)
+		none -> pass
+	for one:ref in it.tests
+		source store.source_of "test `{one.title}`" one.module t.Type.Unit one.span
+		source.cancel = some (lower.first_task it.state.defs)
+		it.testSirs add (store.lower_body:pass it.state:mut (one.body clone) source:own)
+	impure purity.find_impure:pass it.state:mut
+	it.state.sirDiags add impure:own
+	ret ok

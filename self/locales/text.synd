@@ -1,0 +1,207 @@
+// One translation: text, parameters in braces and choices by a number or a word.
+use std/regex
+use std/text as chars
+use diag
+
+enum:pub:copy Mode
+	Plural
+	Ordinal
+	Select
+
+// What a parameter has to be: `Any` and `Word` take everything that has a text.
+enum:pub:copy ParamType
+	Any
+	Number
+	Date
+	Bool
+	Word
+
+// `code` as std/i18n reads it: the letter of the kind and its options; `units` have to be the same in every language.
+struct:pub Format
+	type(ParamType):pub
+	code(str):pub
+	units(list<str>):pub
+
+enum:pub Piece
+	Text text(str)
+	Param name(str) format(Format) span(diag.Span)
+	Choice name(str) mode(Mode) branches(list<Branch>) span(diag.Span)
+
+struct:pub Branch
+	key(str):pub
+	body(list<Piece>):pub
+
+KINDS:const "plain, number, percent, currency, date, time, datetime"
+DATE_STYLES:const "short medium long full"
+TIME_STYLES:const "short medium"
+
+OPEN(u8):const 123
+CLOSE(u8):const 125
+
+fn wrong span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong "E7001" span message:own
+
+fn usage_of kind(str) -> str
+	match kind
+		"number" -> ret "`number` or `number 2`"
+		"percent" -> ret "`percent` or `percent 1`"
+		"currency" -> ret "currency EUR"
+		"date" -> ret "`date` or `date long` (short, medium, long, full)"
+		"time" -> ret "`time` or `time medium` (short, medium)"
+		"datetime" -> ret "`datetime` or `datetime long short`"
+		_ -> ret "plain"
+
+fn with_digits letter(str) words(list<str>) units(list<str>):own -> option<Format>
+	match (words get 0)
+		some word
+			if word.len != 1 or !word.is_digit
+				ret none
+			ret some (Format ParamType.Number "{letter}{word}" units:own)
+		none -> ret some (Format ParamType.Number "{letter}-" units:own)
+
+// The first letter of a style; an unknown one has none.
+fn style_of words(list<str>) at(int) known(str) usual(str) -> option<str>
+	word (words get_clone at) or (usual clone)
+	if (known split " ") has word
+		ret word get 0
+	ret none
+
+fn with_style letter(str) style(option<str>) what(str) -> option<Format>
+	match style
+		some one -> ret some (Format ParamType.Date "{letter}{one}" [(what clone)])
+		none -> ret none
+
+fn read_kind kind(str) words(list<str>) -> option<Format>
+	most 1
+	if kind == "datetime"
+		most = 2
+	if words.len > most
+		ret none
+	match kind
+		"plain"
+			if words.is_empty
+				ret some (Format ParamType.Number "p" [])
+			ret none
+		"number" -> ret with_digits "n" words []
+		"percent" -> ret with_digits "c" words ["percent"]
+		"currency"
+			code words get_clone 0 or ""
+			form:regex raw "[A-Z]{3}"
+			if form matches code
+				ret some (Format ParamType.Number "m{code}" ["currency {code}"])
+			ret none
+		"date" -> ret with_style "d" (style_of words 0 DATE_STYLES "medium") "date"
+		"time" -> ret with_style "t" (style_of words 0 TIME_STYLES "short") "time"
+		_
+			date style_of words 0 DATE_STYLES "medium" or ""
+			time style_of words 1 TIME_STYLES "short" or ""
+			if date == "" or time == ""
+				ret none
+			ret some (Format ParamType.Date "b{date}{time}" ["date", "time"])
+
+fn format_of text(str) span(diag.Span) -> result<Format, diag.Wrong>
+	words text.words
+	kind words get_clone 0 or ""
+	if !((KINDS split ", ") has kind)
+		ret err (wrong span "there is no format `{kind}`; there are: {KINDS}")
+	match (read_kind kind (words skip 1))
+		some format -> ret ok format:own
+		none -> ret err (wrong span "`{text}` is an unknown format: write {usage_of kind}")
+
+fn:pub is_name text(str) -> bool
+	form:regex raw "[\p{L}_][\p{L}\p{N}_]*"
+	ret form matches text
+
+fn param_of text(str) span(diag.Span) -> result<Piece, diag.Wrong>
+	form:regex raw "^([^:]*)(?::(.+))?$"
+	match (form captures text)
+		some groups
+			name groups.1 or ""
+			if (is_name name)
+				format Format ParamType.Any "a" []
+				match (groups get 2)
+					some kind -> format = format_of:pass kind span
+					none -> pass
+				ret ok (Piece.Param (name clone) format:own span)
+		none -> pass
+	ret err (wrong span "`{{{text}}}`: the braces hold only a parameter name and a format, like {{name}} or {{price:currency EUR}}; translations do not evaluate expressions, and a brace itself is `{{{{`")
+
+fn index_from text(str) byte(u8) from(int) -> int
+	at from
+	while at < text.bytes
+		if (text.byte at) == (some byte)
+			ret at
+		at += 1
+	ret -1
+
+fn:pub read_template text(str) span(diag.Span) -> result<list<Piece>, diag.Wrong>
+	odd:regex raw "[^\P{Cc}\t\n]"
+	if odd has_match text
+		ret err (wrong span "the translation has a control character in it")
+	pieces(list<Piece>) []
+	plain ""
+	// What is not in `plain` yet begins here.
+	from 0
+	at 0
+	while at < text.bytes
+		byte text.byte at or 0
+		if byte != OPEN and byte != CLOSE
+			at += 1
+			next
+		plain add (text.cut from at or "")
+		// Two braces are one of the text.
+		if (text.byte (at + 1)) == (some byte)
+			from = at + 1
+			at += 2
+			next
+		if byte == CLOSE
+			ret err (wrong span "a lone `}}` in a translation: write `}}}}`")
+		end index_from text CLOSE at
+		if end < 0
+			ret err (wrong span "`{{` in a translation is not closed; a brace itself is written `{{{{`")
+		if plain != ""
+			pieces add (Piece.Text (plain clone))
+			plain = ""
+		pieces add (param_of:pass (text.cut (at + 1) end or "") span)
+		at = end + 1
+		from = at
+	plain add (text.cut from text.bytes or "")
+	if plain != ""
+		pieces add (Piece.Text plain:own)
+	ret ok pieces:own
+
+// Six bits per character, from "0" to "o", as `_decode` of the library reads them.
+fn:pub encode number(int) width(int) -> str
+	digits(list<str>) []
+	left number
+	for _ in 1..width
+		digits add (chars.from_code:safe (48 + left % 64) or "")
+		left = left / 64
+	if left > 0
+		exit (too_wide number width)
+	digits reverse
+	ret digits join ""
+
+fn too_wide number(int) width(int) -> int
+	print "bug in the compiler: the number {number} does not fit in {width} digits of the translation"
+	ret 70
+
+fn letter_of mode(Mode) -> str
+	match mode
+		Mode.Plural -> ret "c"
+		Mode.Ordinal -> ret "o"
+		Mode.Select -> ret "s"
+
+// Turns a translation into the text that `_i18n_write` of std/i18n carries out; `params` are in the order of the message.
+fn:pub pack pieces(list<Piece>) params(list<str>) -> str
+	made ""
+	for piece:ref in pieces
+		match piece
+			Piece.Text plain -> made add plain
+			Piece.Param name format _ -> made add "\u{1}{encode (params index_of name or 0) 1}{format.code}"
+			Piece.Choice name mode branches _
+				made add "\u{2}{encode (params index_of name or 0) 1}{letter_of mode}{encode branches.len 1}"
+				for branch:ref in branches
+					inner pack branch.body params
+					made add "{encode branch.key.bytes 1}{branch.key}{encode inner.bytes 4}{inner}"
+	ret made

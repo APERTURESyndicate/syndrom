@@ -1,0 +1,272 @@
+use std/net
+use std/time
+
+struct:json Player
+	name(str):required
+	level(int)<min:1>:required
+
+// Sends the text as it is and gives back everything that comes until the server hangs up.
+fn:safe wire port(int) text(str):ref -> str
+	conn net.connect:pass "127.0.0.1" port
+	conn.set_timeout 3_s
+	conn.write:pass text
+	all ""
+	loop
+		part conn.read:pass 65536
+		if part.is_empty
+			break
+		all add (part.to_text or "?")
+	ret all
+
+// The same without the lines that change.
+fn:safe ask port(int) text(str):ref -> str
+	all wire:pass port text
+	ret (all split "\r\n") | filter <!(x starts "date: ")> | join "|"
+
+struct:json Number
+	value(int)
+
+fn:safe wait_for port(int)
+	loop
+		match net.connect:safe "127.0.0.1" port
+			ok _ -> ret
+			err _ -> sleep 10
+
+test "routes, methods and parameters"
+	port 27811
+	task
+		server port
+			before req
+				if req.path == "/closed"
+					ret 401 "not allowed"
+				req.notes set "who" (req.header "x-user" or "nobody")
+			route get "/" req
+				ret "root {req.notes get_clone "who" or "-"}"
+			route get "/user/{{id}}" req
+				ret "id {req.params get_clone "id" or "-"} {req.query get_clone "q" or "-"}"
+			route get "/user/me"
+				ret 202 "я"
+			route get "/user/{{id}}/{{rest...}}" req
+				ret "tail {req.params get_clone "rest" or "-"}"
+			route post "/user/{{id}}" req
+				ret 201 "{req.body} {req.is_text}"
+			route get "/bytes"
+				data(buf<u8>) [1, 2, 3]
+				ret data
+			route get "/empty"
+				ret 204
+			route get "/moved"
+				ret (redirect_response "/new")
+			route get "/broken"
+				fail Error.Custom "a detail for the log"
+			route post "/number" req
+				ret "{(Number:from_json:pass req.body).value}"
+	wait_for:pass port
+	base "http://127.0.0.1:{port}"
+	assert (net.get:pass base).body == "root nobody"
+	options net.RequestOptions.default
+	options.headers set "x-user" "Оля"
+	assert (net.get:pass "{base}/" options).body == "root Оля"
+	assert (net.get:pass "{base}/user/%D0%AF%2F1?q=a+b").body == "id Я/1 a b"
+	assert (net.get:pass "{base}/user/me").status == 202
+	assert (net.get:pass "{base}/user/me/x/y").body == "tail x/y"
+	made net.post:pass "{base}/user/7" "body"
+	assert made.status == 201 and made.body == "body true"
+	assert (net.get:pass "{base}/bytes").bytes.len == 3
+	assert (net.get:pass "{base}/empty").status == 204
+	assert (net.get:pass "{base}/moved" options).status == 404
+	closed net.get:pass "{base}/closed"
+	assert closed.status == 401 and closed.body == "not allowed"
+	lost net.get:pass "{base}/broken"
+	assert lost.status == 500 and lost.body == "Internal Server Error"
+	assert (net.post:pass "{base}/number" "{{\"value\": 7}}").body == "7"
+	unread net.post:pass "{base}/number" "{{"
+	assert unread.status == 400 and unread.body == "Bad Request"
+	wrong net.delete:pass "{base}/user/7"
+	assert wrong.status == 405 and (wrong.header "allow" or "") == "GET, POST, OPTIONS"
+	assert (net.head:pass "{base}/").body == ""
+
+test "a conversation over the wire"
+	port 27812
+	task
+		server port max_body: 10 max_head: 512 timeout: 300_ms
+			route post "/echo" req
+				ret "{req.method} «{req.body}»"
+			route get "/echo"
+				ret "ответ"
+	wait_for:pass port
+	bye "Connection: close\r\n\r\n"
+	head "HTTP/1.1 200 OK|content-type: text/plain; charset=utf-8|"
+	host "Host: a\r\n"
+	assert (ask:pass port "GET /echo HTTP/1.1\r\n{host}{bye}") == "{head}content-length: 10|connection: close||ответ"
+	assert (ask:pass port "HEAD /echo HTTP/1.1\r\n{host}{bye}") == "{head}content-length: 10|connection: close||"
+	assert (ask:pass port "GET /echo HTTP/1.0\r\n\r\n") == "{head}content-length: 10|connection: close||ответ"
+	assert (ask:pass port "GET http://a/echo HTTP/1.1\r\n{host}{bye}") starts "HTTP/1.1 200 "
+	// Two requests in one piece, the first of them in chunks.
+	first "POST /echo HTTP/1.1\r\n{host}Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\n"
+	both ask:pass port "{first}POST /echo HTTP/1.1\r\n{host}Content-Length: 2\r\n{bye}hi"
+	assert (both has "||POST «abc»HTTP/1.1 200 OK|") and both ends "||POST «hi»"
+	waited ask:pass port "POST /echo HTTP/1.1\r\n{host}Content-Length: 2\r\nExpect: 100-continue\r\n{bye}hi"
+	assert waited starts "HTTP/1.1 100 Continue||HTTP/1.1 200 OK|"
+	for text in ["GET /echo HTTP/1.1\r\n{bye}", "GET /ec ho HTTP/1.1\r\n{host}\r\n", "GET echo HTTP/1.1\r\n{host}\r\n", "GET /%zz HTTP/1.1\r\n{host}\r\n", "G@T /echo HTTP/1.1\r\n{host}\r\n", "GET /echo HTTP/1.1\r\n{host}a b: 1\r\n\r\n", "POST /echo HTTP/1.1\r\n{host}Content-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", "POST /echo HTTP/1.1\r\n{host}Content-Length: 1\r\nContent-Length: 2\r\n\r\n", "SSH-2.0\r\n\r\n"]
+		assert (ask:pass port text) starts "HTTP/1.1 400 Bad Request|"
+	assert (ask:pass port "GET /echo HTTP/2.0\r\n{host}\r\n") starts "HTTP/1.1 505 "
+	assert (ask:pass port "POST /echo HTTP/1.1\r\n{host}Content-Length: 11\r\n\r\n") starts "HTTP/1.1 413 "
+	assert (ask:pass port "POST /echo HTTP/1.1\r\n{host}Transfer-Encoding: chunked\r\n\r\nb\r\n12345678901\r\n0\r\n\r\n") starts "HTTP/1.1 413 "
+	assert (ask:pass port "GET /echo HTTP/1.1\r\n{host}x: {"y" repeat 600}\r\n\r\n") starts "HTTP/1.1 431 "
+	assert (ask:pass port "GET /echo HTTP/1.1\r\n{host}") starts "HTTP/1.1 408 "
+	assert (ask:pass port "POST /echo HTTP/1.1\r\n{host}Content-Length: 5\r\n\r\nab") starts "HTTP/1.1 408 "
+
+fn:safe ask_slow port(int) -> net.Response
+	wait_for:pass port
+	ret net.get:pass "http://127.0.0.1:{port}/slow"
+
+test "stopping waits for the responses already started"
+	port 27813
+	done(int):atomic 0
+	job task ask_slow:safe port
+	task
+		wait_for:pass port
+		sleep 60
+		assert (net.get:pass "http://127.0.0.1:{port}/stop").body == "stop"
+	server port
+		route get "/slow"
+			sleep 150
+			done += 1
+			ret "made it"
+		route get "/stop"
+			server.stop
+			ret "stop"
+	assert done == 1
+	res await job:pass
+	assert res.body == "made it"
+
+test "stopping does not wait forever"
+	port 27814
+	job task ask_slow:safe port
+	start time.now
+	server port shutdown: 50_ms
+		route get "/slow"
+			server.stop
+			sleep 5000
+			ret "did not make it"
+	assert ((time.now - start) < 3_s)
+	assert (await job).is_err
+
+test "a taken port"
+	inbox net.listen:pass 0
+	port inbox.port
+	why ""
+	server:safe port
+		route get "/"
+			ret "there will be none"
+		on_fail err
+			why = "{err}"
+	assert why == "port {port} on 127.0.0.1 is taken"
+
+test "many requests at once"
+	port 27815
+	task
+		server port
+			route post "/twice" req
+				n int.parse:pass req.body
+				ret "{n * 2}"
+	wait_for:pass port
+	client net.Client.new
+	for round in 1..20
+		sum 0
+		for part in 1..5
+			res client.post:pass "http://127.0.0.1:{port}/twice" "{round * part}"
+			sum += int.parse:pass res.body
+		assert sum == round * 30
+
+test "what can be read two ways the server does not accept"
+	port 28111
+	task
+		server port timeout: 300_ms
+			route post "/" req
+				ret "«{req.body}»"
+			route get "/"
+				ret "root"
+	wait_for:pass port
+	bye "Connection: close\r\n\r\n"
+	post "POST / HTTP/1.1\r\nHost: a\r\n"
+	parts "{post}Transfer-Encoding: chunked\r\n{bye}"
+	// The first length comes round to 5 in 64 bits.
+	for text in ["{post}Content-Length: 92233720368547758085\r\n{bye}hello", "{post}Content-Length: 5, 5\r\n{bye}hello", "{post}Content-Length : 5\r\n{bye}hello", "{post}X: 1\r\n 2\r\n{bye}", "GET / HTTP/1.1\r\nHost: a\r\n\n", "GET /\tx HTTP/1.1\r\nHost: a\r\n\r\n", "GET * HTTP/1.1\r\nHost: a\r\n\r\n", "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"]
+		assert (ask:pass port text) starts "HTTP/1.1 400 Bad Request|"
+	for text in ["5\nhello\r\n0\r\n\r\n", "5;a\nhello\r\n0\r\n\r\n", "5;a\rb\r\nhello\r\n0\r\n\r\n", " 5\r\nhello\r\n0\r\n\r\n", "+5\r\nhello\r\n0\r\n\r\n", "5\r\nhello\n0\r\n\r\n", "5\r\nhello!\r\n0\r\n\r\n", "5\r\nhello\r\n0\r\n\n", "5\r\nhello\r\n0\r\nGET / HTTP/1.1\r\n\r\n"]
+		assert (ask:pass port "{parts}{text}") starts "HTTP/1.1 400 Bad Request|"
+	assert (ask:pass port "{parts}5;a=b\r\nhello\r\n0\r\nx: 1\r\n\r\n") ends "|«hello»"
+	// An empty line that somebody has left after the request before it.
+	assert (ask:pass port "\r\nGET / HTTP/1.1\r\nHost: a\r\n{bye}") ends "|root"
+
+test "HTTP/1.0: the connection is kept only if it is said so"
+	port 28112
+	task
+		server port
+			route post "/" req
+				ret "«{req.body}»"
+	wait_for:pass port
+	first "POST / HTTP/1.0\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\na"
+	both ask:pass port "{first}POST / HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\nb"
+	head "HTTP/1.1 200 OK|content-type: text/plain; charset=utf-8|content-length: 5|connection:"
+	assert both == "{head} keep-alive||«a»{head} close||«b»"
+
+test "a route has one path, however it is written"
+	port 28113
+	task
+		server port
+			before req
+				if req.path == "/secret" or req.path starts "/admin/"
+					ret 401 "not allowed"
+			route get "/secret"
+				ret "a secret"
+			route get "/admin/{{rest...}}"
+				ret "a secret"
+			route get "/files/{{rest...}}" req
+				ret "{req.path} {req.params get_clone "rest" or "-"}"
+			route get "/host" req
+				ret (req.header "host" or "-")
+	wait_for:pass port
+	for path in ["/secret", "/%73ecret", "/se%63ret?x", "/%61dmin/x"]
+		assert (ask:pass port "GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n") starts "HTTP/1.1 401 "
+	for path in ["/files/../secret", "/files/%2e%2E/x", "/files/a%2f..%2Fb", "/files/..%5cx", "/files/.."]
+		assert (ask:pass port "GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n") starts "HTTP/1.1 400 "
+	base "http://127.0.0.1:{port}"
+	assert (net.get:pass "{base}/files/%61+b/%d0%af..x%2f(1)/").body == "/files/a+b/%D0%AF..x%2F(1)/ a+b/Я..x/(1)/"
+	assert (ask:pass port "GET http://b:81/host HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n") ends "|b:81"
+
+test "the response of a route does not spoil the conversation"
+	port 28114
+	task
+		server port
+			route get "/length"
+				made net.text_response "abc"
+				made.headers set "Content-Length" "1"
+				ret made
+			route get "/type"
+				made net.text_response "<b>"
+				made.headers set "Content-Type" "text/html"
+				ret made
+			route get "/line"
+				ret (net.redirect_response "/a\r\nset-cookie: b=c")
+			route get "/{{status}}" req
+				status int.parse:pass (req.params get_clone "status" or "-")
+				ret status "body"
+	wait_for:pass port
+	bye "HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+	assert (ask:pass port "GET /type {bye}") == "HTTP/1.1 200 OK|content-type: text/html|content-length: 3|connection: close||<b>"
+	for path in ["/length", "/line", "/100", "/99999"]
+		assert (ask:pass port "GET {path} {bye}") starts "HTTP/1.1 500 "
+	assert (ask:pass port "GET /299 {bye}") starts "HTTP/1.1 299 "
+
+test "the refusal is heard even by one who has not sent the whole body"
+	port 28115
+	task
+		server port max_body: 1000000
+			route post "/" req
+				ret "{req.bytes.len}"
+	wait_for:pass port
+	for size in [1500000, 6000000]
+		assert (net.post:pass "http://127.0.0.1:{port}/" ("x" repeat size)).status == 413

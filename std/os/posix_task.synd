@@ -1,0 +1,146 @@
+// What the scheduler needs of a system with the calls of POSIX: fibers and threads. How it waits - _os_port.
+extern "c" "libc"
+	fn mmap address(ptr<u8>) size(int) access(i32) flags(i32) file(i32) from(int) -> ptr<u8>
+	fn munmap address(ptr<u8>) size(int) -> i32
+	fn mprotect address(ptr<u8>) size(int) access(i32) -> i32
+	fn sysconf what(i32) -> int
+
+extern "c" "libpthread"
+	fn pthread_self -> ptr<u8>
+	fn pthread_kill thread(ptr<u8>) signal(i32) -> i32
+
+extern "c" "runtime"
+	fn syn_switch from(ptr<ptr<u8>>) to(ptr<u8>)
+	fn syn_fiber_top end(ptr<u8>) start(ptr<func<unit>>) -> ptr<u8>
+	fn syn_thread_new start(ptr<func<unit>>) -> i32
+	fn syn_nudge -> ptr<u8>
+
+// Its word of the thread, after those of the scheduler.
+_MY_FIBER:const 4
+_FIBER_ROOM:const 1048576
+// Pages that nobody may touch, below the stack.
+_FIBER_GUARD:const 16384
+
+struct:racy _os_Fiber
+	// Where its stack goes on.
+	top(ptr<u8>)
+	// The memory of the stack; null for the stack of a thread itself.
+	base(ptr<u8>)
+
+fn _os_fiber_here -> ptr<u8>
+	made _new (_os_Fiber (_null<u8>) (_null<u8>))
+	_store (_at _words _MY_FIBER) (_bit_cast<int, ptr<_os_Fiber>> made)
+	ret _ptr_cast<u8, _os_Fiber> made
+
+// A stack takes memory as it grows; only addresses are set aside for all of it.
+fn _os_fiber_new start(ptr<func<unit>>) -> ptr<u8>
+	base mmap (_null<u8>) (_FIBER_ROOM + _FIBER_GUARD) 3 _sys_STACK_FLAGS (-1) 0
+	if _os_is_absent base
+		_trap "out of memory"
+	if !(_sys_guard base _FIBER_GUARD)
+		if (mprotect base _FIBER_GUARD 0) != 0
+			_trap "out of memory"
+	top syn_fiber_top (_at base (_FIBER_ROOM + _FIBER_GUARD)) start
+	ret _ptr_cast<u8, _os_Fiber> (_new (_os_Fiber top base))
+
+fn:inline _os_fiber_switch to(ptr<u8>)
+	place _at _words _MY_FIBER
+	mine _bit_cast<ptr<_os_Fiber>, int> (_load place)
+	_store place (_bit_cast<int, ptr<u8>> to)
+	syn_switch (_addr (_ref mine).top) (_ref (_ptr_cast<_os_Fiber, u8> to)).top
+
+fn _os_fiber_free fiber(ptr<u8>)
+	made _ptr_cast<_os_Fiber, u8> fiber
+	munmap (_ref made).base (_FIBER_ROOM + _FIBER_GUARD)
+	_free made 1
+
+// The room for the report about an overflow belongs to the thread.
+fn:inline _os_fiber_guard
+	pass
+
+fn _os_thread_start start(ptr<func<unit>>)
+	if (syn_thread_new start) != 0
+		_trap "out of memory"
+
+fn _os_thread_me -> ptr<u8>
+	ret pthread_self
+
+// Ends the call to the system that keeps the thread, if there is one: it returns as after any signal, and whoever has
+// made it looks whether it has been called off.
+fn _os_thread_call_off thread(ptr<u8>)
+	pthread_kill thread _sys_NUDGE
+
+fn _os_processors -> int
+	ret (sysconf _sys_PROCESSORS) max 1
+
+// Comes before the first thread.
+fn _os_timers_exact
+	_sys_on_signal _sys_NUDGE syn_nudge
+
+fn _os_sleep_ns ns(int)
+	_os_sleep_for ns
+
+// A file that is waited for. Without tasks the whole program waits, and the number alone is enough.
+fn _os_wait_new number(i32) -> ptr<u8>
+	if _has_tasks
+		ret _os_file_new number
+	ret _os_file number
+
+fn:inline _os_wait_number file(ptr<u8>) -> i32
+	if _has_tasks
+		ret _os_file_number file
+	ret _os_number file
+
+fn _os_wait_close file(ptr<u8>)
+	if _has_tasks
+		_os_file_close file
+	else
+		_os_close file
+
+// From now on the thread of this task hears about the file.
+fn _os_wait_begin file(ptr<u8>) -> bool
+	if _has_tasks
+		drop _here
+		ret _os_port_add (_ref _my_worker).port file
+	ret true
+
+// What is waited for: until the file may be read or written.
+struct:copy _os_Wait
+	file(ptr<u8>)
+	isWriting(bool)
+
+// Waits until something may have become of one of them or until the moment, zero for as long as it takes.
+fn:cut _os_wait_any waits(list<_os_Wait>):ref until(int)
+	if until > 0 and until <= _os_now
+		ret
+	if _has_tasks
+		timer _Timer until (-1) _here
+		watched _null<_Timer>
+		if until > 0
+			watched = _addr timer
+			timer._set
+		_os_files_wait waits watched _place
+		ret
+	asked(list<int>) []
+	for one in waits
+		asked._push (_os_poll_word (_os_number one.file) one.isWriting)
+	_os_poll_all asked (_os_wait_ms until)
+
+fn _os_wait_ms until(int) -> int
+	if until == 0
+		ret -1
+	ret (until - _os_now + 999999) / 1000000
+
+// Waits until the file may be read; false when `until` has come, zero for as long as it takes.
+fn:cut _os_wait_ready file(ptr<u8>) until(int) -> bool
+	if until > 0 and until <= _os_now
+		ret false
+	if _has_tasks
+		timer _Timer until (-1) _here
+		watched _null<_Timer>
+		if until > 0
+			watched = _addr timer
+			timer._set
+		drop (_os_file_wait file false watched _place)
+		ret !(_is_out watched)
+	ret _os_poll (_os_number file) false (_os_wait_ms until)

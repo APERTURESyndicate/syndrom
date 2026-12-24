@@ -1,0 +1,838 @@
+// SYNXL, version 1: records one after another, each on a line of its own, under a line that names their fields.
+_SYNXL_RECORD:const 16777216
+_SYNXL_FIELDS:const 4096
+_SYNXL_NAME:const 255
+_SYNXL_LISTS:const 65536
+_SYNXL_RECORDS:const 16777216
+_SYNXL_BLOCK:const 65536
+
+// What was wrong with a record that has been read all the same. The kinds are those of the format: MissingFields,
+// ExtraFields, CastFailed, UnknownBlockKey, BlockFieldNotDeclared, OrphanBlockLine, ConstraintViolation, RecordTruncated.
+struct:pub SynxNote
+	kind(str):pub
+	record(int):pub
+	line(int):pub
+	field(str):pub
+	message(str):pub
+
+impl Display for SynxNote
+	fn fmt self:ref out(str):mut
+		out add "line {self.line}: {self.message}"
+
+struct _SynxlField
+	name(str)
+	// As what the text is read; none - as what it looks like.
+	kind(option<str>)
+	isBlock(bool)
+	// The number of its rules, or -1.
+	rules(int)
+	decl(str)
+
+// Records from a file or a text, one at a time. No more of a file is in memory than one record.
+struct:pub SynxReader
+	bytes(list<u8>)
+	at(int)
+	line(int)
+	file(ptr<u8>)
+	path(str)
+	isOpen(bool)
+	// Nothing more will come after `bytes`.
+	isEnd(bool)
+	hasPrologue(bool)
+	isComment(bool)
+	// The line found last, then the record being read: its line and the lines under it, less what is too long.
+	found(_SynxPart)
+	record(_SynxPart)
+	block(_SynxPart)
+	isCut(bool)
+	fields(list<_SynxlField>)
+	// How many bytes the names of the fields take, and how many of them stand on the line.
+	names(int)
+	arity(int)
+	lists(int)
+	count(int)
+	checker(_SynxResolver)
+	notes(list<SynxNote>)
+
+struct:copy _SynxlPart
+	from(int)
+	to(int)
+	// Where the next part begins, or -1.
+	then(int)
+	isQuoted(bool)
+
+fn:cold _synxl_error line(int) what(str):ref -> Error
+	ret Error.Decode "SYNXL, line {line}: {what}"
+
+fn _synxl_reader bytes(list<u8>):own -> SynxReader
+	none_ _SynxPart (-1) (-1)
+	checker _SynxResolver (_null<fields<SynxValue>>) [] [] [] [] (_map_new<str, int> 0) (_map_new<str, str> 0) 0
+	ret SynxReader bytes:own 0 0 (_null<u8>) "" false true false false none_ none_ none_ false [] 0 0 0 0 checker:own []
+
+fn _synxl_reader_of text(str):ref -> SynxReader
+	bytes _list_new<u8> text.len
+	_copy_mem bytes.data text.data text.len
+	bytes.len = text.len
+	ret _synxl_reader bytes:own
+
+impl Drop for SynxReader
+	fn drop self:mut
+		if self.isOpen
+			drop (_os_io_close:safe self.file self.path)
+
+impl SynxReader
+	// The next record, or none after the last one. An error means that the rest cannot be read either.
+	fn:pub:safe read self:mut -> option<SynxValue>
+		match self._next:safe
+			ok record -> ret record
+			err wrong -> fail _synx_in self.path wrong
+
+	fn:safe _next self:mut -> option<SynxValue>
+		while self._step:pass
+			data self.bytes.data
+			from _synx_trim_start data self.found.from self.found.to
+			to self.found.to
+			if from == to
+				next
+			if from > self.found.from and self.hasPrologue
+				if self.isComment
+					self.isComment = !(_synx_is data from (_synx_trim_end data from to) "###")
+				else
+					line self.line
+					self._note "OrphanBlockLine" line "" "an indented line with no record above it"
+				next
+			first _load (_at data from)
+			if first == 35 or first == 33 or first == 47
+				to = _synx_trim_end data from to
+			if _synx_is data from to "###"
+				self.isComment = !self.isComment
+				next
+			if self.isComment
+				next
+			if first == 33
+				self._directive:pass from to
+				next
+			if first == 35 or (first == 47 and to - from > 1 and (_load (_at data (from + 1))) == 47)
+				next
+			if !self.hasPrologue
+				fail self._no_prologue
+			if self.fields.len == 0
+				fail _synxl_error self.line "a record comes before the `!fields` line"
+			ret some self._record:pass
+		if !self.hasPrologue
+			wrong self._no_prologue
+			self.hasPrologue = true
+			fail wrong
+		ret none
+
+	// What was wrong with the records read so far; the next call begins with an empty list.
+	fn:pub notes self:mut -> list<SynxNote>
+		made(list<SynxNote>) []
+		_swap made:mut self.notes:mut
+		ret made
+
+	fn:cold _no_prologue self:ref -> Error
+		ret _synxl_error (self.line max 1) "the first line must be `!synxl 1`"
+
+	fn:cold _note self:mut kind(str):take line(int) field(str):ref message(str):take
+		record self.count
+		self.notes._push (SynxNote kind record line (_str_of field.data field.len) message)
+
+	// Finds the next line and leaves its bounds in `found`; false at the end.
+	fn:safe _step self:mut -> bool
+		scan self.at
+		// No line is longer than a record may be: the rest of it is not kept.
+		most _SYNXL_RECORD + 16
+		loop
+			size self.bytes.len
+			end _synx_line_end self.bytes.data (scan min size) size
+			if end < size or self.isEnd
+				if self.at >= size
+					ret false
+				self.line += 1
+				from self.at
+				to end min (from + most)
+				self.at = end + 1
+				if to == end and to > from and (_load (_at self.bytes.data (to - 1))) == 13
+					to -= 1
+				if self.line == 1 and to - from >= 3 and (_synx_starts self.bytes.data from to "\u{FEFF}")
+					from += 3
+				self.found = _SynxPart from to
+				ret true
+			if size - self.at > most
+				self.bytes.len = self.at + most
+			scan = self.bytes.len
+			moved self._more:pass
+			scan -= moved
+
+	// Reads on from the file. What is not needed any more makes room; gives how far the rest moved.
+	fn:safe _more self:mut -> int
+		data self.bytes.data
+		moved 0
+		if self.isCut
+			end self.record.to max self.block.to
+			moved = self.at - end
+			_copy_mem (_at data end) (_at data self.at) (self.bytes.len - self.at)
+		self.bytes.len -= moved
+		start self.at - moved
+		if self.record.from >= 0
+			start = self.record.from
+			self.record = _SynxPart 0 (self.record.to - start)
+			if self.block.from >= 0
+				self.block = _SynxPart (self.block.from - start) (self.block.to - start)
+		_copy_mem data (_at data start) (self.bytes.len - start)
+		self.bytes.len -= start
+		moved += start
+		self.at -= moved
+		self.bytes._reserve (_SYNXL_BLOCK max self.bytes.len)
+		got _os_io_read:pass self.file self.path (_at self.bytes.data self.bytes.len) (self.bytes.cap - self.bytes.len)
+		self.bytes.len += got
+		self.isEnd = got == 0
+		ret moved
+
+	fn:safe _directive self:mut from(int) to(int)
+		data self.bytes.data
+		line self.line
+		after(u8) 32
+		if to - from > 6
+			after = _load (_at data (from + 6))
+		if (_synx_starts data from to "!synxl") and (after == 32 or after == 9)
+			start _synx_trim_start data (from + 6) to
+			version 0
+			at start
+			while at < to and (_wrap_sub (_load (_at data at)) 48) <= 9
+				version = (version * 10 + (_cast<int, u8> (_load (_at data at))) - 48) min 1000000
+				at += 1
+			if at == start or at < to
+				fail _synxl_error line "`!synxl` needs a version: `!synxl 1`"
+			if version != 1
+				fail Error.Version "SYNXL, line {line}: version {version}, but only 1 is known"
+			self.hasPrologue = true
+			ret
+		if !self.hasPrologue
+			fail self._no_prologue
+		after = 32
+		if to - from > 7
+			after = _load (_at data (from + 7))
+		if (_synx_starts data from to "!fields") and (after == 32 or after == 9)
+			if self.lists >= _SYNXL_LISTS
+				fail Error.Truncated "SYNXL, line {line}: more than 65,536 `!fields` lines"
+			self.lists += 1
+			text _str_of (_at data (from + 7)) (to - from - 7)
+			self._read_fields:pass text line
+			ret
+		fail _synxl_error line "a line with `!` is neither `!synxl` nor `!fields`; a record that starts with `!` is put in quotes"
+
+	fn:safe _read_fields self:mut text(str):ref line(int)
+		made(list<_SynxlField>) []
+		known _map_new<str, int> 0
+		self.checker.rules clear
+		self.checker.patterns clear
+		self.names = 0
+		self.arity = 0
+		from 0
+		loop
+			to from
+			while to < text.len and (text._byte to) != 59
+				to += 1
+			if made.len == _SYNXL_FIELDS
+				fail Error.Truncated "SYNXL, line {line}: more than 4096 fields"
+			field self._read_field:pass (_view (_at text.data from) (to - from)) line
+			if known has field.name
+				fail _synxl_error line "field `{field.name}` is named twice"
+			known set (field.name clone) 0
+			self.names += field.name.len
+			if !field.isBlock
+				self.arity += 1
+			made._push field
+			if to == text.len
+				break
+			from = to + 1
+		if self.arity == 0
+			fail _synxl_error line "all the fields are [block], but at least one must be on the line itself"
+		_swap self.fields:mut made:mut
+
+	fn:safe _read_field self:mut whole(str):ref line(int) -> _SynxlField
+		text _synx_trim whole
+		size text.len
+		at 0
+		while at < size
+			byte text._byte at
+			if byte == 32 or byte == 9 or byte == 91 or byte == 40 or byte == 58
+				break
+			at += 1
+		if at == 0
+			fail _synxl_error line "a field has no name"
+		name _str_of text.data at
+		if at > _SYNXL_NAME
+			fail Error.Truncated "SYNXL, line {line}: a field name is longer than 255 bytes"
+		field _SynxlField name none false (-1) ""
+		if at < size and (text._byte at) == 40
+			start at + 1
+			while at < size and (text._byte at) != 41
+				at += 1
+			if at == size
+				fail _synxl_error line "the type bracket of field `{field.name}` is not closed"
+			field.kind = some (_synx_trim (_view (_at text.data start) (at - start)))
+			at += 1
+		if at < size and (text._byte at) == 91
+			at += 1
+			start at
+			depth 1
+			while at < size
+				byte text._byte at
+				if byte == 91
+					depth += 1
+				elif byte == 93
+					depth -= 1
+					if depth == 0
+						break
+				at += 1
+			if at == size
+				fail _synxl_error line "the rules bracket of field `{field.name}` is not closed"
+			rules self.checker._read_rules (_view (_at text.data start) (at - start))
+			inside start
+			while inside < at
+				end inside
+				while end < at and (text._byte end) != 44
+					end += 1
+				word _synx_trim (_view (_at text.data inside) (end - inside))
+				field.isBlock = field.isBlock or word == "block"
+				inside = end + 1
+			if field.isBlock and (field.kind.is_some or rules.kind.len > 0)
+				fail _synxl_error line "field `{field.name}` has both [block] and a type"
+			if rules.kind == "random" or (rules.kind starts "random:")
+				fail _synxl_error line "field `{field.name}` has a random type: record values are not read that way"
+			if field.kind.is_none and rules.kind.len > 0
+				field.kind = some (rules.kind clone)
+			field.rules = self.checker.rules.len
+			self.checker.rules._push rules
+			at += 1
+		match field.kind
+			some kind
+				if kind == "random" or kind == "random:int" or kind == "random:float" or kind == "random:bool"
+					fail _synxl_error line "field `{field.name}` has a random type: record values are not read that way"
+			none -> pass
+		at = _synx_trim_start text.data at size
+		if at < size
+			if (text._byte at) == 58
+				fail _synxl_error line "field `{field.name}` has a marker, and records do not have them"
+			fail _synxl_error line "unexpected text after field `{field.name}`"
+		field.decl = text
+		ret field
+
+	fn:safe _record self:mut -> SynxValue
+		line self.line
+		data self.bytes.data
+		left _SYNXL_RECORD - (self.found.to - self.found.from + 1)
+		self.record = self.found
+		self.block = _SynxPart (-1) (-1)
+		self.isCut = left < 0
+		if self.isCut
+			self.record = _SynxPart self.found.from (self.found.from + (_utf8_until (_at data self.found.from) _SYNXL_RECORD))
+			left = 0
+		blockLine 0
+		while self._step:pass
+			from self.found.from
+			to self.found.to
+			inner _synx_trim_start self.bytes.data from to
+			if inner == from and from < to
+				// The next record or directive: it is read again later.
+				self.at = from
+				self.line -= 1
+				break
+			if left <= 0
+				self.isCut = true
+				next
+			if self.block.from < 0
+				self.block = _SynxPart from from
+				blockLine = self.line
+			cost to - from + 1
+			if cost > left
+				to = from + (_utf8_until (_at self.bytes.data from) left)
+				self.isCut = true
+			left -= cost
+			self.block = _SynxPart self.block.from to
+		if self.isCut
+			self._note "RecordTruncated" line "" "a record is larger than 16 MiB, its end is dropped"
+		all _fields_new<SynxValue> self.fields.len self.names
+		self._read_line all:mut line
+		if self.block.from >= 0
+			self._read_block all:mut line blockLine
+		at 0
+		while at < self.fields.len
+			rules (_ref (_at self.fields.data at)).rules
+			if rules >= 0 and (_synxl_is_free (_ref (_at self.checker.rules.data rules)) (_ref (_addr (_ref (_at all.data at)).value)))
+				rules = -1
+			if rules >= 0
+				match self.checker._check:safe (_at all.data at) rules
+					ok _ -> pass
+					err wrong
+						entry _ref (_at all.data at)
+						text wrong.message:ref
+						after (text._search ": " 0) + 2
+						self._note "ConstraintViolation" (_cast<int, u32> entry.place) entry.key (_str_of (_at text.data after) (text.len - after))
+			at += 1
+		self.count += 1
+		self.record = _SynxPart (-1) (-1)
+		self.block = self.record
+		self.isCut = false
+		ret SynxValue.Record all
+
+	fn _read_line self:mut all(fields<SynxValue>):mut line(int)
+		data self.bytes.data
+		to self.record.to
+		at self.record.from
+		text _fields_text all.data self.fields.len
+		// A lone `;` stands for a record of nothing but null.
+		whole _synxl_part data at to
+		isNothing whole.then >= 0 and whole.to == whole.from and !whole.isQuoted
+		if isNothing
+			rest _synxl_part data whole.then to
+			isNothing = rest.then < 0 and rest.to == rest.from and !rest.isQuoted
+		parts 0
+		number 0
+		while number < self.fields.len
+			mine _ref (_at self.fields.data number)
+			number += 1
+			value SynxValue.Null
+			failed false
+			if !mine.isBlock and !isNothing and at >= 0
+				part _synxl_part data at to
+				at = part.then
+				parts += 1
+				from _at data part.from
+				size part.to - part.from
+				if part.isQuoted
+					value = SynxValue.Text (_str_of from size)
+				elif size > 0
+					match mine.kind
+						none -> value = _synxl_cast from size
+						some kind
+							match _synxl_cast_as from size kind
+								some found -> value = found
+								none -> failed = true
+					if failed
+						shown _str_new 16
+						_json_put_text shown:mut (_view from (_utf8_until from (size min _SYNX_SHOWN)))
+						kind (mine.kind clone) or ""
+						name mine.name clone
+						self._note "CastFailed" line name "`{name}` is not {kind}, but {shown}"
+			name _ref (_addr (_ref (_at self.fields.data (number - 1))).name)
+			all._push (field<SynxValue> (_key_in text name) value (_cast<u32, int> line) false)
+			text = _at text name.len
+		if isNothing
+			ret
+		while at >= 0
+			at = (_synxl_part data at to).then
+			parts += 1
+		arity self.arity
+		if parts < arity
+			self._note "MissingFields" line "" "wrong number of values: expected {arity}, found {parts}: the rest are null"
+		elif parts > arity
+			self._note "ExtraFields" line "" "wrong number of values: expected {arity}, found {parts}: the extra ones are dropped"
+
+	// The lines under the record are SYNX of their own, whose keys are the block fields.
+	fn _read_block self:mut all(fields<SynxValue>):mut line(int) blockLine(int)
+		reader _synx_reader (_view (_at self.bytes.data self.block.from) (self.block.to - self.block.from))
+		reader.hasDirectives = false
+		reader.line = blockLine - 1
+		if !reader._read
+			wrong _synx_wrong reader:mut
+			self._note "RecordTruncated" line "" "the fields under the record were not read: {wrong}"
+			ret
+		match reader._whole
+			SynxValue.Record inner
+				for key in _synx_sorted inner
+					entry _ref_mut (_at inner.data key.at)
+					place _cast<int, u32> entry.place
+					at all._index_of entry.key
+					if at < 0
+						self._note "UnknownBlockKey" place entry.key "the key `{entry.key}` is not among the fields"
+					elif !(_ref (_at self.fields.data at)).isBlock
+						self._note "BlockFieldNotDeclared" place entry.key "field `{entry.key}` is not declared [block]: the value from the record line is kept"
+					else
+						to _ref_mut (_at all.data at)
+						to.place = entry.place
+						_swap to.value:mut entry.value:mut
+			_ -> pass
+
+// Null breaks no rule but `required`, and a key with nothing under it is not a missing one here.
+fn _synxl_is_free rules(_SynxRules):ref value(SynxValue):ref -> bool
+	match value
+		SynxValue.Null -> ret !rules.isRequired
+		SynxValue.Record all -> ret all.len == 0 and rules.options.is_none
+		_ -> ret false
+
+// The part of a line that begins here: a text in quotes, or everything up to the next `;`. There are no escapes.
+fn _synxl_part data(ptr<u8>) from(int) to(int) -> _SynxlPart
+	at from
+	while at < to and ((_load (_at data at)) == 32 or (_load (_at data at)) == 9)
+		at += 1
+	if at < to
+		mark _load (_at data at)
+		if mark == 34 or mark == 39
+			close at + 1
+			while close < to and (_load (_at data close)) != mark
+				close += 1
+			if close < to
+				after close + 1
+				while after < to and ((_load (_at data after)) == 32 or (_load (_at data after)) == 9)
+					after += 1
+				if after == to
+					ret _SynxlPart (at + 1) close (-1) true
+				if (_load (_at data after)) == 59
+					ret _SynxlPart (at + 1) close (after + 1) true
+	end at
+	while end < to and (_load (_at data end)) != 59
+		end += 1
+	last end
+	while last > at and ((_load (_at data (last - 1))) == 32 or (_load (_at data (last - 1))) == 9)
+		last -= 1
+	if end == to
+		ret _SynxlPart at last (-1) false
+	ret _SynxlPart at last (end + 1) false
+
+// As in SYNX, but quotes are a part of the text here.
+fn _synxl_cast from(ptr<u8>) size(int) -> SynxValue
+	first _load from
+	if first == 34 or first == 39
+		ret SynxValue.Text (_str_of from size)
+	ret _synx_cast from size
+
+fn _synxl_cast_as from(ptr<u8>) size(int) kind(str):ref -> option<SynxValue>
+	if kind == "int"
+		match _synx_int from size
+			some number -> ret some (SynxValue.Integer number)
+			none -> ret none
+	if kind == "float"
+		match _synx_float from size
+			some number
+				if number - number == 0.0
+					ret some (SynxValue.Float number)
+				ret none
+			none -> ret none
+	if kind == "bool"
+		if _synx_is from 0 size "true"
+			ret some (SynxValue.Bool true)
+		if _synx_is from 0 size "false"
+			ret some (SynxValue.Bool false)
+		ret none
+	if kind == "string"
+		ret some (SynxValue.Text (_str_of from size))
+	ret some (_synxl_cast from size)
+
+struct _SynxlWriter
+	out(str)
+	fields(list<_SynxlField>)
+
+fn _synxl_no_record value(SynxValue):ref number(int) -> Error
+	ret Error.Encode "SYNXL: record {number + 1} is {value kind}, not a record with fields"
+
+fn:safe _synxl_text records(list<SynxValue>):ref -> str
+	writer _SynxlWriter "" []
+	writer.out add "!synxl 1\n"
+	at 0
+	while at < records.len
+		value _ref (_at records.data at)
+		match value
+			SynxValue.Record all
+				if !(writer._write:pass all)
+					// The records after this one that have the same fields share the new line of fields.
+					to at + 1
+					while to < records.len and (_synxl_is_alike all (_ref (_at records.data to)))
+						to += 1
+					writer._declare:pass records at to
+					drop (writer._write:pass all)
+			_ -> fail _synxl_no_record value at
+		at += 1
+	made ""
+	_swap made:mut writer.out:mut
+	ret made
+
+fn _synxl_is_alike all(fields<SynxValue>):ref value(SynxValue):ref -> bool
+	match value
+		SynxValue.Record other
+			if all.len != other.len
+				ret false
+			for number, entry in all
+				if (_ref (_at other.data number)).key != entry.key
+					ret false
+			ret true
+		_ -> ret false
+
+fn _synxl_is_name name(str):ref -> bool
+	size name.len
+	if size == 0 or size > _SYNXL_NAME or (_synx_trim_start name.data 0 size) > 0 or (_synx_trim_end name.data 0 size) < size
+		ret false
+	at 0
+	while at < size
+		byte name._byte at
+		if byte <= 32 or byte == 127 or byte == 91 or byte == 40 or byte == 58 or byte == 59
+			ret false
+		at += 1
+	ret true
+
+impl _SynxlWriter
+	// Puts a line of fields for these records. What does not fit on a line in one of them goes under it in all.
+	fn:safe _declare self:mut records(list<SynxValue>):ref from(int) to(int)
+		old(list<_SynxlField>) []
+		_swap old:mut self.fields:mut
+		scratch _str_new 64
+		free(option<str>) none
+		hasInline false
+		match _ref (_at records.data from)
+			SynxValue.Record all
+				if all.len == 0 or all.len > _SYNXL_FIELDS
+					fail Error.Encode "SYNXL: a record needs from 1 to 4096 fields, found {all.len}"
+				for number, entry in all
+					if !(_synxl_is_name entry.key)
+						_json_put_text scratch:mut entry.key
+						fail Error.Encode "SYNXL: {scratch} cannot be a field"
+					isBlock false
+					at from
+					while at < to and !isBlock
+						match _ref (_at records.data at)
+							SynxValue.Record one
+								there _ref (_at one.data number)
+								scratch clear
+								isBlock = !(_synxl_put scratch:mut there.value there.isSecret free)
+							_ -> pass
+						at += 1
+					hasInline = hasInline or !isBlock
+					self.fields._push (_SynxlField (_str_of entry.key.data entry.key.len) none isBlock (-1) "")
+			_ -> pass
+		if !hasInline
+			fail Error.Encode "SYNXL: no field of the record fits on the line, and at least one is needed"
+		// A field that stood under the line before stays there, or the fields would be named again and again;
+		// one field has to be on the line all the same.
+		inline_ 0
+		for field:ref in self.fields
+			if !field.isBlock
+				inline_ += 1
+		at 0
+		while at < self.fields.len and inline_ > 1
+			mine _ref_mut (_at self.fields.data at)
+			for field:ref in old
+				if !mine.isBlock and field.isBlock and field.name == mine.name and inline_ > 1
+					mine.isBlock = true
+					inline_ -= 1
+			at += 1
+		self.out add "!fields "
+		for number, field:ref in self.fields
+			if number > 0
+				self.out add "; "
+			self.out add field.name
+			if field.isBlock
+				self.out add "[block]"
+		self.out._put_byte 10
+
+	// Writes the record; false, and nothing written, when the fields in force do not suit it.
+	fn:safe _write self:mut all(fields<SynxValue>):ref -> bool
+		if self.fields.len == 0 or all.len != self.fields.len
+			ret false
+		start self.out.len
+		isFirst true
+		isNothing true
+		for field:ref in self.fields
+			at all._index_of field.name
+			isGood at >= 0
+			if isGood and !field.isBlock
+				if !isFirst
+					self.out add "; "
+				isFirst = false
+				entry _ref (_at all.data at)
+				before self.out.len
+				isGood = _synxl_put self.out:mut entry.value entry.isSecret field.kind
+				isNothing = isNothing and self.out.len == before
+			if !isGood
+				self.out.len = start
+				ret false
+		if isNothing
+			self.out.len = start
+			self.out._put_byte 59
+		while (self.out._byte (self.out.len - 1)) == 32
+			self.out.len -= 1
+		self.out._put_byte 10
+		writer _SynxWriter "" "" true
+		_swap writer.out:mut self.out:mut
+		for field:ref in self.fields
+			if field.isBlock
+				entry _ref (_at all.data (all._index_of field.name))
+				if !(entry.value is_null)
+					writer._entry:pass entry 2 1 false
+		_swap writer.out:mut self.out:mut
+		if self.out.len - start > _SYNXL_RECORD
+			fail Error.Encode "SYNXL: a record is larger than 16 MiB"
+		ret true
+
+// Puts a value into the line of its record; false when it cannot stand there and be read back the same.
+fn _synxl_put out(str):mut value(SynxValue):ref isSecret(bool) kind(option<str>):ref -> bool
+	if value is_null
+		ret true
+	if isSecret
+		out add "[SECRET]"
+		ret true
+	from out.len
+	match value
+		SynxValue.List _ -> ret false
+		SynxValue.Record _ -> ret false
+		SynxValue.Text text
+			size text.len
+			quotes 0
+			ticks 0
+			isPlain size > 0 and (_synx_trim_start text.data 0 size) == 0 and (_synx_trim_end text.data 0 size) == size
+			at 0
+			while at < size
+				byte text._byte at
+				match byte
+					10 -> ret false
+					13 -> isPlain = false
+					34 -> quotes += 1
+					39 -> ticks += 1
+					59 -> isPlain = false
+					_ -> pass
+				at += 1
+			if isPlain
+				first text._byte 0
+				isPlain = first != 35 and first != 33 and !(_synx_starts text.data 0 size "//") and !(_synxl_part text.data 0 size).isQuoted
+				// A quote at the start that the text itself does not close would be closed by a later field of the line.
+				if (first == 34 and (quotes == 1 or ticks == 0)) or (first == 39 and (ticks == 1 or quotes == 0))
+					isPlain = false
+			if isPlain
+				match _synxl_back text kind
+					some there -> isPlain = there == value
+					none -> isPlain = false
+			if isPlain
+				out add text
+				ret true
+			if quotes > 0 and ticks > 0
+				ret false
+			mark(u8) 34
+			if quotes > 0
+				mark = 39
+			out._put_byte mark
+			out add text
+			out._put_byte mark
+			ret true
+		_
+			if !(_synx_put_scalar out:mut value false)
+				ret false
+	match kind
+		none -> ret true
+		some _
+			match _synxl_back (_view (_at out.data from) (out.len - from)) kind
+				some there -> ret there == value
+				none -> ret false
+
+fn _synxl_back text(str) kind(option<str>):ref -> option<SynxValue>
+	match kind
+		some name -> ret _synxl_cast_as text.data text.len name
+		none -> ret some (_synxl_cast text.data text.len)
+
+// Reads SYNXL from a file, a record at a time.
+fn:pub:safe read_synxl path(str):ref -> SynxReader
+	reader _synxl_reader []
+	reader.file = _os_io_open:pass path 0x80000000 3
+	reader.path = path clone
+	reader.isOpen = true
+	reader.isEnd = false
+	ret reader
+
+// All the records of a file. Whatever is wrong with one of them is an error here.
+fn:pub:safe load_synxl path(str):ref -> list<SynxValue>
+	reader read_synxl:pass path
+	ret _synxl_all:pass reader:mut
+
+fn:safe _synxl_all reader(SynxReader):mut -> list<SynxValue>
+	all(list<SynxValue>) []
+	isDone false
+	while !isDone
+		match reader.read:pass
+			some record -> all._push record
+			none -> isDone = true
+		if reader.notes.len > 0
+			wrong _ref reader.notes.data
+			fail _synx_in reader.path (_synxl_error wrong.line wrong.message)
+		if all.len > _SYNXL_RECORDS
+			fail Error.Truncated "SYNXL: more than 16,777,216 records"
+	ret all
+
+// Adds the record to the end of the file; a new file gets its first line, and a line of fields comes when they change.
+fn:pub:safe append_synxl path(str):ref entry(SynxValue):ref
+	match entry
+		SynxValue.Record all
+			// To read what is there and to append, never to write over.
+			file _os_io_open:pass path 5 4
+			match _synxl_append:safe file path all entry
+				ok _ -> _os_io_close:pass file path
+				err wrong
+					drop (_os_io_close:safe file path)
+					fail wrong
+		_ -> fail _synxl_no_record entry 0
+
+fn:safe _synxl_append file(ptr<u8>) path(str):ref all(fields<SynxValue>):ref entry(SynxValue):ref
+	size _os_io_size:pass file path
+	writer _SynxlWriter "" []
+	if size == 0
+		writer.out add "!synxl 1\n"
+	else
+		head _synxl_piece:pass file path 0
+		reader _synxl_reader head:own
+		reader._begins:pass path
+		// The fields in force are those named last; when they are named too far back, they are named again.
+		from (size - _SYNXL_BLOCK) max 0
+		tail _synxl_piece:pass file path from
+		if (_load (_at tail.data (tail.len - 1))) != 10
+			writer.out._put_byte 10
+		at 0
+		line 0
+		last ""
+		while at < tail.len
+			end _synx_line_end tail.data at tail.len
+			if line > 0 or from == 0
+				if _synx_starts tail.data at end "!fields "
+					last = _str_of (_at tail.data (at + 8)) (end - at - 8)
+				elif _synx_starts tail.data at end "###"
+					last = ""
+			line += 1
+			at = end + 1
+		if last.len > 0
+			match reader._read_fields:safe last 0
+				ok _ -> _swap writer.fields:mut reader.fields:mut
+				err _ -> pass
+	if !(writer._write:pass all)
+		writer._declare:pass [entry clone] 0 1
+		drop (writer._write:pass all)
+	_os_io_write:pass file path writer.out.data writer.out.len
+
+fn:safe _synxl_piece file(ptr<u8>) path(str):ref from(int) -> list<u8>
+	made _list_new<u8> _SYNXL_BLOCK
+	drop (_os_io_seek:pass file path from 0)
+	loop
+		got _os_io_read:pass file path (_at made.data made.len) (_SYNXL_BLOCK - made.len)
+		made.len += got
+		if got == 0 or made.len == _SYNXL_BLOCK
+			break
+	ret made
+
+impl SynxReader
+	// Whether the first line that says anything is `!synxl 1`.
+	fn:safe _begins self:mut path(str):ref
+		while !self.hasPrologue
+			isLine self._step:pass
+			data self.bytes.data
+			from _synx_trim_start data self.found.from self.found.to
+			to _synx_trim_end data from self.found.to
+			if !isLine
+				fail Error.Version "{path}: this is not SYNXL 1"
+			if _synx_is data from to "###"
+				self.isComment = !self.isComment
+			elif from < to and !self.isComment
+				first _load (_at data from)
+				if first == 33 and (_synx_starts data from to "!synxl")
+					match self._directive:safe from to
+						ok _ -> pass
+						err wrong -> fail _synx_in path wrong
+				elif first != 35 and !(_synx_starts data from to "//")
+					fail Error.Version "{path}: this is not SYNXL 1"

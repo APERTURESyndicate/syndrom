@@ -1,0 +1,447 @@
+// Dictionaries and sets. The entries lie one after another, so that going over them is as fast as over a list;
+// a table of slots finds an entry by its key. A slot holds 32 bits of the hash and the number of the entry
+// counted from one; 0 is an empty slot.
+struct _Entry<K, V>
+	key(K)
+	value(V)
+
+struct:pub map<K, V>
+	entries(ptr<_Entry<K, V>>)
+	len(int)
+	slots(ptr<u64>)
+	size(int)
+
+fn _map_new<K, V> count(int) -> map<K, V>
+	made map<K, V> (_alloc<_Entry<K, V>> 0) 0 (_alloc<u64> 0) 0
+	if count > 0
+		size 8
+		while (_room size) < count
+			size = size * 2
+		made.entries = _alloc<_Entry<K, V>> (_room size)
+		made.slots = _alloc<u64> size
+		_zero_mem made.slots size
+		made.size = size
+	ret made
+
+fn _map_put<K:Eq+Hash, V> into(map<K, V>):mut key(K):take value(V):take
+	drop (into._insert key value)
+
+// How many entries fit before the table has to grow.
+fn:inline _room size(int) -> int
+	ret (_shr size 1) + (_shr size 2)
+
+impl<K, V> Drop for map<K, V>
+	fn drop self:mut
+		_drop_items self.entries self.len
+		if self.size > 0
+			_free self.entries (_room self.size)
+			_free self.slots self.size
+
+impl<K:Clone, V:Clone> Clone for map<K, V>
+	fn clone self:ref -> map<K, V>
+		made map<K, V> (_alloc<_Entry<K, V>> 0) 0 (_alloc<u64> 0) 0
+		if self.len == 0
+			ret made
+		made.entries = _alloc<_Entry<K, V>> (_room self.size)
+		made.slots = _alloc<u64> self.size
+		_copy_mem made.slots self.slots self.size
+		made.size = self.size
+		at 0
+		while at < self.len
+			from _ref (_at self.entries at)
+			_store (_at made.entries at) (_Entry<K, V> (from.key clone) (from.value clone))
+			at += 1
+			made.len = at
+		ret made
+
+impl<K, V> Default for map<K, V>
+	fn default -> map<K, V>
+		ret _map_new<K, V> 0
+
+impl<K:Eq+Hash, V:Eq> Eq for map<K, V>
+	fn eq self:ref other(map<K, V>):ref -> bool
+		if self.len != other.len
+			ret false
+		at 0
+		while at < self.len
+			mine _ref (_at self.entries at)
+			there other._entry_of mine.key
+			if there < 0 or (_ref (_at other.entries there)).value != mine.value
+				ret false
+			at += 1
+		ret true
+
+impl<K:Display, V:Display> Display for map<K, V>
+	fn fmt self:ref out(str):mut
+		out add "{{"
+		at 0
+		while at < self.len
+			if at > 0
+				out add ", "
+			entry _ref (_at self.entries at)
+			entry.key.fmt out:mut
+			out add " -> "
+			entry.value.fmt out:mut
+			at += 1
+		out add "}}"
+
+impl<K:Eq+Hash, V> map<K, V>
+	// The slot of the key, or -1.
+	fn _slot_of self:ref key(K):ref -> int
+		if self.size == 0
+			ret -1
+		part _shr (_hash_of key) 32
+		mask self.size - 1
+		slot _and (_cast<int, u64> part) mask
+		loop
+			word _load (_at self.slots slot)
+			if word == 0
+				ret -1
+			if (_shr word 32) == part
+				entry _ref (_at self.entries (_entry_in word))
+				if entry.key == key
+					ret slot
+			slot = _and (slot + 1) mask
+
+	// The number of the entry with this key, or -1.
+	fn _entry_of self:ref key(K):ref -> int
+		slot self._slot_of key
+		if slot < 0
+			ret -1
+		ret _entry_in (_load (_at self.slots slot))
+
+	fn _grow self:mut
+		size (self.size * 2) max 8
+		if size > 4294967296
+			_trap "map: too many entries"
+		if self.size == 0
+			self.entries = _alloc<_Entry<K, V>> (_room size)
+		else
+			self.entries = _realloc self.entries (_room self.size) (_room size)
+		slots _alloc<u64> size
+		_zero_mem slots size
+		mask size - 1
+		at 0
+		// The hashes are in the old table: the keys need no second look.
+		while at < self.size
+			word _load (_at self.slots at)
+			if word != 0
+				slot _and (_cast<int, u64> (_shr word 32)) mask
+				while (_load (_at slots slot)) != 0
+					slot = _and (slot + 1) mask
+				_store (_at slots slot) word
+			at += 1
+		if self.size > 0
+			_free self.slots self.size
+		self.slots = slots
+		self.size = size
+
+	// Puts the pair in and gives back the value that it has replaced.
+	fn _insert self:mut key(K):take value(V):take -> option<V>
+		if self.len >= (_room self.size)
+			self._grow
+		part _shr (_hash_of key) 32
+		mask self.size - 1
+		slot _and (_cast<int, u64> part) mask
+		loop
+			word _load (_at self.slots slot)
+			if word == 0
+				break
+			if (_shr word 32) == part
+				entry _ref_mut (_at self.entries (_entry_in word))
+				if entry.key == key
+					place _addr_mut entry.value:mut
+					old _load place
+					_store place value
+					ret some old
+			slot = _and (slot + 1) mask
+		_store (_at self.entries self.len) (_Entry<K, V> key value)
+		self.len += 1
+		_store (_at self.slots slot) (_or (_shl part 32) (_cast<u64, int> self.len))
+		ret none
+
+	fn _take self:mut key(K):ref -> option<_Entry<K, V>>
+		slot self._slot_of key
+		if slot < 0
+			ret none
+		number _entry_in (_load (_at self.slots slot))
+		mask self.size - 1
+		// Closes the gap: every entry stays reachable from the place its hash points to.
+		hole slot
+		at _and (slot + 1) mask
+		loop
+			word _load (_at self.slots at)
+			if word == 0
+				break
+			home _and (_cast<int, u64> (_shr word 32)) mask
+			if (_and (at - home) mask) >= (_and (at - hole) mask)
+				_store (_at self.slots hole) word
+				hole = at
+			at = _and (at + 1) mask
+		_store (_at self.slots hole) 0
+		found _load (_at self.entries number)
+		last self.len - 1
+		if number < last
+			// The last entry takes the free place; its slot must know.
+			moved _at self.entries last
+			part _shr (_hash_of (_ref moved).key) 32
+			look _and (_cast<int, u64> part) mask
+			old _or (_shl part 32) (_cast<u64, int> (last + 1))
+			while (_load (_at self.slots look)) != old
+				look = _and (look + 1) mask
+			_store (_at self.slots look) (_or (_shl part 32) (_cast<u64, int> (number + 1)))
+			_copy_mem (_at self.entries number) moved 1
+		self.len = last
+		ret some found
+
+	fn:pub has self:ref key(K):ref -> bool
+		ret (self._slot_of key) >= 0
+
+	fn:pub set self:mut key(K):own value(V):own
+		drop (self._insert key value)
+
+	// Takes the pair out; false when there was none.
+	fn:pub del self:mut key(K):ref -> bool
+		match self._take key
+			some entry
+				drop entry
+				ret true
+			none -> ret false
+
+	// Takes the pair out and gives its value.
+	fn:pub remove self:mut key(K):ref -> option<V>
+		match self._take key
+			some entry
+				match entry:own
+					_Entry _ value -> ret some value
+			none -> ret none
+
+fn:inline _value_mut<K, V> from(ptr<_Entry<K, V>>) -> V:mut<from>
+	entry _ref_mut from
+	ret _ref_mut (_addr_mut entry.value:mut)
+
+fn:inline _entry_in word(u64) -> int
+	ret (_cast<int, u64> (_and word 0xFFFFFFFF)) - 1
+
+impl<K, V> map<K, V>
+	fn:pub len self:ref -> int
+		ret self.len
+
+	fn:pub is_empty self:ref -> bool
+		ret self.len == 0
+
+	fn:pub clear self:mut
+		size self.len
+		self.len = 0
+		_drop_items self.entries size
+		if self.size > 0
+			_zero_mem self.slots self.size
+
+	fn:inline _iter_len self:ref -> int
+		ret self.len
+
+	fn:inline _key_at self:ref at(int) -> K:ref<self>
+		ret (_ref (_at self.entries at)).key
+
+	fn:inline _iter_at self:ref at(int) -> V:ref<self>
+		ret (_ref (_at self.entries at)).value
+
+	fn:inline _iter_at_mut self:mut at(int) -> V:mut<self>
+		ret _value_mut (_at self.entries at)
+
+	fn _drain self:own -> map_drain<K, V>
+		if self.size > 0
+			_free self.slots self.size
+		all map_drain<K, V> self.entries 0 self.len (_room self.size)
+		_forget self
+		ret all
+
+impl<K:Eq+Hash, V:Copy> map<K, V>
+	fn:pub get self:ref key(K):ref -> option<V>
+		at self._entry_of key
+		if at < 0
+			ret none
+		ret some (_ref (_at self.entries at)).value
+
+impl<K:Eq+Hash, V> map<K, V>
+	fn:pub get self:ref key(K):ref -> option<ref V>:ref<self>
+		at self._entry_of key
+		if at < 0
+			ret none
+		ret some (_ref (_at self.entries at)).value
+
+	fn:pub get_mut self:mut key(K):ref -> option<mut V>:mut<self>
+		at self._entry_of key
+		if at < 0
+			ret none
+		ret some (_value_mut (_at self.entries at))
+
+	// The value of the key, put in first when there is none: `(groups get_or_add team []) add name`.
+	fn:pub get_or_add self:mut key(K):own value(V):own -> V:mut<self>
+		at self._entry_of key
+		if at < 0
+			drop (self._insert key value)
+			at = self.len - 1
+		ret _value_mut (_at self.entries at)
+
+impl<K:Eq+Hash, V:Clone> map<K, V>
+	fn:pub get_clone self:ref key(K):ref -> option<V>
+		at self._entry_of key
+		if at < 0
+			ret none
+		ret some ((_ref (_at self.entries at)).value clone)
+
+impl<K:Clone, V> map<K, V>
+	fn:pub keys self:ref -> list<K>
+		made _list_new<K> self.len
+		at 0
+		while at < self.len
+			made._push ((_ref (_at self.entries at)).key clone)
+			at += 1
+		ret made
+
+impl<K, V:Clone> map<K, V>
+	fn:pub values self:ref -> list<V>
+		made _list_new<V> self.len
+		at 0
+		while at < self.len
+			made._push ((_ref (_at self.entries at)).value clone)
+			at += 1
+		ret made
+
+// The pairs of a dictionary that is being used up.
+struct map_drain<K, V>
+	entries(ptr<_Entry<K, V>>)
+	at(int)
+	len(int)
+	cap(int)
+
+impl<K, V> map_drain<K, V>
+	fn _next self:mut -> option<tuple<K, V>>
+		if self.at == self.len
+			ret none
+		self.at += 1
+		match _load (_at self.entries (self.at - 1))
+			_Entry key value -> ret some (key, value)
+
+impl<K, V> Drop for map_drain<K, V>
+	fn drop self:mut
+		_drop_items (_at self.entries self.at) (self.len - self.at)
+		if self.cap > 0
+			_free self.entries self.cap
+
+struct:pub set<T>
+	all(map<T, unit>)
+
+fn _set_new<T> size(int) -> set<T>
+	ret set<T> (_map_new<T, unit> size)
+
+fn _set_put<T:Eq+Hash> into(set<T>):mut item(T):take
+	drop (into.all._insert item unit)
+
+impl<T:Clone> Clone for set<T>
+	fn clone self:ref -> set<T>
+		ret set<T> (self.all clone)
+
+impl<T> Default for set<T>
+	fn default -> set<T>
+		ret _set_new<T> 0
+
+impl<T:Eq+Hash> Eq for set<T>
+	fn eq self:ref other(set<T>):ref -> bool
+		if self.all.len != other.all.len
+			ret false
+		for item in self
+			if other !has item
+				ret false
+		ret true
+
+impl<T:Display> Display for set<T>
+	fn fmt self:ref out(str):mut
+		out add "["
+		for at, item in self
+			if at > 0
+				out add ", "
+			item.fmt out:mut
+		out add "]"
+
+impl<T> set<T>
+	fn:pub len self:ref -> int
+		ret self.all.len
+
+	fn:pub is_empty self:ref -> bool
+		ret self.all.len == 0
+
+	fn:pub clear self:mut
+		self.all clear
+
+	fn:inline _iter_len self:ref -> int
+		ret self.all.len
+
+	fn:inline _iter_at self:ref at(int) -> T:ref<self>
+		ret (_ref (_at self.all.entries at)).key
+
+	fn _drain self:own -> _SetDrain<T>
+		all _load (_addr self.all)
+		_forget self
+		ret _SetDrain<T> (all:own._drain)
+
+struct _SetDrain<T>
+	all(map_drain<T, unit>)
+
+impl<T> _SetDrain<T>
+	fn _next self:mut -> option<T>
+		match self.all._next
+			some pair
+				item, _ pair
+				ret some item
+			none -> ret none
+
+impl<T:Eq+Hash> set<T>
+	// False when such an item was there already.
+	fn:pub add self:mut item(T):own -> bool
+		ret (self.all._insert item unit).is_none
+
+	fn:pub del self:mut item(T):ref -> bool
+		ret self.all del item
+
+	fn:pub has self:ref item(T):ref -> bool
+		ret self.all has item
+
+	// Whether everything that is here is there too.
+	fn:pub is_subset self:ref other(set<T>):ref -> bool
+		if self.len > other.len
+			ret false
+		for item in self
+			if other !has item
+				ret false
+		ret true
+
+impl<T:Clone> set<T>
+	fn:pub to_list self:ref -> list<T>
+		ret self.all keys
+
+impl<T:Eq+Hash+Clone> set<T>
+	// What is in at least one of the two.
+	fn:pub union self:ref other(set<T>):ref -> set<T>
+		made self clone
+		for item in other
+			if made !has item
+				made add (item clone)
+		ret made
+
+	// What is in both.
+	fn:pub intersection self:ref other(set<T>):ref -> set<T>
+		made _set_new<T> 0
+		for item in self
+			if other has item
+				made add (item clone)
+		ret made
+
+	// What is here and not there.
+	fn:pub difference self:ref other(set<T>):ref -> set<T>
+		made _set_new<T> 0
+		for item in self
+			if other !has item
+				made add (item clone)
+		ret made

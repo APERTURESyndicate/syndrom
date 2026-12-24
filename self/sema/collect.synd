@@ -1,0 +1,1422 @@
+// Reads the declarations of all modules into the tables: first the names, then types, contracts, implementations and
+// functions, so that the order in a file does not matter.
+use diag
+use table
+use lex/lexer
+use parse/ast
+use parse/parser
+use sema/closest
+use sema/const_expr as consts
+use sema/defs as d
+use sema/derive
+use sema/limits
+use sema/loaded
+use sema/notes
+use sema/program as p
+use sema/reader
+use sema/scope as names
+use sema/solve
+use sema/types as t
+
+// Before the checker nothing but arithmetic is computed.
+struct Early
+	used(set<int>)
+	notes(notes.Notes)
+
+impl reader.Reader for Early
+	fn use_import self:mut id(int)
+		self.used add id
+
+	fn meet self:mut span(diag.Span) what(notes.What):own
+		notes.add self.notes:mut span what:own
+
+	fn const_of self:mut _defs(d.Defs) _id(int) -> result<option<t.Scalar>, diag.Wrong>
+		ret ok none
+
+struct:pub Collect
+	defs(d.Defs):pub
+	facts(solve.Facts):pub
+	files(diag.Files):pub
+	trees(list<shared<ast.Program>>):pub
+	diags(list<diag.Diag>):pub
+	early(Early)
+	// Types that contain themselves.
+	endless(list<int>)
+
+fn:pub used_by c(Collect) -> set<int>
+	ret c.early.used clone
+
+// The state for checking what has been collected.
+fn:pub program_of got(Collect):own late(p.Late):own -> p.Program
+	match got:own
+		Collect defs facts files trees diags early _
+			s p.new_program (shared defs:own) facts:own files:own trees:own late:own
+			s.diags = diags:own
+			match early:own
+				Early used found
+					s.usedImports = used:own
+					s.notes = found:own
+			ret s
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+fn keep<T> c(Collect):mut got(result<T, diag.Wrong>):own -> option<T>
+	match got:own
+		ok value -> ret some value:own
+		err why
+			found diag.taken why:own
+			if found.code != ""
+				c.diags add found:own
+			ret none
+
+// `isHot`: the next version of a function may want tasks even if this one does not.
+fn:pub collect given(loaded.Loaded):own isProfiled(bool) isHot(bool) -> Collect
+	defs d.no_defs
+	defs.modules = given.modules clone
+	defs.loaded = defs.modules.len
+	defs.defs = given.defs clone
+	defs.isProfiled = isProfiled
+	defs.hasTasks = isHot
+	for module:ref in defs.modules
+		if module.usesTasks
+			defs.hasTasks = true
+		if module.usesExit and !isHot
+			defs.canQuit = true
+	c Collect defs:own (solve.no_facts) (diag.Files (given.files.names clone)) (given.trees clone) [] (Early (given.used clone) (notes.Notes given.isNoted [])) []
+	last c.defs.loaded - 1
+	for module in 0..last
+		declare c:mut module
+	share_names c:mut
+	for module in 0..last
+		read_types c:mut module
+	for module in 0..last
+		read_traits c:mut module
+	cut_endless c:mut
+	for module in 0..last
+		read_impls c:mut module
+	check_overlaps c:mut
+	for module in 0..last
+		read_fns c:mut module
+	for module in 0..last
+		add_derived c:mut module
+	ret c
+
+fn tree_of c(Collect) module(int) -> shared<ast.Program>
+	tree(ref shared<ast.Program>) table.at c.trees module
+	ret tree clone
+
+fn is_std c(Collect) module(int) -> bool
+	ret (d.module_at c.defs module).isStd
+
+fn is_prelude c(Collect) module(int) -> bool
+	ret (d.module_at c.defs module).path starts "std/core/"
+
+// Markers.
+
+enum:copy Place
+	Fn
+	Type
+	Field
+	Param
+
+fn is_allowed place(Place) name(str) isStd(bool) -> bool
+	match place
+		Place.Fn
+			match name
+				"pub" -> ret true
+				"safe" -> ret true
+				"async" -> ret true
+				"comptime" -> ret true
+				"hot" -> ret true
+				"profile" -> ret true
+				"export" -> ret true
+				"repr_c" -> ret true
+				"fastmath" -> ret true
+				"shader" -> ret true
+				"compute" -> ret true
+				// `:cut` — cancelling a task may end the function in the middle of a call.
+				_ -> ret isStd and (name == "track" or name == "inline" or name == "cold" or name == "cut" or name == "slot" or name == "unsafe")
+		Place.Type
+			match name
+				"pub" -> ret true
+				"synx" -> ret true
+				"json" -> ret true
+				"copy" -> ret true
+				"debug" -> ret true
+				"repr_c" -> ret true
+				"packed" -> ret true
+				"align" -> ret true
+				"allow_extra" -> ret true
+				// `:racy`: others may change such a value while somebody looks at it.
+				_ -> ret isStd and name == "racy"
+		Place.Field
+			match name
+				"pub" -> ret true
+				"const" -> ret true
+				"required" -> ret true
+				"secret" -> ret true
+				_ -> ret is_mode name
+		Place.Param
+			// `:take` is `:own` that a call does not repeat: the name of the function says it, as in `drop x`.
+			ret name == "ref" or name == "mut" or name == "own" or (is_mode name) or (isStd and name == "take")
+
+fn is_mode name(str) -> bool
+	ret name == "strict" or name == "clamp" or name == "wrap"
+
+fn owner_of place(Place) -> str
+	match place
+		Place.Fn -> ret "functions"
+		Place.Type -> ret "types"
+		Place.Field -> ret "the field"
+		Place.Param -> ret "the parameter"
+
+fn check_markers markers(list<ast.Marker>) place(Place) isStd(bool) -> result<list<str>, diag.Wrong>
+	found(list<str>) []
+	for marker:ref in markers
+		if !(is_allowed place marker.name isStd)
+			fitting(list<str>) []
+			for one in ("pub safe async comptime hot profile export repr_c fastmath shader compute synx json copy debug packed align allow_extra const required secret strict clamp wrap ref mut own" split " ")
+				if (is_allowed place one false)
+					fitting add (one to_str)
+			ret err (wrong "E1101" marker.span "{owner_of place} has no `:{marker.name}` marker{closest.near_hint marker.name fitting ":"}")
+		if !(found has marker.name)
+			found add (marker.name clone)
+	modes(list<str>) []
+	for mode in ["strict", "clamp", "wrap"]
+		if found has mode
+			modes add (mode clone)
+	if modes.len > 1
+		match markers.0
+			some first -> ret err (wrong "E1101" first.span "the markers `:{modes join " and :"}` conflict")
+			none -> pass
+	ret ok found
+
+fn has_marker markers(list<ast.Marker>) name(str) -> bool
+	for marker:ref in markers
+		if marker.name == name
+			ret true
+	ret false
+
+// Names.
+
+// Gives a name of a module its definition. Several functions with one name are one definition with all of them.
+fn put c(Collect):mut module(int) name(ast.Ident) kind(d.DefKind):own isPub(bool) -> result<unit, diag.Wrong>
+	isFn (is_fns kind)
+	isConst false
+	match kind
+		d.DefKind.Const _ -> isConst = true
+		_ -> pass
+	if !isFn and !isConst and (names.basic_type name.name).is_some
+		ret err (wrong "E2001" name.span "the name `{name.name}` is taken by a built-in type")
+	isStd is_std c module
+	match (d.module_at c.defs module).scope.(name.name)
+		some id
+			known d.def_at c.defs id
+			if isFn and isStd and (is_fns known.kind)
+				ret ok
+			if !(d.is_implied known)
+				place ""
+				if known.span.line > 0
+					place = " (line {known.span.line})"
+				ret err (wrong "E2001" name.span "the name `{name.name}` is already taken: {names.describe_def known name.name}{place}")
+		none -> pass
+	isCore is_prelude c module
+	// `load_synx path` and `load_synx<T> path` stand in different files of the core and are still one name.
+	if isCore and isPub and isFn and !(name.name starts "_")
+		match c.defs.prelude.(name.name)
+			some id
+				if (is_fns (d.def_at c.defs id).kind)
+					(table.edit c.defs.modules:mut module).scope set (name.name clone) id
+					ret ok
+			none -> pass
+	id c.defs.defs.len
+	if isFn
+		c.defs.defs add (d.Def (d.DefKind.Fns c.defs.overloads.len) name.span isPub)
+		c.defs.overloads add []
+	else
+		c.defs.defs add (d.Def kind:own name.span isPub)
+	(table.edit c.defs.modules:mut module).scope set (name.name clone) id
+	if isCore and isPub
+		c.defs.prelude set (name.name clone) id
+	ret ok
+
+fn is_fns kind(d.DefKind) -> bool
+	match kind
+		d.DefKind.Fns _ -> ret true
+		_ -> ret false
+
+struct NewParams
+	names(map<str, int>)
+	ids(list<int>)
+
+fn new_params c(Collect):mut generics(list<ast.GenericParam>) -> result<NewParams, diag.Wrong>
+	known(map<str, int>)
+	ids(list<int>) []
+	for generic:ref in generics
+		name generic.name.name clone
+		if known has name
+			ret err (wrong "E2001" generic.name.span "type parameter `{name}` is repeated")
+		id c.defs.params.len
+		c.defs.params add (d.TypeParam (name clone) [])
+		known set name:own id
+		ids add id
+		notes.add c.early.notes:mut generic.name.span (notes.What.TypeParam id)
+	ret ok (NewParams known:own ids:own)
+
+fn read_bounds c(Collect):mut generics(list<ast.GenericParam>) scope(p.TypeScope) -> result<unit, diag.Wrong>
+	for generic:ref in generics
+		match scope.params.(generic.name.name)
+			some id
+				bounds(list<t.TraitRef>) []
+				for bound:ref in generic.bounds
+					bounds add (names.trait_ref:pass c.early:mut c.defs bound scope)
+				one table.edit c.defs.params:mut id
+				one.bounds = bounds:own
+			none -> pass
+	ret ok
+
+// The first pass: every name exists before any signature is read.
+fn declare c(Collect):mut module(int)
+	tree tree_of c module
+	for item:ref in tree.items
+		got(result<unit, diag.Wrong>) declare_item c:mut module item
+		drop (keep c:mut got:own)
+	decls(ref list<ast.Stmt>) tree.consts
+	if tree.isScript
+		for decl:ref in tree.start
+			if (is_const_decl decl)
+				got(result<unit, diag.Wrong>) declare_const c:mut module decl
+				drop (keep c:mut got:own)
+		ret
+	for decl:ref in decls
+		got(result<unit, diag.Wrong>) declare_const c:mut module decl
+		drop (keep c:mut got:own)
+
+fn:pub is_const_decl it(ast.Stmt) -> bool
+	match it.kind
+		ast.StmtKind.Decl decl -> ret has_marker decl.markers "const"
+		_ -> ret false
+
+fn is_callee c(Collect) module(int) name(str) -> bool
+	own (d.module_at c.defs module).scope.(name)
+	if own.is_none
+		own = c.defs.prelude.(name)
+	match own
+		some id
+			def d.def_at c.defs id
+			match def.kind
+				d.DefKind.Fns _ -> ret true
+				d.DefKind.Module _ -> ret !(d.is_implied def)
+				_ -> ret false
+		none -> ret false
+
+fn declare_const c(Collect):mut module(int) stmt(ast.Stmt) -> result<unit, diag.Wrong>
+	name(option<ast.Ident>) none
+	isPub false
+	match stmt.kind
+		ast.StmtKind.Decl decl
+			name = some (decl.name clone)
+			isPub = has_marker decl.markers "pub"
+		ast.StmtKind.Line head _ _ _
+			if (is_callee c module head.name)
+				ret err (wrong "E1101" stmt.span "statements outside of `fn` and `main`: move them into `main` or add `!script`")
+			name = some (head clone)
+		_ -> pass
+	match name
+		some ident
+			if (is_std c module) and (ident.name starts "_")
+				isPub = true
+			id c.defs.consts.len
+			put:pass c:mut module ident (d.DefKind.Const id) isPub
+			def (d.module_at c.defs module).scope.(ident.name) or 0
+			c.defs.consts add (d.ConstDef id def (ident.name clone) module (some (shared (stmt clone))) ident.span)
+		none -> pass
+	ret ok
+
+fn declare_item c(Collect):mut module(int) item(ast.Item) -> result<unit, diag.Wrong>
+	isStd is_std c module
+	match item
+		ast.Item.Fn it
+			ret put c:mut module it.name (d.DefKind.Fns 0) (is_open isStd it.name it.markers)
+		ast.Item.Extern it
+			for head:ref in it.fns
+				put:pass c:mut module head.name (d.DefKind.Fns 0) (isStd and (head.name.name starts "_"))
+			ret ok
+		ast.Item.Struct it -> ret declare_type c:mut module it.name it.markers it.generics false
+		ast.Item.Enum it -> ret declare_type c:mut module it.name it.markers it.generics true
+		ast.Item.Trait it
+			name(ref ast.Ident) it.name
+			params (new_params:pass c:mut it.generics).ids clone
+			id c.defs.traits.len
+			own c.defs.params.len
+			c.defs.params add (d.TypeParam "Self" [(t.TraitRef id (d.params_of params))])
+			lang ""
+			if isStd
+				lang = name.name.lower
+				c.defs.langTraits set (lang clone) id
+			c.defs.traits add (d.Trait id (name.name clone) module own params:own [] lang:own name.span)
+			ret put c:mut module name (d.DefKind.Trait id) (is_open isStd name it.markers)
+		_ -> ret ok
+
+// Inside the standard library `_name` is shared between its files without `:pub`.
+fn is_open isStd(bool) name(ast.Ident) markers(list<ast.Marker>) -> bool
+	ret (isStd and (name.name starts "_")) or (has_marker markers "pub")
+
+fn declare_type c(Collect):mut module(int) name(ast.Ident) markers(list<ast.Marker>) generics(list<ast.GenericParam>) isEnum(bool) -> result<unit, diag.Wrong>
+	isStd is_std c module
+	// `task` is a word of the language, which no declaration can take for a name.
+	isTask isStd and name.name == "_Job"
+	title name.name clone
+	if isTask
+		title = "task"
+	params new_params:pass c:mut generics
+	// A type with a wrong marker is still there: its uses have nothing to answer for.
+	marks(list<str>) (keep c:mut (check_markers markers Place.Type isStd)) or []
+	align (keep c:mut (read_align markers)) or none
+	if isEnum
+		for marker:ref in markers
+			if marker.name == "packed"
+				_ keep<unit> c:mut (err (wrong "E1101" marker.span "only a struct has the `:packed` marker"))
+	id c.defs.adts.len
+	isPub is_open isStd name markers
+	put:pass c:mut module name (d.DefKind.Adt id) isPub
+	if isTask
+		c.defs.prelude set "task" c.defs.defs.len
+		c.defs.defs add (d.Def (d.DefKind.Adt id) name.span isPub)
+	lang ""
+	if isStd
+		lang = title.lower
+		// The core comes first: a type of the same name in another module of the library does not take its place.
+		if !(c.defs.langTypes has lang)
+			c.defs.langTypes set (lang clone) id
+	kind t.lang_of lang
+	c.defs.adts add (d.Adt id title:own isEnum module isStd (params.ids clone) [] marks:own align lang:own kind name.span)
+	ret ok
+
+fn read_align markers(list<ast.Marker>) -> result<option<int>, diag.Wrong>
+	for marker:ref in markers
+		if marker.name != "align"
+			next
+		value 0
+		match marker.args.0
+			some arg
+				match arg
+					ast.TypeArg.Value number _ -> value = number.to_int or 0
+					_ -> pass
+			none -> pass
+		if value < 1 or value > 4096 or !(is_power value)
+			ret err (wrong "E2101" marker.span "an alignment is a power of two: `:align<16>`")
+		if (has_marker markers "packed")
+			ret err (wrong "E1101" marker.span "the `:packed` and `:align` markers conflict")
+		ret ok (some value)
+	ret ok none
+
+fn is_power value(int) -> bool
+	left value
+	while left > 1
+		if left % 2 != 0
+			ret false
+		left = left / 2
+	ret true
+
+// `vec2`, `color`, `Texture` and `Buffer` belong to the picture as much as `gpu.clear`: `use std/gpu` brings them all.
+fn share_names c(Collect):mut
+	gpu std_module c "std/gpu"
+	math std_module c "std/math"
+	if gpu < 0 or math < 0
+		ret
+	all(map<str, int>)
+	for name in ["vec2", "vec3", "vec4", "mat4", "color", "color_linear"]
+		match (d.module_at c.defs math).scope.(name)
+			some id -> all set (name clone) id
+			none -> pass
+	for name in ["Texture", "Buffer"]
+		match (d.module_at c.defs gpu).scope.(name)
+			some id -> all set (name clone) id
+			none -> pass
+	shader std_module c "std/_shader"
+	for module in 0..(c.defs.modules.len - 1)
+		by(option<int>) none
+		for _, id in (d.module_at c.defs module).scope
+			match (d.def_at c.defs id).kind
+				d.DefKind.Module used
+					if by.is_none and used == gpu
+						by = some id
+				_ -> pass
+		if module == gpu or module == shader
+			one table.edit c.defs.modules:mut module
+			one.shared = some (d.SharedNames (all clone) none)
+		elif by.is_some
+			one table.edit c.defs.modules:mut module
+			one.shared = some (d.SharedNames (all clone) by)
+
+fn std_module c(Collect) path(str) -> int
+	for at, module:ref in c.defs.modules
+		if module.isStd and module.path == path
+			ret at
+	ret -1
+
+// Types.
+
+// The declaration of a type in a module, unless its name belongs to another one.
+fn adt_named c(Collect) module(int) name(ast.Ident) -> option<int>
+	match (d.module_at c.defs module).scope.(name.name)
+		some def
+			match (d.def_at c.defs def).kind
+				d.DefKind.Adt id
+					if (d.adt_at c.defs id).span == name.span
+						ret some id
+				_ -> pass
+		none -> pass
+	ret none
+
+fn read_types c(Collect):mut module(int)
+	tree tree_of c module
+	for item:ref in tree.items
+		match item
+			ast.Item.Struct it
+				match (adt_named c module it.name)
+					some id
+						got(result<unit, diag.Wrong>) read_struct c:mut module id it
+						drop (keep c:mut got:own)
+					none -> pass
+			ast.Item.Enum it
+				match (adt_named c module it.name)
+					some id
+						got(result<unit, diag.Wrong>) read_enum c:mut module id it
+						drop (keep c:mut got:own)
+					none -> pass
+			_ -> pass
+
+// Inside the declaration of a type: its parameters are known, and `Self` is the type itself.
+fn scope_of c(Collect) module(int) id(int) -> p.TypeScope
+	adt d.adt_at c.defs id
+	params(map<str, int>)
+	for param in adt.params
+		params set ((d.param_at c.defs param).name clone) param
+	ret p.TypeScope module params:own (some (d.self_type adt))
+
+fn read_struct c(Collect):mut module(int) id(int) it(ast.StructDecl) -> result<unit, diag.Wrong>
+	scope scope_of c module id
+	read_bounds:pass c:mut it.generics scope
+	fields(list<d.FieldDef>) []
+	seen(set<str>)
+	for field:ref in it.fields
+		got(result<d.FieldDef, diag.Wrong>) read_field c:mut field.name field.type field.constraint field.markers field.default scope true seen:mut
+		fields add (field_or_broken c:mut got:own field.name)
+	one table.edit c.defs.adts:mut id
+	variants [(d.Variant (one.name clone) fields:own it.span)]
+	one.variants = variants:own
+	ret ok
+
+fn read_enum c(Collect):mut module(int) id(int) it(ast.EnumDecl) -> result<unit, diag.Wrong>
+	scope scope_of c module id
+	read_bounds:pass c:mut it.generics scope
+	known(set<str>)
+	variants(list<d.Variant>) []
+	for variant:ref in it.variants
+		name(ref ast.Ident) variant.name
+		if known has name.name
+			c.diags add (diag.Diag "E2001" name.span "variant `{name.name}` is repeated")
+		known add (name.name clone)
+		fields(list<d.FieldDef>) []
+		seen(set<str>)
+		for field:ref in variant.params
+			got(result<d.FieldDef, diag.Wrong>) read_field c:mut field.name field.type field.constraint field.markers field.default scope false seen:mut
+			fields add (field_or_broken c:mut got:own field.name)
+		variants add (d.Variant (name.name clone) fields:own name.span)
+	one table.edit c.defs.adts:mut id
+	one.variants = variants:own
+	ret ok
+
+fn field_or_broken c(Collect):mut got(result<d.FieldDef, diag.Wrong>):own name(ast.Ident) -> d.FieldDef
+	match (keep c:mut got:own)
+		some field -> ret field
+		none -> ret d.FieldDef (name.name clone) t.Type.Error none none true false false false name.span
+
+fn read_field c(Collect):mut name(ast.Ident) type(ast.TypeExpr) limit(option<ast.Constraint>) markers(list<ast.Marker>) default(option<shared<ast.Expr>>) scope(p.TypeScope) isStruct(bool) seen(set<str>):mut -> result<d.FieldDef, diag.Wrong>
+	if seen has name.name
+		ret err (wrong "E2001" name.span "field `{name.name}` is repeated")
+	seen add (name.name clone)
+	marks check_markers:pass markers Place.Field false
+	made names.type_of:pass c.early:mut c.defs type scope
+	if (t.is_ref made) and !(is_std c scope.module)
+		ret err (wrong "E3002" type.span "a reference is not stored in a field: a field owns its value, write the type without `ref`")
+	allowed limits.read_limit:pass c.early:mut c.defs limit marks made scope.module name.span
+	isPub !isStruct or (marks has "pub")
+	ret ok (d.FieldDef (name.name clone) made allowed (default clone) isPub (marks has "const") (marks has "secret") (marks has "required") name.span)
+
+// After every type is known: a type cannot contain itself, and `:copy` needs parts that are copied too.
+fn check_shape c(Collect):mut id(int) -> result<unit, diag.Wrong>
+	adt(d.Adt) (d.adt_at c.defs id) clone
+	type d.self_type adt
+	path(list<t.Type>) []
+	for part:ref in solve.parts_of c.defs type
+		if (is_inside c id part path:mut)
+			c.endless add id
+			ret err (wrong "E2101" adt.span "type `{adt.name}` contains itself: put the nested value in `box<{adt.name}>`")
+	for variant:ref in adt.variants
+		for field:ref in variant.fields
+			if (is_growing c id field.type)
+				c.endless add id
+				ret err (wrong "E2101" adt.span "type `{adt.name}` contains itself with an ever more complex parameter, and there are endlessly many such types: inside `{adt.name}` write it with the same parameter")
+	isPacked adt.markers has "packed"
+	if !isPacked and !(adt.markers has "copy")
+		ret ok
+	for variant:ref in adt.variants
+		for field:ref in variant.fields
+			// Other values are only looked at by a reference, and there is none to an unaligned field.
+			if isPacked and !(solve.is_copy c.facts:mut c.defs field.type)
+				ret err (wrong "E2101" field.span "`:packed` needs fields that are copied, since no reference to an unaligned field can be taken, but `{field.name}` is `{d.show c.defs field.type}`")
+			if (t.is_param field.type) or (solve.is_copy c.facts:mut c.defs field.type)
+				next
+			ret err (wrong "E2101" field.span "`:copy` needs fields that are copied, but `{field.name}` is `{d.show c.defs field.type}`")
+	ret ok
+
+// So deep a type may stand inside itself with other parameters: `option<option<…>>`.
+MOST_NESTED:const 8
+
+// Whether a value of the type has one of `adt` in it, whatever its parameters are there.
+fn is_inside c(Collect) adt(int) type(t.Type) path(list<t.Type>):mut -> bool
+	if (t.is_ptr type) or path has type
+		ret false
+	match type
+		t.Type.Adt id _ _
+			if id == adt
+				ret true
+			// Another type that grows without end: that is said where it is declared.
+			alike 0
+			for outer:ref in path
+				match outer
+					t.Type.Adt other _ _
+						if other == id
+							alike += 1
+					_ -> pass
+			if alike > MOST_NESTED
+				ret false
+		_ -> pass
+	path add (type clone)
+	found false
+	for part:ref in solve.parts_of c.defs type
+		if (is_inside c adt part path:mut)
+			found = true
+			break
+	drop path.pop
+	ret found
+
+// Whoever goes through the parts of a type has to come to an end, so what makes these endless is taken out of them.
+fn cut_endless c(Collect):mut
+	for id in c.endless clone
+		variants (d.adt_at c.defs id).variants clone
+		for variant:mut in variants:mut
+			for field:mut in variant.fields:mut
+				path(list<t.Type>) []
+				if (is_inside c id field.type path:mut) or (is_growing c id field.type)
+					field.type = t.Type.Error
+		one table.edit c.defs.adts:mut id
+		one.variants = variants:own
+
+struct Grown
+	param(int)
+	isGrown(bool)
+
+// Whether the types inside of the field lead back to `adt`, with a parameter of its own that has grown on the way.
+fn is_growing c(Collect) adt(int) type(t.Type) -> bool
+	for start in (d.adt_at c.defs adt).params
+		seen(set<Grown>)
+		if (is_back c start type start false seen:mut)
+			ret true
+	ret false
+
+fn is_back c(Collect) start(int) from(t.Type) param(int) hasGrown(bool) seen(set<Grown>):mut -> bool
+	match from
+		t.Type.Tuple items -> ret is_back_by c start items param hasGrown seen:mut
+		t.Type.Array item size -> ret (is_back c start item param hasGrown seen:mut) or (is_back c start size param hasGrown seen:mut)
+		t.Type.Ref to _ -> ret is_back c start to param hasGrown seen:mut
+		t.Type.Ptr to -> ret is_back c start to param hasGrown seen:mut
+		t.Type.Dyn _ args -> ret is_back_by c start args param hasGrown seen:mut
+		t.Type.Fn params gives -> ret (is_back_by c start params param hasGrown seen:mut) or (is_back c start gives param hasGrown seen:mut)
+		t.Type.Adt id _ args
+			adt d.adt_at c.defs id
+			for at, arg in args
+				to adt.params get_clone at or -1
+				if to < 0 or !(t.mentions arg param)
+					next
+				isGrown hasGrown or !(t.is_param arg)
+				if to == start and isGrown
+					ret true
+				if !(seen add (Grown to isGrown))
+					next
+				for variant:ref in adt.variants
+					for field:ref in variant.fields
+						if (is_back c start field.type to isGrown seen:mut)
+							ret true
+			ret is_back_by c start args param hasGrown seen:mut
+		_ -> ret false
+
+fn is_back_by c(Collect) start(int) types(list<t.Type>) param(int) hasGrown(bool) seen(set<Grown>):mut -> bool
+	for type:ref in types
+		if (is_back c start type param hasGrown seen:mut)
+			ret true
+	ret false
+
+// Contracts.
+
+fn read_traits c(Collect):mut module(int)
+	tree tree_of c module
+	for item:ref in tree.items
+		match item
+			ast.Item.Struct it
+				match (adt_named c module it.name)
+					some id
+						got(result<unit, diag.Wrong>) check_shape c:mut id
+						drop (keep c:mut got:own)
+					none -> pass
+			ast.Item.Enum it
+				match (adt_named c module it.name)
+					some id
+						got(result<unit, diag.Wrong>) check_shape c:mut id
+						drop (keep c:mut got:own)
+					none -> pass
+			ast.Item.Trait it
+				match (trait_named c module it.name)
+					some id
+						scope inside_trait c module id
+						bounds(result<unit, diag.Wrong>) read_bounds c:mut it.generics scope
+						drop (keep c:mut bounds:own)
+						for head:ref in it.methods
+							got(result<unit, diag.Wrong>) read_operation c:mut id head scope
+							drop (keep c:mut got:own)
+					none -> pass
+			_ -> pass
+
+fn trait_named c(Collect) module(int) name(ast.Ident) -> option<int>
+	match (d.module_at c.defs module).scope.(name.name)
+		some def
+			match (d.def_at c.defs def).kind
+				d.DefKind.Trait id -> ret some id
+				_ -> ret none
+		none -> ret none
+
+// What the names mean in the operations of a contract.
+fn inside_trait c(Collect) module(int) id(int) -> p.TypeScope
+	one d.trait_at c.defs id
+	params(map<str, int>)
+	for param in one.params
+		params set ((d.param_at c.defs param).name clone) param
+	ret p.TypeScope module params:own (some (t.Type.Param one.param))
+
+fn read_operation c(Collect):mut id(int) head(ast.FnDecl) scope(p.TypeScope) -> result<unit, diag.Wrong>
+	name(ref ast.Ident) head.name
+	if (d.trait_method (d.trait_at c.defs id) name.name).is_some
+		ret err (wrong "E2001" name.span "function `{name.name}` is repeated")
+	outer [(d.trait_at c.defs id).param]
+	outer add ((d.trait_at c.defs id).params clone)
+	made read_head:pass c:mut head scope outer false
+	if !made.hasSelf and !(is_std c scope.module)
+		ret err (wrong "E1101" name.span "a function of a contract starts with `self`: fn draw self:ref")
+	made.owner = d.Owner.Trait id
+	number add_fn c:mut made:own
+	(table.edit c.defs.traits:mut id).methods add (d.Method (name.name clone) number)
+	ret ok
+
+fn add_fn c(Collect):mut made(d.Fn):own -> int
+	id c.defs.fns.len
+	one made:own
+	one.id = id
+	c.defs.fns add (shared one:own)
+	ret id
+
+// Functions.
+
+struct Passed
+	passing(d.Passing)
+	isMarked(bool)
+
+fn passing_of c(Collect):mut markers(list<ast.Marker>) type(t.Type) -> result<Passed, diag.Wrong>
+	mark ""
+	for marker:ref in markers
+		name(ref str) marker.name
+		if name == "ref" or name == "mut" or name == "own" or name == "take"
+			if mark != ""
+				ret err (wrong "E1101" marker.span "a parameter has one passing mode: `:ref`, `:mut` or `:own`")
+			mark = name clone
+	match mark
+		"take" -> ret ok (Passed d.Passing.Own false)
+		"own" -> ret ok (Passed d.Passing.Own true)
+		"mut" -> ret ok (Passed d.Passing.Mut true)
+		"ref" -> ret ok (Passed d.Passing.Ref false)
+		_ -> pass
+	if (t.is_ref type) or (solve.is_copy c.facts:mut c.defs type)
+		ret ok (Passed d.Passing.Own false)
+	ret ok (Passed d.Passing.Ref false)
+
+fn passed_type type(t.Type) passing(d.Passing) -> t.Type
+	if passing == d.Passing.Own
+		ret type clone
+	ret t.ref_of (type clone) (passing == d.Passing.Mut)
+
+// Everything but the number and the body.
+fn read_head c(Collect):mut head(ast.FnDecl) outer(p.TypeScope) ownerParams(list<int>) isExtern(bool) -> result<d.Fn, diag.Wrong>
+	module outer.module
+	isStd is_std c module
+	name(ref ast.Ident) head.name
+	marks check_markers:pass head.markers Place.Fn isStd
+	if marks has "comptime" and marks has "async"
+		ret err (wrong "E1101" name.span "the `:comptime` and `:async` markers conflict")
+	if marks has "shader" or marks has "compute"
+		expect_shader:pass c head marks outer
+	if marks has "hot"
+		expect_hot:pass head marks ownerParams
+	if marks has "repr_c" and marks !has "export"
+		ret err (wrong "E1101" name.span "on a function the `:repr_c` marker goes together with `:export`: `fn:export:repr_c {name.name}`")
+	own new_params:pass c:mut head.generics
+	inForce outer.params clone
+	for key, id in own.names
+		inForce set (key clone) id
+	scope p.TypeScope module inForce:own (outer.self_type clone)
+	read_bounds:pass c:mut head.generics scope
+	seen(set<str>)
+	params(list<d.ParamDef>) []
+	for param:ref in head.params
+		params add (read_param:pass c:mut param scope isStd isExtern seen:mut)
+	gives read_ret:pass c:mut head scope params
+	typeParams ownerParams clone
+	typeParams add (own.ids clone)
+	isSafe marks has "safe"
+	full gives.type clone
+	if isSafe
+		full = d.lang_type c.defs "result" [full:own, (d.lang_type c.defs "error" [])]
+	hasSelf false
+	match params.0
+		some first -> hasSelf = first.name == "self"
+		none -> pass
+	ret ok (d.Fn 0 (name.name clone) module isStd typeParams own.ids.len params hasSelf full (gives.type clone) isSafe (gives.limit clone) (gives.origins clone) marks d.Owner.None none false none none "" name.span)
+
+fn read_param c(Collect):mut param(ast.Param) scope(p.TypeScope) isStd(bool) isExtern(bool) seen(set<str>):mut -> result<d.ParamDef, diag.Wrong>
+	name(ref ast.Ident) param.name
+	if seen has name.name and name.name != "_"
+		ret err (wrong "E2001" name.span "parameter `{name.name}` is repeated")
+	seen add (name.name clone)
+	marks check_markers:pass param.markers Place.Param isStd
+	type names.type_of:pass c.early:mut c.defs param.type scope
+	// A foreign function gets every value as it is, unless the marker asks for its address.
+	how Passed d.Passing.Own false
+	if !isExtern or marks has "mut" or marks has "ref"
+		how = passing_of:pass c:mut param.markers type
+	limit limits.read_limit:pass c.early:mut c.defs param.constraint marks type scope.module name.span
+	passed passed_type type how.passing
+	ret ok (d.ParamDef (name.name clone) type passed how.passing how.isMarked limit (param.default clone) false name.span)
+
+fn expect_hot head(ast.FnDecl) marks(list<str>) ownerParams(list<int>) -> result<unit, diag.Wrong>
+	for odd in ["comptime", "shader", "export"]
+		if marks has odd
+			ret err (wrong "E1101" head.name.span "the `:hot` and `:{odd}` markers conflict: only what the program calls itself can be replaced on the fly")
+	if !head.generics.is_empty or !ownerParams.is_empty
+		ret err (wrong "E1101" head.name.span "a `:hot` function has no type parameters: a new build is plugged in whole and cannot be built for every type")
+	ret ok
+
+fn expect_shader c(Collect) head(ast.FnDecl) marks(list<str>) outer(p.TypeScope) -> result<unit, diag.Wrong>
+	module d.module_at c.defs outer.module
+	span head.name.span
+	if module.isStd
+		ret ok
+	if !(marks has "shader")
+		ret err (wrong "E1101" span "the `:compute` marker goes together with `:shader`: fn:shader:compute name i(int) …")
+	for mark:ref in marks
+		if mark != "pub" and mark != "shader" and mark != "compute"
+			ret err (wrong "E1101" span "the `:shader` and `:{mark}` markers conflict: a shader is run by the GPU")
+	if !head.generics.is_empty or outer.self_type.is_some
+		ret err (wrong "E6001" span "a shader is a separate function without type parameters")
+	if module.shared.is_none
+		ret err (wrong "E2001" span "`:shader` is a part of std/gpu: add `use std/gpu` at the top of the file")
+	ret ok
+
+struct Ret
+	type(t.Type)
+	limit(option<shared<t.Limit>>)
+	origins(option<list<int>>)
+
+fn read_ret c(Collect):mut head(ast.FnDecl) scope(p.TypeScope) params(list<d.ParamDef>) -> result<Ret, diag.Wrong>
+	match head.gives
+		none -> ret ok (Ret t.Type.Unit none none)
+		some gives
+			base names.type_of:pass c.early:mut c.defs gives.type scope
+			limit limits.read_limit:pass c.early:mut c.defs gives.constraint [] base scope.module gives.type.span
+			match gives.markers.0
+				none -> ret ok (Ret base limit none)
+				some marker
+					span marker.span
+					if (marker.name != "ref" and marker.name != "mut") or gives.markers.len > 1
+						ret err (wrong "E1101" span "a result only takes `:ref<parameter>`")
+					origins(list<int>) []
+					for arg:ref in marker.args
+						at place_of params (name_in arg)
+						if at >= 0
+							note_param c:mut arg (table.at params at).span
+						if at < 0
+							ret err (wrong "E2001" span "`:ref<…>` names the parameter the reference looks at: `:ref<xs>`")
+						origins add at
+					if origins.is_empty
+						ret err (wrong "E3002" span "a returned reference names its source: `T:ref<xs>`")
+					// `option<ref T>` or a structure with references needs no other one around it.
+					if !(t.is_ref base) and (solve.holds_ref c.facts:mut c.defs base)
+						ret ok (Ret base limit (some origins:own))
+					ret ok (Ret (t.ref_of base:own (marker.name == "mut")) limit (some origins:own))
+
+fn note_param c(Collect):mut arg(ast.TypeArg) declared(diag.Span)
+	match arg
+		ast.TypeArg.Type type -> c.early.meet type.span (notes.What.Local declared)
+		_ -> pass
+
+fn name_in arg(ast.TypeArg) -> str
+	match arg
+		ast.TypeArg.Type type
+			match type.kind
+				ast.TypeKind.Name path _
+					match path.0
+						some first -> ret first.name clone
+						none -> pass
+				_ -> pass
+		_ -> pass
+	ret ""
+
+fn place_of params(list<d.ParamDef>) name(str) -> int
+	for at, param:ref in params
+		if param.name == name
+			ret at
+	ret -1
+
+// Implementations.
+
+fn read_impls c(Collect):mut module(int)
+	tree tree_of c module
+	for item:ref in tree.items
+		match item
+			ast.Item.Impl it
+				got(result<unit, diag.Wrong>) read_impl c:mut module it
+				drop (keep c:mut got:own)
+			_ -> pass
+
+// `impl Store<V> for Cache<V>`: the letter is most likely a parameter that nobody has declared.
+fn expect_params c(Collect):mut written(ast.TypeExpr) scope(p.TypeScope) -> result<unit, diag.Wrong>
+	match written.kind
+		ast.TypeKind.Name _ args
+			for arg:ref in args
+				match arg
+					ast.TypeArg.Type type
+						match type.kind
+							ast.TypeKind.Name path given
+								if path.len == 1 and given.is_empty
+									match (names.type_of c.early:mut c.defs type scope)
+										ok _ -> pass
+										err why -> ret err (undeclared (table.at path 0).name why)
+							_ -> pass
+					_ -> pass
+		_ -> pass
+	ret ok
+
+fn undeclared name(str) why(diag.Wrong) -> diag.Wrong
+	if why.diag.code != "E2001" or (why.diag.message has "did you mean")
+		ret why clone
+	ret wrong "E2001" why.diag.span "{why.diag.message}: the type parameter is declared on the `impl` itself, `impl<{name}> …`"
+
+fn read_impl c(Collect):mut module(int) it(ast.ImplDecl) -> result<unit, diag.Wrong>
+	params new_params:pass c:mut it.generics
+	scope p.TypeScope module (params.names clone) none
+	read_bounds:pass c:mut it.generics scope
+	expect_params:pass c:mut it.type scope
+	match it.contract
+		some written -> expect_params:pass c:mut written scope
+		none -> pass
+	type names.type_of:pass c.early:mut c.defs it.type scope
+	scope.self_type = some (type clone)
+	contract(option<t.TraitRef>) none
+	match it.contract
+		some written -> contract = some (names.trait_ref:pass c.early:mut c.defs written scope)
+		none
+			if !(is_std c module)
+				// Its functions are read all the same: their calls are no mistakes of their own.
+				c.diags add (diag.Diag "E1101" it.span "an `impl` without a contract: write `impl Contract for Type` or an ordinary function with a parameter of this type")
+	match contract
+		some wanted -> check_impl:pass c:mut module type wanted it.span
+		none -> pass
+	id c.defs.impls.len
+	c.defs.impls add (d.Impl id module (params.ids clone) (contract clone) type [] it.span)
+	for decl:ref in it.methods
+		got(result<unit, diag.Wrong>) read_method c:mut id decl scope
+		drop (keep c:mut got:own)
+	// One that lacks a function is known all the same: a use of it is no mistake of its own.
+	solve.add_impl c.facts:mut (d.impl_at c.defs id)
+	match contract
+		some wanted
+			missing(list<str>) []
+			for method:ref in (d.trait_at c.defs wanted.id).methods
+				if (d.impl_method (d.impl_at c.defs id) method.name).is_none
+					missing add (method.name clone)
+			isBroken false
+			for decl:ref in it.methods
+				if missing has decl.name.name
+					isBroken = true
+			if !missing.is_empty
+				c.defs.hasGaps = true
+			if !missing.is_empty and !isBroken
+				ret err (wrong "E2101" it.span "the `impl` of {(d.trait_at c.defs wanted.id).name} lacks functions: {missing join ", "}")
+		none -> pass
+	ret ok
+
+// Whether a value has to be released may not depend on what it is made with.
+fn is_whole defs(d.Defs) adt(d.Adt) type(t.Type) -> bool
+	seen(list<int>) []
+	for at, own in adt.params
+		match (t.arg_at type at)
+			t.Type.Param id
+				if seen has id
+					ret false
+				seen add id
+				for bound:ref in (d.param_at defs id).bounds
+					isKnown false
+					for known:ref in (d.param_at defs own).bounds
+						if known.id == bound.id
+							isKnown = true
+					if !isKnown
+						ret false
+			_ -> ret false
+	ret true
+
+fn check_impl c(Collect):mut module(int) type(t.Type) contract(t.TraitRef) span(diag.Span) -> result<unit, diag.Wrong>
+	wanted d.trait_at c.defs contract.id
+	name wanted.name clone
+	if !(is_std c module)
+		isLocal !(is_std c wanted.module)
+		match (d.adt_of c.defs type)
+			some adt
+				if !adt.isStd
+					isLocal = true
+			none -> pass
+		if !isLocal
+			ret err (wrong "E2101" span "both the contract `{name}` and the type `{d.show c.defs type}` are foreign: at least one of them must be your own")
+		if wanted.lang == "copy"
+			ret err (wrong "E2101" span "the contract {name} is derived with a marker: struct:copy")
+		if wanted.lang == "send" or wanted.lang == "sync"
+			ret err (wrong "E2101" span "the contract {name} is derived by itself, from the fields of the type")
+	// Every copy would release the same thing.
+	if wanted.lang == "drop"
+		match (d.adt_of c.defs type)
+			some adt
+				if adt.markers has "copy"
+					ret err (wrong "E2101" span "type `{d.show c.defs type}` is declared `:copy`, and `Drop` would free the same thing in every copy: remove one of the two")
+				if !(is_whole c.defs adt type)
+					own(list<str>) []
+					for param in adt.params
+						own add ((d.param_at c.defs param).name clone)
+					shown own join ", "
+					ret err (wrong "E2101" span "`Drop` is written for a whole type and with the same conditions as the type itself: `impl<{shown}> Drop for {adt.name}<{shown}>`")
+			none -> pass
+	for known in solve.impls_of c.facts contract.id type
+		one d.impl_at c.defs known
+		if (solve.match_impl c.facts:mut c.defs one type (some (contract clone))).is_some
+			ret err (wrong "E2001" span "`impl {d.show_trait c.defs contract} for {d.show c.defs type}` already exists (line {one.span.line})")
+	ret ok
+
+// For which types a general `impl` works is known only when all of them have been read.
+fn check_overlaps c(Collect):mut
+	for at in 0..(c.defs.impls.len - 1)
+		if !(is_std c (d.impl_at c.defs at).module)
+			match (overlapped c:mut at)
+				some other
+					message overlap c at other
+					c.diags add (diag.Diag "E2001" (d.impl_at c.defs at).span message:own)
+				none -> pass
+
+// An earlier implementation of the same contract for a type that this one is for as well.
+fn overlapped c(Collect):mut at(int) -> option<int>
+	one(d.Impl) (d.impl_at c.defs at) clone
+	match one.contract
+		some mine
+			for before in 0..(at - 1)
+				known d.impl_at c.defs before
+				match known.contract
+					some other
+						if other.id != mine.id
+							next
+						if (solve.match_impl c.facts:mut c.defs one known.type (some (other clone))).is_some
+							ret some before
+						if (solve.match_impl c.facts:mut c.defs known one.type (some (mine clone))).is_some
+							ret some before
+					none -> pass
+		none -> pass
+	ret none
+
+fn overlap c(Collect) at(int) other(int) -> str
+	span (d.impl_at c.defs at).span
+	place (d.impl_at c.defs other).span
+	where_ "line {place.line}"
+	if place.file != span.file
+		name c.files.names.(place.file) or "?"
+		where_ = "{name}, line {place.line}"
+	ret "{impl_name c at} overlaps {impl_name c other} ({where_}): a type has only one implementation"
+
+fn impl_name c(Collect) id(int) -> str
+	one d.impl_at c.defs id
+	contract ""
+	match one.contract
+		some wanted -> contract = d.show_trait c.defs wanted
+		none -> pass
+	ret "impl {contract} for {d.show c.defs one.type}"
+
+fn read_method c(Collect):mut id(int) decl(shared<ast.FnDecl>):ref scope(p.TypeScope) -> result<unit, diag.Wrong>
+	name decl.name.name clone
+	span decl.name.span
+	one(d.Impl) (d.impl_at c.defs id) clone
+	wanted(option<int>) none
+	known(list<int>) []
+	for method:ref in one.methods
+		if method.name == name
+			known = method.fns clone
+	match one.contract
+		some contract
+			wanted = d.trait_method (d.trait_at c.defs contract.id) name
+			if wanted.is_none
+				ret err (wrong "E2001" span "contract `{(d.trait_at c.defs contract.id).name}` has no function `{name}`")
+			if !known.is_empty
+				ret err (wrong "E2001" span "function `{name}` is repeated")
+		none -> pass
+	made read_head:pass c:mut decl scope one.params false
+	made.owner = d.Owner.Impl id
+	made.decl = some (decl clone)
+	made.hasBody = true
+	match wanted
+		some operation -> match_signature:pass c made:mut (d.fn_of c.defs operation) one decl
+		none -> pass
+	number add_fn c:mut made:own
+	place table.edit c.defs.impls:mut id
+	for method:mut in place.methods:mut
+		if method.name == name
+			method.fns add number
+			ret ok
+	place.methods add (d.Methods name:own [number])
+	ret ok
+
+// The contract decides how a parameter is passed: its `Self` may be a type that is copied.
+fn match_signature c(Collect) made(d.Fn):mut wanted(d.Fn) one(d.Impl) decl(ast.FnDecl) -> result<unit, diag.Wrong>
+	own made.typeParams slice one.params.len (made.typeParams.len - one.params.len) or []
+	meant [(one.type clone)]
+	match one.contract
+		some contract -> meant add (contract.args clone)
+		none -> pass
+	meant add (d.params_of own):own
+	subst t.subst_of wanted.typeParams meant
+	isSame made.params.len == wanted.params.len and own.len == wanted.ownParams
+	if isSame
+		for at, param:mut in made.params:mut
+			other table.at wanted.params at
+			if param.type != (t.substitute other.type subst)
+				isSame = false
+				break
+			if !(is_told (table.at decl.params at).markers)
+				param.passing = other.passing
+				param.isMarked = other.isMarked
+				param.passed = t.substitute other.passed subst
+			elif param.passing != other.passing
+				isSame = false
+				break
+	if !isSame or made.gives != (t.substitute wanted.gives subst) or !(keeps_limits made:mut wanted)
+		ret err (wrong "E2101" decl.name.span "the signature differs from the one in the contract: {signature c wanted subst}")
+	inTrait wanted.typeParams.len - wanted.ownParams
+	for at, id in own
+		known(list<t.TraitRef>) []
+		for bound:ref in (d.param_at c.defs (table.at wanted.typeParams (inTrait + at))).bounds
+			args(list<t.Type>) []
+			for arg:ref in bound.args
+				args add (t.substitute arg subst)
+			known add (t.TraitRef bound.id args:own)
+		param(ref d.TypeParam) d.param_at c.defs id
+		for bound:ref in param.bounds
+			if !(solve.is_asked c.defs bound known)
+				contract ""
+				match one.contract
+					some base -> contract = (d.trait_at c.defs base.id).name clone
+					none -> pass
+				ret err (wrong "E2101" decl.name.span "the contract `{contract}` asks nothing like `{d.show_trait c.defs bound}` of `{param.name}`: {signature c wanted subst}")
+	ret ok
+
+// Whoever calls the function by the contract knows only what stands there. What the implementation does not say about
+// a limit it takes from the contract.
+fn keeps_limits made(d.Fn):mut wanted(d.Fn) -> bool
+	for at, param:mut in made.params:mut
+		limit(ref option<shared<t.Limit>>) (table.at wanted.params at).limit
+		if limit.is_some and param.limit.is_none
+			param.limit = limit clone
+		if !(t.is_within limit param.limit) or (param.passing == d.Passing.Mut and !(t.is_within param.limit limit))
+			ret false
+	if wanted.limit.is_some and made.limit.is_none
+		made.limit = wanted.limit clone
+	if !(t.is_within made.limit wanted.limit)
+		ret false
+	match made.origins
+		some origins
+			for at in origins
+				if !((wanted.origins clone or []) has at)
+					ret false
+		none -> pass
+	ret true
+
+fn is_told markers(list<ast.Marker>) -> bool
+	ret (has_marker markers "ref") or (has_marker markers "mut") or (has_marker markers "own")
+
+fn signature c(Collect) wanted(d.Fn) subst(t.Subst) -> str
+	out "fn"
+	if wanted.isSafe
+		out add ":safe"
+	out add " {wanted.name}"
+	for param:ref in wanted.params
+		mark ""
+		match param.passing
+			d.Passing.Ref -> mark = ":ref"
+			d.Passing.Mut
+				if param.isMarked
+					mark = ":mut"
+			d.Passing.Own
+				if param.isMarked
+					mark = ":own"
+		if param.name == "self"
+			out add " self{mark}"
+			next
+		if !param.isMarked
+			mark = ""
+		out add " {param.name}({d.show c.defs (t.substitute param.type subst)}){limit_text param.limit}{mark}"
+	gives t.substitute wanted.okType subst
+	if (t.is_unit gives)
+		ret out
+	match wanted.origins
+		none -> out add " -> {d.show c.defs gives}{limit_text wanted.limit}"
+		some origins
+			sources(list<str>) []
+			for at in origins
+				sources add ((table.at wanted.params at).name clone)
+			mark "ref"
+			if (t.is_mut_ref gives)
+				mark = "mut"
+			out add " -> {d.show c.defs (t.deref_type gives)}{limit_text wanted.limit}:{mark}<{sources join ", "}>"
+	ret out
+
+fn limit_text limit(option<shared<t.Limit>>) -> str
+	match limit
+		some one -> ret t.show_limit one
+		none -> ret ""
+
+fn read_fns c(Collect):mut module(int)
+	tree tree_of c module
+	params(map<str, int>)
+	scope p.TypeScope module params:own none
+	for item:ref in tree.items
+		match item
+			ast.Item.Fn it
+				got(result<unit, diag.Wrong>) read_fn c:mut module it scope
+				drop (keep c:mut got:own)
+			ast.Item.Extern it
+				for head:ref in it.fns
+					got(result<unit, diag.Wrong>) read_foreign c:mut module it head scope
+					drop (keep c:mut got:own)
+			_ -> pass
+
+fn put_fn c(Collect):mut module(int) made(d.Fn):own
+	name made.name clone
+	match (d.module_at c.defs module).scope.(name)
+		some def
+			match (d.def_at c.defs def).kind
+				d.DefKind.Fns set_
+					isStd is_std c module
+					id add_fn c:mut made:own
+					all table.edit c.defs.overloads:mut set_
+					// The second one with the same name has been reported when it was declared.
+					if isStd or all.is_empty
+						all add id
+				_ -> pass
+		none -> pass
+
+fn read_fn c(Collect):mut module(int) it(shared<ast.FnDecl>):ref scope(p.TypeScope) -> result<unit, diag.Wrong>
+	if it.isUi
+		expect_ui:pass c:mut module it
+	made read_head:pass c:mut it scope [] false
+	made.decl = some (it clone)
+	made.hasBody = true
+	given(list<t.Type>) []
+	if !(is_std c module) and (has_marker it.markers "pub")
+		for param:ref in made.params
+			given add (param.type clone)
+		given add (made.okType clone)
+	put_fn c:mut module made:own
+	ret expect_open c it given
+
+// Another module can call such a function but has no way to name what it takes or gives.
+fn expect_open c(Collect) head(ast.FnDecl) given(list<t.Type>) -> result<unit, diag.Wrong>
+	for at, type:ref in given
+		if !(t.has_part type (fn part(ref t.Type) => is_closed c part))
+			next
+		place head.name.span
+		match head.params.(at)
+			some param -> place = param.type.span
+			none
+				match head.gives
+					some one -> place = one.type.span
+					none -> pass
+		ret err (wrong "E2101" place "function `{head.name.name}` is public, but its type `{d.show c.defs type}` is private: open it with the `:pub` marker or remove `:pub` from the function")
+	ret ok
+
+fn is_closed c(Collect) type(t.Type) -> bool
+	match type
+		t.Type.Dyn id _
+			one d.trait_at c.defs id
+			if (is_std c one.module)
+				ret false
+			match (d.module_at c.defs one.module).scope.(one.name)
+				some def -> ret !(d.def_at c.defs def).isPub
+				none -> ret false
+		_
+			match (d.adt_of c.defs type)
+				some adt -> ret !adt.isStd and !(adt.markers has "pub")
+				none -> ret false
+
+fn expect_ui c(Collect):mut module(int) it(ast.FnDecl) -> result<unit, diag.Wrong>
+	hasUi false
+	for _, id in (d.module_at c.defs module).scope
+		match (d.def_at c.defs id).kind
+			d.DefKind.Module used
+				if (d.module_at c.defs used).path == "std/ui"
+					hasUi = true
+					c.early.used add id
+					break
+			_ -> pass
+	if !hasUi
+		ret err (wrong "E2001" it.name.span "`ui` is a part of std/ui: add `use std/ui` at the top of the file")
+	for marker:ref in it.markers
+		if marker.name != "pub" and marker.name != "hot"
+			ret err (wrong "E1101" marker.span "a component has no `:{marker.name}` marker; there are `:pub` and `:hot`")
+	ret ok
+
+fn read_foreign c(Collect):mut module(int) it(ast.ExternDecl) head(ast.FnDecl) scope(p.TypeScope) -> result<unit, diag.Wrong>
+	isStd is_std c module
+	made read_head:pass c:mut head scope [] true
+	abi it.abi clone
+	if abi == "intrinsic" and isStd
+		made.intrinsic = made.name clone
+	elif abi == "com" and isStd
+		slot slot_of:pass head
+		made.foreign = some (d.Foreign abi:own "" (some slot))
+	elif abi == "hlsl" and isStd
+		made.foreign = some (d.Foreign abi:own "" none)
+	elif abi != "c"
+		ret err (wrong "E6001" it.span "`{abi}` calls are not supported: there is only \"c\"")
+	else
+		made.foreign = some (d.Foreign abi:own (it.library clone or "") none)
+	put_fn c:mut module made:own
+	ret ok
+
+// `fn:slot<8> name self(ptr<u8>) …`.
+fn slot_of head(ast.FnDecl) -> result<int, diag.Wrong>
+	for marker:ref in head.markers
+		if marker.name != "slot"
+			next
+		match marker.args.0
+			some arg
+				match arg
+					ast.TypeArg.Value value _ -> ret ok (value.to_int or 0)
+					_ -> pass
+			none -> pass
+	ret err (wrong "E1101" head.name.span "a COM operation names its slot in the table: `fn:slot<8> …`")
+
+// Derived code.
+
+// Writes the code of `:json`, `:synx` and `:debug` and reads it like one more file of the library.
+fn add_derived c(Collect):mut module(int)
+	if (is_std c module)
+		ret
+	asked(list<derive.Asked>) []
+	for adt:ref in c.defs.adts
+		if adt.module != module
+			next
+		isRow is_row c adt
+		if isRow or adt.markers has "json" or adt.markers has "synx" or adt.markers has "debug"
+			asked add (derive.Asked adt.id isRow)
+	if asked.is_empty
+		ret
+	made derive.derive c.facts:mut c.defs asked
+	path "<{(d.module_at c.defs module).path}: marker code>"
+	file diag.add_file c.files:mut path
+	match (parsed file made.text)
+		ok tree
+			own c.defs.modules.len
+			scope(map<str, int>)
+			for one:ref in made.names
+				scope set (one.name clone) c.defs.defs.len
+				c.defs.defs add (one.def clone)
+			c.defs.modules add (d.Module own path:own file true scope:own true false false (some module) none [] false none)
+			c.trees add (shared tree:own)
+			declare c:mut own
+			read_impls c:mut own
+			read_fns c:mut own
+		err diags -> c.diags add diags:own
+	for one in asked
+		adt(d.Adt) (d.adt_at c.defs one.adt) clone
+		for marker in ["json", "synx", "debug"]
+			if adt.markers has marker
+				check_parts c:mut adt marker
+	for one in asked
+		if one.isRow
+			adt(d.Adt) (d.adt_at c.defs one.adt) clone
+			check_row c:mut adt
+
+fn parsed file(int) text(str) -> result<ast.Program, list<diag.Diag>>
+	code lexer.lex_file:pass file (text clone)
+	ret parser.parse_program file (shared code:own)
+
+// `conn query<PlayerRow>:safe …` reads rows into a structure that has no markers.
+fn is_row c(Collect) adt(d.Adt) -> bool
+	if adt.isEnum or adt.markers has "json" or adt.markers has "synx"
+		ret false
+	for module:ref in c.defs.modules
+		if module.rows has adt.name
+			ret true
+	ret false
+
+fn check_row c(Collect):mut adt(d.Adt)
+	for variant:ref in adt.variants
+		for field:ref in variant.fields
+			if (t.is_error field.type) or (t.is_generic field.type) or (solve.has_lang c.facts:mut c.defs field.type "_data")
+				next
+			c.diags add (diag.Diag "E2101" field.span "field `{field.name}`: a value of type `{d.show c.defs field.type}` cannot be read from a database column")
+
+// Every part of the type has to go into the same format.
+fn check_parts c(Collect):mut adt(d.Adt) marker(str)
+	isDebug marker == "debug"
+	for variant:ref in adt.variants
+		for field:ref in variant.fields
+			type(ref t.Type) field.type
+			what "the field `{field.name}`"
+			if isDebug and (is_unmarked c type marker) and (solve.has_lang c.facts:mut c.defs type "display")
+				next
+			if (has_unmarked c type marker)
+				why "cannot be turned into {marker.upper}"
+				if isDebug
+					why = "cannot be printed"
+				c.diags add (diag.Diag "E2101" field.span "{what}: type `{d.show c.defs type}` {why}, mark it too with `:{marker}`")
+				next
+			contract "_data"
+			why "cannot be written to {marker.upper}"
+			if isDebug
+				contract = "_show"
+				why = "cannot be printed"
+			if (t.is_error type) or (t.is_generic type) or (solve.has_lang c.facts:mut c.defs type contract)
+				next
+			c.diags add (diag.Diag "E2101" field.span "{what}: a value of type `{d.show c.defs type}` {why}")
+
+fn is_unmarked c(Collect) type(t.Type) marker(str) -> bool
+	match (d.adt_of c.defs type)
+		some adt -> ret !adt.isStd and !(adt.markers has marker)
+		none -> ret false
+
+fn has_unmarked c(Collect) type(t.Type) marker(str) -> bool
+	ret t.has_part type (fn part(ref t.Type) => is_unmarked c part marker)

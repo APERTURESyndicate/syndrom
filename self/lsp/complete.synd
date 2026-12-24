@@ -1,0 +1,364 @@
+// What can be typed next, and what the call around the cursor asks for.
+use std/text as letters
+use check/calls
+use driver/systems
+use fmt/markers
+use lsp/desk
+use lsp/meaning
+use lsp/positions
+use lsp/probe
+use lsp/words
+use sema/defs as d
+use sema/program as p
+use sema/scope as names
+use sema/solve
+use sema/types as t
+use table
+
+// How an editor calls the kinds of what it offers.
+METHOD(int):const 2
+FUNCTION(int):const 3
+FIELD(int):const 5
+VARIABLE(int):const 6
+INTERFACE(int):const 8
+MODULE(int):const 9
+ENUMERATION(int):const 13
+KEYWORD(int):const 14
+FILE(int):const 17
+VARIANT(int):const 20
+CONSTANT(int):const 21
+STRUCTURE(int):const 22
+
+STATEMENTS:const "ret if elif else for while loop match break next pass fail recover on_fail defer assert task select unsafe"
+VALUES:const "true false none unit not fn await task raw"
+DECLARATIONS:const "use fn struct enum trait impl main test extern ui"
+// After a value: `items has 3`.
+OPERATORS:const "has starts ends matches and or"
+PLACES:const "own mut ref pass safe"
+
+struct:json Offer
+	label(str)
+	kind(int)
+	detail(str)
+	sortText(str)
+
+struct Offers
+	all(list<Offer>)
+	seen(set<str>)
+
+// `rank` puts the closest first.
+fn put s(Offers):mut label(str) kind(int) detail(str) rank(int)
+	if (s.seen add (label clone))
+		s.all add (Offer (label clone) kind (detail clone) "{rank}{label}")
+
+fn put_words s(Offers):mut words(str) rank(int)
+	for word:ref in words split " "
+		put s:mut word KEYWORD "" rank
+
+fn shown s(Offers) -> str
+	ret to_json:safe s.all or "[]"
+
+// ---- Names ----
+
+fn detail_of defs(d.Defs) def(d.Def) name(str) -> tuple<int, str>
+	match def.kind
+		d.DefKind.Fns set
+			ids(ref list<int>) table.at defs.overloads set
+			ret (FUNCTION, meaning.show_signature defs (d.fn_at defs (ids.0 or 0)))
+		d.DefKind.Adt id
+			if (d.adt_at defs id).isEnum
+				ret (ENUMERATION, "enum {name}")
+			ret (STRUCTURE, "struct {name}")
+		d.DefKind.Trait _ -> ret (INTERFACE, "trait {name}")
+		d.DefKind.Const _ -> ret (CONSTANT, "const {name}")
+		d.DefKind.Module id -> ret (MODULE, (d.module_at defs id).path clone)
+		_ -> ret (CONSTANT, "")
+
+fn is_type kind(int) -> bool
+	ret kind == ENUMERATION or kind == STRUCTURE or kind == INTERFACE or kind == MODULE
+
+fn put_scope s(Offers):mut defs(d.Defs) scope(map<str, int>) rank(int) onlyTypes(bool)
+	for name, id in scope
+		if name starts "_" and rank > 1
+			next
+		found detail_of defs (d.def_at defs id) name
+		if !onlyTypes or (is_type found.0)
+			put s:mut name found.0 found.1 rank
+
+// Names that a file sees without any path.
+fn put_visible s(Offers):mut defs(d.Defs) module(int) onlyTypes(bool)
+	put_scope s:mut defs (d.module_at defs module).scope 1 onlyTypes
+	match (d.module_at defs module).shared
+		some more -> put_scope s:mut defs more.names 2 onlyTypes
+		none -> pass
+	core(map<str, int>)
+	for name, id in defs.prelude
+		if (names.is_offered (d.module_at defs module) name)
+			core set (name clone) id
+	put_scope s:mut defs core 2 onlyTypes
+
+fn put_module s(Offers):mut defs(d.Defs) inner(int) from(int)
+	one d.module_at defs inner
+	for name, id in one.scope
+		def d.def_at defs id
+		isModule false
+		match def.kind
+			d.DefKind.Module _ -> isModule = one.data.is_none
+			_ -> pass
+		if name starts "_" or isModule or (!def.isPub and inner != from)
+			next
+		found detail_of defs def name
+		put s:mut name found.0 found.1 1
+
+// ---- Parts of a value ----
+
+fn is_open_fn defs(d.Defs) it(d.Fn) from(int) -> bool
+	if it.name starts "_" and it.isStd
+		ret false
+	match it.owner
+		d.Owner.Trait _ -> ret true
+		d.Owner.Impl id
+			if (d.impl_at defs id).contract.is_some
+				ret true
+		d.Owner.None -> pass
+	ret (d.has_marker it "pub") or (d.sees_inside defs from it.module)
+
+fn put_methods s(Offers):mut state(p.Program):mut type(t.Type) from(int)
+	for name:ref in (solve.method_names state.facts:mut state.defs type)
+		match (calls.methods_named state:mut type name).0
+			some it
+				if it.hasSelf and (is_open_fn state.defs it from)
+					put s:mut name METHOD (meaning.show_signature state.defs it) 1
+			none -> pass
+
+fn put_fields s(Offers):mut defs(d.Defs) type(t.Type) from(int)
+	match (d.adt_of defs type)
+		some adt
+			if adt.isEnum
+				ret
+			for at, field:ref in (table.at adt.variants 0).fields
+				if field.isPub or (d.sees_inside defs from adt.module)
+					put s:mut field.name FIELD (d.show defs (d.part_type defs type 0 at)) 0
+		none -> pass
+
+// A reference, a box and the like stand for the value inside.
+fn put_members s(Offers):mut state(p.Program):mut type(t.Type) from(int)
+	here t.deref_type type
+	put_fields s:mut state.defs here from
+	put_methods s:mut state:mut here from
+	if (t.is_boxed here) or (t.is_adt here t.Lang.Mutex)
+		put_members s:mut state:mut (t.arg_at here 0) from
+
+// The functions of a type that are called without a value, `World:from_json`, and the variants of an enumeration.
+fn put_type s(Offers):mut state(p.Program):mut adt(int) from(int)
+	one(ref d.Adt) d.adt_at state.defs adt
+	for variant:ref in one.variants
+		if one.isEnum
+			parts(list<str>) [variant.name clone]
+			for field:ref in variant.fields
+				parts add "{field.name}({d.show state.defs field.type})"
+			put s:mut variant.name VARIANT (parts join " ") 0
+	type d.self_type one
+	for name:ref in (solve.method_names state.facts:mut state.defs type)
+		for found in (solve.methods_of state.facts:mut state.defs type name)
+			it d.fn_of state.defs found.fn_id
+			if !it.hasSelf and (is_open_fn state.defs it from)
+				put s:mut name FUNCTION (meaning.show_signature state.defs it) 1
+
+// ---- Where the cursor is ----
+
+fn text_of source(str) words(list<words.Word>) at(int) -> str
+	match words.(at)
+		some word -> ret source.cut word.from word.to or ""
+		none -> ret ""
+
+fn end_of all(list<words.Word>) at(int) -> int
+	match all.(at)
+		some word -> ret word.to
+		none -> ret -1
+
+// The declaration that names with dots between them stand for: `positions.Encoding`.
+fn:pub path_def defs(d.Defs) module(int) path(str) -> option<int>
+	found(option<int>) none
+	for at, part:ref in path split "."
+		if at == 0
+			found = (d.module_at defs module).scope.(part)
+			if found.is_none
+				found = defs.prelude.(part)
+			next
+		match found
+			some id
+				match (d.def_at defs id).kind
+					d.DefKind.Module inner -> found = (d.module_at defs inner).scope.(part)
+					_ -> ret none
+			none -> ret none
+	ret found
+
+fn is_seen look(probe.Look) path(str) -> bool
+	first(str) (path split ".") get_clone 0 or ""
+	for one:ref in look.seen
+		if one.name == first
+			ret true
+	ret false
+
+// Whether the word before the cursor is a value and not a function, a type or a name that is only being declared.
+fn is_value defs(d.Defs) look(probe.Look) text(str) module(int) -> bool
+	if look.type.is_none
+		ret false
+	if (is_seen look text) or !(letters.is_name_start (text.code 0 or 0))
+		ret true
+	match (path_def defs module text)
+		some id
+			match (d.def_at defs id).kind
+				d.DefKind.Const _ -> ret true
+				_ -> ret false
+		none -> ret text has "("
+
+fn put_after_dot s(Offers):mut good(desk.Good):mut look(probe.Look) path(str) module(int)
+	state(mut p.Program) good.checked.state:mut
+	if !(is_seen look path)
+		match (path_def state.defs module path)
+			some id
+				match (d.def_at state.defs id).kind
+					d.DefKind.Module inner
+						put_module s:mut state.defs inner module
+						ret
+					d.DefKind.Adt adt
+						put_type s:mut state:mut adt module
+						ret
+					_ -> pass
+			none -> pass
+	match look.type
+		some type -> put_members s:mut state:mut type module
+		none -> pass
+
+fn put_seen s(Offers):mut defs(d.Defs) look(probe.Look)
+	for one:ref in look.seen
+		if one.name != "_probe"
+			put s:mut one.name VARIABLE (d.show defs one.type) 0
+
+fn put_paths s(Offers):mut all(desk.Desk) good(desk.Good)
+	match all.loader.library.sets get systems.host.files
+		some files
+			for path, _ in files
+				if !(path starts "std/core/") and !(path starts "std/_")
+					put s:mut path MODULE "" 2
+		none -> pass
+	for module:ref in good.checked.state.defs.modules
+		if !module.isStd and module.writtenFor.is_none
+			put s:mut module.path FILE "" 1
+
+struct:json PathOffer
+	label(str)
+	kind(int)
+	sortText(str)
+	textEdit(PathEdit)
+
+struct:json PathEdit
+	range(positions.Range)
+	newText(str)
+
+// The editor takes only the name after the last `/` for what is being typed, so the place is said to it.
+fn paths_shown s(Offers) range(positions.Range) -> str
+	made(list<PathOffer>) []
+	for one:ref in s.all
+		made add (PathOffer (one.label clone) one.kind (one.sortText clone) (PathEdit range (one.label clone)))
+	ret to_json:safe made or "[]"
+
+fn put_markers s(Offers):mut head(str)
+	match head
+		"fn" -> put_words s:mut markers.FN 0
+		"struct" -> put_words s:mut markers.STRUCT 0
+		"enum" -> put_words s:mut markers.STRUCT 0
+		_
+			put_words s:mut PLACES 0
+			put_words s:mut markers.FIELD 1
+			put_words s:mut markers.DECLARATION 1
+
+fn is_type_place source(str) all(list<words.Word>) at(int) -> bool
+	// `name(` and `list<`: an open bracket right after a name.
+	open words.open_before all at
+	if open > 0
+		match all.(open)
+			some bracket
+				sign text_of source all open
+				if (sign == "(" or sign == "<") and !bracket.hasSpace
+					ret true
+			none -> pass
+	ret (text_of source all 0) == "fn" and (text_of source all (at - 1)) == "->"
+
+// `isBySpace`: nobody has asked, a space has been typed. Then only what a value can do is worth showing.
+fn:pub completion s(desk.Desk) good(desk.Good):mut doc(desk.Document) offset(int) isBySpace(bool) -> str
+	source(ref str) doc.text.source
+	typed words.typed_before doc.text offset
+	if typed.isSilent
+		ret "[]"
+	all(ref list<words.Word>) typed.words
+	offers Offers
+	module desk.module_of_document good doc
+	// The word that has been begun.
+	at all.len
+	match all.(all.len - 1)
+		some last
+			if last.to == offset and (last.kind == words.WordKind.Name or last.kind == words.WordKind.Number)
+				at = all.len - 1
+		none -> pass
+	first text_of source all 0
+	if first == "use" and all.len > 0
+		start offset
+		match all.1
+			some word -> start = word.from
+			none -> pass
+		put_paths offers:mut s good
+		ret paths_shown offers (positions.range_between doc.text start offset s.encoding)
+	if module < 0
+		put_words offers:mut STATEMENTS 3
+		put_words offers:mut DECLARATIONS 3
+		put_words offers:mut VALUES 3
+		ret shown offers
+	line positions.line_of doc.text offset
+	before text_of source all (at - 1)
+	isGlued true
+	match all.(at)
+		some word -> isGlued = !word.hasSpace
+		none -> isGlued = (end_of all (at - 1)) == offset
+	items words.items_before source all at
+	if isGlued and before == ":"
+		put_markers offers:mut first
+		ret shown offers
+	if isGlued and before == "."
+		match items.(items.len - 1)
+			some item
+				path(str) source.cut item.from ((end_of all (at - 1)) - 1) or ""
+				look probe.look_at good:mut doc line path
+				put_after_dot offers:mut good:mut look path module
+			none -> pass
+		ret shown offers
+	defs good.checked.state.defs clone
+	if (is_type_place source all at)
+		put_visible offers:mut defs module true
+		ret shown offers
+	asked ""
+	if items.len == 1
+		match items.0
+			some item -> asked = source.cut item.from item.to or ""
+			none -> pass
+	look probe.look_at good:mut doc line asked
+	if !asked.is_empty and (is_value defs look asked module)
+		match look.type
+			some type -> put_members offers:mut good.checked.state:mut type module
+			none -> pass
+		put_words offers:mut OPERATORS 2
+		// A line that begins with a value goes on with what the value can do.
+		if !offers.all.is_empty
+			ret shown offers
+	if isBySpace
+		ret "[]"
+	put_seen offers:mut defs look
+	put_visible offers:mut defs module false
+	put_words offers:mut VALUES 3
+	if items.is_empty and at == 0
+		put_words offers:mut STATEMENTS 3
+		if (source.byte (positions.line_start doc.text line) or 0) != 9
+			put_words offers:mut DECLARATIONS 3
+	ret shown offers

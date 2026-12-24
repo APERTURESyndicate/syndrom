@@ -1,0 +1,84 @@
+// What stands between `fn:export` and JavaScript. Numbers go as they are. Everything else goes as bytes: the caller takes
+// a block with `$take`, fills it and gives it away; a result comes as a block that begins with two words, the number of
+// bytes and 0, or 1 for a message of an error, and the caller gives it back with `$free`.
+use std/json
+
+extern "c" "syndrom"
+	// The call ends with this error, thrown by the host when the function is over: so everything in it is released. The
+	// program stays as it is and may be called again.
+	fn refuse text(ptr<u8>) size(i32)
+
+fn _export_take size(u32) -> ptr<u8>
+	ret _alloc<u8> (_cast<int, u32> size)
+
+fn _export_free block(ptr<u8>)
+	_free block (16 + (_load (_ptr_cast<int, u8> block)))
+
+fn:inline _export_bool value(i32) -> bool
+	ret value != 0
+
+fn _export_in_str data(ptr<u8>) size(u32) -> str
+	count _cast<int, u32> size
+	if (_utf8_until data count) != count
+		_export_refuse "a string is not UTF-8"
+		_abort
+	ret str data count count
+
+fn _export_in_list<T> data(ptr<u8>) size(u32) -> list<T>
+	count (_cast<int, u32> size) / _size_of<T>
+	ret list<T> (_ptr_cast<T, u8> data) count count
+
+fn _export_in_buf data(ptr<u8>) size(u32) -> buf<u8>
+	ret buf<u8> (_export_in_list<u8> data size)
+
+// None when it has been refused.
+fn _export_in_json<T:_Data> data(ptr<u8>) size(u32) -> option<T>
+	match _export_read<T>:safe (_export_in_str data size)
+		ok value -> ret some value
+		err wrong
+			_export_refuse "{wrong}"
+			ret none
+
+// JavaScript has given a value, and that it has been text on the way is nothing to tell.
+fn:safe _export_read<T:_Data> text(str):take -> T
+	tree json.parse:pass text
+	match T._from_data:safe (_as_data tree)
+		ok made -> ret made
+		err wrong -> fail _bare_error wrong
+
+fn:cold _export_refuse text(str):ref
+	refuse text.data (_cast<i32, int> text.len)
+
+fn _export_block data(ptr<u8>) size(int) kind(int) -> ptr<u8>
+	made _alloc<u8> (16 + size)
+	_store (_ptr_cast<int, u8> made) size
+	_store (_at (_ptr_cast<int, u8> made) 1) kind
+	_copy_mem (_at made 16) data size
+	ret made
+
+fn _export_out_str value(str):take -> ptr<u8>
+	ret _export_block value.data value.len 0
+
+fn _export_out_list<T> value(list<T>):take -> ptr<u8>
+	ret _export_block (_ptr_cast<u8, T> value.data) (value.len * _size_of<T>) 0
+
+fn _export_out_buf value(buf<u8>):take -> ptr<u8>
+	ret _export_block value.items.data value.items.len 0
+
+fn _export_out_json<T:_Data> value(T):take -> ptr<u8>
+	out _str_new 256
+	match value._to_json:safe out:mut
+		ok _ -> ret _export_out_str out
+		err wrong
+			_export_refuse "{_end_error wrong ""}"
+			ret _null<u8>
+
+fn _export_out_number<T> value(T):take -> ptr<u8>
+	ret _export_block (_ptr_cast<u8, T> (_addr value)) _size_of<T> 0
+
+fn _export_out_unit value(unit):take -> ptr<u8>
+	ret _export_block (_null<u8>) 0 0
+
+fn _export_wrong wrong(Error):ref -> ptr<u8>
+	text "{wrong}"
+	ret _export_block text.data text.len 1

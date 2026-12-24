@@ -1,0 +1,257 @@
+// `std/db` against servers that only look like PostgreSQL: broken off, out of order, with sizes that nobody may believe.
+use std/crypto
+use std/db
+use std/net
+use std/time
+
+fn number value(int) width(int) -> buf<u8>
+	made(list<u8>) []
+	rest value
+	if rest < 0
+		rest += 4294967296
+	for _ in 1..width
+		made add ((rest % 256).to_u8:safe or 0)
+		rest = rest / 256
+	made reverse
+	ret made:own.to_buf
+
+fn joined parts(list<buf<u8>>) -> buf<u8>
+	made ("").to_buf
+	for part:ref in parts
+		made add part
+	ret made
+
+// A message that says about its size what it is told to.
+fn sized kind(str) size(int) body(buf<u8>):own -> buf<u8>
+	ret joined [kind.to_buf, number size 4, body:own]
+
+fn message kind(str) body(buf<u8>):own -> buf<u8>
+	ret sized kind (body.len + 4) body:own
+
+fn words kind(str) text(str) -> buf<u8>
+	ret message kind text.to_buf
+
+fn let_in -> buf<u8>
+	ret joined [message "R" (number 0 4), message "K" (joined [number 7 4, number 9 4]), words "Z" "I"]
+
+fn begun -> buf<u8>
+	ret joined [words "1" "", words "2" ""]
+
+fn column name(str) -> buf<u8>
+	about joined [("{name}\u{0}").to_buf, number 0 4, number 0 2, number 23 4, number 4 2, number (-1) 4, number 0 2]
+	ret message "T" (joined [number 1 2, about])
+
+fn row count(int) size(int) text(str) -> buf<u8>
+	ret message "D" (joined [number count 2, number size 4, text.to_buf])
+
+fn ended -> buf<u8>
+	ret joined [words "C" "SELECT 1\u{0}", words "Z" "I"]
+
+// Says the next of its answers each time when it hears something, and leaves after the last one.
+fn:safe answers inbox(net.Listener):own steps(list<buf<u8>>):own
+	conn inbox.accept:pass
+	conn.set_timeout 5_s
+	for step:ref in steps
+		drop (conn.read:pass 65536)
+		conn.write:pass step
+
+fn:safe asked steps(list<buf<u8>>):own end(str) -> str
+	inbox net.listen:pass 0
+	port inbox.port
+	task
+		answers:pass inbox:own steps:own
+	conn db.open_sql:pass "postgres://me:secret@127.0.0.1:{port}/base{end}"
+	conn.set_timeout 3_s
+	found conn one<int>:pass "SELECT 1"
+	ret "ok {found or -1}"
+
+fn meets steps(list<buf<u8>>):own end(str) "" -> str
+	match asked:safe steps:own end
+		ok text -> ret text
+		err wrong -> ret "{wrong.code}: {wrong}"
+
+test "a correct conversation"
+	assert (meets [let_in, joined [begun, column "a", row 1 1 "7", ended]]) == "ok 7"
+	assert (meets [let_in, joined [begun, column "a", row 1 (-1) "", ended]]) starts "Decode"
+	// The news that may come at any time.
+	news joined [words "N" "SNOTICE\u{0}\u{0}", words "S" "a\u{0}b\u{0}", words "A" "1234a\u{0}b\u{0}"]
+	assert (meets [joined [let_in, news clone], joined [begun, news clone, column "a", row 1 1 "7", news, ended]]) == "ok 7"
+
+test "this is not PostgreSQL"
+	assert (meets [("HTTP/1.1 400 Bad Request\r\n\r\n").to_buf]) has "this is not PostgreSQL"
+	assert (meets [sized "R" 2147483647 (number 0 4)]) has "this is not PostgreSQL"
+	assert (meets [sized "R" 3 (number 0 4)]) has "this is not PostgreSQL"
+	assert (meets [sized "R" (-5) (number 0 4)]) has "this is not PostgreSQL"
+	assert (meets [sized "E" 70000 (number 0 4)]) has "this is not PostgreSQL"
+	assert (meets [words "Z" "I"]) has "outside the protocol"
+	assert (meets [message "R" (number 0 2)]) has "outside the protocol"
+	assert (meets [message "R" (number 7 4)]) has "number 7"
+	assert (meets [let_in, words "Z" "?"]) has "outside the protocol"
+
+test "the response breaks off"
+	assert (meets [("").to_buf]) has "closed the connection"
+	assert (meets [sized "R" 8 (number 0 2)]) has "closed the connection"
+	assert (meets [message "R" (number 0 4)]) has "closed the connection"
+	assert (meets [let_in, ("").to_buf]) has "closed the connection"
+	assert (meets [let_in, joined [begun, column "a", row 1 1 "7"]]) has "closed the connection"
+	assert (meets [let_in, joined [begun, column "a", sized "D" 1000 (number 1 2)]]) has "closed the connection"
+	assert (meets [let_in, joined [begun, column "a", row 1 1 "7", words "C" "SELECT 1\u{0}"]]) has "closed the connection"
+
+test "the responses in the wrong order"
+	assert (meets [let_in, joined [column "a", row 1 1 "7", ended]]) has "outside the protocol"
+	assert (meets [let_in, joined [begun, row 1 1 "7", ended]]) has "outside the protocol"
+	assert (meets [let_in, joined [words "2" "", column "a"]]) has "outside the protocol"
+	assert (meets [let_in, joined [begun, ended]]) has "outside the protocol"
+	assert (meets [let_in, joined [begun, words "n" "", row 1 1 "7", ended]]) has "outside the protocol"
+	assert (meets [let_in, joined [begun, column "a", column "a", ended]]) has "outside the protocol"
+	assert (meets [let_in, joined [begun, column "a", words "Z" "I"]]) has "outside the protocol"
+	assert (meets [let_in, joined [begun, column "a", let_in]]) has "outside the protocol"
+	assert (meets [let_in, joined [begun, column "a", words "!" "", ended]]) has "outside the protocol"
+
+test "sizes inside messages"
+	assert (meets [let_in, joined [begun, column "a", row 1 2 "7", ended]]) has "outside the protocol"
+	assert (meets [let_in, joined [begun, column "a", row 1 1 "77", ended]]) has "outside the protocol"
+	assert (meets [let_in, joined [begun, column "a", row 1 (-2) "7", ended]]) has "outside the protocol"
+	assert (meets [let_in, joined [begun, column "a", row 1 2147483647 "7", ended]]) has "outside the protocol"
+	assert (meets [let_in, joined [begun, column "a", row 2 1 "7", ended]]) has "outside the protocol"
+	assert (meets [let_in, joined [begun, message "T" (number 65535 2), ended]]) has "outside the protocol"
+	assert (meets [let_in, joined [begun, words "T" "\u{0}\u{1}name"]]) has "outside the protocol"
+	assert (meets [let_in, joined [begun, column "a", sized "D" 100000000 (number 1 2)]]) has "more than is reasonable"
+	assert (meets [let_in, joined [begun, sized "T" 20000000 (number 1 2)]]) has "more than is reasonable"
+	assert (meets [let_in, joined [begun, column "a", row 1 3 "abc", ended]]) starts "Convert"
+	assert (meets [let_in, joined [begun, column "a", message "D" (joined [number 1 2, number 2 4, number 65535 2]), ended]]) has "UTF-8"
+
+test "a server error does not break the terminal or crash the parsing"
+	assert (meets [words "E" "SFATAL\u{0}C28000\u{0}Mnope\u{1b}[31m\u{0}\u{0}"]) == "IO: PostgreSQL: nope [31m (SQLSTATE 28000)"
+	assert (meets [words "E" "C28000\u{0}Mno end"]) == "IO: PostgreSQL:  (SQLSTATE 28000)"
+	assert (meets [words "E" ""]) has "outside the protocol"
+
+// Answers a request for a cipher, and says how much it hears after that.
+fn:safe refuses inbox(net.Listener):own word(str) heard(chan<int>):own
+	conn inbox.accept:pass
+	conn.set_timeout 2_s
+	drop (conn.read_exact:pass 8)
+	conn.write:pass word
+	if word == "S"
+		ret
+	size -1
+	match conn.read:safe 100
+		ok data -> size = data.len
+		err _ -> size = 0
+	heard send:pass size
+
+test "refusing encryption does not mean an open conversation"
+	for word in ["N", "E", "S"]
+		inbox net.listen:pass 0
+		port inbox.port
+		heard chan<int> 1
+		ear heard clone
+		job task refuses inbox:own word ear:own
+		match db.open_sql:safe "postgres://me:secret@127.0.0.1:{port}/base?sslmode=require"
+			ok _ -> assert false
+			err wrong
+				assert !("{wrong}" has "secret")
+				if word != "S"
+					assert "{wrong}" has "cannot do TLS"
+		await job:pass
+		if word != "S"
+			assert heard.recv:pass == 0
+
+fn between text(str) from(str) to(str) -> str
+	parts text split from
+	rest parts.1 or ""
+	ends rest split to
+	ret (ends.0 or "") clone
+
+fn proves password(str) said(str) -> str
+	salted crypto.hmac_sha256_bytes password.to_buf (joined [("salt").to_buf, number 1 4])
+	key crypto.hmac_sha256_bytes salted ("Server Key").to_buf
+	ret crypto.base64 (crypto.hmac_sha256_bytes key said.to_buf)
+
+// One round of SCRAM with a password; `trick` says in what this server is not what it seems.
+fn:safe shows inbox(net.Listener):own password(str) trick(str)
+	conn inbox.accept:pass
+	conn.set_timeout 5_s
+	drop (conn.read:pass 65536)
+	conn.write:pass (message "R" (joined [number 10 4, ("SCRAM-SHA-256-PLUS\u{0}SCRAM-SHA-256\u{0}\u{0}").to_buf]))
+	drop (conn.read_exact:pass 26)
+	first conn.read:pass 1000
+	hello first.to_text:pass
+	nonce between hello "r=" ","
+	server "r={nonce}more,s=c2FsdA==,i=1"
+	if trick == "nonce"
+		server = "r=another,s=c2FsdA==,i=1"
+	elif trick == "same nonce"
+		server = "r={nonce},s=c2FsdA==,i=1"
+	elif trick == "rounds"
+		server = "r={nonce}more,s=c2FsdA==,i=2000000000"
+	elif trick == "no rounds"
+		server = "r={nonce}more,s=c2FsdA==,i=0"
+	elif trick == "salt"
+		server = "r={nonce}more,s=!,i=1"
+	if trick == "early"
+		conn.write:pass let_in
+		ret
+	conn.write:pass (message "R" (joined [number 11 4, server.to_buf]))
+	if trick == "twice"
+		conn.write:pass (message "R" (joined [number 11 4, server.to_buf]))
+	answer conn.read:pass 1000
+	if answer.is_empty
+		ret
+	proof proves password "n=,r={nonce},{server},c=biws,r={nonce}more"
+	if trick == "signature"
+		proof = proves "not this" "n=,r={nonce},{server},c=biws,r={nonce}more"
+	elif trick == "short"
+		proof = "AAAA"
+	if trick != "silent"
+		conn.write:pass (message "R" (joined [number 12 4, ("v={proof}").to_buf]))
+	conn.write:pass let_in
+	drop (conn.read:pass 1000)
+
+fn:safe entered trick(str) -> str
+	inbox net.listen:pass 0
+	port inbox.port
+	task
+		shows:pass inbox:own "secret" trick
+	match db.open_sql:safe "postgres://me:secret@127.0.0.1:{port}/base?connect_timeout=1"
+		ok _ -> ret "ok"
+		err wrong -> ret "{wrong.code}: {wrong}"
+
+test "a server that does not know the password does not pass"
+	assert (entered:pass "nothing") == "ok"
+	assert (entered:pass "signature") has "did not prove"
+	assert (entered:pass "short") has "did not prove"
+	for trick in ["silent", "early", "nonce", "same nonce", "no rounds", "salt", "twice"]
+		assert (entered:pass trick) has "outside the protocol"
+
+test "the server cannot keep us busy with a count"
+	watch time.start
+	assert (entered:pass "rounds") starts "Timeout"
+	assert watch.elapsed < 5_s
+
+// Talks without end and hears nothing.
+fn:safe babbles inbox(net.Listener):own
+	conn inbox.accept:pass
+	drop (conn.read:pass 65536)
+	conn.write:pass let_in
+	drop (conn.read:pass 65536)
+	news words "N" "SNOTICE\u{0}\u{0}"
+	loop
+		conn.write:pass news
+		sleep 1
+
+test "chatter without an answer is cut off at the deadline, and the connection closes properly"
+	inbox net.listen:pass 0
+	port inbox.port
+	task
+		babbles:pass inbox:own
+	conn db.open_sql:pass "postgres://me@127.0.0.1:{port}/base"
+	conn.set_timeout 100_ms
+	watch time.start
+	match conn one<int>:safe "SELECT 1"
+		ok _ -> assert false
+		err wrong -> assert wrong.code == "Timeout"
+	assert watch.elapsed < 5_s
+	match conn one<int>:safe "SELECT 1"
+		ok _ -> assert false
+		err wrong -> assert "{wrong}" has "the connection is lost"

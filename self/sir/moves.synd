@@ -1,0 +1,303 @@
+// Who owns what: values that are used after they have been given away, and releases that have nothing to release.
+use std/mem
+use diag
+use table
+use sema/types as t
+use sir/flow
+use sir/sir as mid
+
+// What the variables may hold and may lack at one point; a variable can be in both sets.
+struct State
+	mayHold(flow.Bits)
+	mayLack(flow.Bits)
+
+// A variable that is used while it may be empty.
+struct:copy Use
+	local(int)
+	span(diag.Span)
+
+struct:copy Flag
+	local(int)
+	flag(int)
+
+// Reports values used after they have been given away, and decides for every release at the end of a scope whether
+// it happens: always, never, or as a flag tells at run time.
+fn:pub settle_moves sir(mid.SirFn):mut -> list<diag.Diag>
+	entry states_of sir
+	uses(list<Use>) []
+	flags(list<Flag>) []
+	for at, state:mut in entry
+		block table.edit sir.blocks:mut at
+		kept(list<mid.SirStmt>) []
+		for stmt:own in (mem.take block.stmts:mut)
+			look_at state:mut stmt uses:mut
+			match (released stmt)
+				some local
+					if (flow.has state.mayHold local)
+						if (flow.has state.mayLack local)
+							set_flag stmt:mut (flag_of flags:mut sir.locals:mut local stmt.span)
+						lose state:mut local
+						kept add stmt:own
+					else
+						lose state:mut local
+				none
+					follow state:mut stmt
+					kept add stmt:own
+		block.stmts = kept:own
+		match block.term.kind
+			mid.TermKind.If cond _ _ -> look_at_arg state cond block.term.span uses:mut
+			mid.TermKind.Switch value _ _ -> look_at_arg state value block.term.span uses:mut
+			_ -> pass
+	diags report sir uses
+	if !flags.is_empty
+		set_flags sir:mut flags
+	ret diags
+
+// The variable that the statement releases as a whole.
+fn released stmt(mid.SirStmt) -> option<int>
+	match stmt.kind
+		mid.StmtKind.Drop place _
+			if place.proj.is_empty
+				ret some place.local
+		_ -> pass
+	ret none
+
+fn flag_of flags(list<Flag>):mut locals(list<mid.SirLocal>):mut local(int) span(diag.Span) -> int
+	for one in flags
+		if one.local == local
+			ret one.flag
+	locals add (mid.SirLocal t.Type.Bool span none none false none)
+	flags add (Flag local (locals.len - 1))
+	ret locals.len - 1
+
+fn set_flag stmt(mid.SirStmt):mut number(int)
+	match stmt.kind:mut
+		mid.StmtKind.Drop _ flag -> flag = some number
+		_ -> pass
+
+fn look_at state(State):mut stmt(mid.SirStmt) uses(list<Use>):mut
+	// What is given away is gone for the operands after it too.
+	for arg in (mid.operands_of stmt)
+		look_at_arg state arg stmt.span uses:mut
+		match (flow.emptied arg)
+			some local -> lose state:mut local
+			none -> pass
+	match stmt.kind
+		mid.StmtKind.Assign _ value
+			match value
+				mid.Rvalue.Ref place _ -> look_at_place state place stmt.span uses:mut
+				mid.Rvalue.Tag place -> look_at_place state place stmt.span uses:mut
+				_ -> pass
+		_ -> pass
+	match (flow.dest_of stmt)
+		some dest
+			if !dest.proj.is_empty
+				look_at_place state dest stmt.span uses:mut
+		none -> pass
+
+fn look_at_arg state(State) arg(mid.Operand) span(diag.Span) uses(list<Use>):mut
+	match (mid.place_of arg)
+		some place -> look_at_place state place span uses:mut
+		none -> pass
+
+fn look_at_place state(State) place(mid.Place) span(diag.Span) uses(list<Use>):mut
+	if (flow.has state.mayLack place.local)
+		uses add (Use place.local span)
+	for step:ref in place.proj
+		match step
+			mid.Proj.Item index _ -> look_at_arg state index span uses:mut
+			_ -> pass
+
+fn states_of sir(mid.SirFn) -> list<State>
+	size sir.locals.len
+	states(list<State>) []
+	reached(list<bool>) []
+	for _ in sir.blocks
+		states add (State (flow.bits size) (flow.bits size))
+		// A block is worth looking at once something has come to it.
+		reached add reached.is_empty
+	first table.edit states:mut 0
+	for id in 0..(size - 1)
+		if id > 0 and id <= sir.paramCount
+			flow.put first.mayHold:mut id
+		else
+			flow.put first.mayLack:mut id
+	waiting flow.all_blocks sir.blocks.len true
+	loop
+		at (flow.next_block waiting:mut) or -1
+		if at < 0
+			ret states
+		if !(table.at reached at)
+			next
+		block table.at sir.blocks at
+		state (table.at states at) clone
+		for stmt:ref in block.stmts
+			follow state:mut stmt
+		after mid.next_of block.term
+		isChanged false
+		for to in after
+			other table.edit states:mut to
+			hasHeld flow.add_all other.mayHold:mut state.mayHold
+			hasLacked flow.add_all other.mayLack:mut state.mayLack
+			if hasHeld or hasLacked or !(table.at reached to)
+				isChanged = true
+			table.put reached:mut to true
+		if isChanged
+			for to in after
+				flow.again waiting:mut to
+
+fn lose state(State):mut local(int)
+	flow.del state.mayHold:mut local
+	flow.put state.mayLack:mut local
+
+fn follow state(State):mut stmt(mid.SirStmt)
+	for arg in (mid.operands_of stmt)
+		match (flow.emptied arg)
+			some local -> lose state:mut local
+			none -> pass
+	match stmt.kind
+		mid.StmtKind.Forget local -> lose state:mut local
+		mid.StmtKind.Dead local -> lose state:mut local
+		mid.StmtKind.Drop place _
+			if place.proj.is_empty
+				lose state:mut place.local
+		_ -> pass
+	match (flow.dest_of stmt)
+		some dest
+			if dest.proj.is_empty
+				flow.put state.mayHold:mut dest.local
+				flow.del state.mayLack:mut dest.local
+		none -> pass
+
+// Keeps the flags true to what the variables hold.
+fn set_flags sir(mid.SirFn):mut flags(list<Flag>)
+	of_local(map<int, int>)
+	for one in flags
+		of_local set one.local one.flag
+	for at, block:mut in sir.blocks
+		stmts(list<mid.SirStmt>) []
+		if at == 0
+			for one in flags
+				stmts add (assign_flag one.flag (one.local > 0 and one.local <= sir.paramCount) sir.span)
+		for stmt:own in (mem.take block.stmts:mut)
+			lost lost_in stmt
+			span stmt.span
+			filled -1
+			match (flow.dest_of stmt)
+				some dest
+					if dest.proj.is_empty
+						filled = dest.local
+				none -> pass
+			stmts add stmt:own
+			match of_local.(filled)
+				some flag -> stmts add (assign_flag flag true span)
+				none -> pass
+			for local in lost
+				if local == filled
+					next
+				match of_local.(local)
+					some flag -> stmts add (assign_flag flag false span)
+					none -> pass
+		block.stmts = stmts:own
+
+// The variables that the statement leaves empty, unless it fills them again.
+fn lost_in stmt(mid.SirStmt) -> list<int>
+	lost(list<int>) []
+	for arg in (mid.operands_of stmt)
+		match (flow.emptied arg)
+			some local
+				if !(lost has local)
+					lost add local
+			none -> pass
+	match stmt.kind
+		mid.StmtKind.Forget local -> lost add local
+		mid.StmtKind.Drop place _
+			if place.proj.is_empty
+				lost add place.local
+		_ -> pass
+	ret lost
+
+fn assign_flag flag(int) value(bool) span(diag.Span) -> mid.SirStmt
+	ret mid.SirStmt span (mid.StmtKind.Assign (mid.local_place flag t.Type.Bool) (mid.Rvalue.Use (mid.const_bool value)))
+
+// One mistake for a variable at one place.
+fn report sir(mid.SirFn) uses(list<Use>) -> list<diag.Diag>
+	seen(list<Use>) []
+	diags(list<diag.Diag>) []
+	for one in uses
+		name (table.at sir.locals one.local).name clone or ""
+		if name.is_empty or (is_known seen one)
+			next
+		seen add one
+		diags add (diag.Diag "E3001" one.span (describe_move sir one name))
+	ret diags
+
+fn is_known seen(list<Use>) one(Use) -> bool
+	for other in seen
+		if other.local == one.local and other.span.line == one.span.line and other.span.col == one.span.col
+			ret true
+	ret false
+
+// The variable that the line has made, named for the sake of a misspelled call: `prnt xs`.
+fn taker_of sir(mid.SirFn) stmt(mid.SirStmt) -> str
+	match stmt.kind
+		mid.StmtKind.Assign dest _
+			if dest.proj.is_empty
+				match (table.at sir.locals dest.local).name
+					some name -> ret " to the variable `{name}`"
+					none -> pass
+		_ -> pass
+	ret ""
+
+fn describe_move sir(mid.SirFn) one(Use) name(str) -> str
+	advice "copy it with `{name} clone` or pass a reference"
+	before 0
+	taker ""
+	after 0
+	isLoop false
+	isHere false
+	for at, block:ref in sir.blocks
+		for stmt:ref in block.stmts
+			if !(gives_away stmt one.local)
+				next
+			if after == 0
+				after = stmt.span.line
+			if !isLoop
+				isLoop = is_repeated sir at
+			if (stmt.span.line, stmt.span.col) < (one.span.line, one.span.col)
+				before = stmt.span.line
+				taker = taker_of sir stmt
+			elif stmt.span.line == one.span.line and stmt.span.col == one.span.col
+				isHere = true
+	if before > 0
+		ret "`{name}` was already moved on line {before}{taker}: {advice}"
+	if isHere
+		ret "`{name}` was moved right here, by one of the values before this one: {advice}"
+	if isLoop
+		ret "`{name}` was moved in the previous iteration of the loop: {advice}"
+	if after > 0
+		ret "`{name}` was moved on line {after}, and this `defer` runs later: {advice}"
+	ret "`{name}` has no value yet"
+
+// Whether the block can run again after itself.
+fn is_repeated sir(mid.SirFn) start(int) -> bool
+	seen(set<int>)
+	queue [start]
+	loop
+		match queue.pop
+			some at
+				for to in (mid.next_of (table.at sir.blocks at).term)
+					if to == start
+						ret true
+					if (seen add to)
+						queue add to
+			none -> break
+	ret false
+
+fn gives_away stmt(mid.SirStmt) local(int) -> bool
+	for arg in (mid.operands_of stmt)
+		if (flow.emptied arg) == (some local)
+			ret true
+	match stmt.kind
+		mid.StmtKind.Forget other -> ret other == local
+		_ -> ret false

@@ -1,0 +1,116 @@
+// `synd debug compile order`: what the tests ask of the compiler beside its command line. The order is one object of JSON,
+// and so is the answer. test/synd.ts asks.
+use std/fs
+use std/json
+use check/analyze
+use diag
+use driver/library as lib
+use driver/link
+use driver/load
+use driver/systems
+use driver/tests
+use driver/trouble
+use llvm/output as made
+use parts
+use system as sys
+use table
+
+struct:json Order
+	file(str)
+	// Empty for this one.
+	system(str)
+	// `check`, `program`, `tests`, `profiled`, or `hot` and `module`: a program that waits for its modules, and one of them.
+	what(str)
+	isRelease(bool)
+	// Where the program and its text for LLVM go; empty when nobody wants them.
+	out(str)
+	ir(str)
+
+struct:json Found
+	code(str)
+	message(str)
+	file(str)
+	line(int)
+	col(int)
+	len(int)
+
+struct:json Place
+	name(str)
+	isFn(bool)
+	file(str)
+	line(int)
+
+struct:json Answer
+	refused(option<str>)
+	diags(list<Found>)
+	warnings(list<Found>)
+	tests(list<tests.Case>)
+	places(list<Place>)
+	shapes(map<str, str>)
+
+fn found_in diags(list<diag.Diag>) files(diag.Files) -> list<Found>
+	all(list<Found>) []
+	for one:ref in diags
+		all add (Found (one.code clone) (one.message clone) ((table.at files.names one.span.file) clone) one.span.line one.span.col one.span.len)
+	ret all
+
+fn site_of file(str) isHot(bool) system(sys.System) -> load.Site
+	root fs.parent file
+	if root.is_empty
+		root = "."
+	nothing(map<str, load.Package>)
+	ret load.Site root:own (shared nothing:own) (system clone) isHot
+
+fn emit all(parts.Parts) it(parts.Checked):mut what(str) system(sys.System) library(lib.Library) answer(Answer):mut -> result<made.Output, trouble.Trouble>
+	match what
+		"tests" -> ret all.emit_tests it:mut system
+		"hot"
+			build all.emit_hot:pass it:mut system library
+			answer.shapes = build.shapes clone
+			ret ok (build.program clone)
+		"module"
+			build all.emit_hot:pass it:mut system library
+			answer.shapes = build.shapes clone
+			ret ok (build.module clone)
+		_ -> ret all.emit it:mut system
+
+fn follow order(Order) answer(Answer):mut -> result<unit, trouble.Trouble>
+	system systems.host
+	if !order.system.is_empty
+		match (systems.find_system order.system):own
+			ok known -> system = known:own
+			err why -> ret err (trouble.refused why:own)
+	library trouble.kept:pass (lib.open:safe)
+	trouble.kept:pass (lib.fill_runtime:safe library system:mut)
+	loader load.new_loader (shared (library clone))
+	why analyze.Purpose (order.what == "tests") (order.what == "profiled") (order.what == "hot" or order.what == "module")
+	match load.load loader:mut order.file (site_of order.file why.isHot system)
+		ok loaded
+			all parts.real
+			checked all.check:pass loaded:own system why
+			answer.warnings = found_in checked.state.warnings checked.state.files
+			answer.tests = checked.tests clone
+			for one:ref in checked.state.profilePlaces
+				answer.places add (Place (one.name clone) one.isFn ((table.at checked.state.files.names one.span.file) clone) one.span.line)
+			if order.what == "check"
+				ret ok unit
+			output emit:pass all checked:mut order.what system library answer:mut
+			if !order.ir.is_empty
+				trouble.kept:pass (write_file:safe order.ir output.text)
+			if order.out.is_empty
+				ret ok unit
+			trouble.kept:pass (fs.mkdir:safe (fs.parent order.out))
+			ret link.link library output order.out (link.plain_options system order.isRelease)
+		err diags -> ret err (trouble.Trouble.Mistakes diags:own (loader.files clone))
+
+fn:pub:safe answer_to text(str) -> str
+	order Order:from_json:pass text
+	answer Answer
+	match (follow order answer:mut):own
+		ok _ -> pass
+		err why
+			match why
+				trouble.Trouble.Mistakes diags files -> answer.diags = found_in (diag.sort_diags (diags clone)) files
+				trouble.Trouble.Refused message _ -> answer.refused = some (message clone)
+				trouble.Trouble.Interrupted -> answer.refused = some "interrupted"
+	ret to_json:pass answer

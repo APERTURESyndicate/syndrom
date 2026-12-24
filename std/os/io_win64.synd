@@ -1,0 +1,120 @@
+// The calls to Windows that std/io and the file of std/log need.
+extern "c" "kernel32.dll"
+	fn CreateFileW path(ptr<u16>) access(u32) share(u32) security(ptr<u8>) mode(u32) flags(u32) like(ptr<u8>) -> ptr<u8>
+	fn ReadFile file(ptr<u8>) to(ptr<u8>) size(u32) got(u32):mut order(ptr<u8>) -> i32
+	fn WriteFile file(ptr<u8>) from(ptr<u8>) size(u32) got(u32):mut order(ptr<u8>) -> i32
+	fn FlushFileBuffers file(ptr<u8>) -> i32
+	fn SetFilePointerEx file(ptr<u8>) distance(int) to(int):mut from(u32) -> i32
+	fn GetFileSizeEx file(ptr<u8>) size(int):mut -> i32
+	fn CloseHandle file(ptr<u8>) -> i32
+	fn GetLastError -> u32
+	fn GetStdHandle which(i32) -> ptr<u8>
+	fn GetFileType file(ptr<u8>) -> u32
+	fn PeekNamedPipe pipe(ptr<u8>) to(ptr<u8>) size(u32) got(ptr<u8>) waiting(u32):mut left(ptr<u8>) -> i32
+	fn WaitForSingleObject what(ptr<u8>) ms(u32) -> u32
+	fn Sleep ms(u32)
+
+extern "c" "advapi32.dll"
+	fn GetTokenInformation token(ptr<u8>) what(u32) to(ptr<u8>) size(u32) needed(u32):mut -> i32
+
+fn:safe _os_io_open path(str):ref access(u32) mode(u32) -> ptr<u8>
+	wide _os_fs_wide:pass path
+	// Others may read, write and delete the file meanwhile.
+	file CreateFileW wide.items.data access 7 (_null<u8>) mode 128 (_null<u8>)
+	if _os_is_absent file
+		fail _os_error path GetLastError
+	ret file
+
+// The user is named in the rights and not only the owner: what an administrator makes belongs to all administrators.
+fn:safe _os_io_open_private path(str):ref -> ptr<u8>
+	wide _os_fs_wide:pass path
+	me _zeros<u64> 16
+	needed(u32) 0
+	// -4 stands for the token of this process, 1 asks who the user is.
+	if (GetTokenInformation (_bit_cast<ptr<u8>, int> -4) 1 (_bit_cast<ptr<u8>, ptr<u64>> me.data) 128 needed:mut) == 0
+		fail _os_error path GetLastError
+	user _bit_cast<ptr<u8>, u64> (_load me.data)
+	size 8 + (_cast<int, u8> (_load (_at user 1))) * 4
+	// A security descriptor in one piece: its head with the place of the list, the list, the one entry with all rights.
+	rights _zeros<u32> 32
+	_store rights.data 0x90040001
+	_store (_at rights.data 4) 20
+	_store (_at rights.data 5) (_cast<u32, int> ((size + 16) * 65536 + 2))
+	_store (_at rights.data 6) 1
+	_store (_at rights.data 7) (_cast<u32, int> ((size + 8) * 65536))
+	_store (_at rights.data 8) 0x1F01FF
+	_copy_mem (_bit_cast<ptr<u8>, ptr<u32>> (_at rights.data 9)) user size
+	security _zeros<u64> 3
+	_store security.data 24
+	_store (_at security.data 1) (_bit_cast<u64, ptr<u32>> rights.data)
+	file CreateFileW wide.items.data 0xC0000000 7 (_bit_cast<ptr<u8>, ptr<u64>> security.data) 1 128 (_null<u8>)
+	if _os_is_absent file
+		fail _os_error path GetLastError
+	ret file
+
+fn:safe _os_io_read file(ptr<u8>) path(str):ref to(ptr<u8>) size(int) -> int
+	got(u32) 0
+	if (ReadFile file to (_cast<u32, int> (size min 1073741824)) got:mut (_null<u8>)) == 0
+		code GetLastError
+		// A pipe whose writer has left ends like a file.
+		if code == 109
+			ret 0
+		fail _os_error path code
+	ret _cast<int, u32> got
+
+fn:safe _os_io_write file(ptr<u8>) path(str):ref data(ptr<u8>) size(int)
+	done 0
+	while done < size
+		got(u32) 0
+		part (size - done) min 1073741824
+		if (WriteFile file (_at data done) (_cast<u32, int> part) got:mut (_null<u8>)) == 0
+			code GetLastError
+			fail _os_error path code
+		if got == 0
+			fail Error.IO "{path}: could not write"
+		done += _cast<int, u32> got
+
+// `from`: 0 - the start, 1 - the current place, 2 - the end.
+fn:safe _os_io_seek file(ptr<u8>) path(str):ref distance(int) from(u32) -> int
+	place 0
+	if (SetFilePointerEx file distance place:mut from) == 0
+		code GetLastError
+		fail _os_error path code
+	ret place
+
+fn:safe _os_io_size file(ptr<u8>) path(str):ref -> int
+	size 0
+	if (GetFileSizeEx file size:mut) == 0
+		code GetLastError
+		fail _os_error path code
+	ret size
+
+fn:safe _os_io_flush file(ptr<u8>) path(str):ref
+	if (FlushFileBuffers file) == 0
+		code GetLastError
+		fail _os_error path code
+
+fn:safe _os_io_close file(ptr<u8>) path(str):ref
+	if (CloseHandle file) == 0
+		code GetLastError
+		fail _os_error path code
+
+// A console is ready as soon as anything has happened in it, a pipe has to be asked again and again.
+fn _os_io_has_input ms(int) -> bool
+	file GetStdHandle (-10)
+	kind GetFileType file
+	if kind == 2
+		ret (WaitForSingleObject file (_cast<u32, int> ((ms max 0) min 0x7FFFFFFF))) == 0
+	if kind != 3
+		ret true
+	until _os_now + (ms max 0) * 1000000
+	loop
+		waiting(u32) 0
+		// The writer has left: the end can be read at once.
+		if (PeekNamedPipe file (_null<u8>) 0 (_null<u8>) waiting:mut (_null<u8>)) == 0
+			ret true
+		if waiting > 0
+			ret true
+		if _os_now >= until
+			ret false
+		Sleep 2

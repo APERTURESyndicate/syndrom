@@ -1,0 +1,276 @@
+// Asks the checker about the one function that is being typed. The rest of the file is left out, the line of the cursor is
+// replaced by a question, and nothing of the answer stays in the program: so it takes a moment even in a big program, and
+// the text need not be right.
+use std/mem
+use check/functions
+use diag
+use driver/load
+use driver/words
+use lex/lexer
+use lsp/desk
+use lsp/positions
+use parse/ast
+use parse/parser
+use sema/defs as d
+use sema/notes
+use sema/program as p
+use sema/types as t
+use table
+
+REPAIRS(int):const 8
+
+struct:pub Look
+	seen(list<notes.Seen>):pub
+	// Of the expression that was asked about.
+	type(option<t.Type>):pub
+
+fn:pub indent_of line(str) -> int
+	at 0
+	while (line.byte at or 0) == 9 or (line.byte at or 0) == 32
+		at += 1
+	ret at
+
+fn:pub is_blank line(str) -> bool
+	rest line trim
+	ret rest.is_empty or rest starts "//" or rest starts "#"
+
+fn first_word line(str) -> str
+	rest line trim
+	ret rest.cut 0 (positions.name_end rest 0) or ""
+
+// The line above with the head of the block at this depth: a declaration for 0, a method for the depth inside `impl`.
+fn head_above lines(list<str>) line(int) below(int) -> int
+	at line - 1
+	while at >= 0
+		one(ref str) table.at lines at
+		if !(is_blank one) and (indent_of one) < below
+			ret at
+		at -= 1
+	ret -1
+
+// The lines from the head of the function to the cursor; the first number is that of the head, -1 at the top level.
+struct:copy Part
+	head(int)
+	outer(int)
+
+fn part_around lines(list<str>) line(int) level(int) -> Part
+	if level == 0
+		ret Part -1 -1
+	outer head_above lines line 1
+	if outer < 0
+		ret Part -1 -1
+	word first_word (table.at lines outer)
+	if word != "impl" and word != "trait"
+		ret Part outer -1
+	at outer + 1
+	head -1
+	while at < line
+		one(ref str) table.at lines at
+		if !(is_blank one) and (first_word one) == "fn" and (indent_of one) < level
+			head = at
+		at += 1
+	ret Part head outer
+
+// A text of the same lines in which only the function is left, up to the question.
+fn cut_out lines(list<str>) line(int) part(Part) question(str) -> list<str>
+	made(list<str>) []
+	isTop true
+	for at, one:ref in lines
+		isKept at >= part.head and at < line
+		if part.head < 0
+			isKept = at < line
+		if at == part.outer
+			isKept = true
+		if isTop and one starts "!"
+			isKept = true
+		elif !(is_blank one)
+			isTop = false
+		if at == line
+			made add (question clone)
+		elif isKept
+			made add (one clone)
+		else
+			made add ""
+	ret made
+
+fn read file(int) lines(list<str>) -> result<ast.Program, list<diag.Diag>>
+	code shared (lexer.lex_file:pass file (lines join "\n"))
+	ret parser.parse_program file code
+
+fn:pub lines_of doc(desk.Document) -> list<str>
+	lines(list<str>) []
+	source(ref str) doc.text.source
+	for one:ref in (source split "\n")
+		lines add (one.trim_end)
+	ret lines
+
+// Lines with mistakes are left out one after another.
+fn:pub read_somehow file(int) lines(list<str>):own -> option<ast.Program>
+	left lines:own
+	for _ in 1..REPAIRS
+		diags(list<diag.Diag>) []
+		match (read file left):own
+			ok tree -> ret some tree:own
+			err found -> diags = found:own
+		hasNew false
+		for one:ref in diags
+			at one.span.line - 1
+			if at < 0 or at >= left.len
+				next
+			line(str) (table.at left at) clone
+			if line.trim.is_empty
+				next
+			better ""
+			if line.trim != "pass"
+				better = "{line.cut 0 (indent_of line) or ""}pass"
+			table.put left:mut at better:own
+			hasNew = true
+		if !hasNew
+			ret none
+	ret none
+
+// The checker counts on parts of the library that the loader takes in when a file speaks of them. The program was read
+// before this text: what it had no need of then is not there, and the question waits for the next check.
+fn has_parts defs(d.Defs) lines(list<str>) tree(ast.Program) decl(option<shared<ast.FnDecl>>) -> bool
+	parts load.parts_by (words.words_of (lines join "\n")) false
+	if (load.is_cli tree)
+		parts add "std/cli"
+	match decl
+		some one
+			if one.isUi
+				parts add "std/ui"
+		none -> pass
+	for item:ref in tree.items
+		match item
+			ast.Item.Use it
+				if it.path == "std/ui"
+					parts add "std/ui"
+			_ -> pass
+	for part:ref in parts
+		isThere false
+		for module:ref in defs.modules
+			isThere = isThere or (module.isStd and module.path == part)
+		if !isThere
+			ret false
+	ret true
+
+fn decl_in tree(ast.Program) -> option<shared<ast.FnDecl>>
+	for item:ref in tree.items
+		match item
+			ast.Item.Fn it -> ret some (it clone)
+			ast.Item.Impl it
+				match it.methods.0
+					some one -> ret some (one clone)
+					none -> pass
+			ast.Item.Trait it
+				match it.methods.0
+					some one -> ret some (one clone)
+					none -> pass
+			_ -> pass
+	ret none
+
+// The function of the program whose text this is; the line is the one that it had when the program was checked.
+fn fn_in good(desk.Good) file(int) name(str) line(int) -> option<int>
+	near(option<int>) none
+	for it:ref in good.checked.state.defs.fns
+		if it.span.file == file and it.name == name and it.makes.is_none
+			if it.span.line == line
+				ret some it.id
+			if near.is_none
+				near = some it.id
+	ret near
+
+fn old_line good(desk.Good):mut file(int) doc(desk.Document) line(int) -> int
+	shift desk.shift_of good:mut file doc
+	match (positions.to_old shift (positions.line_end doc.text line))
+		some offset
+			text desk.text_of good:mut file
+			ret (positions.line_of text offset) + 1
+		none -> ret line + 1
+
+fn check_part s(p.Program):mut module(int) tree(ast.Program) decl(option<shared<ast.FnDecl>>) id(option<int>)
+	match decl
+		some one
+			match id
+				some known -> drop (functions.read_body s:mut (d.fn_of s.defs known) one)
+				none
+					// The program has not met this function yet: its parameters are not known, the rest is.
+					alone ast.TestDecl "" false (one.body clone) one.span
+					drop (functions.check_test s:mut module alone)
+			ret
+		none -> pass
+	for item:ref in tree.items
+		match item
+			ast.Item.Test it
+				drop (functions.check_test s:mut module it)
+				ret
+			_ -> pass
+	drop (functions.check_main s:mut module)
+
+fn level_above lines(list<str>) line(int) -> int
+	at line - 1
+	while at >= 0
+		if !(is_blank (table.at lines at))
+			ret indent_of (table.at lines at)
+		at -= 1
+	ret 0
+
+// The text of the question lies on the line `line` of the open file, which counts from zero.
+fn:pub look_at good(desk.Good):mut doc(desk.Document) line(int) asked(str) -> Look
+	nothing Look [] none
+	file desk.number_of good doc or -1
+	module desk.module_of_document good doc
+	if module < 0
+		ret nothing
+	lines lines_of doc
+	// With its end: an empty line inside a block is known by nothing but its tabs.
+	level indent_of (positions.line_text doc.text line)
+	// A line may stand deeper than any block here: then it is read as the next line of the block above.
+	above level_above lines line
+	for depth in [level, level min above]
+		question "{"\t" repeat depth}pass"
+		if !asked.is_empty
+			question = "{"\t" repeat depth}_probe {asked}"
+		part part_around lines line depth
+		cut cut_out lines line part question
+		match (read_somehow file (cut clone)):own
+			some tree
+				decl decl_in tree
+				if part.head < 0
+					decl = none
+				if !(has_parts good.checked.state.defs cut tree decl)
+					ret nothing
+				id(option<int>) none
+				match decl
+					some one -> id = fn_in good file one.name.name (old_line good:mut file doc (one.name.span.line - 1))
+					none -> pass
+				ret ask good.checked.state:mut module tree:own decl id line
+			none -> pass
+	ret nothing
+
+fn ask s(p.Program):mut module(int) tree(ast.Program):own decl(option<shared<ast.FnDecl>>) id(option<int>) line(int) -> Look
+	file tree.file
+	place diag.Span file (line + 1) 1 0
+	outerNotes mem.replace s.notes:mut (notes.Notes true [] (some place) [])
+	// The mistakes known stay in sight: over a broken structure nothing is computed.
+	outerDiags s.diags clone
+	outerWarnings mem.take s.warnings:mut
+	outerSir mem.take s.sirDiags:mut
+	kept shared tree:own
+	outerTree(shared<ast.Program>) (table.at s.trees module) clone
+	table.put s.trees:mut module (kept clone)
+	check_part s:mut module kept decl id
+	table.put s.trees:mut module outerTree:own
+	s.diags = outerDiags:own
+	s.warnings = outerWarnings:own
+	s.sirDiags = outerSir:own
+	found mem.replace s.notes:mut outerNotes:own
+	type(option<t.Type>) none
+	for one:ref in found.all
+		if one.span.line == line + 1 and one.span.file == file
+			match one.what
+				notes.What.Local at
+					if at == one.span and at.len == 6 and type.is_none
+						type = one.type clone
+				_ -> pass
+	ret Look (found.seen clone) type:own

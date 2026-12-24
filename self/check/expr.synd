@@ -1,0 +1,111 @@
+// The meaning of an expression, one kind after another. The result is a place when the expression names one; whoever
+// uses it decides to copy, move or borrow.
+use diag
+use parse/ast
+use sema/defs as d
+use sema/hir
+use sema/program as p
+use sema/types as t
+use table
+use check/calls
+use check/cx
+use check/lambdas
+use check/literals
+use check/names
+use check/operators
+use check/paths
+use check/plugins
+use check/results
+use check/tasks
+use check/values
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+fn:pub check s(p.Program):mut it(ast.Expr) want(option<t.Type>) -> result<hir.Hir, diag.Wrong>
+	span it.span
+	match it.kind
+		ast.ExprKind.Int value -> ret values.int_of s:mut value (values.bare_wish want) span
+		ast.ExprKind.Float value text_ -> ret values.float_of s:mut value text_ (values.bare_wish want) span
+		ast.ExprKind.Measure value suffix -> ret values.measure s:mut value suffix span
+		ast.ExprKind.Bool value -> ret ok (cx.bool_at value span)
+		ast.ExprKind.Unit -> ret ok (cx.unit_at span)
+		ast.ExprKind.None -> ret calls.none_of s (values.bare_wish want) span
+		ast.ExprKind.Str parts isRaw
+			match (values.bare_wish want)
+				some type
+					if (t.is_adt type t.Lang.Sqlquery)
+						ret literals.sql_literal s:mut it parts isRaw
+				none -> pass
+			ret values.text_of_parts s:mut parts span
+		ast.ExprKind.Name name -> ret names.name_alone s:mut name want span
+		ast.ExprKind.Field base name -> ret names.field_alone s:mut it base name want
+		ast.ExprKind.Index base at
+			place cx.strip (check:pass s:mut base none)
+			if (t.is_tuple place.type)
+				ret values.tuple_item s place:own at span
+			ret values.element_at s:mut place:own (cx.int_at at span) span
+		ast.ExprKind.At base key
+			place cx.strip (check:pass s:mut base none)
+			wish t.int_type
+			if (t.is_adt place.type t.Lang.Map)
+				wish = t.arg_at place.type 0
+			at check:pass s:mut key (some wish:own)
+			if (t.is_tuple place.type)
+				ret err (wrong "E2101" span "a tuple element is picked by number: pair.0")
+			ret values.element_at s:mut place:own at:own span
+		ast.ExprKind.Slice base from to
+			place cx.strip (check:pass s:mut base none)
+			low cx.settle:pass s:mut (check:pass s:mut from (some t.int_type))
+			high cx.settle:pass s:mut (check:pass s:mut to (some t.int_type))
+			ret cut s:mut place:own low:own high:own span
+		ast.ExprKind.Generic _ _ -> ret names.marked s:mut it want
+		ast.ExprKind.Marked _ _ -> ret names.marked s:mut it want
+		ast.ExprKind.Seq head args
+			if head.isGrouped and ((is_value head) or (asks_nothing:pass s:mut head))
+				value check:pass s:mut head none
+				if !(t.is_fn (t.deref_type value.type))
+					ret names.receiver_call s:mut value:own "" args want span
+			ret names.call_target s:mut (names.target_of head) args want span
+		ast.ExprKind.Unary op arg -> ret operators.unary s:mut op arg want span
+		ast.ExprKind.Binary op left right -> ret operators.binary s:mut op left right want span
+		ast.ExprKind.Range from to
+			low calls.value_for:pass s:mut from t.int_type "a range end" none
+			high calls.value_for:pass s:mut to t.int_type "a range end" none
+			ret ok (hir.make (hir.HirKind.Make 0 [low:own, high:own]) (cx.lang_type s "range" []) span)
+		ast.ExprKind.List items -> ret values.list_of s:mut items (values.bare_wish want) span
+		ast.ExprKind.Tuple items -> ret values.tuple_of s:mut items (values.bare_wish want) span
+		ast.ExprKind.Lambda lambda -> ret lambdas.lambda s:mut lambda want span
+		ast.ExprKind.Angle body -> ret lambdas.angle s:mut body want span
+		ast.ExprKind.Pipe source stages -> ret names.pipe s:mut source stages span
+		ast.ExprKind.Await job timeout -> ret tasks.await_expr s:mut job timeout span
+		ast.ExprKind.Task markers call -> ret tasks.task_expr s:mut markers call span
+
+fn is_value head(ast.Expr) -> bool
+	match head.kind
+		ast.ExprKind.Field _ _ -> ret true
+		ast.ExprKind.Marked _ _ -> ret true
+		_ -> ret false
+
+// `(words) len`: a function without parameters in parentheses is called, and what follows concerns its answer.
+fn asks_nothing s(p.Program):mut head(ast.Expr) -> result<bool, diag.Wrong>
+	match head.kind
+		ast.ExprKind.Name _
+			match (paths.path_def:pass s:mut head)
+				some id
+					match (d.def_at s.defs id).kind
+						d.DefKind.Fns set
+							for one in (table.at s.defs.overloads set)
+								if !(d.fn_at s.defs one).params.is_empty
+									ret ok false
+							ret ok true
+						_ -> pass
+				none -> pass
+		_ -> pass
+	ret ok false
+
+// `xs.(a..b)` is `xs span a b`.
+fn cut s(p.Program):mut place(hir.Hir):own from(hir.Hir):own to(hir.Hir):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	site calls.plain_site "span" [(calls.given from:own), (calls.given to:own)] span
+	site.receiver = some (calls.Receiver place:own "")
+	ret plugins.call_method s:mut site:own span

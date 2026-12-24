@@ -1,0 +1,131 @@
+// The calls `log.info "…" user name ms 12`. Pairs after the message are the fields of the record; the module that
+// the call stands in goes with it.
+use diag
+use table
+use parse/ast
+use sema/defs as d
+use sema/hir
+use sema/program as p
+use sema/secret
+use sema/types as t
+use check/calls
+use check/cx
+use check/values
+
+PATH:const "std/log"
+// What the log has in place of a value marked `:secret`.
+MASK:const "***"
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+fn severity_of name(str) -> int
+	match name
+		"debug" -> ret 1
+		"info" -> ret 2
+		"warn" -> ret 3
+		"err" -> ret 4
+		_ -> ret 0
+
+// Nothing for any other function, and for a call that `calls.call_fns` has to complain about.
+fn:pub log_call s(p.Program):mut all(list<shared<d.Fn>>) site(calls.CallSite) -> result<option<hir.Hir>, diag.Wrong>
+	if all.len == 0 or site.isSafe or (cx.module_of s).isStd
+		ret ok none
+	first(ref d.Fn) table.at all 0
+	if (d.module_at s.defs first.module).path != PATH
+		ret ok none
+	severity severity_of first.name
+	if severity == 0 or site.args.len == 0
+		ret ok none
+	name site.name clone
+	span site.span
+	if site.explicit.is_some
+		ret err (wrong "E1101" span "`{name}` takes no types here: any value with Display will do")
+	text logged:pass s:mut (table.at site.args 0) name
+	hook "_log_value"
+	match text.it
+		some it
+			if (t.is_str (t.deref_type it.type))
+				hook = "_log_text"
+		none -> pass
+	fields fields_of:pass s:mut severity site
+	from (cx.module_of s).path clone
+	given [(calls.given (cx.int_at severity span))]
+	given add (calls.given (cx.str_at s from span))
+	given add text:own
+	given add (calls.given fields:own)
+	ret ok (some (calls.call_std:pass s:mut PATH hook name given:own span))
+
+fn fields_of s(p.Program):mut severity(int) site(calls.CallSite) -> result<hir.Hir, diag.Wrong>
+	name site.name clone
+	span site.span
+	made calls.call_std:pass s:mut PATH "_log_fields" name [(calls.given (cx.int_at severity span))] span
+	if site.args.len == 1
+		ret ok made:own
+	fields cx.hidden s:mut "fields" (made.type clone) span
+	body [(cx.let_of fields made:own span)]
+	known(set<str>)
+	at 1
+	while at < site.args.len
+		one(ref calls.CallArg) table.at site.args at
+		key key_of:pass one name
+		if one.tag.is_none
+			at += 1
+		if at >= site.args.len
+			ret err (wrong "E1101" key.span "the field `{key.name}` has no value: `{name} \"…\" {key.name} value`")
+		if (known has key.name)
+			ret err (wrong "E2001" key.span "the field `{key.name}` is already in this record")
+		known add (key.name clone)
+		body add (field:pass s:mut fields key (table.at site.args at) name span)
+		at += 1
+	value cx.take:pass s:mut (cx.read_local s:mut fields span)
+	ret ok (cx.block_of body:own (some value:own) span)
+
+fn key_of one(calls.CallArg) call(str) -> result<ast.Ident, diag.Wrong>
+	match one.tag
+		some tag -> ret ok (tag clone)
+		none -> pass
+	match one.value.kind
+		ast.ExprKind.Name name -> ret ok (ast.Ident (name clone) one.value.span)
+		_ -> ret err (wrong "E1101" one.value.span "the message is followed by the fields of the record, a name and a value: `{call} \"…\" user name`")
+
+fn field s(p.Program):mut fields(int) key(ast.Ident) value(calls.CallArg) name(str) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	shown logged:pass s:mut value name
+	isText true
+	match shown.it
+		some it
+			type t.deref_type it.type
+			isText = !((t.is_number type) or (t.is_bool type) or (t.is_adt type t.Lang.Atomic))
+		none -> pass
+	given [(calls.marked (cx.read_local s:mut fields span) "mut")]
+	given add (calls.given (cx.str_at s key.name key.span))
+	given add (calls.given (cx.bool_at isText span))
+	given add shown:own
+	ret calls.call_std s:mut PATH "_log_add" name given:own span
+
+// A value of the record: typed, able to be shown, and hidden when it is a secret. It has no tag any more.
+fn logged s(p.Program):mut arg(calls.CallArg) name(str) -> result<calls.CallArg, diag.Wrong>
+	got(result<hir.Hir, diag.Wrong>) typed s:mut arg
+	found got:pass
+	place cx.strip (hir.copy found)
+	if (t.is_error place.type)
+		ret err (diag.quiet place.span)
+	cx.reject_wrapped:pass s place "`{name}` needs the value itself"
+	values.expect_value:pass place "`{name}`"
+	if !(cx.has s:mut place.type "display")
+		ret err (wrong "E2101" arg.value.span "`{name}`: type `{cx.show s place.type}` does not implement the Display contract: mark it `:debug` or log its fields one by one")
+	if (secret.is_secret s found)
+		found = cx.str_at s MASK arg.value.span
+	made calls.CallArg (arg.value clone) (arg.mark clone) none (some found:own) false
+	ret ok made:own
+
+fn typed s(p.Program):mut arg(calls.CallArg) -> result<hir.Hir, diag.Wrong>
+	match arg.it
+		some it -> ret ok (hir.copy it)
+		none -> pass
+	match arg.value.kind
+		ast.ExprKind.Str _ _ -> s.cx.isMessage = true
+		_ -> s.cx.isMessage = false
+	got(result<hir.Hir, diag.Wrong>) p.expr s:mut arg.value none
+	s.cx.isMessage = false
+	ret got

@@ -1,0 +1,386 @@
+// What the command line says.
+use std/text
+use driver/paths
+use driver/systems
+use packages/commands
+use packages/spec
+use packages/version as ver
+use sema/closest
+use system as sys
+use std/fs
+
+fn:pub usage -> str
+	lines(list<str>) [
+		"usage:",
+		"  synd build [file] [--release] [--out <file>] [--target windows-x64|linux-x64|macos-arm64|wasm|wasm-plugin]",
+		"                                                build the program (out/<name>.exe by default)",
+		"  synd build --emit ir [file]                   print the LLVM IR",
+		"  synd run [file] [--release] [-- arguments]    build and run",
+		"  synd run --hot [file]                         and replace :hot functions on the fly, after every edit",
+		"  synd build --hot | --plugin [file]            the same in parts: a program that waits for replacements, and the replacement itself",
+		"  synd check [file]                             only check",
+		"  synd check --var <name> [file]                what is known about a variable before the program runs",
+		"  synd check --watch [file]                     check after every change",
+		"  synd test [file] [--filter <part of a name>] [--seed <number>] [--release]",
+		"  synd profile [--json <file>] [file] [program arguments]",
+		"                                                build, run and show where the time went",
+		"  synd fmt [--check] [files and folders]        bring the code to one style",
+		"  synd lint [files and folders]                 find suspicious places",
+		"  synd doc [--out <folder>]                     the documentation of the project as one page (out/doc by default)",
+		"  synd doc <std | std/fs | list | file>         show the documentation of the library, a module or a type right here",
+		"  synd lock                                     record which packages the project is built from",
+		"  synd add <@scope/name[@version]> [--as <name>]",
+		"                                                add a package of the registry to deps and download it",
+		"  synd remove <name>                            take a package out of deps",
+		"  synd install                                  download the packages of the project and write down their versions",
+		"  synd publish [--dry-run]                      send the project to the registry as a package",
+		"  synd login                                    keep a token of the registry on this computer",
+		"  synd logout                                   forget it",
+		"  synd lsp                                      a server for editors: errors, hints and navigation (LSP over stdin and stdout)",
+		"without a file, the project is used: the nearest folder with project.synx",
+		"for all commands: --deny-warnings, --diagnostic-format text|json",
+	]
+	ret lines join "\n"
+
+struct:pub:copy Common
+	deniesWarnings(bool):pub
+	isJson(bool):pub
+
+// `synd build --hot` makes a program that waits for replacements, `--plugin` a replacement.
+enum:pub Hot
+	Nothing
+	Program
+	Module
+
+struct:pub Build
+	file(option<str>):pub
+	isRelease(bool):pub
+	out(option<str>):pub
+	system(option<sys.System>):pub
+	hot(Hot):pub
+
+struct:pub Run
+	file(option<str>):pub
+	isRelease(bool):pub
+	isHot(bool):pub
+	args(list<str>):pub
+
+struct:pub Check
+	file(option<str>):pub
+	// The variable that is asked about.
+	name(option<str>):pub
+	isWatch(bool):pub
+
+struct:pub Tests
+	file(option<str>):pub
+	isRelease(bool):pub
+	filter(option<str>):pub
+	seed(option<int>):pub
+
+struct:pub Profile
+	file(option<str>):pub
+	json(option<str>):pub
+	args(list<str>):pub
+
+enum:pub Work
+	Check it(Check)
+	Ir file(option<str>) system(option<sys.System>)
+	Build it(Build)
+	Run it(Run)
+	Test it(Tests)
+	Profile it(Profile)
+	Fmt paths(list<str>) isCheck(bool)
+	Lint paths(list<str>)
+	Doc subject(option<str>) out(option<str>)
+	Lock
+	Add it(commands.Addition)
+	Remove name(str)
+	Install
+	Publish isDryRun(bool)
+	Login
+	Logout
+	Lsp
+
+struct:pub Command
+	common(Common):pub
+	work(Work):pub
+
+VERSION:const:pub "synd 1.0.0"
+
+// The lines about one command; nothing when there is no such command.
+fn usage_of command(str) -> str
+	own ["usage:"]
+	isBefore false
+	for line in ((usage) split "\n")
+		isOwn line starts "  synd {command} "
+		if isOwn or (isBefore and (line starts "      "))
+			own add (line clone)
+		isBefore = isOwn
+	if own.len == 1
+		ret ""
+	ret own join "\n"
+
+fn asks arg(str) -> bool
+	ret arg == "--help" or arg == "-h"
+
+// `synd help`, `synd run --help` and the like.
+fn:pub help_for args(list<str>) -> option<str>
+	first args get_clone 0 or ""
+	second args get_clone 1 or ""
+	command ""
+	if first == "help"
+		command = second clone
+	elif asks second
+		command = first clone
+	elif !(asks first)
+		ret none
+	own usage_of command
+	if own == "" or (asks first)
+		ret some (usage)
+	ret some own
+
+// What is wrong with the arguments and how that command is written; `synd` alone shows everything.
+fn:pub complaint why(str) args(list<str>) -> str
+	if why.is_empty
+		ret usage
+	own usage_of (args.0 or "")
+	if own != ""
+		own = "\n{own}\n"
+	ret "synd: {why}\n{own}run synd help to see all commands"
+
+// A planned command that is not here yet must not look like a mistake of the user.
+fn:pub is_planned name(str) -> bool
+	ret name == "update"
+
+// The options of a command: those that stand alone and those that are followed by a value.
+fn flags_of kind(str) -> option<tuple<str, str>>
+	match kind
+		"build" -> ret some ("--release --hot --plugin", "--out --emit --target")
+		"run" -> ret some ("--release --hot", "")
+		"check" -> ret some ("--watch", "--var")
+		"test" -> ret some ("--release", "--filter --seed")
+		"profile" -> ret some ("", "--json")
+		"fmt" -> ret some ("--check", "")
+		"lint" -> ret some ("", "")
+		"doc" -> ret some ("", "--out")
+		"lock" -> ret some ("", "")
+		"add" -> ret some ("", "--as")
+		"remove" -> ret some ("", "")
+		"install" -> ret some ("", "")
+		"publish" -> ret some ("--dry-run", "")
+		"login" -> ret some ("", "")
+		"logout" -> ret some ("", "")
+		// Editors like to say which way they are going to speak; there is only one here.
+		"lsp" -> ret some ("--stdio", "")
+		_ -> ret none
+
+struct Options
+	flags(set<str>)
+	values(map<str, str>)
+	files(list<str>)
+	rest(list<str>)
+
+// Why a command line is not carried out. With `isUsage` the usage is shown after it, and without a message that is all there is to say.
+struct:pub Refused
+	why(str):pub:required
+	isUsage(bool):pub
+
+fn refused why(str):own -> Refused
+	ret Refused why:own true
+
+fn no_command name(str) -> Refused
+	if name == ""
+		ret refused ""
+	if name ends ".synd"
+		ret refused "`{name}` is a file, but the command comes first: synd run {name}"
+	hint ""
+	match (closest.closest_name name.lower ("build run check test profile fmt lint doc lock add remove install publish login logout lsp update" split " "))
+		some near -> hint = "; did you mean `{near}`?"
+		none -> pass
+	ret refused "there is no command `{name}`{hint}"
+
+fn no_flag kind(str) name(str) known(tuple<str, str>) -> Refused
+	all(list<str>) []
+	for part in ["{known.0} {known.1}", "--deny-warnings --diagnostic-format"]
+		for word in part split " "
+			if !word.is_empty
+				all add (word clone)
+	advice ""
+	if kind == "run"
+		advice = "; what the program itself needs goes after `--`"
+	ret refused "`synd {kind}` has no flag `{name}`; it has: {all join ", "}{advice}"
+
+fn read_options kind(str) args(list<str>) -> result<Options, Refused>
+	known flags_of kind or ("", "")
+	if (flags_of kind).is_none
+		ret err (no_command kind)
+	flags (known.0 split " ") clone
+	flags add "--deny-warnings"
+	values (known.1 split " ") clone
+	values add "--diagnostic-format"
+	made Options
+	at 1
+	while at < args.len
+		arg args get_clone at or ""
+		at += 1
+		if arg == "--"
+			if kind != "run" and kind != "profile"
+				ret err (refused "program arguments go after `--`, but `synd {kind}` does not run the program")
+			made.rest = args skip at
+			break
+		isFlag flags has arg
+		isValue values has arg
+		if arg.is_empty
+			isFlag = false
+			isValue = false
+		if kind == "profile" and !made.files.is_empty and !isFlag and !isValue
+			made.rest = args skip (at - 1)
+			break
+		if isFlag
+			made.flags add arg:own
+		elif isValue
+			value args get_clone at or "--"
+			at += 1
+			if value starts "--"
+				ret err (refused "a value is expected after `{arg}`")
+			made.values set arg:own value:own
+		elif arg starts "-"
+			ret err (no_flag kind arg known)
+		else
+			made.files add arg:own
+	ret ok made
+
+fn whole text(str) -> option<int>
+	if !text.is_digit or text.bytes > 15
+		ret none
+	match text.to_int:safe
+		ok number -> ret some number
+		err _ -> ret none
+
+fn:pub read args(list<str>) -> result<Command, Refused>
+	kind args get_clone 0 or ""
+	options read_options:pass kind args
+	format options.values get_clone "--diagnostic-format" or "text"
+	if format != "text" and format != "json"
+		ret err (refused "--diagnostic-format is text or json, not {format}")
+	common Common (options.flags has "--deny-warnings") (format == "json")
+	work work_of:pass kind options:mut
+	ret ok (Command common work:own)
+
+fn nothing_after kind(str) file(option<str>) -> result<unit, Refused>
+	match file
+		some extra -> ret err (refused "synd {kind} takes nothing after it, and here is \"{extra}\"")
+		none -> ret ok unit
+
+fn added options(Options) -> result<Work, Refused>
+	if options.files.len != 1
+		ret err (refused "synd add takes one package: synd add @scope/name")
+	file options.files get_clone 0 or ""
+	parts file split "@"
+	name "@{parts.1 or ""}"
+	range(option<str>) none
+	if parts.len > 2
+		range = some ((parts skip 2) join "@")
+	isGood (parts.0 or "").is_empty and (spec.is_package_name name)
+	match range
+		some said -> isGood = isGood and (ver.parse_range said).is_some
+		none -> pass
+	if !isGood
+		ret err (refused "\"{file}\" is not a package of the registry: write @scope/name or @scope/name@1.0.0")
+	ret ok (Work.Add (commands.Addition name:own range:own (options.values get_clone "--as")))
+
+fn work_of kind(str) options(Options):mut -> result<Work, Refused>
+	if kind == "fmt"
+		ret ok (Work.Fmt (options.files clone) (options.flags has "--check"))
+	if kind == "lint"
+		ret ok (Work.Lint (options.files clone))
+	// What stands after `login` may be the token itself, and it must not come back in a message.
+	if kind == "login" and !options.files.is_empty
+		ret err (refused "synd login takes nothing after it: the token is read from the input")
+	if kind == "add"
+		ret added options
+	if kind == "remove"
+		if options.files.len != 1
+			ret err (refused "synd remove takes one name from deps")
+		ret ok (Work.Remove (options.files get_clone 0 or ""))
+	name options.values get_clone "--var"
+	// `synd check balance main.synd` is a short form of `--var`.
+	if kind == "check" and options.files.len == 2 and name.is_none
+		name = options.files get_clone 0
+		options.files = options.files skip 1
+	match options.files.1
+		some extra
+			advice ""
+			if kind == "run"
+				advice = ", and program arguments go after `--`"
+			ret err (refused "unexpected `{extra}`: `synd {kind}` works with one file{advice}")
+		none -> pass
+	file options.files get_clone 0
+	isRelease options.flags has "--release"
+	isHot options.flags has "--hot"
+	match kind
+		"check"
+			isWatch options.flags has "--watch"
+			if name.is_some and isWatch
+				ret err (refused "--watch checks the whole file and says nothing about a variable: use only one of them")
+			ret ok (Work.Check (Check file:own name:own isWatch))
+		"run" -> ret ok (Work.Run (Run file:own isRelease isHot (options.rest clone)))
+		"test"
+			seed(option<int>) none
+			match options.values get "--seed"
+				some said
+					seed = whole said
+					if seed.is_none
+						ret err (refused "--seed is an integer of up to 15 digits, not {said}")
+				none -> pass
+			ret ok (Work.Test (Tests file:own isRelease (options.values get_clone "--filter") seed))
+		"profile" -> ret ok (Work.Profile (Profile file:own (options.values get_clone "--json") (options.rest clone)))
+		"doc" -> ret ok (Work.Doc file:own (options.values get_clone "--out"))
+		"lock"
+			match file
+				some extra -> ret err (refused "unexpected `{extra}`: `synd lock` works with the whole project")
+				none -> ret ok Work.Lock
+		"install"
+			nothing_after:pass kind file
+			ret ok Work.Install
+		"publish"
+			nothing_after:pass kind file
+			ret ok (Work.Publish (options.flags has "--dry-run"))
+		"login" -> ret ok Work.Login
+		"logout"
+			nothing_after:pass kind file
+			ret ok Work.Logout
+		"lsp"
+			match file
+				some extra -> ret err (refused "unexpected `{extra}`: `synd lsp` gets its files from the editor")
+				none -> ret ok Work.Lsp
+		_ -> pass
+	isModule options.flags has "--plugin"
+	if isHot and isModule
+		ret err (refused "--hot builds the program and --plugin builds its replacement: use only one of them")
+	hot Hot.Nothing
+	if isHot
+		hot = Hot.Program
+	elif isModule
+		hot = Hot.Module
+	system(option<sys.System>) none
+	match options.values get "--target"
+		some target
+			match systems.find_system target
+				ok found -> system = some found
+				err why -> ret err (Refused why:own false)
+		none -> pass
+	out options.values get_clone "--out"
+	match options.values get "--emit"
+		some emit
+			if emit != "ir"
+				ret err (refused "--emit can only be ir, not {emit}")
+			// The IR is the same in both modes and goes to the output: the other flags would be silently ignored.
+			if isRelease or isHot or isModule or out.is_some
+				ret err (refused "--emit ir prints the code and builds nothing: --release, --hot, --plugin and --out do not work with it")
+			ret ok (Work.Ir file:own system:own)
+		none -> pass
+	ret ok (Work.Build (Build file:own isRelease out:own system:own hot))
+
+fn:pub usual_out name(str) system(sys.System) -> str
+	ret fs.tidy (fs.join ["out", "{paths.stem name}{system.exe}"])

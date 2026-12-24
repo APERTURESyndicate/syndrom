@@ -1,0 +1,173 @@
+// What the statements share: loops with their labels, `on_fail` under a line and the way out of a function.
+use std/mem
+use diag
+use table
+use parse/ast
+use sema/closest
+use sema/defs as d
+use sema/hir
+use sema/program as p
+use sema/secret
+use sema/types as t
+use check/calls
+use check/cx
+use check/results
+use check/values
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+// How deep the checker stands. A statement that gives up halfway leaves its loops and scopes open; `rewind` closes them.
+struct:pub:copy Depth
+	scopes(int)
+	loops(int)
+	unsafeDepth(int)
+	deferDepth(int)
+	buildDepth(int)
+
+fn:pub depth s(p.Program) -> Depth
+	ret Depth s.cx.scopes.len s.cx.loops.len s.cx.unsafeDepth s.cx.deferDepth s.cx.buildDepth
+
+fn:pub rewind s(p.Program):mut to(Depth)
+	while s.cx.scopes.len > to.scopes
+		drop (s.cx.scopes pop)
+	while s.cx.loops.len > to.loops
+		drop (s.cx.loops pop)
+	s.cx.unsafeDepth = to.unsafeDepth
+	s.cx.deferDepth = to.deferDepth
+	s.cx.buildDepth = to.buildDepth
+
+// The labels that `next` and `break` jump to, in force until `end_loop`.
+fn:pub start_loop s(p.Program):mut -> p.Loop
+	next_ cx.new_label s:mut t.Type.Unit
+	end cx.new_label s:mut t.Type.Unit
+	s.cx.loops add (p.Loop next_ end)
+	ret p.Loop next_ end
+
+fn:pub end_loop s(p.Program):mut labels(p.Loop) body(list<hir.Hir>):own span(diag.Span) -> hir.Hir
+	drop (s.cx.loops pop)
+	round hir.make (hir.HirKind.Block body:own none) t.Type.Unit span
+	endless hir.make (hir.HirKind.Loop (shared round:own)) t.Type.Never span
+	if !(cx.is_used s labels.end)
+		ret endless:own
+	ret cx.label_of labels.end endless:own t.Type.Unit span
+
+// The body of one round: `next` in it goes on behind it.
+fn:pub next_label s(p.Program) labels(p.Loop) body(hir.Hir):own -> hir.Hir
+	if !(cx.is_used s labels.next_)
+		ret body:own
+	span body.span
+	ret cx.label_of labels.next_ body:own t.Type.Unit span
+
+fn:pub leave_loop s(p.Program):mut labels(p.Loop) span(diag.Span) -> hir.Hir
+	ret cx.leave s:mut labels.end none span
+
+fn:pub plain_block body(list<hir.Hir>):own span(diag.Span) -> hir.Hir
+	ret cx.block_of body:own none span
+
+// A block that is one statement, whatever it ends with.
+fn:pub steps body(list<hir.Hir>):own span(diag.Span) -> hir.Hir
+	ret hir.make (hir.HirKind.Block body:own none) t.Type.Unit span
+
+fn:pub assign_of place(hir.Hir):own value(hir.Hir):own span(diag.Span) -> hir.Hir
+	ret hir.make (hir.HirKind.Assign (shared place:own) (shared value:own)) t.Type.Unit span
+
+// The value of a hidden variable with a number or a bool in it.
+fn:pub read s(p.Program):mut id(int) span(diag.Span) -> hir.Hir
+	place cx.read_local s:mut id span
+	type place.type clone
+	ret hir.make (hir.HirKind.Copy (shared place:own)) type:own span
+
+fn:pub compare op(ast.BinaryOp) left(hir.Hir):own right(hir.Hir):own span(diag.Span) -> hir.Hir
+	ret hir.make (hir.HirKind.Compare op (shared left:own) (shared right:own)) t.Type.Bool span
+
+fn:pub math op(ast.BinaryOp) left(hir.Hir):own right(hir.Hir):own isProved(bool) span(diag.Span) -> hir.Hir
+	type left.type clone
+	ret hir.make (hir.HirKind.Math op (shared left:own) (shared right:own) isProved) type:own span
+
+fn:pub empty span(diag.Span) -> hir.Hir
+	ret plain_block [] span
+
+// The end of the function with this value.
+fn:pub finish s(p.Program) value(hir.Hir):own span(diag.Span) -> hir.Hir
+	if !s.cx.owner.isSafe
+		ret hir.make (hir.HirKind.Ret (shared value:own)) t.Type.Never span
+	whole hir.make (hir.HirKind.Make 0 [value:own]) (s.cx.owner.gives clone) span
+	ret hir.make (hir.HirKind.Ret (shared whole:own)) t.Type.Never span
+
+// `subject` with the handler below it: the value inside, or whatever the handler recovers with.
+fn:pub handled s(p.Program):mut subject(hir.Hir):own onFail(ast.OnFail) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	type t.deref_type subject.type
+	if (t.is_error type)
+		ret err (diag.quiet span)
+	if !(t.is_option type) and !(t.is_result type)
+		ret err (wrong "E1101" onFail.span "`on_fail` is not needed here: the call returns `{cx.show s type}` and cannot fail")
+	value t.arg_at type 0
+	label cx.new_label s:mut (value clone)
+	// What a failure says may quote the value it is about.
+	isHidden secret.is_secret s subject
+	taken cx.take:pass s:mut (cx.strip subject:own)
+	opened results.open s:mut taken:own span
+	good results.value_in:pass s:mut opened span
+	cause results.error_in:pass s:mut opened span
+	before mem.replace s.cx.handler:mut (some (p.Handler label (value clone)))
+	cx.open_scope s:mut
+	got(result<hir.Hir, diag.Wrong>) handler_body s:mut cause:own onFail value isHidden
+	cx.close_scope s:mut
+	s.cx.handler = before:own
+	bad got:pass
+	split results.close s:mut opened:own good:own bad:own (value clone) span
+	if !(cx.is_used s label)
+		ret ok split:own
+	ret ok (cx.label_of label split:own value:own span)
+
+// `recovr 0` as the last line makes a variable that nobody reads: it was to be a way out.
+fn:pub misspelled_end stmts(list<ast.Stmt>) -> str
+	if stmts.is_empty
+		ret ""
+	last(ref ast.Stmt) table.at stmts (stmts.len - 1)
+	head ast.Ident "" last.span
+	match last.kind
+		ast.StmtKind.Line name _ _ _ -> head = name clone
+		ast.StmtKind.Decl it -> head = it.name clone
+		_ -> pass
+	words(list<str>) []
+	for word in ["recover", "ret", "fail", "exit"]
+		if (word cut 0 1) == (head.name cut 0 1)
+			words add (word clone)
+	match (closest.closest_name head.name words)
+		some near -> ret "; maybe line {head.span.line} needs `{near}`"
+		none -> ret ""
+
+fn handler_body s(p.Program):mut cause(option<hir.Hir>):own onFail(ast.OnFail) value(t.Type) isHidden(bool) -> result<hir.Hir, diag.Wrong>
+	error cx.unit_at onFail.span
+	match cause:own
+		some one -> error = one:own
+		none -> error = results.missing_error s onFail.span
+	more cx.plain
+	more.isSecret = isHidden
+	local cx.declare:pass s:mut onFail.error (error.type clone) more:own
+	before s.diags.len
+	body p.block s:mut onFail.body onFail.span
+	if !(t.is_never body.type) and !(t.is_unit value) and s.diags.len == before
+		what "the handler must give `{cx.show s value}` with `recover` or leave with `ret`, `fail` or `exit`{misspelled_end onFail.body}"
+		ret err (wrong "E2301" onFail.span what:own)
+	ret ok (plain_block [(cx.let_of local error:own onFail.span), body:own] onFail.span)
+
+// The value of an expression, or of the handler under it.
+fn:pub value_with s(p.Program):mut it(ast.Expr) want(option<t.Type>) onFail(option<ast.OnFail>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	made p.expr:pass s:mut it want
+	match onFail
+		some handler -> ret handled s:mut made:own handler span
+		none -> ret ok made:own
+
+// The body is the same with the profiler and without it; the probe in front of it ends on every way out.
+fn:pub profiled s(p.Program):mut body(hir.Hir):own place(p.ProfilePlace):own -> hir.Hir
+	if !s.defs.isProfiled
+		ret body:own
+	span place.span
+	probe cx.hidden s:mut "probe" (cx.lang_type s "_probe" []) span
+	s.profilePlaces add place:own
+	at cx.int_at (s.profilePlaces.len - 1) span
+	open values.call_hook s "_profile_open" [] [at:own] span
+	ret plain_block [(cx.let_of probe open:own span), body:own] span

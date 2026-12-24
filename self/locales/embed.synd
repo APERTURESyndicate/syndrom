@@ -1,0 +1,296 @@
+// The messages of a program: reads the folders that it uses and puts their texts into the constants of std/i18n. Nothing
+// happens in a program without std/i18n: there a `.synx` file is only what it says.
+use diag
+use table
+use wide
+use locales/catalog as book
+use locales/rules
+use locales/text as pieces
+use parse/ast
+use sema/defs as d
+use sema/program as p
+
+PATH:const:pub "std/i18n"
+DATA:const "std/_i18n_data"
+ROWS:const "_I18N_ROWS"
+
+fn module_named s(p.Program) path(str) -> option<int>
+	for module:ref in s.defs.modules
+		if module.path == path
+			ret some module.id
+	ret none
+
+fn:pub embed s(p.Program):mut
+	library module_named s PATH or -1
+	data module_named s DATA or -1
+	if library < 0 or data < 0
+		ret
+	rows rows_of s data
+	languages(shared<map<str, rules.Language>>) shared (rules.read_languages rows)
+	catalogs open_all s:mut languages
+	if catalogs.is_empty
+		ret
+	report_uneven s:mut catalogs
+	locales locales_of catalogs
+	written write catalogs locales
+	for one:ref in written.texts
+		replace s:mut library one.0 (text_of one.1)
+	replace s:mut library "_I18N_COUNT" (ast.ExprKind.Int (wide.of locales.len))
+	replace s:mut data ROWS (text_of (rows_for rows written.sources))
+	s.messages = book.Messages catalogs:own (written.numbers clone)
+
+fn const_named s(p.Program) module(int) name(str) -> int
+	it d.module_at s.defs module
+	match it.scope get name
+		some id
+			match (d.def_at s.defs id).kind
+				d.DefKind.Const const_ -> ret const_
+				_ -> pass
+		none -> pass
+	print "bug in the compiler: there is no constant {name} in {it.path}"
+	ret exit 70
+
+fn rows_of s(p.Program) data(int) -> list<str>
+	match (d.const_at s.defs (const_named s data ROWS)).decl
+		some decl
+			match decl.kind
+				ast.StmtKind.Decl it
+					match it.init
+						some init
+							match init.kind
+								ast.ExprKind.Str parts _ -> ret (plain_of parts) split "\n"
+								_ -> pass
+						none -> pass
+				_ -> pass
+		none -> pass
+	ret []
+
+fn plain_of parts(list<ast.StrPart>) -> str
+	made ""
+	for part:ref in parts
+		match part
+			ast.StrPart.Text said _ _ -> made add said
+			_ -> pass
+	ret made
+
+fn text_of said(str) -> ast.ExprKind
+	ret ast.ExprKind.Str [(ast.StrPart.Text (said clone) "" (diag.Span 0 1 1 1))] false
+
+// The declaration of a constant with another value in it.
+fn replace s(p.Program):mut module(int) name(str) kind(ast.ExprKind):own
+	id const_named s module name
+	place table.edit (p.change_defs s:mut).consts:mut id
+	match place.decl
+		some decl
+			match decl.kind
+				ast.StmtKind.Decl it
+					made with_value it (ast.Expr decl.span kind:own false)
+					place.decl = some (shared (ast.Stmt decl.span (ast.StmtKind.Decl (shared made:own))))
+				_ -> pass
+		none -> pass
+
+fn with_value it(ast.Decl) init(ast.Expr):own -> ast.Decl
+	made it clone
+	made.init = some (shared init:own)
+	ret made
+
+// `ru` for the module of `locales/ru.synx`.
+fn tag_of s(p.Program) module(d.Module) -> str
+	name(ref str) s.files.names.(module.file) or ""
+	parts name split "/"
+	last(ref str) parts.(parts.len - 1) or ""
+	if last ends ".synx"
+		ret last slice 0 (last.len - 5) or ""
+	ret last clone
+
+fn open_all s(p.Program):mut languages(shared<map<str, rules.Language>>) -> list<shared<book.Catalog>>
+	own(list<shared<book.Catalog>>) []
+	foreign(list<shared<book.Catalog>>) []
+	folders(set<str>)
+	for id in 0..(s.defs.loaded - 1)
+		module d.module_at s.defs id
+		tag tag_of s module
+		found(option<d.Locales>) none
+		match module.data
+			some data -> found = data.locales clone
+			none -> pass
+		match found
+			some locales
+				if folders add (locales.folder clone)
+					opened open_one s:mut locales tag languages
+					match opened:own
+						some catalog
+							// Those of the program itself go first: the languages are theirs, and so is a key that a package has as well.
+							if catalog.isPackage
+								foreign add catalog:own
+							else
+								own add catalog:own
+						none -> pass
+			none -> pass
+	own add foreign:own
+	ret own
+
+fn open_one s(p.Program):mut locales(d.Locales) tag(str) languages(shared<map<str, rules.Language>>) -> option<shared<book.Catalog>>
+	sources(list<book.Source>) []
+	for one:ref in locales.files
+		sources add (book.Source (one.tag clone) (one.file clone) (file_number s:mut one.file) (one.text clone))
+	match (book.open_catalog locales.folder locales.isPackage sources tag languages):own
+		book.Opened catalog diags warnings
+			s.diags add diags:own
+			s.warnings add warnings:own
+			match catalog:own
+				some made -> ret some (shared made:own)
+				none -> ret none
+
+fn file_number s(p.Program):mut name(str) -> int
+	match (s.files.names index_of name)
+		some known -> ret known
+		none -> ret diag.add_file s.files:mut name
+
+// Two folders of one program speak the same languages: otherwise a part of it would stay in another one.
+fn report_uneven s(p.Program):mut catalogs(list<shared<book.Catalog>>)
+	all(list<str>) []
+	for one:ref in catalogs
+		if !one.isPackage
+			all add one.files.keys
+	for one:ref in catalogs
+		if one.isPackage
+			next
+		missing(list<str>) []
+		for tag:ref in all.unique
+			if !(one.files has tag)
+				missing add "{tag}.synx"
+		if !missing.is_empty
+			top diag.Span 0 1 1 1
+			match one.files get one.main_
+				some main_ -> top = main_.top
+				none -> pass
+			s.diags add (diag.Diag "E5001" top "the folder {one.folder} lacks {missing join ", "}, while another locales folder has these languages")
+
+// The languages a program can be switched to, the main one first.
+fn locales_of catalogs(list<shared<book.Catalog>>) -> list<str>
+	own(list<str>) []
+	all(list<str>) []
+	for one:ref in catalogs
+		tags [(one.main_ clone)]
+		tags add one.files.keys
+		if !one.isPackage
+			own add (tags clone)
+		all add tags:own
+	if own.is_empty
+		ret all.unique
+	ret own.unique
+
+struct Written
+	texts(list<tuple<str, str>>)
+	sources(list<str>)
+	numbers(map<str, int>)
+
+struct Entry
+	catalog(shared<book.Catalog>)
+	key(str)
+
+fn params_of entry(Entry) -> list<book.Param>
+	ret entry.catalog.params get_clone entry.key or []
+
+// Many texts in one.
+struct Pool
+	text(str)
+	known(map<str, int>)
+
+fn new_pool -> Pool
+	known(map<str, int>)
+	ret Pool "" known
+
+fn append pool(Pool):mut said(str) -> int
+	at pool.text.bytes
+	pool.text add said
+	ret at
+
+fn put pool(Pool):mut said(str) -> int
+	match pool.known get said
+		some at -> ret at
+		none -> pass
+	at append pool:mut said
+	pool.known set (said clone) at
+	ret at
+
+fn letter_of type(pieces.ParamType) -> str
+	match type
+		pieces.ParamType.Any -> ret "a"
+		pieces.ParamType.Number -> ret "n"
+		pieces.ParamType.Date -> ret "d"
+		pieces.ParamType.Bool -> ret "b"
+		pieces.ParamType.Word -> ret "s"
+
+// The messages that a program can name come first, in the order of the bytes of their keys, so that it finds one by
+// halves; behind them are those of packages whose keys are taken.
+fn entries_of catalogs(list<shared<book.Catalog>>) named(int):mut -> list<Entry>
+	first(map<str, shared<book.Catalog>>)
+	later(list<Entry>) []
+	for one:ref in catalogs
+		for key:own in one.params.keys
+			if first has key
+				later add (Entry (one clone) key:own)
+			else
+				first set key:own (one clone)
+	keys first.keys
+	keys sort
+	made(list<Entry>) []
+	for key:own in keys:own
+		match (first get_clone key)
+			some catalog -> made add (Entry catalog:own key:own)
+			none -> pass
+	named = made.len
+	made add later:own
+	ret made
+
+// Texts lie one after another, equal ones once.
+fn write catalogs(list<shared<book.Catalog>>) locales(list<str>) -> Written
+	named 0
+	entries entries_of catalogs named:mut
+	sources locales clone
+	numbers(map<str, int>)
+	texts new_pool
+	index ""
+	for number, entry:ref in entries
+		numbers set (book.number_key entry.catalog entry.key) number
+		names(list<str>) []
+		for param:ref in (params_of entry)
+			names add (param.name clone)
+		for locale:ref in locales
+			match (book.message_for entry.catalog locale entry.key)
+				some found
+					if !(sources has found.tag)
+						sources add (found.tag clone)
+					said pieces.pack found.message.pieces names
+					index add "{pieces.encode (put texts:mut said) 4}{pieces.encode said.bytes 3}{pieces.encode (sources index_of found.tag or 0) 2}"
+				none -> pass
+	keys new_pool
+	starts ""
+	for entry:ref in (entries take named)
+		parts [(entry.key clone)]
+		for param:ref in (params_of entry)
+			parts add "{letter_of param.type}{param.name}"
+		starts add (pieces.encode (append keys:mut (parts join "\u{1}")) 4)
+	starts add (pieces.encode keys.text.bytes 4)
+	made(list<tuple<str, str>>) []
+	made add ("_I18N_LOCALES", locales join "\n")
+	made add ("_I18N_SOURCES", sources join "\n")
+	made add ("_I18N_TEXTS", texts.text clone)
+	made add ("_I18N_INDEX", index:own)
+	made add ("_I18N_KEYS", keys.text clone)
+	made add ("_I18N_KEYS_AT", starts:own)
+	ret Written made:own sources:own numbers:own
+
+// Only the languages of the messages stay in the program: it cannot be switched to another one.
+fn rows_for rows(list<str>) tags(list<str>) -> str
+	languages(set<str>)
+	languages add "root"
+	for tag:ref in tags
+		languages add (rules.language_of tag)
+	left(list<str>) []
+	for row:ref in rows
+		if languages has (rules.language_of (rules.tag_of row))
+			left add (row clone)
+	ret left join "\n"

@@ -1,0 +1,398 @@
+// The calls to Windows that std/proc needs.
+extern "c" "kernel32.dll"
+	fn CreatePipe read(ptr<u8>):mut write(ptr<u8>):mut security(ptr<u8>) size(u32) -> i32
+	fn SetNamedPipeHandleState pipe(ptr<u8>) mode(u32):mut count(ptr<u8>) time(ptr<u8>) -> i32
+	fn PeekNamedPipe pipe(ptr<u8>) to(ptr<u8>) size(u32) got(ptr<u8>) waiting(u32):mut left(ptr<u8>) -> i32
+	fn ReadFile file(ptr<u8>) to(ptr<u8>) size(u32) got(u32):mut order(ptr<u8>) -> i32
+	fn WriteFile file(ptr<u8>) from(ptr<u8>) size(u32) got(u32):mut order(ptr<u8>) -> i32
+	fn CreateFileW path(ptr<u16>) access(u32) share(u32) security(ptr<u8>) mode(u32) flags(u32) like(ptr<u8>) -> ptr<u8>
+	fn GetStdHandle which(i32) -> ptr<u8>
+	fn GetCurrentProcess -> ptr<u8>
+	fn DuplicateHandle from(ptr<u8>) source(ptr<u8>) into(ptr<u8>) target(ptr<u8>):mut access(u32) isInherited(i32) options(u32) -> i32
+	fn InitializeProcThreadAttributeList list(ptr<u64>) count(u32) flags(u32) size(int):mut -> i32
+	fn UpdateProcThreadAttribute list(ptr<u64>) flags(u32) attribute(int) value(ptr<u64>) size(int) before(ptr<u8>) got(ptr<u8>) -> i32
+	fn DeleteProcThreadAttributeList list(ptr<u64>)
+	fn CreateProcessW program(ptr<u16>) line(ptr<u16>) process(ptr<u8>) thread(ptr<u8>) isInheriting(i32) flags(u32) env(ptr<u16>) folder(ptr<u16>) startup(ptr<u64>) info(ptr<u64>) -> i32
+	fn CreateJobObjectW security(ptr<u8>) name(ptr<u16>) -> ptr<u8>
+	fn AssignProcessToJobObject job(ptr<u8>) process(ptr<u8>) -> i32
+	fn TerminateJobObject job(ptr<u8>) code(u32) -> i32
+	fn TerminateProcess process(ptr<u8>) code(u32) -> i32
+	fn ResumeThread thread(ptr<u8>) -> u32
+	fn WaitForSingleObject handle(ptr<u8>) ms(u32) -> u32
+	fn GetExitCodeProcess process(ptr<u8>) code(u32):mut -> i32
+	fn SearchPathW folders(ptr<u16>) name(ptr<u16>) extension(ptr<u16>) size(u32) to(ptr<u16>) part(ptr<u8>) -> u32
+	fn GetSystemDirectoryW to(ptr<u16>) size(u32) -> u32
+	fn GetEnvironmentStringsW -> ptr<u16>
+	fn FreeEnvironmentStringsW block(ptr<u16>) -> i32
+	fn CloseHandle file(ptr<u8>) -> i32
+	fn SetConsoleCtrlHandler handler(ptr<u8>) isOn(i32) -> i32
+	fn GetModuleFileNameW library(ptr<u8>) to(ptr<u16>) size(u32) -> u32
+	fn GetLastError -> u32
+
+// STATUS_CONTROL_C_EXIT.
+_os_proc_BREAK_CODE:const -1073741510
+
+// Which streams of a program come here: none, its input and output, its errors too. The others are those of this program.
+_PROC_NONE:const 0
+_PROC_TALK:const 1
+_PROC_ALL:const 2
+
+// The handles of a child; a null one is closed or was never there.
+struct _os_proc_Child
+	process(ptr<u8>)
+	job(ptr<u8>)
+	input(ptr<u8>)
+	output(ptr<u8>)
+	error(ptr<u8>)
+	id(int)
+
+fn:safe _os_proc_no_zero text(str):ref
+	if text has "\u{0}"
+		fail Error.IO "there is a zero character in the start arguments"
+
+// One argument as the C runtime of the child takes it apart again.
+fn _os_proc_quote line(str):mut arg(str):ref
+	isPlain arg.len > 0 and !(arg has " ") and !(arg has "\t") and !(arg has "\n") and !(arg has "\u{B}") and !(arg has "\"")
+	if isPlain
+		line add arg
+		ret
+	line add "\""
+	slashes 0
+	at 0
+	while at < arg.len
+		byte arg._byte at
+		if byte == 92
+			slashes += 1
+		else
+			// Before a quote every backslash is doubled, and the quote gets one of its own.
+			if byte == 34
+				while slashes >= 0
+					line._put_byte 92
+					slashes -= 1
+			slashes = 0
+		line._put_byte byte
+		at += 1
+	// The same before the closing quote.
+	while slashes > 0
+		line._put_byte 92
+		slashes -= 1
+	line add "\""
+
+fn:safe _os_proc_is_file path(str):ref -> bool
+	found _os_fs_attributes:pass path
+	ret found >= 0 and (_and found 0x10) == 0
+
+// The file of a program: a name alone is looked for in the folders of PATH only, never in the current one.
+fn:safe _os_proc_find program(str):ref -> str
+	_os_proc_no_zero:pass program
+	found ""
+	if (program has "\\") or (program has "/") or (program has ":")
+		full _os_fs_full:pass program
+		if _os_proc_is_file:pass full
+			found = full clone
+		else
+			longer "{full}.exe"
+			if _os_proc_is_file:pass longer
+				found = longer clone
+	elif program.len > 0
+		folders _os_env "PATH" or ""
+		found = _os_proc_search folders program
+		if found.len == 0
+			longer "{program}.exe"
+			found = _os_proc_search folders longer
+	if found.len == 0
+		fail Error.IO "{program}: program not found"
+	// A colon past the drive names a stream of a file, which would hide the real ending of its name.
+	if (found._search ":" 2) >= 0
+		fail Error.IO "{program}: a colon in the name of the program file"
+	// Windows runs these through its shell, which reads the arguments as commands.
+	low found.lower
+	if (low.ends ".bat") or (low.ends ".cmd")
+		fail Error.IO "{program}: a batch file is only run through `proc.shell`"
+	ret found
+
+fn _os_proc_search folders(str):ref name(str):ref -> str
+	list _os_wide folders
+	wide _os_wide name
+	extension _os_wide ".exe"
+	text _buf_new<u16> 32768
+	got SearchPathW list.items.data wide.items.data extension.items.data 32768 text.items.data (_null<u8>)
+	if got == 0 or got >= 32768
+		ret ""
+	ret _os_narrow text.items.data (_cast<int, u32> got)
+
+fn:safe _os_proc_line program(str):ref args(list<str>):ref -> str
+	line "\"{program}\""
+	for arg:ref in args
+		_os_proc_no_zero:pass arg
+		line add " "
+		_os_proc_quote line:mut arg
+	ret line
+
+fn:safe _os_proc_system_shell -> str
+	text _buf_new<u16> 300
+	got GetSystemDirectoryW text.items.data 300
+	if got == 0 or got >= 300
+		fail _os_error "cmd.exe" GetLastError
+	folder _os_narrow text.items.data (_cast<int, u32> got)
+	ret "{folder}\\cmd.exe"
+
+fn _os_proc_shell_line shell(str):ref command(str):ref -> str
+	// With /s the outer quotes are taken off and the rest is read as typed.
+	ret "\"{shell}\" /d /s /c \"{command}\""
+
+// The variables of this process with the changes laid over them, sorted by name as the system wants them; nothing when
+// nothing changes.
+fn:safe _os_proc_environment changes(map<str, str>):ref unset(list<str>):ref isClear(bool) -> list<u16>
+	made(list<u16>) []
+	if !isClear and changes.len == 0 and unset.len == 0
+		ret made
+	vars(map<str, str>)
+	if !isClear
+		block GetEnvironmentStringsW
+		at 0
+		while (_load (_at block at)) != 0
+			size 0
+			while (_load (_at block (at + size))) != 0
+				size += 1
+			entry _os_narrow (_at block at) size
+			at += size + 1
+			// Names that begin with `=` keep the current folders of the drives.
+			split entry._search "=" 1
+			if split > 0
+				name _str_of entry.data split
+				vars set name.upper entry:own
+		drop (FreeEnvironmentStringsW block)
+	for name:ref in unset
+		drop (vars del name.upper)
+	for name, value in changes
+		if name.len == 0 or (name has "=") or (name has "\u{0}") or (value has "\u{0}")
+			fail Error.IO "invalid environment variable `{name}`"
+		vars set name.upper "{name}={value}"
+	keys(list<str>) []
+	for key, entry in vars
+		keys add (key clone)
+	keys sort
+	for key:ref in keys
+		match vars get key
+			some entry
+				wide _os_wide entry
+				for word in wide
+					made add word
+			none -> pass
+	if made.len == 0
+		made add 0
+	made add 0
+	ret made
+
+fn _os_proc_close pipe(ptr<u8>):mut
+	if !(_is_null pipe)
+		drop (CloseHandle pipe)
+		pipe = _null<u8>
+
+// A pipe whose end for the child is inheritable.
+fn:safe _os_proc_pipe ours(ptr<u8>):mut theirs(ptr<u8>):mut isInput(bool)
+	read _null<u8>
+	write _null<u8>
+	if (CreatePipe read:mut write:mut (_null<u8>) 1048576) == 0
+		fail _os_error "pipe" GetLastError
+	if isInput
+		ours = write
+		_os_proc_inheritable:pass theirs:mut read
+		drop (CloseHandle read)
+		// A write returns at once, so that a child that does not read cannot stop the parent.
+		mode(u32) 1
+		drop (SetNamedPipeHandleState ours mode:mut (_null<u8>) (_null<u8>))
+	else
+		ours = read
+		_os_proc_inheritable:pass theirs:mut write
+		drop (CloseHandle write)
+
+fn:safe _os_proc_inheritable into(ptr<u8>):mut handle(ptr<u8>)
+	me GetCurrentProcess
+	if (DuplicateHandle me handle me into:mut 0 1 2) == 0
+		fail _os_error "pipe" GetLastError
+
+// A stream of this process, or nothing at all when it has none.
+fn:safe _os_proc_own into(ptr<u8>):mut which(i32)
+	handle GetStdHandle which
+	me GetCurrentProcess
+	if !(_os_is_absent handle) and (DuplicateHandle me handle me into:mut 0 1 2) != 0
+		ret
+	name _os_wide "NUL"
+	nothing CreateFileW name.items.data 0xC0000000 3 (_null<u8>) 3 0 (_null<u8>)
+	_os_proc_inheritable:pass into:mut nothing
+	drop (CloseHandle nothing)
+
+fn:safe _os_proc_start program(str):ref line(str):ref folder(str):ref environment(list<u16>):ref streams(int) -> _os_proc_Child
+	child _os_proc_Child (_null<u8>) (_null<u8>) (_null<u8>) (_null<u8>) (_null<u8>) 0
+	handles _alloc<u64> 3
+	_zero_mem handles 3
+	theirIn _null<u8>
+	theirOut _null<u8>
+	theirErr _null<u8>
+	match _os_proc_open:safe child:mut theirIn:mut theirOut:mut theirErr:mut streams
+		ok _ -> pass
+		err wrong
+			_os_proc_close theirIn:mut
+			_os_proc_close theirOut:mut
+			_os_proc_close theirErr:mut
+			_os_proc_release child:mut
+			_free handles 3
+			fail wrong
+	_store handles (_bit_cast<u64, ptr<u8>> theirIn)
+	_store (_at handles 1) (_bit_cast<u64, ptr<u8>> theirOut)
+	_store (_at handles 2) (_bit_cast<u64, ptr<u8>> theirErr)
+	// Only these three handles pass to the child.
+	size 0
+	drop (InitializeProcThreadAttributeList (_null<u64>) 1 0 size:mut)
+	words size / 8 + 1
+	attributes _alloc<u64> words
+	drop (InitializeProcThreadAttributeList attributes 1 0 size:mut)
+	drop (UpdateProcThreadAttribute attributes 0 0x20002 handles 24 (_null<u8>) (_null<u8>))
+	startup _alloc<u64> 14
+	_zero_mem startup 14
+	_store startup 112
+	// STARTF_USESTDHANDLES, the upper half of the word at offset 56.
+	_store (_at startup 7) 0x10000000000
+	_store (_at startup 10) (_load handles)
+	_store (_at startup 11) (_load (_at handles 1))
+	_store (_at startup 12) (_load (_at handles 2))
+	_store (_at startup 13) (_bit_cast<u64, ptr<u64>> attributes)
+	info _alloc<u64> 3
+	_zero_mem info 3
+	path _os_wide program
+	text _os_wide line
+	cwd _os_wide folder
+	place cwd.items.data
+	if folder.len == 0
+		place = _null<u16>
+	variables _null<u16>
+	if environment.len > 0
+		variables = _at environment.data 0
+	// Suspended, extended startup, a Unicode environment.
+	made CreateProcessW path.items.data text.items.data (_null<u8>) (_null<u8>) 1 0x80404 variables place startup info
+	code GetLastError
+	DeleteProcThreadAttributeList attributes
+	_free attributes words
+	_free startup 14
+	_free handles 3
+	_os_proc_close theirIn:mut
+	_os_proc_close theirOut:mut
+	_os_proc_close theirErr:mut
+	if made == 0
+		_free info 3
+		_os_proc_release child:mut
+		fail _os_error program code
+	child.process = _bit_cast<ptr<u8>, u64> (_load info)
+	thread _bit_cast<ptr<u8>, u64> (_load (_at info 1))
+	child.id = _cast<int, u64> (_and (_load (_at info 2)) 0xFFFFFFFF)
+	_free info 3
+	// The job holds the child with everything it starts, so that all of it can be stopped at once.
+	child.job = CreateJobObjectW (_null<u8>) (_null<u16>)
+	if !(_is_null child.job) and (AssignProcessToJobObject child.job child.process) == 0
+		_os_proc_close child.job:mut
+	drop (ResumeThread thread)
+	drop (CloseHandle thread)
+	ret child
+
+fn:safe _os_proc_open child(_os_proc_Child):mut theirIn(ptr<u8>):mut theirOut(ptr<u8>):mut theirErr(ptr<u8>):mut streams(int)
+	if streams == _PROC_NONE
+		_os_proc_own:pass theirIn:mut (-10)
+		_os_proc_own:pass theirOut:mut (-11)
+	else
+		_os_proc_pipe:pass child.input:mut theirIn:mut true
+		_os_proc_pipe:pass child.output:mut theirOut:mut false
+	if streams == _PROC_ALL
+		_os_proc_pipe:pass child.error:mut theirErr:mut false
+	else
+		_os_proc_own:pass theirErr:mut (-12)
+
+// Appends what waits in the pipe, without waiting: the number of bytes, or -1 when nobody will write again.
+fn _os_proc_read pipe(ptr<u8>) into(list<u8>):mut -> int
+	waiting(u32) 0
+	if (PeekNamedPipe pipe (_null<u8>) 0 (_null<u8>) waiting:mut (_null<u8>)) == 0
+		ret -1
+	if waiting == 0
+		ret 0
+	size (_cast<int, u32> waiting) min 1048576
+	into._reserve size
+	got(u32) 0
+	if (ReadFile pipe (_at into.data into.len) (_cast<u32, int> size) got:mut (_null<u8>)) == 0
+		ret -1
+	into.len += _cast<int, u32> got
+	ret _cast<int, u32> got
+
+// Writes what the pipe takes now: the number of bytes, or -1 when the child reads no more.
+fn _os_proc_write pipe(ptr<u8>) data(ptr<u8>) size(int) -> int
+	got(u32) 0
+	if (WriteFile pipe data (_cast<u32, int> (size min 4096)) got:mut (_null<u8>)) == 0
+		ret -1
+	ret _cast<int, u32> got
+
+// A pipe does not tell when there is something in it, so it is asked again after a moment.
+fn:safe:cut _os_proc_rest child(_os_proc_Child):mut _isSending(bool) isAwaited(bool) until(int)
+	if _has_tasks
+		_task_sleep 1000000 _place
+	elif isAwaited and (_is_null child.input) and (_is_null child.output) and (_is_null child.error)
+		ms(u32) 0xFFFFFFFF
+		if until > 0
+			ms = _cast<u32, int> ((((until - _os_now) / 1000000 + 1) max 0) min 86400000)
+		drop (WaitForSingleObject child.process ms)
+	else
+		_os_sleep 1
+
+fn _os_proc_code child(_os_proc_Child):ref -> option<int>
+	if (WaitForSingleObject child.process 0) != 0
+		ret none
+	code(u32) 0
+	drop (GetExitCodeProcess child.process code:mut)
+	// A program that ends with -1 is read as -1.
+	ret some (_cast<int, i32> (_bit_cast<i32, u32> code))
+
+// Asks the program to end; false when the system has no way to do that.
+fn _os_proc_ask _child(_os_proc_Child):ref -> bool
+	ret false
+
+fn _os_proc_kill child(_os_proc_Child):ref
+	if !(_is_null child.job)
+		drop (TerminateJobObject child.job 1)
+	if !(_is_null child.process)
+		drop (TerminateProcess child.process 1)
+		// The end takes a moment; after this the handles and the files of the child are free.
+		if _has_tasks
+			since _os_now
+			while (WaitForSingleObject child.process 0) != 0 and _os_now - since < 5000000000
+				_task_sleep 1000000 _place
+		else
+			drop (WaitForSingleObject child.process 5000)
+
+fn _os_proc_release child(_os_proc_Child):mut
+	_os_proc_close child.input:mut
+	_os_proc_close child.output:mut
+	_os_proc_close child.error:mut
+	_os_proc_close child.process:mut
+	_os_proc_close child.job:mut
+
+fn _os_proc_outlive_break isOn(bool)
+	wasOn (_load (_word _PROC_DEAF)) != 0
+	if isOn == wasOn
+		ret
+	// Windows can also be told to ignore Ctrl+C, but every program that is started would inherit that.
+	if isOn
+		_atomic_store (_word _PROC_BREAK) 0
+		drop (SetConsoleCtrlHandler _break_note 1)
+		_store (_word _PROC_DEAF) 1
+	else
+		drop (SetConsoleCtrlHandler _break_note 0)
+		_store (_word _PROC_DEAF) 0
+
+fn:inline _os_proc_system -> str
+	ret "windows-x64"
+
+fn:safe _os_proc_own_path -> str
+	text _buf_new<u16> 32768
+	got GetModuleFileNameW (_null<u8>) text.items.data 32768
+	if got == 0 or got >= 32768
+		fail _os_error "file" GetLastError
+	ret _os_narrow text.items.data (_cast<int, u32> got)

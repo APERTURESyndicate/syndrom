@@ -1,0 +1,378 @@
+// A file `locales/ru.synx`: its messages, each read into pieces, and the places of its lines.
+use std/mem
+use std/synx
+use diag
+use wide
+use locales/rules
+use locales/text as pieces
+
+struct:pub Message
+	pieces(list<pieces.Piece>):pub
+	isEmpty(bool):pub
+	span(diag.Span):pub
+
+struct:pub Fallback
+	tag(str):pub
+	span(diag.Span):pub
+
+// A message with a mistake is in `broken`: it is there, but nothing more is said of it.
+struct:pub LocaleFile
+	tag(str):pub
+	// `locales/ru.synx`, for messages.
+	name(str):pub
+	fallback(option<Fallback>):pub
+	messages(map<str, shared<Message>>):pub
+	broken(set<str>):pub
+	sections(set<str>):pub
+	// The file as a whole was turned down: which messages it has is not known.
+	isRefused(bool):pub
+	top(diag.Span):pub
+
+NAME_LIMIT:const 60
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+// A word for the library in braces.
+fn is_service key(str) -> bool
+	ret key.len > 1 and key starts "{{" and key ends "}}"
+
+fn joined path(list<str>) -> str
+	ret path join "."
+
+fn within path(list<str>) name(str) -> list<str>
+	inner path clone
+	inner add (name clone)
+	ret inner
+
+// The format gives values without their places: the lines are found by the indents, as the format itself finds them.
+struct Places
+	file(int)
+	source(list<str>)
+	lines(map<str, int>)
+	repeated(list<Repeated>)
+
+struct Repeated
+	key(str)
+	line(int)
+
+struct Open
+	indent(int)
+	key(str)
+
+fn is_no_key line(str) -> bool
+	ret line starts "#" or line starts "//" or line starts "!" or line starts "- "
+
+fn places_of file(int) whole(str) -> Places
+	found(map<str, int>)
+	// The mark in front of a text stands for a space.
+	source (whole replace "\u{FEFF}" " ") lines
+	it Places file source:own found []
+	form:regex raw "^([^\s\[:(]+)\S*\s*(.*)$"
+	open(list<Open>) []
+	block -1
+	isComment false
+	for at, line:ref in it.source
+		said line trim
+		indent line.len - line.trim_start.len
+		if said == "" or (block >= 0 and indent > block)
+			next
+		block = -1
+		if said == "###"
+			isComment = !isComment
+		if isComment or (is_no_key said)
+			next
+		key said clone
+		isBlock false
+		match (form captures said)
+			some groups
+				key = (groups.1 or "") clone
+				isBlock = (groups.2 or "") starts "|"
+			none -> pass
+		while (is_inside open indent)
+			drop open.pop
+		open add (Open indent key:own)
+		names(list<str>) []
+		for one:ref in open
+			names add (one.key clone)
+		path joined names
+		if it.lines has path
+			it.repeated add (Repeated path:own (at + 1))
+		else
+			it.lines set path:own (at + 1)
+		if isBlock
+			block = indent
+	ret it
+
+fn is_inside open(list<Open>) indent(int) -> bool
+	match (open get (open.len - 1))
+		some last -> ret last.indent >= indent
+		none -> ret false
+
+fn line_at places(Places) line(int) -> diag.Span
+	source(ref str) places.source.(line - 1) or ""
+	size source.trim.len
+	ret diag.Span places.file line (source.len - source.trim_start.len + 1) (size max 1)
+
+fn place_of places(Places) path(list<str>) -> diag.Span
+	ret line_at places (places.lines get (joined path) or 1)
+
+struct Reader
+	languages(shared<map<str, rules.Language>>)
+	places(Places)
+	diags(list<diag.Diag>)
+
+fn note<T> diags(list<diag.Diag>):mut got(result<T, diag.Wrong>):own -> bool
+	match got:own
+		ok _ -> ret true
+		err why
+			diags add (diag.taken why:own)
+			ret false
+
+// `file` is the number of the name in `diag.Files`.
+fn:pub read_file tag(str) name(str) file(int) source(str) languages(shared<map<str, rules.Language>>) diags(list<diag.Diag>):mut -> LocaleFile
+	parts name split "/"
+	short (parts skip ((parts.len - 2) max 0)) join "/"
+	messages(map<str, shared<Message>>)
+	broken(set<str>)
+	sections(set<str>)
+	top diag.Span file 1 1 1
+	made LocaleFile (tag clone) short:own none messages broken sections false top
+	drop (note diags:mut (check_tag tag top))
+	reader Reader (languages clone) (places_of file source) []
+	got(result<unit, diag.Wrong>) read_all reader:mut made:mut source
+	made.isRefused = !(note reader.diags:mut got:own)
+	diags add (mem.take reader.diags:mut)
+	ret made
+
+fn read_all reader(Reader):mut file(LocaleFile):mut source(str) -> result<unit, diag.Wrong>
+	for one:ref in reader.places.repeated
+		reader.diags add (diag.taken (wrong "E2001" (line_at reader.places one.line) "the key `{one.key}` is already above"))
+	top file.top
+	match (synx.parse_static:safe source)
+		ok data
+			match data
+				SynxValue.Record all
+					match (all get "{{fallback}}")
+						some said
+							span place_of reader.places ["{{fallback}}"]
+							match said
+								SynxValue.Text tag -> file.fallback = some (Fallback (tag clone) span)
+								_ -> ret err (wrong "E7001" span "the fallback language is written as a tag: {{fallback}} en")
+						none -> pass
+					read_section reader:mut file:mut all []
+				_ -> pass
+			ret ok
+		err why -> ret err (wrong "E7001" top (why.message clone))
+
+fn check_tag tag(str) top(diag.Span) -> result<unit, diag.Wrong>
+	language rules.language_of tag
+	new_ ""
+	match language
+		"no" -> new_ = "nb"
+		"iw" -> new_ = "he"
+		"in" -> new_ = "id"
+		_ -> pass
+	if new_ != ""
+		rest tag slice 2 (tag.len - 2) or ""
+		ret err (wrong "E5001" top "the language `{tag}` is now called `{new_}`: rename the file to {new_}{rest}.synx")
+	form:regex raw "[a-z]{2,3}(-[A-Z][a-z]{3})?(-([A-Z]{2}|[0-9]{3}))?"
+	if !(form matches tag)
+		ret err (wrong "E5001" top "the name of a file in the locales folder is a language tag, such as ru.synx, pt-BR.synx or zh-Hant.synx, not `{tag}`")
+	ret ok
+
+// Whole numbers first, from the least, and then the others as they stand: the order in which the messages lie in a program.
+fn keys_of all(fields<SynxValue>) -> list<str>
+	numbers(list<int>) []
+	names(list<str>) []
+	for key:own in all.keys
+		number key.to_int or -1
+		if number >= 0 and number < 4294967295 and "{number}" == key
+			numbers add number
+		else
+			names add key:own
+	numbers sort
+	made(list<str>) []
+	for number in numbers
+		made add "{number}"
+	made add names:own
+	ret made
+
+fn read_section reader(Reader):mut file(LocaleFile):mut all(fields<SynxValue>) path(list<str>)
+	for name:ref in (keys_of all)
+		if path.is_empty and name == "{{fallback}}"
+			next
+		inner within path name
+		match (all get name)
+			some value
+				got(result<unit, diag.Wrong>) read_entry reader:mut file:mut value inner
+				if !(note reader.diags:mut got:own)
+					file.broken add (joined inner)
+			none -> pass
+
+fn has_choice all(fields<SynxValue>) -> bool
+	for key:ref in all.keys
+		if (is_service key)
+			ret true
+	ret false
+
+fn read_entry reader(Reader):mut file(LocaleFile):mut value(SynxValue) path(list<str>) -> result<unit, diag.Wrong>
+	span place_of reader.places path
+	name(ref str) path.(path.len - 1) or ""
+	if (is_service name)
+		ret err (wrong "E7001" span "{name} is a word of the locale file format: `{{fallback}}` goes at the top of the file, and a choice such as `{{count}} plural` inside a message")
+	match value
+		SynxValue.Record all
+			if !(has_choice all)
+				file.sections add (joined path)
+				read_section reader:mut file:mut all path
+				ret ok
+		_ -> pass
+	found read_value:pass reader file.tag value path
+	isEmpty found.is_empty
+	file.messages set (joined path) (shared (Message found:own isEmpty span))
+	ret ok
+
+fn show value(SynxValue) -> str
+	match value
+		SynxValue.Bool is -> ret "{is}"
+		SynxValue.Integer number -> ret "{number}"
+		SynxValue.Float number -> ret wide.show_float number
+		_ -> ret ""
+
+// A text or a choice between texts.
+fn read_value reader(Reader) tag(str) value(SynxValue) path(list<str>) -> result<list<pieces.Piece>, diag.Wrong>
+	span place_of reader.places path
+	key joined path
+	match value
+		SynxValue.Record all -> ret ok [(read_choice:pass reader tag all path)]
+		SynxValue.List _ -> ret err (wrong "E2101" span "`{key}`: a translation is text, but this is a list")
+		SynxValue.Text said
+			if said starts "\"" and !(said ends "\"")
+				ret err (wrong "E7001" span "`{key}`: the quote is not closed; ` #` and ` //` start a comment in SYNX even inside quotes, so write such text as a `|` block")
+			ret pieces.read_template (said replace "\r\n" "\n") span
+		_ -> ret err (wrong "E2101" span "`{key}`: a translation is text, put it in quotes: \"{show value}\"")
+
+fn mode_of value(option<ref SynxValue>) -> option<pieces.Mode>
+	match value
+		some said
+			match said
+				SynxValue.Text word
+					match word
+						"plural" -> ret some pieces.Mode.Plural
+						"ordinal" -> ret some pieces.Mode.Ordinal
+						"select" -> ret some pieces.Mode.Select
+						_ -> pass
+				_ -> pass
+		none -> pass
+	ret none
+
+fn read_choice reader(Reader) tag(str) all(fields<SynxValue>) path(list<str>) -> result<pieces.Piece, diag.Wrong>
+	keys keys_of all
+	services(list<str>) []
+	for key:ref in keys
+		if (is_service key)
+			services add (key clone)
+	head(ref str) services.0 or ""
+	match (services get 1)
+		some other -> ret err (wrong "E7001" (place_of reader.places (within path other)) "a message has one choice: a second one goes inside a variant of the first")
+		none -> pass
+	span place_of reader.places (within path head)
+	mode(pieces.Mode) pieces.Mode.Select
+	match (mode_of (all get head))
+		some found -> mode = found
+		none -> ret err (wrong "E7001" span "`plural`, `ordinal` or `select` is expected after {head}")
+	name head slice 1 (head.len - 2) or ""
+	if !(pieces.is_name name)
+		ret err (wrong "E7001" span "a parameter name is expected in {head}")
+	branches(list<pieces.Branch>) []
+	for key:ref in keys
+		if key == head
+			next
+		match (all get key)
+			some value -> branches add (pieces.Branch (key clone) (read_value:pass reader tag value (within path key)))
+			none -> pass
+	if mode == pieces.Mode.Select
+		ret ok (pieces.Piece.Choice name:own mode (options:pass branches:own span) span)
+	known rules.categories_of reader.languages tag (mode == pieces.Mode.Ordinal)
+	check_forms:pass reader tag branches known path span
+	ret ok (pieces.Piece.Choice name:own mode (numbered branches:own) span)
+
+fn has_key branches(list<pieces.Branch>) key(str) -> bool
+	for branch:ref in branches
+		if branch.key == key
+			ret true
+	ret false
+
+// `true` and `false` need no `other`: there is nothing else.
+fn options branches(list<pieces.Branch>):own span(diag.Span) -> result<list<pieces.Branch>, diag.Wrong>
+	isBool branches.len == 2 and (has_key branches "true") and (has_key branches "false")
+	if !isBool and !(has_key branches "other")
+		ret err (wrong "E5001" span "`select` needs an `other` variant for everything that is not named")
+	isLong branches.len > NAME_LIMIT
+	for branch:ref in branches
+		if branch.key.bytes > NAME_LIMIT
+			isLong = true
+	if isLong
+		ret err (wrong "E7001" span "`select` has at most {NAME_LIMIT} variants, and the name of each is at most {NAME_LIMIT} bytes long")
+	made(list<pieces.Branch>) []
+	last(list<pieces.Branch>) []
+	for branch:own in branches:own
+		if branch.key == "other"
+			branch.key = "*"
+			last add branch:own
+		else
+			branch.key = "'{branch.key}"
+			made add branch:own
+	made add last:own
+	ret ok made:own
+
+// Whether it is an exact number, `0` or `12`, that a program can count with.
+fn is_exact key(str) -> bool
+	ret key.is_digit and key.len <= 15 and (key == "0" or !(key starts "0"))
+
+fn check_forms reader(Reader) tag(str) branches(list<pieces.Branch>) known(option<rules.Categories>) path(list<str>) span(diag.Span) -> result<unit, diag.Wrong>
+	forms(list<str>) ["other"]
+	required(list<str>) ["other"]
+	match known
+		some found
+			forms = found.known clone
+			required = found.required clone
+		none -> pass
+	for branch:ref in branches
+		key(ref str) branch.key
+		if (is_exact key) or forms has key
+			next
+		at place_of reader.places (within path key)
+		if !(rules.is_category key)
+			ret err (wrong "E7001" at "`{key}` is not a plural form: there are {forms join ", "} and the exact numbers 0, 1, 2")
+		why "the library does not know the plural rules of the language {tag}"
+		if known.is_some
+			why = "the language {tag} has no form `{key}`"
+		ret err (wrong "E5001" at "{why}; there are: {forms join ", "}")
+	lacking(list<str>) []
+	for form:ref in required
+		if !(has_key branches form)
+			lacking add (form clone)
+	if !lacking.is_empty
+		ret err (wrong "E5001" span "missing plural forms: {lacking join ", "} (language {tag})")
+	ret ok
+
+// The exact numbers go first, `other` last: a program takes the first branch that fits.
+fn numbered branches(list<pieces.Branch>):own -> list<pieces.Branch>
+	exact(list<pieces.Branch>) []
+	forms(list<pieces.Branch>) []
+	last(list<pieces.Branch>) []
+	for branch:own in branches:own
+		if branch.key == "other"
+			branch.key = "*"
+			last add branch:own
+		elif (rules.is_category branch.key)
+			branch.key = "#{rules.letter_of branch.key}"
+			forms add branch:own
+		else
+			branch.key = "={branch.key}"
+			exact add branch:own
+	exact add forms:own
+	exact add last:own
+	ret exact

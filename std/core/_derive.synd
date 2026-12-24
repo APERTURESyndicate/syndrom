@@ -1,0 +1,637 @@
+// What `:json`, `:synx` and `:debug` write code for. The code itself is made by compiler/src/sema/derive.ts:
+// a value is read out of a tree that a parser has made, and JSON is written straight into the text.
+use std/json
+
+trait _Data
+	fn:safe _from_data value(SynxValue):take -> Self
+	fn:safe _to_data self:ref -> SynxValue
+	fn:safe _to_json self:ref out(str):mut
+
+// The markers themselves: a type goes only into the formats that it names.
+trait _Json
+	pass
+
+trait _Synx
+	pass
+
+// Both trees have the same variants in the same order.
+fn _as_data value(JsonValue):take -> SynxValue
+	made _load (_ptr_cast<SynxValue, JsonValue> (_addr value))
+	_forget value
+	ret made
+
+// Errors. A message starts with ": " until it gets the name of the place, and has the place in the text at its end.
+fn:cold _wrong text(str):ref -> Error
+	ret Error.Decode ": {text}"
+
+fn _kind_of value(SynxValue):ref -> str
+	match value
+		SynxValue.Null -> ret "null"
+		SynxValue.Bool _ -> ret "bool"
+		SynxValue.Integer _ -> ret "an integer"
+		SynxValue.Float _ -> ret "a float"
+		SynxValue.Text _ -> ret "text"
+		SynxValue.List _ -> ret "a list"
+		SynxValue.Record _ -> ret "a record"
+
+fn:cold _wrong_kind wanted(str):ref kind(str):ref -> Error
+	ret _wrong "expected {wanted}, found {kind}"
+
+// A key of a stranger inside a message: one that could be taken for a part of the message, or steer a terminal, stands
+// there as JSON has it.
+fn:cold _shown_key key(str):ref -> str
+	isPlain key.len > 0 and (key._byte 0) != 58 and (key._byte 0) != 34
+	at 0
+	while isPlain and at < key.len
+		isPlain = (key._byte at) >= 32
+		at += 1
+	if isPlain
+		ret key clone
+	out _str_new (key.len + 2)
+	_json_put_text out:mut key
+	ret out
+
+fn:cold _under name(str):ref place(u32) wrong(Error):take -> Error
+	key _shown_key name
+	if wrong.message.starts ":"
+		end ""
+		if place > 0
+			end = "\u{1}{place}"
+		ret Error (wrong.code clone) "{key}{wrong.message}{end}" none
+	ret Error (wrong.code clone) "{key}.{wrong.message}" none
+
+fn:cold _wrong_key key(str):ref place(u32) type(str):ref -> Error
+	ret _under key place (_wrong "`{type}` has no such field")
+
+fn:cold _wrong_limit key(str):ref place(u32) limit(str):ref -> Error
+	ret _under key place (_wrong "the value is outside {limit}")
+
+fn:cold _wrong_variant name(str):ref type(str):ref -> Error
+	ret _wrong "`{type}` has no variant `{_shown_key name}`"
+
+fn:cold _needs_fields name(str):ref fields(str):ref -> Error
+	ret _wrong "the variant `{name}` has fields: a record with one key `{name}` is needed, with {fields} under it"
+
+fn:cold _has_no_fields name(str):ref -> Error
+	ret _wrong "the variant `{name}` has no fields: instead of a record the plain name `{name}` is needed"
+
+// The error for whoever has asked for the value; `text` tells the line that a byte of JSON stands in.
+fn:cold _end_error wrong(Error):take text(str):ref -> Error
+	message wrong.message clone
+	if message.starts ": "
+		message = _str_of (_at message.data 2) (message.len - 2)
+	line 0
+	parts message split "\u{1}"
+	if parts.len == 2
+		line = int.parse:safe (parts.1 or "") or 0
+		if text.len > 0
+			line = 1 + (_count_lines text (line min text.len))
+		message = "{parts.0 or ""} (line {line})"
+	ret Error (wrong.code clone) message none
+
+// The same for a value that nobody has read as text: it has no lines.
+fn:cold _bare_error wrong(Error):take -> Error
+	parts wrong.message split "\u{1}"
+	ret _end_error (Error (wrong.code clone) "{parts.0 or ""}" none) ""
+
+fn _count_lines text(str):ref size(int) -> int
+	count 0
+	at 0
+	while at < size
+		if (text._byte at) == 10
+			count += 1
+		at += 1
+	ret count
+
+// Reading.
+fn:safe _open_record value(SynxValue):take -> _FieldsDrain<SynxValue>
+	kind _kind_of value
+	match value:own
+		SynxValue.Record all -> ret all:own _drain
+		_ -> fail _wrong_kind "a record" kind
+
+fn:safe _in_field<T:_Data> key(str):ref place(u32) value(SynxValue):take -> T
+	match T._from_data:safe value
+		ok made -> ret made
+		err wrong -> fail _under key place wrong
+
+// What is wrong with a secret is told without a word of the value.
+fn:safe _in_secret<T:_Data> key(str):ref place(u32) value(SynxValue):take type(str):ref -> T
+	match T._from_data:safe value
+		ok made -> ret made
+		err _ -> fail _under key place (_wrong "the value does not fit the type {type}; it is not shown because the field is marked `:secret`")
+
+fn:safe _got<T> value(option<T>):take key(str):ref -> T
+	match value:own
+		some found -> ret found
+		none -> fail _under key 0 (_wrong "the field is required but missing")
+
+fn:safe _int_of<T:_Int> value(SynxValue):take low(int) high(int) -> T
+	kind _kind_of value
+	match value:own
+		SynxValue.Integer number
+			if number < low or number > high
+				fail _wrong "number {number} is outside {low}..{high}"
+			ret _cast<T, int> number
+		_ -> fail _wrong_kind "an integer" kind
+
+impl _Data for i64
+	fn:safe _from_data value(SynxValue):take -> i64
+		kind _kind_of value
+		match value:own
+			SynxValue.Integer number -> ret number
+			_ -> fail _wrong_kind "an integer" kind
+
+	fn:safe _to_data self:ref -> SynxValue
+		ret SynxValue.Integer self
+
+	fn:safe _to_json self:ref out(str):mut
+		self.fmt out:mut
+
+impl _Data for i32
+	fn:safe _from_data value(SynxValue):take -> i32
+		ret _int_of<i32>:pass value (-2147483648) 2147483647
+
+	fn:safe _to_data self:ref -> SynxValue
+		ret SynxValue.Integer self
+
+	fn:safe _to_json self:ref out(str):mut
+		self.fmt out:mut
+
+impl _Data for i16
+	fn:safe _from_data value(SynxValue):take -> i16
+		ret _int_of<i16>:pass value (-32768) 32767
+
+	fn:safe _to_data self:ref -> SynxValue
+		ret SynxValue.Integer self
+
+	fn:safe _to_json self:ref out(str):mut
+		self.fmt out:mut
+
+impl _Data for i8
+	fn:safe _from_data value(SynxValue):take -> i8
+		ret _int_of<i8>:pass value (-128) 127
+
+	fn:safe _to_data self:ref -> SynxValue
+		ret SynxValue.Integer self
+
+	fn:safe _to_json self:ref out(str):mut
+		self.fmt out:mut
+
+impl _Data for u32
+	fn:safe _from_data value(SynxValue):take -> u32
+		ret _int_of<u32>:pass value 0 4294967295
+
+	fn:safe _to_data self:ref -> SynxValue
+		ret SynxValue.Integer (_cast<int, u32> self)
+
+	fn:safe _to_json self:ref out(str):mut
+		self.fmt out:mut
+
+impl _Data for u16
+	fn:safe _from_data value(SynxValue):take -> u16
+		ret _int_of<u16>:pass value 0 65535
+
+	fn:safe _to_data self:ref -> SynxValue
+		ret SynxValue.Integer (_cast<int, u16> self)
+
+	fn:safe _to_json self:ref out(str):mut
+		self.fmt out:mut
+
+impl _Data for u8
+	fn:safe _from_data value(SynxValue):take -> u8
+		ret _int_of<u8>:pass value 0 255
+
+	fn:safe _to_data self:ref -> SynxValue
+		ret SynxValue.Integer (_cast<int, u8> self)
+
+	fn:safe _to_json self:ref out(str):mut
+		self.fmt out:mut
+
+impl _Data for u64
+	fn:safe _from_data value(SynxValue):take -> u64
+		ret _int_of<u64>:pass value 0 9223372036854775807
+
+	fn:safe _to_data self:ref -> SynxValue
+		number _cast<int, u64> self
+		if number < 0
+			fail Error.Encode ": the number is greater than 9223372036854775807, and SYNX integers are no greater than that"
+		ret SynxValue.Integer number
+
+	fn:safe _to_json self:ref out(str):mut
+		self.fmt out:mut
+
+impl _Data for f64
+	fn:safe _from_data value(SynxValue):take -> f64
+		kind _kind_of value
+		match value:own
+			SynxValue.Float number -> ret number
+			SynxValue.Integer number -> ret _cast<f64, int> number
+			_ -> fail _wrong_kind "a number" kind
+
+	fn:safe _to_data self:ref -> SynxValue
+		ret SynxValue.Float self
+
+	fn:safe _to_json self:ref out(str):mut
+		if (self - self) != 0.0
+			fail Error.Encode ": JSON has no number {self}"
+		_put_float out:mut self false
+
+impl _Data for f32
+	fn:safe _from_data value(SynxValue):take -> f32
+		wide(f64) f64._from_data:pass value
+		made _cast<f32, f64> wide
+		if made - made != 0.0 and wide - wide == 0.0
+			fail _wrong "number {wide} does not fit in an f32"
+		ret made
+
+	fn:safe _to_data self:ref -> SynxValue
+		ret SynxValue.Float (_cast<f64, f32> self)
+
+	fn:safe _to_json self:ref out(str):mut
+		if (self - self) != 0.0
+			fail Error.Encode ": JSON has no number {self}"
+		_put_float out:mut self false
+
+impl _Data for bool
+	fn:safe _from_data value(SynxValue):take -> bool
+		kind _kind_of value
+		match value:own
+			SynxValue.Bool flag -> ret flag
+			_ -> fail _wrong_kind "bool" kind
+
+	fn:safe _to_data self:ref -> SynxValue
+		ret SynxValue.Bool self
+
+	fn:safe _to_json self:ref out(str):mut
+		self.fmt out:mut
+
+impl _Data for str
+	fn:safe _from_data value(SynxValue):take -> str
+		kind _kind_of value
+		match value:own
+			SynxValue.Text text -> ret text
+			_ -> fail _wrong_kind "text" kind
+
+	fn:safe _to_data self:ref -> SynxValue
+		ret SynxValue.Text (self clone)
+
+	fn:safe _to_json self:ref out(str):mut
+		_json_put_text out:mut self
+
+impl<T:_Data> _Data for option<T>
+	fn:safe _from_data value(SynxValue):take -> option<T>
+		if value is_null
+			ret none
+		ret some (T._from_data:pass value)
+
+	fn:safe _to_data self:ref -> SynxValue
+		match self
+			some value -> ret value._to_data:pass
+			none -> ret SynxValue.Null
+
+	fn:safe _to_json self:ref out(str):mut
+		match self
+			some value -> value._to_json:pass out:mut
+			none -> out add "null"
+
+impl<T:_Data> _Data for box<T>
+	fn:safe _from_data value(SynxValue):take -> box<T>
+		ret box.new (T._from_data:pass value)
+
+	fn:safe _to_data self:ref -> SynxValue
+		inner _ref self.data
+		ret inner._to_data:pass
+
+	fn:safe _to_json self:ref out(str):mut
+		inner _ref self.data
+		inner._to_json:pass out:mut
+
+// Every owner reads and writes the same value; what is read back has one owner each time.
+impl<T:_Data> _Data for shared<T>
+	fn:safe _from_data value(SynxValue):take -> shared<T>
+		ret shared.new (T._from_data:pass value)
+
+	fn:safe _to_data self:ref -> SynxValue
+		inner _shared_value self
+		ret inner._to_data:pass
+
+	fn:safe _to_json self:ref out(str):mut
+		inner _shared_value self
+		inner._to_json:pass out:mut
+
+impl<T:_Data> _Data for list<T>
+	fn:safe _from_data value(SynxValue):take -> list<T>
+		kind _kind_of value
+		match value:own
+			SynxValue.List items
+				made _list_new<T> items.len
+				for item in items:own
+					match T._from_data:safe item
+						ok one -> made._push one
+						err wrong -> fail _under "{made.len}" 0 wrong
+				ret made
+			_ -> fail _wrong_kind "a list" kind
+
+	fn:safe _to_data self:ref -> SynxValue
+		made _list_new<SynxValue> self.len
+		for item:ref in self
+			made._push (item._to_data:pass)
+		ret SynxValue.List made
+
+	fn:safe _to_json self:ref out(str):mut
+		out._put_byte 91
+		isNext false
+		for item:ref in self
+			if isNext
+				out._put_byte 44
+			isNext = true
+			item._to_json:pass out:mut
+		out._put_byte 93
+
+fn:safe _items_from<L:_Data> value(SynxValue):take -> L
+	ret L._from_data:pass value
+
+// A buffer is written as a list is.
+impl<T:_Data> _Data for buf<T>
+	fn:safe _from_data value(SynxValue):take -> buf<T>
+		items _items_from<list<T>>:pass value
+		ret buf<T> items
+
+	fn:safe _to_data self:ref -> SynxValue
+		ret self.items._to_data:pass
+
+	fn:safe _to_json self:ref out(str):mut
+		self.items._to_json:pass out:mut
+
+impl<T:_Data> _Data for map<str, T>
+	fn:safe _from_data value(SynxValue):take -> map<str, T>
+		left _open_record:pass value
+		made(map<str, T>)
+		loop
+			match left._next
+				none -> ret made
+				some one
+					match one:own
+						field key part place _
+							name key clone
+							made set name:own (_in_field<T>:pass key place part)
+
+	fn:safe _to_data self:ref -> SynxValue
+		all(fields<SynxValue>) fields.new
+		for key, item in self
+			all set (key clone) (item._to_data:pass)
+		ret SynxValue.Record all
+
+	fn:safe _to_json self:ref out(str):mut
+		out._put_byte 123
+		isNext false
+		for key, item in self
+			if isNext
+				out._put_byte 44
+			isNext = true
+			_json_put_text out:mut key
+			out._put_byte 58
+			item._to_json:pass out:mut
+		out._put_byte 125
+
+// A part whose shape nobody has promised.
+impl _Data for SynxValue
+	fn:safe _from_data value(SynxValue):take -> SynxValue
+		ret value
+
+	fn:safe _to_data self:ref -> SynxValue
+		ret self clone
+
+	fn:safe _to_json self:ref out(str):mut
+		if !(_synx_put_json out:mut self false -1 0)
+			fail Error.Encode ": JSON has no infinity or NaN"
+
+impl _Data for JsonValue
+	fn:safe _from_data value(SynxValue):take -> JsonValue
+		made _load (_ptr_cast<JsonValue, SynxValue> (_addr value))
+		_forget value
+		ret made
+
+	fn:safe _to_data self:ref -> SynxValue
+		ret _as_data (self clone)
+
+	fn:safe _to_json self:ref out(str):mut
+		if !(_json_put out:mut self -1 0)
+			fail Error.Encode ": JSON has no infinity or NaN"
+
+impl _Json for JsonValue
+	pass
+
+impl _Synx for SynxValue
+	pass
+
+impl<T:_Json> _Json for list<T>
+	pass
+
+impl<T:_Synx> _Synx for list<T>
+	pass
+
+impl<T:_Json> _Json for shared<T>
+	pass
+
+impl<T:_Synx> _Synx for shared<T>
+	pass
+
+impl<T:_Json> _Json for box<T>
+	pass
+
+impl<T:_Synx> _Synx for box<T>
+	pass
+
+impl<T:_Json> _Json for map<str, T>
+	pass
+
+impl<T:_Synx> _Synx for map<str, T>
+	pass
+
+impl<T:_Json> _Json for option<T>
+	pass
+
+impl<T:_Synx> _Synx for option<T>
+	pass
+
+impl _Json for str
+	pass
+
+impl _Synx for str
+	pass
+
+impl<T:_Num> _Json for T
+	pass
+
+impl<T:_Num> _Synx for T
+	pass
+
+impl _Json for bool
+	pass
+
+impl _Synx for bool
+	pass
+
+// `User:from_json:safe text`.
+fn:safe _read_json<T:_Data+_Json> text(str):ref -> T
+	tree json.parse:pass text
+	match T._from_data:safe (_as_data tree)
+		ok made -> ret made
+		err wrong -> fail _end_error wrong text
+
+// A record of `.synx` that the compiler has checked and put into the program as JSON (`_static_piece`).
+fn _static_again<T:_Data+_Synx> piece(str):ref -> T
+	match json.parse:safe piece
+		ok tree
+			match T._from_data:safe (_as_data tree)
+				ok made -> ret made
+				err wrong -> _trap (wrong.message clone)
+		err wrong -> _trap (wrong.message clone)
+
+// `Player:from:safe data`.
+fn:safe _read_data<T:_Data+_Synx> value(SynxValue):ref -> T
+	ret _of_data<T>:pass (value clone)
+
+fn:safe _of_data<T:_Data> value(SynxValue):take -> T
+	match T._from_data:safe value
+		ok made -> ret made
+		err wrong -> fail _end_error wrong ""
+
+fn:pub:safe to_json<T:_Data+_Json> value(T):ref -> str
+	out _str_new 256
+	match value._to_json:safe out:mut
+		ok _ -> ret out
+		err wrong -> fail _end_error wrong ""
+
+fn:pub:safe to_synx<T:_Data+_Synx> value(T):ref -> SynxValue
+	match value._to_data:safe
+		ok made -> ret made
+		err wrong -> fail _end_error wrong ""
+
+fn:pub:safe:cut load_synx<T:_Data+_Synx> path(str):ref -> T
+	ret _synx_at<T>:pass path (_of_data<T>:safe (load_synx:pass path))
+
+fn:pub:safe:cut load_synxb<T:_Data+_Synx> path(str):ref -> T
+	ret _synx_at<T>:pass path (_of_data<T>:safe (load_synxb:pass path))
+
+fn:pub:safe load_synxl<T:_Data+_Synx> path(str):ref -> list<T>
+	records load_synxl:pass path
+	made _list_new<T> records.len
+	for record in records:own
+		made._push (_synx_at<T>:pass "{path}: record {made.len + 1}" (_of_data<T>:safe record))
+	ret made
+
+fn:pub:safe save_synx<T:_Data+_Synx> path(str):ref value(T):ref
+	save_synx:pass path (to_synx:pass value)
+
+fn:pub:safe save_synxb<T:_Data+_Synx> path(str):ref value(T):ref
+	save_synxb:pass path (to_synx:pass value)
+
+fn:pub:safe append_synxl<T:_Data+_Synx> path(str):ref entry(T):ref
+	append_synxl:pass path (to_synx:pass entry)
+
+// What `:debug` prints of a field: as `print` does, but with text in quotes and a word for a value that is not there.
+trait _Show
+	fn _show self:ref out(str):mut
+
+impl<T:_Int> _Show for T
+	fn _show self:ref out(str):mut
+		self.fmt out:mut
+
+impl<T:_Float> _Show for T
+	fn _show self:ref out(str):mut
+		self.fmt out:mut
+
+impl _Show for bool
+	fn _show self:ref out(str):mut
+		self.fmt out:mut
+
+impl _Show for str
+	fn _show self:ref out(str):mut
+		_json_put_text out:mut self
+
+impl _Show for range
+	fn _show self:ref out(str):mut
+		self.fmt out:mut
+
+impl _Show for duration
+	fn _show self:ref out(str):mut
+		self.fmt out:mut
+
+impl _Show for Error
+	fn _show self:ref out(str):mut
+		self.fmt out:mut
+
+impl _Show for SynxValue
+	fn _show self:ref out(str):mut
+		self.fmt out:mut
+
+impl _Show for JsonValue
+	fn _show self:ref out(str):mut
+		self.fmt out:mut
+
+impl<T:_Show> _Show for option<T>
+	fn _show self:ref out(str):mut
+		match self
+			some value -> value._show out:mut
+			none -> out add "none"
+
+impl<T:_Show> _Show for box<T>
+	fn _show self:ref out(str):mut
+		inner _ref self.data
+		inner._show out:mut
+
+impl<T:_Show> _Show for shared<T>
+	fn _show self:ref out(str):mut
+		inner _shared_value self
+		inner._show out:mut
+
+impl<T:_Show> _Show for list<T>
+	fn _show self:ref out(str):mut
+		_show_items out:mut self.data self.len
+
+impl<T:_Show, N> _Show for array<T, N>
+	fn _show self:ref out(str):mut
+		out add "["
+		at 0
+		for item:ref in self
+			if at > 0
+				out add ", "
+			item._show out:mut
+			at += 1
+		out add "]"
+
+fn _show_items<T:_Show> out(str):mut data(ptr<T>) count(int)
+	out add "["
+	at 0
+	while at < count
+		if at > 0
+			out add ", "
+		(_ref (_at data at))._show out:mut
+		at += 1
+	out add "]"
+
+impl<K:_Show, V:_Show> _Show for map<K, V>
+	fn _show self:ref out(str):mut
+		out add "{{"
+		at 0
+		while at < self.len
+			if at > 0
+				out add ", "
+			entry _ref (_at self.entries at)
+			entry.key._show out:mut
+			out add " -> "
+			entry.value._show out:mut
+			at += 1
+		out add "}}"
+
+impl<T:_Show> _Show for set<T>
+	fn _show self:ref out(str):mut
+		out add "["
+		for at, item in self
+			if at > 0
+				out add ", "
+			item._show out:mut
+		out add "]"

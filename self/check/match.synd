@@ -1,0 +1,438 @@
+// `match`: what its patterns mean and which names they give; `coverage` says whether they are all there.
+use diag
+use table
+use wide
+use parse/ast
+use sema/closest
+use sema/defs as d
+use sema/hir
+use sema/notes
+use sema/program as p
+use sema/scope as names
+use sema/secret
+use sema/solve
+use sema/types as t
+use check/coverage as cover
+use check/cx
+use check/limits
+use check/paths
+use check/values
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+// What `match x:own` and `match x:mut` let the patterns do.
+struct:copy Mode
+	isOwn(bool)
+	isMut(bool)
+
+struct Seen
+	row(list<shared<cover.Shape>>)
+	isGuarded(bool)
+
+struct Subject
+	it(shared<ast.Expr>)
+	mark(str)
+
+fn is_mode name(str) -> bool
+	ret name == "own" or name == "mut" or name == "ref"
+
+fn subject_of it(shared<ast.Expr>) -> Subject
+	match it.kind
+		ast.ExprKind.Marked base markers
+			if markers.len == 1 and (is_mode (table.at markers 0).name)
+				ret Subject (base clone) ((table.at markers 0).name clone)
+		_ -> pass
+	ret Subject (it clone) ""
+
+fn is_item it(ast.Expr) -> bool
+	match it.kind
+		ast.ExprKind.Index _ _ -> ret true
+		ast.ExprKind.At _ _ -> ret true
+		_ -> ret false
+
+fn:pub match_stmt s(p.Program):mut it(shared<ast.Expr>) arms(list<ast.MatchArm>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	subject subject_of it
+	place cx.strip (p.expr:pass s:mut subject.it none)
+	// Like a field or a method, a pattern looks at what lies in a `box` or a `shared`; the library takes them apart itself.
+	if !(cx.module_of s).isStd
+		place = cx.bare s:mut place:own
+	type place.type clone
+	mode Mode (subject.mark == "own" or !(cx.is_place place)) (subject.mark == "mut")
+	if (t.is_error type)
+		ret ok (hir.make (hir.HirKind.Block [] none) type:own span)
+	if (t.is_unit type)
+		ret err (wrong "E2101" place.span "`match` needs a value, but this is `unit`")
+	if mode.isMut
+		cx.expect_mutable:pass s:mut place span
+		// `xs.0` that may be missing is an option made on the way: what is written into it is lost.
+		if !(cx.is_place place) and (is_item subject.it)
+			ret err (wrong "E3002" span "indexing gives an element for reading only; to change it, get it with `get_mut`: `match (xs get_mut 0)`")
+	isSecret secret.is_secret s place
+	limit limits.limit_of s place
+	if mode.isOwn
+		place = cx.take:pass s:mut place:own
+	made(list<hir.Arm>) []
+	seen(list<Seen>) []
+	for arm:ref in arms
+		cx.open_scope s:mut
+		got(result<hir.Arm, diag.Wrong>) arm_of s:mut arm type mode limit isSecret seen:mut
+		cx.close_scope s:mut
+		match (p.keep s:mut got:own)
+			some one -> made add one:own
+			none -> pass
+	if made.len == arms.len
+		match (cover.missing s.defs (open_rows seen) [(type clone)])
+			some found -> ret err (wrong "E2401" span "`match` does not cover everything: there is no branch for `{found.0 or ""}`")
+			none -> pass
+	gives t.Type.Unit
+	if made.len > 0 and (are_endless made)
+		gives = t.Type.Never
+	ret ok (hir.make (hir.HirKind.Match (shared place:own) mode.isOwn made:own) gives:own span)
+
+fn are_endless arms(list<hir.Arm>) -> bool
+	for arm:ref in arms
+		if !(t.is_never arm.body.type)
+			ret false
+	ret true
+
+// What the arms without a condition cover.
+fn open_rows seen(list<Seen>) -> list<list<shared<cover.Shape>>>
+	rows(list<list<shared<cover.Shape>>>) []
+	for one:ref in seen
+		if !one.isGuarded
+			rows add (one.row clone)
+	ret rows
+
+fn arm_of s(p.Program):mut arm(ast.MatchArm) type(t.Type) mode(Mode) limit(option<shared<t.Limit>>) isSecret(bool) seen(list<Seen>):mut -> result<hir.Arm, diag.Wrong>
+	pattern top_pattern:pass s:mut arm.pattern type mode limit
+	secret.hide_parts s:mut pattern isSecret
+	row [(cover.shape_of pattern)]
+	before open_rows seen
+	if before.len > 0 and !(cover.is_useful s.defs before row [(type clone)])
+		p.report s:mut (wrong "E2401" arm.pattern.span "unreachable branch: everything here is already matched above")
+	seen add (Seen row:own arm.guard.is_some)
+	guard(option<shared<hir.Hir>>) none
+	match arm.guard
+		some it
+			// The value is not taken apart before the condition has said yes: until then its parts are only looked at.
+			before_ s.cx.looked.len
+			s.cx.looked add (hir.bound_in pattern)
+			got(result<hir.Hir, diag.Wrong>) values.condition s:mut it "a branch condition"
+			s.cx.looked = s.cx.looked take before_
+			guard = some (shared got:pass)
+		none -> pass
+	body cx.arm_body s:mut arm.body
+	ret ok (hir.Arm pattern:own guard:own (shared body:own) arm.span)
+
+// Patterns.
+
+fn any_of type(t.Type) span(diag.Span) -> hir.Pattern
+	ret hir.Pattern (type clone) span hir.PatternKind.Any
+
+fn top_pattern s(p.Program):mut it(ast.Pattern) type(t.Type) mode(Mode) limit(option<shared<t.Limit>>) -> result<hir.Pattern, diag.Wrong>
+	match it.expr
+		none -> ret ok (any_of type it.span)
+		some written
+			match written.kind
+				ast.ExprKind.Name name
+					if (wrapper_of name) == "" and name != "_"
+						ret err (bare_name s name type written.span)
+				_ -> pass
+			ret pattern_of s:mut written type mode limit
+
+fn bare_name s(p.Program) name(str) type(t.Type) span(diag.Span) -> diag.Wrong
+	match (d.adt_of s.defs type)
+		some adt
+			if adt.isEnum
+				for variant:ref in adt.variants
+					if variant.name == name
+						ret wrong "E2001" span "a variant is written with the type name: `{adt.name}.{name}`"
+		none -> pass
+	ret wrong "E2001" span "`{name}` instead of a pattern: the `_` branch catches everything else"
+
+fn is_variant s(p.Program) name(str) type(t.Type) -> bool
+	match (d.adt_of s.defs type)
+		some adt
+			for variant:ref in adt.variants
+				if adt.isEnum and variant.name == name
+					ret true
+		none -> pass
+	ret false
+
+// The type whose variant is written without its name.
+fn wrapper_of name(str) -> str
+	match name
+		"some" -> ret "option"
+		"none" -> ret "option"
+		"ok" -> ret "result"
+		"err" -> ret "result"
+		_ -> ret ""
+
+fn no_pattern span(diag.Span) -> diag.Wrong
+	ret wrong "E1101" span "a pattern is a variant, a value, a range, a tuple or `_`"
+
+fn mismatch s(p.Program) type(t.Type) what(str) span(diag.Span) -> diag.Wrong
+	ret wrong "E2101" span "the pattern is {what}, but the value is `{cx.show s type}`"
+
+fn pattern_of s(p.Program):mut it(ast.Expr) outer(t.Type) whole(Mode) limit(option<shared<t.Limit>>) -> result<hir.Pattern, diag.Wrong>
+	span it.span
+	type t.deref_type outer
+	mode whole
+	// Whoever holds a reference does not own what it looks at.
+	if (t.is_ref outer)
+		mode = Mode false ((t.is_mut_ref outer) and (whole.isOwn or whole.isMut))
+	match it.kind
+		ast.ExprKind.Name name
+			if name == "_"
+				ret ok (any_of type span)
+			if (wrapper_of name) != ""
+				ret wrapped s:mut name [] type mode span
+			ret binding s:mut (ast.Ident (name clone) span) outer whole none limit
+		ast.ExprKind.Marked base markers
+			match base.kind
+				ast.ExprKind.Name name
+					if markers.len == 1
+						ret binding s:mut (ast.Ident (name clone) base.span) outer whole (some ((table.at markers 0) clone)) limit
+				_ -> pass
+		ast.ExprKind.None -> ret wrapped s:mut "none" [] type mode span
+		ast.ExprKind.Unit
+			if (t.is_unit type)
+				ret ok (any_of type span)
+			ret err (mismatch s type "unit" span)
+		ast.ExprKind.Int value
+			if (t.is_float type)
+				ret err (wrong "E2101" span "a float cannot be matched against a pattern: use `if`")
+			if !(t.is_int type)
+				ret err (mismatch s type "a number" span)
+			values.int_of:pass s:mut value (some (type clone)) span
+			ret ok (hir.Pattern type:own span (hir.PatternKind.Value (t.Scalar.Int value)))
+		ast.ExprKind.Bool value
+			if !(t.is_bool type)
+				ret err (mismatch s type "bool" span)
+			ret ok (hir.Pattern type:own span (hir.PatternKind.Value (t.Scalar.Bool value)))
+		ast.ExprKind.Str parts _
+			match (values.plain_text parts)
+				some said
+					if !(t.is_str type)
+						ret err (mismatch s type "str" span)
+					ret ok (hir.Pattern type:own span (hir.PatternKind.Text said:own))
+				none -> ret err (wrong "E1101" span "a string in a pattern has no `{{…}}`")
+		ast.ExprKind.Range from to -> ret range_pattern s:mut from to type span
+		ast.ExprKind.Tuple items -> ret tuple_pattern s:mut items type mode span
+		ast.ExprKind.Field base name -> ret variant_pattern s:mut base name [] type mode span
+		ast.ExprKind.Seq head args -> ret made_pattern s:mut head args type mode span
+		_ -> pass
+	ret err (no_pattern span)
+
+fn whole_of it(ast.Expr) -> option<wide.Wide>
+	match it.kind
+		ast.ExprKind.Int value -> ret some value
+		_ -> ret none
+
+fn range_pattern s(p.Program):mut from(ast.Expr) to(ast.Expr) type(t.Type) span(diag.Span) -> result<hir.Pattern, diag.Wrong>
+	if !(t.is_int type)
+		ret err (mismatch s type "an integer range" span)
+	match (whole_of from)
+		some min
+			match (whole_of to)
+				some max
+					values.int_of:pass s:mut min (some (type clone)) from.span
+					values.int_of:pass s:mut max (some (type clone)) to.span
+					if (wide.less max min)
+						ret err (wrong "E2401" span "empty range: the lower end is greater than the upper one")
+					ret ok (hir.Pattern (type clone) span (hir.PatternKind.Range min max))
+				none -> pass
+		none -> pass
+	ret err (wrong "E1101" span "the ends of a range in a pattern are numbers: 1..5")
+
+fn tuple_pattern s(p.Program):mut items(list<shared<ast.Expr>>) type(t.Type) mode(Mode) span(diag.Span) -> result<hir.Pattern, diag.Wrong>
+	match type
+		t.Type.Tuple types
+			if types.len != items.len
+				ret err (wrong "E2101" span "wrong number of elements in the pattern for `{cx.show s type}`: expected {types.len}, found {items.len}")
+			fields(list<hir.Pattern>) []
+			for at, item:ref in items
+				fields add (pattern_of:pass s:mut item (table.at types at) mode none)
+			ret ok (hir.Pattern (type clone) span (hir.PatternKind.Variant 0 fields:own))
+		_ -> ret err (mismatch s type "a tuple" span)
+
+fn made_pattern s(p.Program):mut head(ast.Expr) args(list<ast.Arg>) type(t.Type) mode(Mode) span(diag.Span) -> result<hir.Pattern, diag.Wrong>
+	parts(list<shared<ast.Expr>>) []
+	for arg:ref in args
+		match arg.tag
+			some tag -> ret err (wrong "E1101" tag.span "the fields in a pattern go in order, without tags")
+			none -> parts add (arg.value clone)
+	match head.kind
+		ast.ExprKind.Name name
+			if (wrapper_of name) != ""
+				ret wrapped s:mut name parts type mode span
+			ret struct_pattern s:mut head name parts type mode span
+		ast.ExprKind.Field base name
+			match (type_of_path:pass s:mut head)
+				some id
+					if !(d.adt_at s.defs id).isEnum
+						ret struct_pattern s:mut head name.name parts type mode span
+				none -> pass
+			ret variant_pattern s:mut base name parts type mode span
+		ast.ExprKind.Marked _ _ -> ret err (wrong "E1101" head.span "a marker goes after the name it changes: `ok value:mut`")
+		_ -> ret err (no_pattern span)
+
+fn binding s(p.Program):mut name(ast.Ident) outer(t.Type) mode(Mode) mark(option<ast.Marker>) limit(option<shared<t.Limit>>) -> result<hir.Pattern, diag.Wrong>
+	type t.deref_type outer
+	asked ""
+	match mark
+		some one
+			if !(is_mode one.name)
+				ret err (wrong "E1101" one.span "patterns have no `:{one.name}` marker")
+			asked = one.name clone
+		none -> pass
+	if asked == "own" and !mode.isOwn
+		ret err (wrong "E3001" name.span "a field can only be taken out of `match value:own`")
+	if asked == "mut" and !mode.isMut
+		ret err (wrong "E3002" name.span "a field can only be changed in `match value:mut`")
+	if name.name == "_"
+		ret ok (any_of type name.span)
+	isPlain asked != "ref" and asked != "mut" and !(mode.isMut and !(t.is_ref outer))
+	if isPlain and (cx.is_copy s:mut outer)
+		local cx.declare:pass s:mut name (outer clone) cx.plain
+		ret ok (hir.Pattern type:own name.span (hir.PatternKind.Bind local hir.BindMode.Copy))
+	if mode.isOwn and asked != "ref"
+		local cx.declare:pass s:mut name (outer clone) cx.plain
+		ret ok (hir.Pattern type:own name.span (hir.PatternKind.Bind local hir.BindMode.Own))
+	// What is written through the name goes into the field, so the limit of the field is that of the name.
+	isMut mode.isMut and asked != "ref"
+	more cx.plain
+	if isMut
+		more.limit = limit clone
+	local cx.declare:pass s:mut name (t.ref_of (type clone) isMut) more:own
+	ret ok (hir.Pattern type:own name.span (hir.PatternKind.Bind local hir.BindMode.Ref))
+
+fn wrapped s(p.Program):mut name(str) args(list<shared<ast.Expr>>) type(t.Type) mode(Mode) span(diag.Span) -> result<hir.Pattern, diag.Wrong>
+	lang wrapper_of name
+	isRight (lang == "option" and (t.is_option type)) or (lang == "result" and (t.is_result type))
+	if !isRight
+		ret err (wrong "E2101" span "the pattern `{name}` matches `{lang}`, but the value is `{cx.show s type}`")
+	variant 0
+	if name == "none" or name == "err"
+		variant = 1
+	ret field_patterns s:mut variant name args type mode span
+
+fn variant_pattern s(p.Program):mut base(ast.Expr) name(ast.Ident) args(list<shared<ast.Expr>>) type(t.Type) mode(Mode) span(diag.Span) -> result<hir.Pattern, diag.Wrong>
+	id (type_of_path:pass s:mut base) or -1
+	if id < 0
+		ret err (no_type s base)
+	if !(d.adt_at s.defs id).isEnum
+		ret err (no_pattern span)
+	adt(ref d.Adt) d.adt_at s.defs id
+	if (t.adt_id type) != (some id)
+		ret err (wrong "E2101" span "the pattern is a variant of `{adt.name}`, but the value is `{cx.show s type}`")
+	all(list<str>) []
+	for at, variant:ref in adt.variants
+		if variant.name == name.name
+			whole "{adt.name}.{name.name}"
+			notes.add s.notes:mut name.span (notes.What.Variant id at)
+			ret field_patterns s:mut at whole args type mode span
+		all add (variant.name clone)
+	advice ""
+	match (closest.closest_name name.name all)
+		some near -> advice = "; did you mean `{near}`?"
+		none -> pass
+	ret err (wrong "E2001" name.span "`{adt.name}` has no `{name.name}`{advice}")
+
+// `Exr.Num n`: the name before the dot is no type, though it was to be one.
+fn no_type s(p.Program) path(ast.Expr) -> diag.Wrong
+	match path.kind
+		ast.ExprKind.Name name
+			if (cx.lookup s name).is_some
+				ret no_pattern path.span
+			types(list<str>) []
+			for known, def in (cx.module_of s).scope
+				match (d.def_at s.defs def).kind
+					d.DefKind.Adt _ -> types add (known clone)
+					_ -> pass
+			ret wrong "E2001" path.span "unknown type `{name}`{closest.near_hint name types ""}"
+		_ -> ret no_pattern path.span
+
+// The type that a path names: `Event` or `shapes.Event`.
+fn type_of_path s(p.Program):mut it(ast.Expr) -> result<option<int>, diag.Wrong>
+	def(option<int>) none
+	last it.span
+	match it.kind
+		ast.ExprKind.Name name -> def = cx.find s:mut name
+		ast.ExprKind.Field base inner
+			match base.kind
+				ast.ExprKind.Name name
+					match (cx.find s:mut name)
+						some outer
+							match (d.def_at s.defs outer).kind
+								d.DefKind.Module module
+									cx.note_def s:mut outer base.span
+									def = some (names.member:pass s.defs module inner s.cx.types.module)
+									last = inner.span
+								_ -> pass
+						none -> pass
+				_ -> pass
+		_ -> pass
+	match def
+		some found
+			cx.note_def s:mut found last
+			match (d.def_at s.defs found).kind
+				d.DefKind.Adt id -> ret ok (some id)
+				_ -> pass
+		none -> pass
+	ret ok none
+
+fn struct_pattern s(p.Program):mut head(ast.Expr) name(str) args(list<shared<ast.Expr>>) type(t.Type) mode(Mode) span(diag.Span) -> result<hir.Pattern, diag.Wrong>
+	id (type_of_path:pass s:mut head) or -1
+	if id < 0 or (d.adt_at s.defs id).isEnum
+		if id < 0 and (is_variant s name (t.deref_type type))
+			ret err (bare_name s name (t.deref_type type) head.span)
+		ret err (wrong "E2001" head.span "`{name}` is neither a variant nor a struct")
+	adt(ref d.Adt) d.adt_at s.defs id
+	if !(d.sees_inside s.defs s.cx.types.module adt.module)
+		for field:ref in (table.at adt.variants 0).fields
+			if !field.isPub
+				ret err (wrong "E2001" head.span "`{adt.name}` cannot be taken apart with a pattern: field `{field.name}` is private to its module")
+	if (t.adt_id type) != (some id)
+		ret err (wrong "E2101" span "the pattern is {adt.name}, but the value is `{cx.show s type}`")
+	own adt.name clone
+	ret field_patterns s:mut 0 own args type mode span
+
+fn is_inner it(ast.Expr) -> bool
+	match it.kind
+		ast.ExprKind.Field _ _ -> ret true
+		ast.ExprKind.Name name -> ret name == "some" or name == "ok" or name == "err"
+		_ -> ret false
+
+fn field_patterns s(p.Program):mut variant(int) name(str) args(list<shared<ast.Expr>>) type(t.Type) mode(Mode) span(diag.Span) -> result<hir.Pattern, diag.Wrong>
+	types d.variant_types s.defs type variant
+	if args.len != types.len
+		words [(name clone)]
+		for at in 0..(types.len - 1)
+			match (d.field_def s.defs type variant at)
+				some field -> words add (field.name clone)
+				none -> pass
+		advice ""
+		if args.len > types.len and (is_inner (table.at args 0))
+			advice = "; a nested pattern goes in parentheses: `{name} ({paths.path_of (table.at args 0)} …)`"
+		ret err (wrong "E2101" span "wrong number of fields in the pattern for `{name}`: expected {types.len}, found {args.len}: {words join " "}{advice}")
+	parts(list<hir.Pattern>) []
+	for at, arg:ref in args
+		limit(option<shared<t.Limit>>) none
+		match (d.field_def s.defs type variant at)
+			some field -> limit = field.limit clone
+			none -> pass
+		parts add (pattern_of:pass s:mut arg (table.at types at) mode limit)
+	isTaken false
+	for part:ref in parts
+		if (hir.takes_parts part)
+			isTaken = true
+	if isTaken and (solve.has_drop s.facts s.defs type)
+		ret err (wrong "E3001" span "`{cx.show s type}` is freed by its own Drop, so no part of it can be taken: write `match` without `:own` and copy what you need with `… clone`")
+	ret ok (hir.Pattern (type clone) span (hir.PatternKind.Variant variant parts:own))
+
+// `for` and unpacking take the parts of a pair or a tuple out of a hidden variable.
+fn:pub part_of s(p.Program):mut local(int) at(int) type(t.Type):own span(diag.Span) -> hir.Hir
+	whole cx.strip (cx.read_local s:mut local span)
+	ret hir.make (hir.HirKind.Field (shared whole:own) 0 at) type:own span

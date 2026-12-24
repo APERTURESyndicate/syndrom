@@ -1,0 +1,333 @@
+// What std/audio reads sounds from: the bytes of a file, WAV, and one face for all the formats. Arithmetic is not checked
+// in the core, so every number of a file is tested here before it becomes a size or a place.
+
+fn _audio_zeros<T> count(int) -> list<T>
+	made _list_new<T> count
+	_zero_mem made.data count
+	made.len = count
+	ret made
+
+fn _audio_wrong what(str):ref -> Error
+	ret Error.Decode "corrupt file: {what}"
+
+fn _audio_is data(ptr<u8>) text(str):ref -> bool
+	ret (_compare_mem data text.data text.len) == 0
+
+// `count` bytes as a little-endian number.
+fn _audio_le data(ptr<u8>) count(int) -> int
+	value(u64) 0
+	at count - 1
+	while at >= 0
+		value = _or (_shl value 8) (_cast<u64, u8> (_load (_at data at)))
+		at -= 1
+	ret _bit_cast<int, u64> value
+
+// ---- The bytes of a file ----
+
+_AUDIO_WINDOW:const 131072
+
+// A whole file in memory, or a window that moves over a file on the disk.
+struct _audio_Bytes
+	file(ptr<u8>)
+	size(int)
+	from(int)
+	data(list<u8>)
+
+fn _audio_bytes data(list<u8>):take -> _audio_Bytes
+	size data.len
+	ret _audio_Bytes (_null<u8>) size 0 data:own
+
+// The handle of the file stays with the caller.
+fn _audio_window file(ptr<u8>) size(int) -> _audio_Bytes
+	data _list_new<u8> _AUDIO_WINDOW
+	ret _audio_Bytes file size 0 data:own
+
+impl _audio_Bytes
+	// Up to a window of bytes that lie inside the file. The place is good until the next call.
+	fn:safe _look self:mut at(int) count(int) -> ptr<u8>
+		if at >= self.from and at + count <= self.from + self.data.len
+			ret _at self.data.data (at - self.from)
+		if _is_null self.file
+			fail _audio_wrong "it breaks off"
+		self.data.len = 0
+		got _os_audio_read:pass self.file self.data.data at ((self.size - at) min _AUDIO_WINDOW)
+		if got < count
+			fail _audio_wrong "it breaks off"
+		self.from = at
+		self.data.len = got
+		ret self.data.data
+
+// ---- Channels ----
+
+// How much of every channel goes to the left and to the right, in pairs. `layout`: the channels as letters, F - front,
+// S - side or back, C - centre, B - back centre, L and R - which side, W - the low one, which is left out.
+fn _audio_gains layout(str):ref -> list<f32>
+	gains(list<f32>) []
+	left 0.0
+	right 0.0
+	at 0
+	while at < layout.len
+		kind layout._byte at
+		side layout._byte (at + 1)
+		value 1.0
+		if kind != 70
+			value = 0.7071067811865476
+		if kind == 87
+			value = 0.0
+		a value
+		b value
+		if side == 76
+			b = 0.0
+		if side == 82
+			a = 0.0
+		left += a
+		right += b
+		gains._push (_cast<f32, float> a)
+		gains._push (_cast<f32, float> b)
+		at += 2
+	at = 0
+	while at < gains.len
+		_store (_at gains.data at) ((_load (_at gains.data at)) / (_cast<f32, float> ((left max right) max 1.0)))
+		at += 1
+	ret gains
+
+fn:safe _audio_test_format channels(int) rate(int)
+	if channels < 1 or channels > 8
+		fail Error.Decode "sound with {channels} channels is not supported, from 1 to 8 are possible"
+	if rate < 1000 or rate > 768000
+		fail Error.Decode "a rate of {rate} Hz is not supported, from 1000 to 768000 is possible"
+
+// Channels that lie `stride` apart become frames of one or two samples. Whatever is not a sane number becomes silence.
+fn _audio_weave from(ptr<f32>) stride(int) frames(int) channels(int) gains(list<f32>):ref out(list<f32>):mut
+	side channels min 2
+	out._reserve (frames * side)
+	to _at out.data out.len
+	out.len += frames * side
+	if channels <= 2
+		channel 0
+		while channel < channels
+			one _at from (channel * stride)
+			at 0
+			while at < frames
+				_store (_at to (at * channels + channel)) (_audio_sane (_load (_at one at)))
+				at += 1
+			channel += 1
+		ret
+	at 0
+	while at < frames
+		left(f32) 0.0
+		right(f32) 0.0
+		channel 0
+		while channel < channels
+			value _audio_sane (_load (_at from (channel * stride + at)))
+			left += value * (_load (_at gains.data (channel * 2)))
+			right += value * (_load (_at gains.data (channel * 2 + 1)))
+			channel += 1
+		_store (_at to (at * 2)) left
+		_store (_at to (at * 2 + 1)) right
+		at += 1
+
+fn:inline _audio_sane value(f32) -> f32
+	if (_abs value) <= 64.0
+		ret value
+	ret 0.0
+
+// ---- WAV ----
+
+struct _wav_Track
+	bytes(_audio_Bytes)
+	channels(int)
+	rate(int)
+	// The bits of a sample; fractions have their own flag.
+	bits(int)
+	isFloat(bool)
+	from(int)
+	until(int)
+	at(int)
+	gains(list<f32>)
+	// A row of samples channel by channel, only for sounds of more than two.
+	planes(list<f32>)
+
+_WAV_FRAMES:const 2048
+
+fn:safe _wav_open bytes(_audio_Bytes):take -> _wav_Track
+	track _wav_Track bytes:own 0 0 0 false 0 0 0 [] []
+	size track.bytes.size
+	at 12
+	mask 0
+	while at + 8 <= size
+		head track.bytes._look:pass at 8
+		length _audio_le (_at head 4) 4
+		isFormat _audio_is head "fmt "
+		isData _audio_is head "data"
+		at += 8
+		if isData
+			if track.channels == 0
+				fail _audio_wrong "in the WAV the sound comes before its description"
+			if length == 0xFFFFFFFF
+				// Whoever wrote the file did not know its size: the sound lasts until the end.
+				length = size - at
+			if length > size - at
+				fail _audio_wrong "the sound in the WAV breaks off"
+			track.from = at
+			track.at = at
+			track.until = at + length - length % (track.channels * track.bits / 8)
+			if track.channels > 2
+				track.gains = _audio_gains (_wav_layout track.channels mask)
+				track.planes = _audio_zeros<f32> (track.channels * _WAV_FRAMES)
+			ret track:own
+		if length > size - at
+			fail _audio_wrong "a WAV chunk breaks off"
+		if isFormat
+			if length < 16
+				fail _audio_wrong "the sound description in the WAV breaks off"
+			body track.bytes._look:pass at (length min 40)
+			kind _audio_le body 2
+			track.channels = _audio_le (_at body 2) 2
+			track.rate = _audio_le (_at body 4) 4
+			block _audio_le (_at body 12) 2
+			track.bits = _audio_le (_at body 14) 2
+			if kind == 0xFFFE
+				if length < 40
+					fail _audio_wrong "the sound description in the WAV breaks off"
+				mask = _audio_le (_at body 20) 4
+				kind = _audio_le (_at body 24) 2
+				if !(_audio_is (_at body 26) "\u{0}\u{0}\u{0}\u{0}\u{10}\u{0}") or (_audio_le (_at body 32) 8) != _WAV_GUID
+					kind = 0
+			track.isFloat = kind == 3
+			isKnown (kind == 3 and track.bits == 32) or (kind == 1 and track.bits % 8 == 0 and track.bits >= 8 and track.bits <= 32)
+			if !isKnown
+				fail Error.Decode "such a WAV is not supported: kind {kind}, {track.bits} bits; PCM of 8, 16, 24 and 32 bits and float of 32 bits work"
+			_audio_test_format:pass track.channels track.rate
+			if block != track.channels * track.bits / 8
+				fail _audio_wrong "the frame size in the WAV does not add up"
+		at += length + length % 2
+	fail _audio_wrong "there is no sound in the WAV"
+
+// The end of the identifiers of all the kinds, 80 00 00 AA 00 38 9B 71.
+_WAV_GUID:const 0x719B3800AA000080
+
+// The speakers of the mask, in the order of its bits.
+fn _wav_layout channels(int) mask(int) -> str
+	if mask > 0 and mask < 0x40000 and (_count_ones (_cast<u64, int> mask)) == channels
+		names "FLFRC_W_SLSRFLFRB_SLSRB_SLC_SRSLB_SR"
+		made ""
+		at 0
+		while at < 18
+			if (_and (_shr mask at) 1) != 0
+				made._put_byte (names._byte (at * 2))
+				made._put_byte (names._byte (at * 2 + 1))
+			at += 1
+		ret made
+	match channels
+		3 -> ret "FLFRC_"
+		4 -> ret "FLFRSLSR"
+		5 -> ret "FLFRC_SLSR"
+		6 -> ret "FLFRC_W_SLSR"
+		7 -> ret "FLFRC_W_B_SLSR"
+		_ -> ret "FLFRC_W_SLSRSLSR"
+
+impl _wav_Track
+	fn:safe _read self:mut out(list<f32>):mut -> bool
+		if self.at >= self.until
+			ret false
+		wide self.bits / 8
+		frames ((self.until - self.at) / (self.channels * wide)) min _WAV_FRAMES
+		count frames * self.channels
+		data self.bytes._look:pass self.at (count * wide)
+		self.at += count * wide
+		if self.channels <= 2
+			out._reserve count
+			self._convert data (_at out.data out.len) count 1
+			out.len += count
+			ret true
+		channel 0
+		while channel < self.channels
+			self._convert (_at data (channel * wide)) (_at self.planes.data (channel * _WAV_FRAMES)) frames self.channels
+			channel += 1
+		_audio_weave self.planes.data _WAV_FRAMES frames self.channels self.gains out:mut
+		ret true
+
+	// Every `step`th sample becomes a fraction from -1 to 1.
+	fn _convert self:ref from(ptr<u8>) to(ptr<f32>) count(int) step(int)
+		at 0
+		if self.isFloat
+			while at < count
+				_store (_at to at) (_audio_sane (_load (_ptr_cast<f32, u8> (_at from (at * step * 4)))))
+				at += 1
+			ret
+		if self.bits == 8
+			while at < count
+				_store (_at to at) ((_cast<f32, int> ((_cast<int, u8> (_load (_at from (at * step)))) - 128)) / 128.0)
+				at += 1
+			ret
+		if self.bits == 16
+			while at < count
+				_store (_at to at) ((_cast<f32, i16> (_load (_ptr_cast<i16, u8> (_at from (at * step * 2))))) / 32768.0)
+				at += 1
+			ret
+		if self.bits == 24
+			while at < count
+				place _at from (at * step * 3)
+				low _or (_cast<int, u8> (_load place)) (_shl (_cast<int, u8> (_load (_at place 1))) 8)
+				high _cast<int, i8> (_bit_cast<i8, u8> (_load (_at place 2)))
+				_store (_at to at) ((_cast<f32, int> (high * 65536 + low)) / 8388608.0)
+				at += 1
+			ret
+		while at < count
+			_store (_at to at) (_cast<f32, float> ((_cast<float, i32> (_load (_ptr_cast<i32, u8> (_at from (at * step * 4))))) / 2147483648.0))
+			at += 1
+
+// ---- Any sound file ----
+
+enum _audio_Track
+	Wav track(_wav_Track)
+	Ogg track(_ogg_Track)
+
+fn:safe _audio_track bytes(_audio_Bytes):take -> _audio_Track
+	source(_audio_Bytes) bytes:own
+	if source.size >= 12
+		head source._look:pass 0 12
+		if (_audio_is head "RIFF") and (_audio_is (_at head 8) "WAVE")
+			ret _audio_Track.Wav (_wav_open:pass source:own)
+		if _audio_is head "OggS"
+			ret _audio_Track.Ogg (_ogg_open:pass source:own)
+	fail Error.Decode "this is neither WAV nor Ogg Vorbis"
+
+impl _audio_Track
+	fn channels self:ref -> int
+		match self
+			_audio_Track.Wav track -> ret track.channels min 2
+			_audio_Track.Ogg track -> ret track.channels
+
+	fn rate self:ref -> int
+		match self
+			_audio_Track.Wav track -> ret track.rate
+			_audio_Track.Ogg track -> ret track.rate
+
+	// Adds some frames to `out`, one or two samples each. False when the sound is over.
+	fn:safe _read self:mut out(list<f32>):mut -> bool
+		match self:mut
+			_audio_Track.Wav track -> ret track._read:pass out:mut
+			_audio_Track.Ogg track -> ret track._read:pass out:mut
+
+	fn:safe _rewind self:mut
+		match self:mut
+			_audio_Track.Wav track -> track.at = track.from
+			_audio_Track.Ogg track -> track._rewind:pass
+
+// A sound that is in memory whole may take this many samples.
+_AUDIO_WHOLE:const 134217728
+
+struct _audio_Whole
+	samples(list<f32>)
+	channels(int)
+	rate(int)
+
+fn:safe _audio_whole bytes(_audio_Bytes):take -> _audio_Whole
+	track _audio_track:pass bytes:own
+	samples(list<f32>) []
+	while track._read:pass samples:mut
+		if samples.len > _AUDIO_WHOLE
+			fail Error.Decode "the sound is too long to hold whole in memory: `audio.stream` is needed"
+	ret _audio_Whole samples:own track.channels track.rate

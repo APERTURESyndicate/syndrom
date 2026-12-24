@@ -1,0 +1,98 @@
+use std/fs
+use std/proc
+use std/time
+
+// Work with folders goes on another thread, so that the other tasks do not wait for the disk.
+
+fn:safe fill folder(str):ref count(int)
+	fs.mkdir:pass:safe folder
+	i 0
+	while i < count
+		write_file:pass:safe "{folder}/{i}.txt" "x"
+		i += 1
+
+fn:safe count_all folder(str):ref -> int
+	found fs.walk:pass:safe folder
+	ret found.len
+
+fn:safe clean folder(str):ref
+	fs.remove_all:pass:safe folder
+
+fn:safe copy_big from(str):ref to(str):ref
+	fs.copy:pass:safe from to
+
+test:isolated "the same answers as without tasks"
+	fill:pass "tree/deep" 3
+	job task count_all "tree"
+	assert (await job or -1) == 4
+	names fs.list:pass:safe "tree/deep"
+	assert names == [fs.join ["tree/deep", "0.txt"], fs.join ["tree/deep", "1.txt"], fs.join ["tree/deep", "2.txt"]]
+	fs.copy:pass:safe "tree/deep/0.txt" "copy.txt"
+	assert (fs.copy:safe "tree/deep/0.txt" "copy.txt").is_err
+	fs.move:pass:safe "copy.txt" "moved.txt"
+	assert (read_file:safe "moved.txt" or "") == "x"
+	assert (fs.walk:safe "no").is_err
+	fs.remove_all:pass:safe "tree"
+	assert !(fs.exists:safe "tree" or true)
+
+test:isolated "the other tasks run while a folder is walked"
+	fill:pass "tree" 1500
+	steps:atomic 0
+	task
+		loop
+			steps += 1
+			sleep 0
+	// A fast disk may answer before the others get their turn, so there are several tries.
+	most 0
+	for _ in 1..20
+		before steps
+		job task count_all "tree"
+		assert (await job or -1) == 1500
+		most = steps - before
+		if most > 10
+			break
+	assert most > 10
+
+test:isolated "a cancelled copy does not leave half a file"
+	block "0123456789abcdef" repeat 65536
+	big block repeat 64
+	write_file:pass:safe "big.bin" big
+	job task copy_big "big.bin" "copy.bin"
+	match await job timeout 5
+		ok _ -> assert (fs.size:pass:safe "copy.bin") == big.len
+		err e
+			assert e.code == "Timeout"
+			assert !(fs.exists:safe "copy.bin" or true)
+
+test:isolated "a cancelled removal stops halfway"
+	fill:pass "tree" 1500
+	job task clean "tree"
+	match await job timeout 5
+		ok _ -> assert !(fs.exists:safe "tree" or true)
+		err e
+			assert e.code == "Timeout"
+			left count_all:pass "tree"
+			assert left > 0
+	fs.mkdir:pass:safe "tree"
+	fs.remove_all:pass:safe "tree"
+
+// A pipe that nobody writes to: whoever opens it for reading waits for ever.
+fn:safe read_pipe -> str
+	ret read_file:pass:safe "pipe"
+
+fn:safe read_settings -> str
+	found load_synx:pass:safe "pipe"
+	ret "{found}"
+
+test:isolated "waiting for a read is cancelled"
+	if (fs.join ["a", "b"]) == "a\\b"
+		ret
+	assert (proc.shell:pass:safe "mkfifo pipe").code == 0
+	sw time.start
+	match await (task read_pipe) timeout 20
+		ok _ -> assert false
+		err e -> assert e.code == "Timeout"
+	match await (task read_settings) timeout 20
+		ok _ -> assert false
+		err e -> assert e.code == "Timeout"
+	assert sw.elapsed_ms < 5000.0

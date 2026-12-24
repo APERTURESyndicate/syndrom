@@ -1,0 +1,121 @@
+// A `.synx` file that a program takes in with `use`: the compiler runs this code while it builds the program.
+// A value from the environment is not known then, so in its place stands the byte 1 and the name.
+fn:safe _static_tree text(str):ref -> SynxValue
+	reader _synx_reader text
+	reader.flags.isStatic = true
+	if !reader._read or reader.problem.is_some
+		fail _synx_wrong reader:mut
+	ret _synx_finish:pass reader:mut
+
+fn _is_env value(SynxValue):ref -> bool
+	match value
+		SynxValue.Text text -> ret text has "\u{1}"
+		_ -> ret false
+
+// The whole document as JSON with the kind, the line and the text of every value; a mistake is a plain text.
+fn _static_dump text(str):ref -> str
+	out _str_new 256
+	match _static_tree:safe text
+		ok tree -> _dump_value out:mut tree
+		err wrong -> _json_put_text out:mut wrong.message
+	ret out
+
+fn _dump_value out(str):mut value(SynxValue):ref
+	if _is_env value
+		out add "[\"env\"]"
+		ret
+	match value
+		SynxValue.Null -> out add "[\"null\"]"
+		SynxValue.Bool flag -> out add "[\"bool\",{flag}]"
+		SynxValue.Integer number -> out add "[\"int\",\"{number}\"]"
+		SynxValue.Float number -> out add "[\"float\",\"{number}\"]"
+		SynxValue.Text text
+			out add "[\"str\","
+			_json_put_text out:mut text
+			out add "]"
+		SynxValue.List items
+			out add "[\"list\",["
+			for at, item in items
+				if at > 0
+					out add ","
+				_dump_value out:mut item
+			out add "]]"
+		SynxValue.Record all
+			out add "[\"record\",["
+			at 0
+			while at < all.len
+				entry _ref (_at all.data at)
+				if at > 0
+					out add ","
+				out add "["
+				_json_put_text out:mut entry.key
+				out add ",{entry.place},"
+				if entry.isSecret and !(_is_env entry.value)
+					out add "[\"secret\"]"
+				else
+					_dump_value out:mut entry.value
+				out add "]"
+				at += 1
+			out add "]]"
+
+// `Player:from config.default_player`: the record at the end of the keys in `path`, one a line.
+fn:safe _static_part text(str):ref path(str):ref -> SynxValue
+	tree _static_tree:pass text
+	if path.len > 0
+		for key in path split "\n"
+			part(SynxValue) SynxValue.Null
+			match tree get key
+				some found -> part = found clone
+				none -> fail Error.Decode ": there is no record `{key}`"
+			tree = part
+	_reject_late:pass tree
+	ret tree
+
+// The program that is being built gets neither what only a run knows nor a secret, which anyone could read out of it.
+fn:safe _reject_late tree(SynxValue):ref
+	match tree
+		SynxValue.List items
+			for item in items
+				_reject_late:pass item
+		SynxValue.Record all
+			at 0
+			while at < all.len
+				entry _ref (_at all.data at)
+				if _is_env entry.value
+					fail _under entry.key entry.place (_wrong "the value comes from the environment and is only known when the program runs: read the file with `load_synx:safe`")
+				if entry.isSecret
+					fail _under entry.key entry.place (_wrong "the value is marked :secret, and secrets are not written into the program: read the file at run time with `load_synx:safe`")
+				match _reject_late:safe entry.value
+					ok _ -> pass
+					err wrong -> fail _under entry.key entry.place wrong
+				at += 1
+		_ -> pass
+
+fn:safe _static_from<T:_Data+_Synx> text(str):ref path(str):ref -> T
+	ret T._from_data:pass (_static_part:pass text path)
+
+// What is wrong with the record, or nothing.
+fn _static_wrong<T:_Data+_Synx> text(str):ref path(str):ref -> str
+	match _static_from<T>:safe text path
+		ok _ -> ret ""
+		err wrong -> ret wrong.message clone
+
+// Called only for a record that has passed the test above.
+fn _static_made<T:_Data+_Synx> text(str):ref path(str):ref -> T
+	match _static_from<T>:safe text path
+		ok made -> ret made
+		err wrong -> _trap (wrong.message clone)
+
+// The record alone as JSON, for a program that reads it at the start: the rest of the file is not its business and may
+// hold a secret. `_static_again` reads it. Nothing when JSON has no such value.
+fn _static_piece text(str):ref path(str):ref -> str
+	out _str_new 256
+	match _static_part:safe text path
+		ok tree
+			if _synx_put_json out:mut tree false -1 0
+				ret out
+		err _ -> pass
+	ret ""
+
+fn _clone_of<T:Clone> value(T):ref -> T
+	ret value clone

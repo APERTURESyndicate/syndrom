@@ -1,0 +1,75 @@
+// The allowed values of a place as they are written: `hp(int)<0..100>:clamp`.
+use diag
+use wide
+use parse/ast
+use sema/const_expr as consts
+use sema/defs as d
+use sema/reader
+use sema/types as t
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+fn is_above a(t.Scalar) b(t.Scalar) -> bool
+	match a
+		t.Scalar.Int low
+			match b
+				t.Scalar.Int high -> ret (wide.cmp low high) > 0
+				_ -> ret false
+		t.Scalar.Float low
+			match b
+				t.Scalar.Float high -> ret low > high
+				_ -> ret false
+		_ -> ret false
+
+// `markers` are those of the place; `place` is where it stands.
+fn:pub read_limit<R:reader.Reader> r(R):mut defs(d.Defs) limit(option<ast.Constraint>) markers(list<str>) type(t.Type) module(int) place(diag.Span) -> result<option<shared<t.Limit>>, diag.Wrong>
+	mode t.LimitMode.Strict
+	word "strict"
+	if markers has "clamp"
+		mode = t.LimitMode.Clamp
+		word = "clamp"
+	elif markers has "wrap"
+		mode = t.LimitMode.Wrap
+		word = "wrap"
+	match limit
+		none
+			if mode != t.LimitMode.Strict
+				ret err (wrong "E1101" place "`:{word}` works with a bound: `hp(int)<0..100>:{word}`")
+			ret ok none
+		some given
+			span given.span
+			match given.kind
+				ast.ConstraintKind.Enum values
+					if !(t.is_str type)
+						ret err (wrong "E2101" span "<enum: …> lists values of str, but the type is `{d.show defs type}`")
+					if mode != t.LimitMode.Strict
+						ret err (wrong "E1101" span "`:{word}` does not go together with <enum: …>")
+					names(list<str>) []
+					for value:ref in values
+						names add (value.name clone)
+					ret ok (some (shared (t.Limit none none (some names:own) mode span)))
+				ast.ConstraintKind.Range from to
+					if (t.is_error type)
+						ret ok none
+					if !(t.is_number type)
+						ret err (wrong "E2101" span "only numbers have bounds, but the type is `{d.show defs type}`")
+					min(option<t.Scalar>) none
+					max(option<t.Scalar>) none
+					match from
+						some it -> min = some (consts.read_const:pass r:mut defs it type module)
+						none -> pass
+					match to
+						some it -> max = some (consts.read_const:pass r:mut defs it type module)
+						none -> pass
+					match min
+						some low
+							match max
+								some high
+									if (is_above low high)
+										ret err (wrong "E2201" span "the lower bound {t.show_scalar low} is greater than the upper one {t.show_scalar high}")
+								none -> pass
+						none -> pass
+					if mode == t.LimitMode.Wrap and (!(t.is_int type) or min.is_none or max.is_none)
+						ret err (wrong "E1101" span "`:wrap` only works with an integer range with two bounds: <0..359>")
+					ret ok (some (shared (t.Limit min max none mode span)))

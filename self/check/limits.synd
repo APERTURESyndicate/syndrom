@@ -1,0 +1,227 @@
+// What is known about a value before the program runs, and the checks that the limits of places need.
+use diag
+use table
+use wide
+use parse/ast
+use sema/defs as d
+use sema/hir
+use sema/program as p
+use sema/types as t
+
+// What is known about a whole number.
+fn:pub interval_of s(p.Program) it(hir.Hir) -> option<t.Bounds>
+	match it.kind
+		hir.HirKind.Int value -> ret some (t.Bounds value value)
+		hir.HirKind.Copy place -> ret interval_of s place
+		hir.HirKind.Move place -> ret interval_of s place
+		hir.HirKind.Ref place _ _ -> ret interval_of s place
+		hir.HirKind.Deref base -> ret interval_of s base
+		hir.HirKind.Temp value -> ret interval_of s value
+		hir.HirKind.Convert arg
+			if (t.is_int it.type)
+				ret interval_of s arg
+			ret none
+		hir.HirKind.Local id
+			local table.at s.cx.locals id
+			match local.known
+				some known -> ret interval_of s known
+				none -> pass
+			if local.range.is_some
+				ret local.range
+			// A place borrowed as `:mut` is checked again after the call, so its limit always holds.
+			ret of_limit local.limit local.type
+		hir.HirKind.Field base variant index
+			match (d.adt_of s.defs base.type)
+				some adt -> ret of_limit (field_limit adt variant index) it.type
+				none -> ret none
+		hir.HirKind.Limit _ limit -> ret of_limit (some (limit clone)) it.type
+		hir.HirKind.Call callee _ _ -> ret of_limit (d.fn_at s.defs callee).limit it.type
+		hir.HirKind.Negate arg
+			match (interval_of s arg)
+				some known -> ret some (t.Bounds (wide.negate known.max) (wide.negate known.min))
+				none -> ret none
+		hir.HirKind.Math op left right _ -> ret of_math op (interval_of s left) (interval_of s right)
+		_ -> ret none
+
+fn field_limit adt(d.Adt) variant(int) index(int) -> option<shared<t.Limit>>
+	match adt.variants.(variant)
+		some one
+			match one.fields.(index)
+				some field -> ret field.limit clone
+				none -> pass
+		none -> pass
+	ret none
+
+fn of_limit limit(option<shared<t.Limit>>) type(t.Type) -> option<t.Bounds>
+	match limit
+		some known
+			if known.values.is_some
+				ret none
+			match (t.deref_type type)
+				t.Type.Int bits isSigned
+					full t.int_range bits isSigned
+					ret some (t.Bounds (whole known.min or full.min) (whole known.max or full.max))
+				_ -> ret none
+		none -> ret none
+
+fn whole border(option<t.Scalar>) -> option<wide.Wide>
+	match border
+		some value
+			match value
+				t.Scalar.Int number -> ret some number
+				_ -> ret none
+		none -> ret none
+
+// Bounds that went beyond 64 bits on the way say nothing: the program stops there.
+fn is_narrow known(t.Bounds) -> bool
+	widest wide.shift_left (wide.of 1) 63
+	ret !(wide.less known.min (wide.negate widest)) and !(wide.less widest known.max)
+
+fn of_math op(ast.BinaryOp) left(option<t.Bounds>) right(option<t.Bounds>) -> option<t.Bounds>
+	zero wide.of 0
+	one wide.of 1
+	if op == ast.BinaryOp.Rem
+		match right
+			some b
+				size wide.sub (wide.larger (wide.size_of b.min) (wide.size_of b.max)) one
+				// By zero there is no remainder: the program stops.
+				if (wide.is_negative size)
+					ret none
+				low wide.negate size
+				high size
+				match left
+					some a
+						if !(wide.is_negative a.min)
+							low = zero
+						if !(wide.less zero a.max)
+							high = zero
+					none -> pass
+				ret some (t.Bounds low high)
+			none -> ret none
+	match left
+		some a
+			match right
+				some b
+					if (is_narrow a) and (is_narrow b)
+						ret of_step op a b
+				none -> pass
+		none -> pass
+	ret none
+
+fn of_step op(ast.BinaryOp) a(t.Bounds) b(t.Bounds) -> option<t.Bounds>
+	zero wide.of 0
+	match op
+		ast.BinaryOp.Add -> ret some (t.Bounds (wide.add a.min b.min) (wide.add a.max b.max))
+		ast.BinaryOp.Sub -> ret some (t.Bounds (wide.sub a.min b.max) (wide.sub a.max b.min))
+		_ -> pass
+	if op == ast.BinaryOp.Div and !(wide.less zero b.min) and !(wide.is_negative b.max)
+		ret none
+	low(option<wide.Wide>) none
+	high(option<wide.Wide>) none
+	for x in [a.min, a.max]
+		for y in [b.min, b.max]
+			corner wide.mul x y
+			if op != ast.BinaryOp.Mul
+				corner = wide.div x y
+			low = some (wide.smaller (low or corner) corner)
+			high = some (wide.larger (high or corner) corner)
+	ret some (t.Bounds (low or zero) (high or zero))
+
+fn:pub float_value_of s(p.Program) it(hir.Hir) -> option<float>
+	match it.kind
+		hir.HirKind.Float value -> ret some value
+		hir.HirKind.Copy place
+			match place.kind
+				hir.HirKind.Local id
+					match (table.at s.cx.locals id).known
+						some known -> ret float_value_of s known
+						none -> ret none
+				_ -> ret none
+		_ -> ret none
+
+fn:pub text_of it(hir.Hir) -> option<str>
+	match it.kind
+		hir.HirKind.Str text -> ret some (text clone)
+		hir.HirKind.Temp value -> ret text_of value
+		hir.HirKind.Ref place _ _ -> ret text_of place
+		hir.HirKind.Copy place -> ret text_of place
+		hir.HirKind.Move place -> ret text_of place
+		_ -> ret none
+
+fn refuse span(diag.Span) what(str) value(str) limit(t.Limit) -> diag.Wrong
+	ret diag.wrong "E2201" span "{what}: value `{value}` is outside the bound `{t.show_limit limit}`"
+
+// Puts a value into a place with a limit: proved — nothing to do, disproved — an error, otherwise a check.
+fn:pub limited s(p.Program) it(hir.Hir):own limit(option<shared<t.Limit>>) what(str) -> result<hir.Hir, diag.Wrong>
+	if (t.is_never it.type) or (t.is_error it.type)
+		ret ok it:own
+	match limit
+		none -> ret ok it:own
+		some wanted
+			if !(needs_check:pass s it wanted what)
+				ret ok it:own
+			type it.type clone
+			span it.span
+			ret ok (hir.make (hir.HirKind.Limit (shared it:own) (wanted clone)) type:own span)
+
+fn needs_check s(p.Program) it(hir.Hir) limit(t.Limit) what(str) -> result<bool, diag.Wrong>
+	match limit.values
+		some values
+			match (text_of it)
+				none -> ret ok true
+				some text
+					if values has text
+						ret ok false
+					ret err (refuse it.span what "\"{text}\"" limit)
+		none -> pass
+	isStrict limit.mode == t.LimitMode.Strict
+	match (float_value_of s it)
+		some value
+			isLow false
+			match limit.min
+				some min -> isLow = !(value >= (t.number_of min))
+				none -> pass
+			isHigh false
+			match limit.max
+				some max -> isHigh = !(value <= (t.number_of max))
+				none -> pass
+			if !isLow and !isHigh
+				ret ok false
+			if isStrict
+				ret err (refuse it.span what (wide.show_float value) limit)
+			ret ok true
+		none -> pass
+	match (interval_of s it)
+		none -> ret ok true
+		some known
+			isIn true
+			isOut false
+			match (whole limit.min)
+				some min
+					isIn = !(wide.less known.min min)
+					isOut = wide.less known.max min
+				none -> pass
+			match (whole limit.max)
+				some max
+					isIn = isIn and !(wide.less max known.max)
+					isOut = isOut or (wide.less max known.min)
+				none -> pass
+			if isIn
+				ret ok false
+			if isOut and isStrict
+				shown wide.show known.min
+				if (wide.cmp known.min known.max) != 0
+					shown = "{shown}..{wide.show known.max}"
+				ret err (refuse it.span what shown limit)
+			ret ok true
+
+// The limit of the place that an expression names.
+fn:pub limit_of s(p.Program) place(hir.Hir) -> option<shared<t.Limit>>
+	match place.kind
+		hir.HirKind.Local id -> ret (table.at s.cx.locals id).limit clone
+		hir.HirKind.Deref base -> ret limit_of s base
+		hir.HirKind.Field base variant index
+			match (d.adt_of s.defs base.type)
+				some adt -> ret field_limit adt variant index
+				none -> ret none
+		_ -> ret none

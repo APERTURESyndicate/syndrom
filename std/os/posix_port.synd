@@ -1,0 +1,231 @@
+// How the scheduler waits on systems with the calls of POSIX: a port, to which other threads send messages and the system
+// says which files are ready. See `_os_port_wait` for what is asked of it. What the system itself does about it, and the
+// locks, are in std/core/_sys_port.
+extern "c" "libc"
+	fn close file(i32) -> i32
+
+struct:racy _os_Port
+	system(_sys_Port)
+	lock(int)
+	// The kind of every message and what it is about.
+	queue(list<int>)
+
+fn _os_port_new -> ptr<u8>
+	made _os_port_try
+	if _is_null made
+		_trap "too many open files"
+	ret made
+
+// Null when the system has no files left for it.
+fn _os_port_try -> ptr<u8>
+	match _sys_port_new
+		some system -> ret _ptr_cast<u8, _os_Port> (_new (_os_Port system 0 []))
+		none -> ret _null<u8>
+
+fn _os_port_post port(ptr<u8>) kind(int) what(ptr<u8>)
+	own _ref_mut (_ptr_cast<_os_Port, u8> port)
+	_os_lock (_addr own.lock)
+	wasEmpty own.queue.len == 0
+	own.queue._push kind
+	own.queue._push (_bit_cast<int, ptr<u8>> what)
+	system own.system
+	_os_unlock (_addr own.lock)
+	if wasEmpty
+		_sys_port_ring system
+
+// A file that tasks wait for: who waits until it can be read and who until it can be written. 0 - nobody, 1 - it may be
+// ready, otherwise the order. These are never given back to the heap: news about a file may come on one thread while
+// another closes it, and then they find something here that at most wakes a task for nothing.
+struct:racy _os_File
+	number(i32)
+	// Its owner and those who wait; the last one gives the record back.
+	users(int)
+	reader(int)
+	writer(int)
+	following(ptr<_os_File>)
+
+fn _os_file_new number(i32) -> ptr<u8>
+	_os_lock (_word _FILES_LOCK)
+	made _bit_cast<ptr<_os_File>, int> (_load (_word _FILES))
+	if !(_is_null made)
+		_store (_word _FILES) (_bit_cast<int, ptr<_os_File>> (_ref made).following)
+	_os_unlock (_word _FILES_LOCK)
+	if _is_null made
+		made = _new (_os_File number 1 0 0 (_null<_os_File>))
+	own _ref_mut made
+	own.number = number
+	own.users = 1
+	_atomic_store (_addr own.reader) 0
+	_atomic_store (_addr own.writer) 0
+	ret _ptr_cast<u8, _os_File> made
+
+fn:inline _os_file_number file(ptr<u8>) -> i32
+	ret (_ref (_ptr_cast<_os_File, u8> file)).number
+
+// Whoever waits for the file is woken and finds no number any more.
+fn _os_file_close file(ptr<u8>)
+	own _ref_mut (_ptr_cast<_os_File, u8> file)
+	number own.number
+	own.number = -1
+	close number
+	_os_file_leave (_addr own.reader)
+	_os_file_leave (_addr own.writer)
+	_os_file_free file
+
+fn _os_file_leave slot(ptr<int>)
+	order _atomic_put slot 1
+	if order > 1
+		_carried_out order 0
+
+fn _os_file_free file(ptr<u8>)
+	made _ptr_cast<_os_File, u8> file
+	if (_atomic_add (_addr (_ref made).users) (-1)) != 1
+		ret
+	_os_lock (_word _FILES_LOCK)
+	own _ref_mut made
+	own.following = _bit_cast<ptr<_os_File>, int> (_load (_word _FILES))
+	_store (_word _FILES) (_bit_cast<int, ptr<_os_File>> made)
+	_os_unlock (_word _FILES_LOCK)
+
+// From now on the port hears when the file can be read or written. News come once for every change, so nothing has to be
+// asked again.
+fn _os_port_add port(ptr<u8>) file(ptr<u8>) -> bool
+	own _ref (_ptr_cast<_os_Port, u8> port)
+	ret _sys_port_add own.system (_os_file_number file) (_ptr_cast<_os_File, u8> file)
+
+struct _os_FileUse
+	file(ptr<u8>)
+
+impl Drop for _os_FileUse
+	fn drop self:mut
+		_os_file_free self.file
+
+// Waits until the file may be ready or until the timer goes off; the caller tries again and looks at the timer. False
+// when the file has been closed: then it must not be touched any more.
+fn:cut _os_file_wait file(ptr<u8>) isWriting(bool) timer(ptr<_Timer>) place(ptr<u8>) -> bool
+	own _ref (_ptr_cast<_os_File, u8> file)
+	slot _addr own.reader
+	if isWriting
+		slot = _addr own.writer
+	if _atomic_swap slot 1 0
+		ret own.number >= 0
+	drop (_atomic_add (_addr own.users) 1)
+	_use _os_FileUse file
+	order _order_new
+	mine _addr_mut order:mut
+	loop
+		// Somebody may be waiting here already, as when several tasks accept connections of one port: whoever comes later
+		// stands before him and lets him know in the end.
+		before _atomic_load slot
+		if before == 1
+			_order_free order:mut
+			_atomic_store slot 0
+			ret own.number >= 0
+		_store order.words._first before
+		if _atomic_swap slot before (_bit_cast<int, ptr<_Order>> mine)
+			break
+	_next _os_FileNext mine
+	_obey order:mut file timer place
+	ret own.number >= 0
+
+struct _os_FileNext
+	order(ptr<_Order>)
+
+impl Drop for _os_FileNext
+	fn drop self:mut
+		before _load (_ref self.order).words._first
+		if before != 0
+			_carried_out before 0
+
+// The same for several files at once: until something may have become of one of them.
+fn:cut _os_files_wait waits(list<_os_Wait>):ref timer(ptr<_Timer>) place(ptr<u8>)
+	orders _alloc<_Order> waits.len
+	given 0
+	isOver false
+	while given < waits.len and !isOver
+		one _load (_at waits.data given)
+		slot _os_file_slot one
+		order _at orders given
+		_store order _order_new
+		if _atomic_swap slot 0 (_bit_cast<int, ptr<_Order>> order)
+			given += 1
+			next
+		_order_free (_ref_mut order):mut
+		if !(_atomic_swap slot 1 0)
+			_trap_at "two tasks wait for the same side of a connection" place
+		isOver = true
+	worker _ref_mut _my_worker
+	worker.pending += 1
+	while !isOver and !_must_leave and !(_is_out timer)
+		_park place
+		at 0
+		while at < given
+			if (_atomic_load (_addr (_ref (_at orders at)).isDone)) != 0
+				isOver = true
+			at += 1
+	at 0
+	while at < given
+		order _at orders at
+		if (_atomic_load (_addr (_ref order).isDone)) == 0
+			_os_call_off (_load (_at waits.data at)).file (_ptr_cast<u8, _Order> order)
+		while (_atomic_load (_addr (_ref order).isDone)) == 0
+			_park place
+		at += 1
+	worker.pending -= 1
+	_free orders waits.len
+	_cut_here
+
+fn:inline _os_file_slot one(_os_Wait) -> ptr<int>
+	own _ref (_ptr_cast<_os_File, u8> one.file)
+	if one.isWriting
+		ret _addr own.writer
+	ret _addr own.reader
+
+// Nothing happens when the order has been carried out already.
+fn _os_call_off file(ptr<u8>) order(ptr<u8>)
+	own _ref (_ptr_cast<_os_File, u8> file)
+	what _bit_cast<int, ptr<u8>> order
+	if (_atomic_swap (_addr own.reader) what 0) or (_atomic_swap (_addr own.writer) what 0)
+		_carried_out what 0
+		ret
+	// Others may stand before it: they are woken for nothing and let it know.
+	_os_file_leave (_addr own.reader)
+	_os_file_leave (_addr own.writer)
+
+// Waits for messages, `ms` below zero for as long as it takes. Every one is four words: the kind, what it is about, a
+// word that nobody reads and the number of bytes that have gone through, which is not known here.
+fn _os_port_wait port(ptr<u8>) events(ptr<int>) size(int) ms(int) -> int
+	own _ref_mut (_ptr_cast<_os_Port, u8> port)
+	got _os_port_take own:mut events size
+	limit ms min 0x7FFFFFFF
+	if got > 0
+		limit = 0
+	if got + 2 > size
+		ret got
+	isAny _sys_port_wait own.system events got:mut size limit
+	if got == 0 and isAny
+		got = _os_port_take own:mut events size
+	ret got
+
+// Something may have become of this side of a file: whoever waits for it is told so.
+fn _os_port_hear slot(ptr<int>) events(ptr<int>) got(int):mut
+	order _atomic_put slot 1
+	if order > 1
+		_store (_at events (got * 4)) _ORDER
+		_store (_at events (got * 4 + 1)) order
+		_store (_at events (got * 4 + 3)) 0
+		got += 1
+
+fn _os_port_take own(_os_Port):mut events(ptr<int>) size(int) -> int
+	_os_lock (_addr own.lock)
+	count (own.queue.len / 2) min size
+	at 0
+	while at < count
+		_store (_at events (at * 4)) (_load (_at own.queue.data (at * 2)))
+		_store (_at events (at * 4 + 1)) (_load (_at own.queue.data (at * 2 + 1)))
+		at += 1
+	rest own.queue.len - count * 2
+	_copy_mem own.queue.data (_at own.queue.data (count * 2)) rest
+	own.queue.len = rest
+	_os_unlock (_addr own.lock)
+	ret count

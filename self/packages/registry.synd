@@ -1,0 +1,282 @@
+// Talks to the registry of packages.
+use std/json
+use std/net
+use std/text as strings
+use packages/spec
+use packages/version as ver
+use voice
+
+USUAL:const:pub "https://syndrom.aperturesyndicate.com"
+MOST_PACKED:const:pub 5242880
+MOST_TEXT:const 16777216
+MOST_MOVES:const 5
+WAIT_MS:const 30000
+
+struct:pub Release
+	version(ver.Version):pub
+	integrity(str):pub
+	language(str):pub
+	needs(list<spec.Need>):pub
+	isYanked(bool):pub
+
+struct Address
+	origin(str)
+	path(str)
+	isPlain(bool)
+
+struct:pub Registry
+	address(str):pub
+	home(Address)
+
+struct Answer
+	status(int)
+	headers(map<str, str>)
+	body(list<u8>)
+
+fn is_local host(str) -> bool
+	small host.lower
+	ret small == "localhost" or small == "127.0.0.1" or small == "[::1]"
+
+fn is_host host(str) -> bool
+	if (host starts "[") and (host ends "]")
+		ret ver.is_of (host cut 1 (host.bytes - 1) or "") "{ver.DIGITS}abcdefABCDEF:."
+	ret ver.is_of host "{ver.DIGITS}{ver.SMALL}{ver.BIG}.-"
+
+// Without TLS anybody on the way could change the answers, so `http` is for a registry on this computer alone. A name
+// and a password in the address are refused too: they would end up in the messages.
+fn read_address text(str) -> option<Address>
+	isPlain text starts "http://"
+	if !isPlain and !(text starts "https://")
+		ret none
+	scheme "https://"
+	if isPlain
+		scheme = "http://"
+	rest text cut scheme.bytes text.bytes or ""
+	to rest.bytes
+	for sign in ["/", "?"]
+		match (rest split sign).0
+			some before -> to = to min before.bytes
+			none -> pass
+	path rest cut to rest.bytes or ""
+	for sign in path
+		if sign <= " " or sign >= "\u{7F}" or sign == "#"
+			ret none
+	place rest cut 0 to or ""
+	host place clone
+	colon -1
+	for at in 0..(place.bytes - 1)
+		if (place byte at or 0) == 58
+			colon = at
+	if colon >= 0 and !(place ends "]")
+		host = place cut 0 colon or ""
+		port place cut (colon + 1) place.bytes or ""
+		if !(ver.is_of port ver.DIGITS) or port.bytes > 5
+			ret none
+	if !(is_host host) or (isPlain and !(is_local host))
+		ret none
+	ret some (Address "{scheme}{place}" path:own isPlain)
+
+// What a server says takes one line, and not a long one.
+fn brief text(str) -> str
+	out (voice.clean text).trim
+	ret out slice 0 ((out.len) min 300) or ""
+
+fn:pub:safe open_registry -> Registry
+	said env "SYND_REGISTRY" or ""
+	if said.is_empty
+		said = USUAL
+	address said trim_end "/"
+	match read_address address
+		some home
+			if !(home.path has "?")
+				ret Registry address:own home:own
+		none -> pass
+	fail voice.wrong "SYND_REGISTRY is \"{brief said}\", and the address of a registry is https://… (http:// only for localhost)"
+
+fn:pub token_page from(Registry) -> str
+	ret "{from.address}/packages/token/"
+
+// Everything the registry has of a package, the newest first.
+fn:pub:safe releases_of from(Registry) name(str) -> list<Release>
+	answer ask:pass from "/api/packages/{name}" MOST_TEXT
+	if answer.status == 404
+		fail voice.wrong "there is no package {name} in the registry"
+	if answer.status == 410
+		fail voice.wrong "{name} was removed from the registry"
+	if answer.status != 200
+		fail refusal_of answer
+	said json_of answer.body
+	if (text_at said "name") != name
+		fail odd_answer from
+	found(list<Release>) []
+	match said get "versions"
+		some listed
+			match listed.as_list
+				some all
+					for one:ref in all
+						match release_of one
+							some release -> found add release:own
+							none -> pass
+				none -> fail odd_answer from
+		none -> fail odd_answer from
+	found sort_by_desc (fn one(ref Release) => ver.key_of one.version)
+	ret found
+
+fn:pub:safe archive_of from(Registry) name(str) version(str) -> list<u8>
+	answer ask:pass from "/api/packages/{name}/{version}/download" MOST_PACKED
+	if answer.status == 404
+		fail voice.wrong "there is no {name} {version} in the registry"
+	if answer.status == 410
+		fail voice.wrong "{name} was removed from the registry"
+	if answer.status != 200
+		fail refusal_of answer
+	ret answer.body clone
+
+fn:pub:safe name_of from(Registry) token(str) -> str
+	answer get_once:pass "{from.address}/api/auth/whoami" MOST_TEXT token
+	if answer.status != 200
+		fail refusal_of answer
+	match (json_of answer.body) get "nickname"
+		some said
+			match said.as_text
+				some nickname -> ret brief nickname
+				none -> pass
+		none -> pass
+	fail odd_answer from
+
+// The answer is the hash that the registry has counted.
+fn:pub:safe publish from(Registry) token(str) archive(list<u8>) -> str
+	how net.RequestOptions.default
+	how.headers set "user-agent" "synd"
+	how.headers set "authorization" "Bearer {token}"
+	how.headers set "content-type" "application/gzip"
+	how.redirects = 0
+	how.max_body = MOST_TEXT
+	how.timeout = 300_s
+	body (archive clone).to_buf
+	got net.post:safe "{from.address}/api/packages" body how
+		on_fail _
+			fail no_way from.home.origin
+	answer Answer got.status (got.headers clone) got.bytes.to_list
+	if answer.status != 201
+		fail refusal_of answer
+	integrity text_at (json_of answer.body) "integrity"
+	if integrity.is_empty
+		fail odd_answer from
+	ret integrity
+
+fn odd_answer from(Registry) -> Error
+	ret voice.wrong "{from.home.origin} answered with something that synd does not understand"
+
+fn no_way origin(str) -> Error
+	ret voice.wrong "cannot reach {origin}: check the network"
+
+fn refusal_of answer(Answer) -> Error
+	if answer.status == 401
+		ret voice.wrong "the registry does not accept this token: sign in again with synd login"
+	if answer.status == 429
+		seconds answer.headers get_clone "retry-after" or ""
+		if (ver.is_of seconds ver.DIGITS) and seconds.bytes <= 6
+			ret voice.wrong "too many requests to the registry: try again in {seconds} s"
+		ret voice.wrong "too many requests to the registry: try again later"
+	if answer.status >= 500
+		ret voice.wrong "the registry answered {answer.status}: try again later"
+	said brief (text_at (json_of answer.body) "error")
+	if said.is_empty
+		ret voice.wrong "the registry answered {answer.status}"
+	ret voice.wrong "the registry refused: {said}"
+
+// The archives lie elsewhere, so the registry sends the request on. It goes without the token.
+fn:safe ask from(Registry) path(str) most(int) -> Answer
+	url "{from.address}{path}"
+	origin from.home.origin clone
+	moves 0
+	loop
+		answer get_once:pass url most ""
+		if !([301, 302, 303, 307, 308] has answer.status)
+			ret answer
+		if moves == MOST_MOVES
+			fail voice.wrong "{from.home.origin} sends the request on and on"
+		moves += 1
+		to answer.headers get_clone "location" or ""
+		if (to starts "/") and !(to starts "//")
+			to = "{origin}{to}"
+		match read_address to
+			some next_one
+				if next_one.isPlain and !from.home.isPlain
+					fail not_safe from
+				url = "{next_one.origin}{next_one.path}"
+				origin = next_one.origin clone
+			none -> fail not_safe from
+
+fn not_safe from(Registry) -> Error
+	ret voice.wrong "{from.home.origin} sends the request to an address that is not https://…"
+
+fn:safe get_once url(str) most(int) token(str) -> Answer
+	how net.RequestOptions.default
+	how.headers set "user-agent" "synd"
+	if !token.is_empty
+		how.headers set "authorization" "Bearer {token}"
+	how.redirects = 0
+	how.timeout = 30_s
+	origin url clone
+	match read_address url
+		some place -> origin = place.origin clone
+		none -> pass
+	flow net.stream:safe "GET" url how
+		on_fail _
+			fail no_way origin
+	body(list<u8>) []
+	loop
+		part flow.read:safe
+			on_fail _
+				fail voice.wrong "the answer of {origin} broke off"
+		if part.is_empty
+			break
+		if body.len + part.len > most
+			fail voice.wrong "the answer of {origin} is larger than {most / 1048576} MB"
+		body add part.to_list
+	ret Answer flow.status (flow.headers clone) body:own
+
+// Nothing when it is not JSON.
+fn json_of body(list<u8>) -> JsonValue
+	text (body clone).to_buf.to_text:safe or ""
+	ret json.parse:safe text MOST_TEXT 32 1000000 or JsonValue.Null
+
+fn text_at value(JsonValue) key(str) -> str
+	match value get key
+		some found
+			match found.as_text
+				some text -> ret text clone
+				none -> pass
+		none -> pass
+	ret ""
+
+// A version that this compiler cannot read is not one that it could choose.
+fn release_of value(JsonValue) -> option<Release>
+	integrity text_at value "integrity"
+	if !(spec.is_integrity integrity)
+		ret none
+	needs(list<spec.Need>) []
+	match value get "dependencies"
+		some listed
+			match listed.as_record
+				some all
+					for one in all
+						asked one.value.as_text or ""
+						match spec.parse_need "{one.key} {asked}"
+							some need
+								if need.name != one.key
+									ret none
+								needs add need:own
+							none -> ret none
+				none -> pass
+		none -> pass
+	needs sort_by (fn need(ref spec.Need) => need.name clone)
+	isYanked false
+	match value get "yanked"
+		some said -> isYanked = said.as_bool or false
+		none -> pass
+	match ver.parse (text_at value "version")
+		some version -> ret some (Release version:own integrity:own (brief (text_at value "language")) needs:own isYanked)
+		none -> ret none

@@ -1,0 +1,656 @@
+// `synd lint`: what is allowed but looks like a mistake or tells the reader the wrong thing. `synd check` finds what
+// cannot work; this is only what a careful colleague would ask about.
+use std/text as letters
+use diag
+use table
+use lex/token as tok
+use parse/ast
+use sema/defs as d
+use sema/program as p
+use lint/shapes
+
+struct Look
+	file(int)
+	code(shared<tok.Code>)
+	bodies(ast.Bodies)
+	found(list<diag.Diag>)
+	// What is said about statements; it comes after everything about expressions.
+	later(list<diag.Diag>)
+
+// A name of the file that somebody should use, and the lines of its declaration.
+struct Owned
+	name(ast.Ident)
+	from(int)
+	what(str)
+	is(str)
+
+fn placed s(Look) code(str) span(diag.Span) message(str):own -> diag.Diag
+	place span
+	place.file = s.file
+	ret diag.Diag (code clone) place message:own
+
+fn report s(Look):mut code(str) span(diag.Span) message(str):own
+	made placed s code span message:own
+	s.found add made:own
+
+fn report_later s(Look):mut code(str) span(diag.Span) message(str):own
+	made placed s code span message:own
+	s.later add made:own
+
+fn is_pub markers(list<ast.Marker>) -> bool
+	for marker:ref in markers
+		if marker.name == "pub" or marker.name == "export"
+			ret true
+	ret false
+
+fn is_capital name(str) -> bool
+	ret (name.get 0 or "") is_upper
+
+// ---- Names that nobody uses ----
+
+// The lines where every name stands, also inside of strings. Any word counts: `min` in a limit as well. What the lines
+// of `use` say is not a use of it.
+fn mentions code(tok.Code) program(ast.Program) -> map<str, list<int>>
+	uses(set<int>)
+	for item:ref in program.items
+		match item
+			ast.Item.Use it -> drop (uses add it.span.line)
+			_ -> pass
+	found(map<str, list<int>>)
+	for token in code.tokens
+		if token.kind != tok.TokenKind.Id or (uses has token.span.line)
+			next
+		name(ref str) table.at code.names token.value
+		match found get_mut name
+			some lines -> lines add token.span.line
+			none -> found set (name clone) [token.span.line]
+	ret found
+
+// The last line of the declaration that begins at `from`.
+fn last_line lines(list<str>) from(int) -> int
+	to from
+	for at in from..(lines.len - 1)
+		line(ref str) table.at lines at
+		if (line trim) != "" and !(line starts "\t")
+			break
+		to = at + 1
+	ret to
+
+fn owned_in program(ast.Program) -> list<Owned>
+	all(list<Owned>) []
+	for item:ref in program.items
+		match item
+			ast.Item.Fn it
+				if !(is_pub it.markers)
+					all add (Owned (it.name clone) it.span.line "function" "called")
+			ast.Item.Struct it
+				if !(is_pub it.markers)
+					all add (Owned (it.name clone) it.span.line "a type" "used")
+			ast.Item.Enum it
+				if !(is_pub it.markers)
+					all add (Owned (it.name clone) it.span.line "a type" "used")
+			_ -> pass
+	for stmt:ref in program.consts
+		match stmt.kind
+			ast.StmtKind.Decl it
+				if !(is_pub it.markers)
+					all add (Owned (it.name clone) stmt.span.line "a constant" "used")
+			ast.StmtKind.Line head _ _ _ -> all add (Owned (head clone) stmt.span.line "a constant" "used")
+			_ -> pass
+	ret all
+
+fn unused_names s(Look):mut program(ast.Program) known(map<str, list<int>>) lines(list<str>)
+	for one:ref in (owned_in program)
+		name(ref str) one.name.name
+		if name starts "_"
+			next
+		// What names only itself is not used by anybody.
+		to last_line lines one.from
+		isUsed false
+		match known get name
+			some places
+				for line in places
+					if line < one.from or line > to
+						isUsed = true
+			none -> pass
+		if !isUsed
+			report s:mut "W8001" one.name.span "{one.what} `{name}` is never {one.is}: remove it, mark it `:pub` or start its name with `_`"
+
+// A module may also be needed for what it adds to the types of others, and then its name is never said.
+fn adds_to_others module(d.Module) program(ast.Program) -> bool
+	if module.shared.is_some or module.path == "std/gpu"
+		ret true
+	own(set<str>)
+	for item:ref in program.items
+		match item
+			ast.Item.Struct it -> drop (own add (it.name.name clone))
+			ast.Item.Enum it -> drop (own add (it.name.name clone))
+			_ -> pass
+	for item:ref in program.items
+		match item
+			ast.Item.Trait _ -> ret true
+			ast.Item.Impl it
+				match it.type.kind
+					ast.TypeKind.Name path _
+						if !(own has (table.at path (path.len - 1)).name)
+							ret true
+					_ -> ret true
+			_ -> pass
+	ret false
+
+fn module_name it(ast.UseDecl) -> str
+	match it.alias
+		some alias -> ret alias.name clone
+		none -> pass
+	last(str) (it.path split "/") pop or ""
+	parts last split "."
+	ret parts get_clone 0 or ""
+
+fn unused_modules s(Look):mut program(ast.Program) known(map<str, list<int>>) state(p.Program) module(int)
+	for item:ref in program.items
+		match item
+			ast.Item.Use it
+				name module_name it
+				if known has name
+					next
+				match (d.module_at state.defs module).scope get name
+					some def
+						match (d.def_at state.defs def).kind
+							d.DefKind.Module id
+								if !(adds_to_others (d.module_at state.defs id) (table.at state.trees id))
+									report s:mut "W8001" it.span "module `{name}` is imported, but nothing from it is used"
+							_ -> pass
+					none -> pass
+			_ -> pass
+
+// ---- Letters ----
+
+fn type_name s(Look):mut it(ast.Ident) what(str)
+	if !(is_capital it.name) and !(it.name starts "_")
+		report s:mut "W8002" it.span "{what} `{it.name}` starts with an upper-case letter"
+
+fn value_name s(Look):mut it(ast.Ident) what(str)
+	if is_capital it.name
+		report s:mut "W8002" it.span "{what} `{it.name}` starts with a lower-case letter: upper case is for types"
+
+fn fn_names s(Look):mut it(ast.FnDecl)
+	value_name s:mut it.name "function"
+	for param:ref in it.params
+		value_name s:mut param.name "parameter"
+
+fn names s(Look):mut program(ast.Program)
+	for item:ref in program.items
+		match item
+			ast.Item.Struct it
+				type_name s:mut it.name "a type"
+				for field:ref in it.fields
+					value_name s:mut field.name "field"
+			ast.Item.Enum it
+				type_name s:mut it.name "a type"
+				for variant:ref in it.variants
+					type_name s:mut variant.name "variant"
+			ast.Item.Trait it -> type_name s:mut it.name "a contract"
+			ast.Item.Fn it -> fn_names s:mut it
+			ast.Item.Impl it
+				for method:ref in it.methods
+					fn_names s:mut method
+			_ -> pass
+
+// ---- Expressions ----
+
+// Whether the value can be taken twice without anybody noticing.
+fn is_plain it(ast.Expr) -> bool
+	match it.kind
+		ast.ExprKind.Name _ -> ret true
+		ast.ExprKind.Field base _ -> ret is_plain base
+		_ -> ret false
+
+fn is_same_plain a(ast.Expr) b(ast.Expr) -> bool
+	if a.isGrouped != b.isGrouped
+		ret false
+	match a.kind
+		ast.ExprKind.Name name
+			match b.kind
+				ast.ExprKind.Name other -> ret name == other
+				_ -> ret false
+		ast.ExprKind.Field base name
+			match b.kind
+				ast.ExprKind.Field other last -> ret name.name == last.name and (is_same_plain base other)
+				_ -> ret false
+		_ -> ret false
+
+// Whether both sides say something about one value: `a + a` is fine, `a - a` is not.
+fn is_odd op(ast.BinaryOp) -> bool
+	match op
+		ast.BinaryOp.Eq -> ret true
+		ast.BinaryOp.Ne -> ret true
+		ast.BinaryOp.Lt -> ret true
+		ast.BinaryOp.Gt -> ret true
+		ast.BinaryOp.Le -> ret true
+		ast.BinaryOp.Ge -> ret true
+		ast.BinaryOp.Sub -> ret true
+		ast.BinaryOp.Div -> ret true
+		ast.BinaryOp.Rem -> ret true
+		ast.BinaryOp.And -> ret true
+		ast.BinaryOp.Or -> ret true
+		_ -> ret false
+
+fn flag_of it(ast.Expr) -> option<bool>
+	match it.kind
+		ast.ExprKind.Bool value -> ret some value
+		_ -> ret none
+
+fn binary s(Look):mut op(ast.BinaryOp) left(ast.Expr) right(ast.Expr) span(diag.Span)
+	if op == ast.BinaryOp.Eq or op == ast.BinaryOp.Ne
+		flag flag_of left
+		if flag.is_none
+			flag = flag_of right
+		match flag
+			some value
+				advice "write `!` before the value"
+				if value == (op == ast.BinaryOp.Eq)
+					advice = "write the value itself"
+				report s:mut "W8003" span "the comparison with `{value}` is not needed: {advice}"
+				ret
+			none -> pass
+	if (is_odd op) and (is_plain left) and (is_same_plain left right)
+		report s:mut "W8004" span "both sides of `{ast.op_text op}` are the same"
+
+fn in_expr s(Look):mut it(ast.Expr)
+	match it.kind
+		ast.ExprKind.Str parts _
+			for part:ref in parts
+				match part
+					ast.StrPart.Code expr _ -> in_expr s:mut expr
+					_ -> pass
+		ast.ExprKind.Field base _ -> in_expr s:mut base
+		ast.ExprKind.Index base _ -> in_expr s:mut base
+		ast.ExprKind.At base key
+			in_expr s:mut base
+			in_expr s:mut key
+		ast.ExprKind.Slice base from to
+			in_expr s:mut base
+			in_expr s:mut from
+			in_expr s:mut to
+		ast.ExprKind.Generic base _ -> in_expr s:mut base
+		ast.ExprKind.Marked base _ -> in_expr s:mut base
+		ast.ExprKind.Seq head args
+			in_expr s:mut head
+			in_args s:mut args
+		ast.ExprKind.Unary _ arg -> in_expr s:mut arg
+		ast.ExprKind.Binary op left right
+			binary s:mut op left right it.span
+			in_expr s:mut left
+			in_expr s:mut right
+		ast.ExprKind.Range from to
+			in_expr s:mut from
+			in_expr s:mut to
+		ast.ExprKind.List items -> in_exprs s:mut items
+		ast.ExprKind.Tuple items -> in_exprs s:mut items
+		ast.ExprKind.Lambda one -> in_lambda s:mut one
+		ast.ExprKind.Angle body -> in_expr s:mut body
+		ast.ExprKind.Pipe source stages
+			in_expr s:mut source
+			in_exprs s:mut stages
+		ast.ExprKind.Await job timeout
+			in_expr s:mut job
+			in_option s:mut timeout
+		ast.ExprKind.Task _ call -> in_expr s:mut call
+		_ -> pass
+
+fn in_lambda s(Look):mut it(ast.Lambda)
+	in_params s:mut it.params
+	match it.body
+		ast.LambdaBody.Value expr -> in_expr s:mut expr
+		ast.LambdaBody.Code token
+			known(option<shared<list<ast.Stmt>>>) s.bodies.known get_clone token
+			match known
+				some body -> in_body s:mut body
+				none -> pass
+
+fn in_params s(Look):mut params(list<ast.Param>)
+	for param:ref in params
+		in_limit s:mut param.constraint
+		in_option s:mut param.default
+
+fn in_exprs s(Look):mut all(list<shared<ast.Expr>>)
+	for one:ref in all
+		in_expr s:mut one
+
+fn in_args s(Look):mut args(list<ast.Arg>)
+	for arg:ref in args
+		in_expr s:mut arg.value
+
+fn in_option s(Look):mut it(option<shared<ast.Expr>>)
+	match it
+		some one -> in_expr s:mut one
+		none -> pass
+
+fn in_limit s(Look):mut limit(option<ast.Constraint>)
+	match limit
+		some one
+			match one.kind
+				ast.ConstraintKind.Range min max
+					in_option s:mut min
+					in_option s:mut max
+				_ -> pass
+		none -> pass
+
+// ---- Statements ----
+
+fn is_leaving it(ast.StmtKind) -> bool
+	match it
+		ast.StmtKind.Ret _ -> ret true
+		ast.StmtKind.Fail _ -> ret true
+		ast.StmtKind.Break -> ret true
+		ast.StmtKind.Next -> ret true
+		_ -> ret false
+
+fn is_pass body(list<ast.Stmt>) -> bool
+	for stmt:ref in body
+		match stmt.kind
+			ast.StmtKind.Pass -> pass
+			_ -> ret false
+	ret true
+
+fn in_body s(Look):mut body(list<ast.Stmt>)
+	isOver false
+	for stmt:ref in body
+		if isOver
+			report_later s:mut "W8007" stmt.span "this line is never reached: the line above ends the block"
+			break
+		isOver = is_leaving stmt.kind
+	for stmt:ref in body
+		in_stmt s:mut stmt
+
+fn in_block s(Look):mut body(option<list<ast.Stmt>>)
+	match body
+		some all -> in_body s:mut all
+		none -> pass
+
+fn in_handler s(Look):mut onFail(option<ast.OnFail>)
+	match onFail
+		some one
+			if is_pass one.body
+				report_later s:mut "W8005" one.span "the error disappears silently: write in the block what to do with it, or explain with `or unit`"
+			in_body s:mut one.body
+		none -> pass
+
+fn in_reading s(Look):mut reading(ast.Reading)
+	match reading
+		ast.Reading.Fine it -> in_expr s:mut it
+		_ -> pass
+
+fn branches s(Look):mut arms(list<ast.IfArm>) otherwise(option<list<ast.Stmt>>) span(diag.Span)
+	seen(list<str>) []
+	bodies(list<str>) []
+	for arm:ref in arms
+		cond shapes.of_expr arm.cond s.code
+		if seen has cond
+			report_later s:mut "W8006" arm.cond.span "this condition was already checked above: it is never reached"
+		if (flag_of arm.cond).is_some
+			report_later s:mut "W8006" arm.cond.span "the condition is always the same"
+		seen add cond:own
+		bodies add (shapes.of_block arm.body s.code)
+	match otherwise
+		some body
+			last shapes.of_block body s.code
+			for one:ref in bodies
+				if one != last
+					ret
+			report_later s:mut "W8006" span "all branches do the same thing"
+		none -> pass
+
+fn in_stmt s(Look):mut stmt(ast.Stmt)
+	match stmt.kind
+		ast.StmtKind.Decl it
+			in_limit s:mut it.constraint
+			in_option s:mut it.init
+			in_handler s:mut it.tail.onFail
+		ast.StmtKind.Line _ init call tail
+			match init
+				some reading -> in_reading s:mut reading
+				none -> pass
+			in_reading s:mut call
+			in_handler s:mut tail.onFail
+		ast.StmtKind.Expr expr tail
+			in_expr s:mut expr
+			in_handler s:mut tail.onFail
+		ast.StmtKind.Assign target op value onFail
+			if op == ast.AssignOp.Set and (is_plain target) and (is_same_plain target value)
+				report_later s:mut "W8004" stmt.span "a value is assigned to itself"
+			in_expr s:mut target
+			in_expr s:mut value
+			in_handler s:mut onFail
+		ast.StmtKind.Unpack _ value onFail
+			in_expr s:mut value
+			in_handler s:mut onFail
+		ast.StmtKind.If arms otherwise
+			branches s:mut arms otherwise stmt.span
+			for arm:ref in arms
+				in_expr s:mut arm.cond
+				in_body s:mut arm.body
+			in_block s:mut otherwise
+		ast.StmtKind.While cond body
+			match (flag_of cond)
+				some flag
+					advice "this loop never starts"
+					if flag
+						advice = "an endless loop is written `loop`"
+					report_later s:mut "W8006" cond.span advice:own
+				none -> pass
+			in_expr s:mut cond
+			in_body s:mut body
+		ast.StmtKind.Loop body -> in_body s:mut body
+		ast.StmtKind.For _ iter body
+			in_expr s:mut iter
+			in_body s:mut body
+		ast.StmtKind.Match subject arms
+			in_expr s:mut subject
+			for arm:ref in arms
+				in_option s:mut arm.pattern.expr
+				in_option s:mut arm.guard
+				in_body s:mut arm.body
+		ast.StmtKind.Ret values -> in_exprs s:mut values
+		ast.StmtKind.Fail value -> in_expr s:mut value
+		ast.StmtKind.Recover value -> in_expr s:mut value
+		ast.StmtKind.Assert value -> in_expr s:mut value
+		ast.StmtKind.Defer body -> in_body s:mut body
+		ast.StmtKind.Unsafe body -> in_body s:mut body
+		ast.StmtKind.Task _ body -> in_body s:mut body
+		ast.StmtKind.Select arms
+			for arm:ref in arms
+				in_expr s:mut arm.event
+				in_body s:mut arm.body
+		ast.StmtKind.Every time body
+			in_expr s:mut time
+			in_body s:mut body
+		ast.StmtKind.Frame _ body -> in_body s:mut body
+		ast.StmtKind.FixedStep rate _ body
+			in_expr s:mut rate
+			in_body s:mut body
+		ast.StmtKind.Server _ args parts onFail
+			in_args s:mut args
+			for part:ref in parts
+				match part.route
+					some route -> in_expr s:mut route.path
+					none -> pass
+				in_body s:mut part.body
+			in_handler s:mut onFail
+		ast.StmtKind.On event _ body
+			in_expr s:mut event
+			in_body s:mut body
+		ast.StmtKind.Cli it
+			in_expr s:mut it.version
+			in_option s:mut it.about
+			for command:ref in it.commands
+				in_expr s:mut command.note
+				in_cli s:mut command.block
+			in_cli s:mut it.block
+		ast.StmtKind.Watch module path _ body onFail
+			in_expr s:mut module
+			in_expr s:mut path
+			in_body s:mut body
+			in_handler s:mut onFail
+		ast.StmtKind.Profile _ body -> in_body s:mut body
+		ast.StmtKind.Element it -> in_element s:mut it
+		ast.StmtKind.Component call key
+			in_expr s:mut call
+			in_option s:mut key
+		ast.StmtKind.DrawUi call -> in_expr s:mut call
+		_ -> pass
+
+fn in_cli s(Look):mut block(ast.CliBlock)
+	for item:ref in block.items
+		in_limit s:mut item.constraint
+		in_option s:mut item.default
+		in_expr s:mut item.note
+	match block.run
+		some run -> in_body s:mut run.body
+		none -> pass
+
+fn in_element s(Look):mut it(ast.Element)
+	in_exprs s:mut it.values
+	for tag:ref in it.tags
+		in_expr s:mut tag.value
+	for event:ref in it.events
+		in_option s:mut event.act
+		in_block s:mut event.body
+	match it.items
+		some items -> in_expr s:mut items.iter
+		none -> pass
+	in_body s:mut it.body
+	in_block s:mut it.tip
+
+fn in_fn s(Look):mut it(ast.FnDecl)
+	in_params s:mut it.params
+	match it.gives
+		some gives -> in_limit s:mut gives.constraint
+		none -> pass
+	in_body s:mut it.body
+
+fn in_fns s(Look):mut all(list<shared<ast.FnDecl>>)
+	for one:ref in all
+		in_fn s:mut one
+
+fn in_item s(Look):mut item(ast.Item)
+	match item
+		ast.Item.Fn it -> in_fn s:mut it
+		ast.Item.Struct it
+			for field:ref in it.fields
+				in_limit s:mut field.constraint
+				in_option s:mut field.default
+		ast.Item.Enum it
+			for variant:ref in it.variants
+				in_params s:mut variant.params
+		ast.Item.Trait it -> in_fns s:mut it.methods
+		ast.Item.Impl it -> in_fns s:mut it.methods
+		ast.Item.Extern it -> in_fns s:mut it.fns
+		ast.Item.Test it -> in_body s:mut it.body
+		_ -> pass
+
+// ---- Lines ----
+
+fn is_number_text text(str) -> bool
+	word text trim
+	if word.is_empty
+		ret false
+	for sign in word
+		if !(sign is_digit) and sign != "." and sign != "_"
+			ret false
+	ret true
+
+fn ends_value text(str) -> bool
+	word text trim_end
+	last word.get (word.len - 1) or ""
+	ret last == ")" or last == "_" or (last is_digit) or (last is_letter)
+
+// `7 // 2` of Python: here the rest of the line is a comment.
+fn lost_division s(Look):mut code(tok.Code) lines(list<str>)
+	busy(set<int>)
+	for token in code.tokens
+		if token.kind == tok.TokenKind.Id or token.kind == tok.TokenKind.Int or token.kind == tok.TokenKind.Float or token.sign == tok.Sign.Close
+			busy add token.span.line
+	for at, line:ref in lines
+		parts line split "//"
+		if parts.len != 2 or busy !has (at + 1)
+			next
+		before(ref str) table.at parts 0
+		if before has "#" or !(ends_value before) or !(is_number_text (table.at parts 1))
+			next
+		span diag.Span s.file (at + 1) (before.len + 1) 2
+		report_later s:mut "W8008" span "`//` starts a comment and the rest of the line is ignored: divide with `/`, which drops the remainder of integers"
+
+// ---- The whole file ----
+
+ALLOW:const "// lint: allow "
+
+fn allows line(str) code(str) -> bool
+	parts line split ALLOW
+	if parts.len < 2
+		ret false
+	word ""
+	for sign in (table.at parts 1)
+		if sign == "," or sign == " "
+			if word == code
+				ret true
+			word = ""
+		elif sign == "W" or (sign is_digit)
+			word add sign
+		else
+			break
+	ret word == code
+
+// `// lint: allow W8001` on the line itself or alone on the line above.
+fn is_allowed it(diag.Diag) lines(list<str>) -> bool
+	if allows (lines.(it.span.line - 1) or "") it.code
+		ret true
+	above(str) lines get_clone (it.span.line - 2) or ""
+	ret ((above trim_start) starts "//") and (allows above it.code)
+
+fn look_of program(ast.Program) file(int) -> Look
+	ret Look file (program.code clone) (ast.Bodies (program.bodies.known clone)) [] []
+
+// Both readings of one line say the same.
+fn finish s(Look):own lines(list<str>) -> list<diag.Diag>
+	seen(set<str>)
+	all(list<diag.Diag>) []
+	match s:own
+		Look _ _ _ found later
+			for one:own in found:own
+				all add one:own
+			for one:own in later:own
+				all add one:own
+	made(list<diag.Diag>) []
+	for one:ref in all
+		if !(is_allowed one lines) and (seen add "{one.code} {one.span.line}:{one.span.col}")
+			made add (one clone)
+	ret made
+
+fn look_through s(Look):mut program(ast.Program)
+	names s:mut program
+	for item:ref in program.items
+		in_item s:mut item
+	in_body s:mut program.start
+	for stmt:ref in program.consts
+		in_stmt s:mut stmt
+
+fn:pub lint_file program(ast.Program) file(int) source(str) -> list<diag.Diag>
+	s look_of program file
+	lines source split "\n"
+	unused_names s:mut program (mentions program.code program) lines
+	look_through s:mut program
+	lost_division s:mut program.code lines
+	ret finish s:own lines
+
+// The same for a module of a program that has been checked.
+fn:pub lint_module state(p.Program) module(int) file(int) source(str) -> list<diag.Diag>
+	program(ref ast.Program) table.at state.trees module
+	s look_of program file
+	lines source split "\n"
+	known mentions program.code program
+	unused_names s:mut program known lines
+	unused_modules s:mut program known state module
+	look_through s:mut program
+	lost_division s:mut program.code lines
+	ret finish s:own lines

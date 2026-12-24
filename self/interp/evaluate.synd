@@ -1,0 +1,158 @@
+// Computes expressions while the program is being checked.
+use diag
+use table
+use wide
+use interp/freeze
+use interp/memory as ram
+use interp/run
+use llvm/layout as lay
+use sema/defs as d
+use sema/hir
+use sema/program as p
+use sema/types as t
+use sir/store
+
+fn wrong span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong "E4001" span message:own
+
+// Gives a literal, or a place inside the program where the value lies. The variables of the expression are those of the
+// body that is being checked.
+fn:pub evaluate s(p.Program):mut it(hir.Hir) module(int) -> result<hir.Hir, diag.Wrong>
+	if (t.is_error it.type) or (t.is_never it.type)
+		ret ok (hir.copy it)
+	// A field that could not be read has no size, and an impl may lack a function; the mistake is told already.
+	if (s.defs.hasGaps or (!s.diags.is_empty and (has_broken_fields s.defs))) and (uses_program s.defs it)
+		ret err (diag.quiet it.span)
+	reject_open_types:pass s it
+	body closed_body:pass s it
+	source store.source_of "evaluation at build time" module it.type it.span
+	mistakes s.sirDiags.len
+	sir store.lower_body:pass s:mut (shared body:own) source:own
+	match (run.run s:mut sir:own):own
+		ok at
+			// What the functions do wrong is reported with them.
+			if s.sirDiags.len > mistakes
+				ret ok (hir.make hir.HirKind.Unit (it.type clone) it.span)
+			ret read s:mut at it.type it.span
+		err why -> ret err (explain s why:own it.span)
+
+fn has_broken_fields defs(d.Defs) -> bool
+	for adt:ref in defs.adts
+		for variant:ref in adt.variants
+			for field:ref in variant.fields
+				if (t.has_part field.type t.is_error)
+					ret true
+	ret false
+
+// Whether the program's own functions or types take part.
+fn uses_program defs(d.Defs) it(hir.Hir) -> bool
+	types [it.type clone]
+	match it.kind
+		hir.HirKind.Call id typeArgs _
+			types add (t.list_of typeArgs)
+			if !(d.fn_at defs id).isStd
+				ret true
+		hir.HirKind.FnValue id typeArgs
+			types add (t.list_of typeArgs)
+			if !(d.fn_at defs id).isStd
+				ret true
+		_ -> pass
+	for type:ref in types
+		if (t.has_part type (fn part(ref t.Type) => is_of_program defs part))
+			ret true
+	for child:ref in (hir.children_of it)
+		if (uses_program defs child)
+			ret true
+	ret false
+
+fn is_of_program defs(d.Defs) type(t.Type) -> bool
+	match type
+		t.Type.Adt id _ _ -> ret !(d.adt_at defs id).isStd
+		_ -> ret false
+
+fn:pub explain s(p.Program) why(run.Failure):own span(diag.Span) -> diag.Wrong
+	match why:own
+		run.Failure.Mistake inside -> ret inside
+		run.Failure.Halt reason at
+			ret wrong span "evaluation at build time stopped: {reason}{place_beside s at span}"
+
+// The place of the stop, unless it is on the very line of the expression.
+fn place_beside s(p.Program) at(option<diag.Span>) span(diag.Span) -> str
+	match at
+		some place
+			if place.file == span.file and place.line == span.line
+				ret ""
+			ret " ({s.files.names.(place.file) or ""}:{place.line}:{place.col})"
+		none -> ret ""
+
+// The expression with everything that it takes from outside.
+fn closed_body s(p.Program) it(hir.Hir) -> result<hir.Body, diag.Wrong>
+	frames(list<hir.Frame>) []
+	for frame:ref in s.cx.frames
+		frames add (hir.Frame frame.parent (frame.captures clone))
+	lets(list<hir.Hir>) []
+	for id, span in (hir.free_locals it frames)
+		local table.at s.cx.locals id
+		match local.known
+			some value -> lets add (hir.make (hir.HirKind.Let id (some (value clone))) t.Type.Unit span)
+			none -> ret err (wrong span "`{local.name}` is only known when the program runs, but a value is needed at build time here")
+	value hir.make (hir.HirKind.Block lets (some (shared (hir.copy it)))) (it.type clone) it.span
+	ret ok (hir.Body [] (shared value:own) (s.cx.locals clone) frames)
+
+fn:pub read s(p.Program):mut from(int) type(t.Type) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	match type
+		t.Type.Unit -> ret ok (hir.make hir.HirKind.Unit (type clone) span)
+		t.Type.Int bits isSigned -> ret ok (hir.make (hir.HirKind.Int (int_at s:mut from bits isSigned)) (type clone) span)
+		t.Type.Float bits
+			number ram.float_at s.machine.memory:mut from
+			if bits == 32
+				number = (ram.f32_at s.machine.memory:mut from).to_float
+			ret ok (hir.make (hir.HirKind.Float number) (type clone) span)
+		t.Type.Bool -> ret ok (hir.make (hir.HirKind.Bool ((ram.u8_at s.machine.memory:mut from) != 0)) (type clone) span)
+		t.Type.Ref _ _
+			match (freeze.freeze_ref s:mut from type):own
+				ok number -> ret ok (hir.make (hir.HirKind.Static number) (type clone) span)
+				err bad -> ret err (no_static s bad span)
+		_ -> pass
+	if (t.is_str type)
+		ret ok (hir.make (hir.HirKind.Str (ram.text_of s.machine.memory:mut from)) (type clone) span)
+	// The result makes way for the next computation, so what stays has a place of its own.
+	layout lay.of s.machine.layouts:mut s.defs type
+	at ram.alloc s.machine.memory:mut layout.size layout.align
+	ram.copy s.machine.memory:mut at from layout.size
+	match (freeze.freeze s:mut at type 1):own
+		ok number
+			base hir.make (hir.HirKind.Static number) (t.ref_of (type clone) false) span
+			ret ok (hir.make (hir.HirKind.Deref (shared base:own)) (type clone) span)
+		err bad -> ret err (no_static s bad span)
+
+fn no_static s(p.Program) type(t.Type) span(diag.Span) -> diag.Wrong
+	ret wrong span "a value of type `{d.show s.defs type}` cannot be computed at build time: the program stores numbers, strings, lists and structs of them"
+
+fn int_at s(p.Program):mut at(int) bits(int) isSigned(bool) -> wide.Wide
+	low ram.u64_at s.machine.memory:mut at
+	if bits < 64
+		low = low % (wide.to_u64 (wide.shift_left (wide.of 1) bits) or 1)
+	value wide.of_u64 low
+	if isSigned and !(wide.less value (wide.shift_left (wide.of 1) (bits - 1)))
+		ret wide.sub value (wide.shift_left (wide.of 1) bits)
+	ret value
+
+fn reject_open_types s(p.Program) it(hir.Hir) -> result<unit, diag.Wrong>
+	reject_open:pass s it.type it.span
+	match it.kind
+		hir.HirKind.Call _ typeArgs _
+			for type:ref in typeArgs
+				reject_open:pass s type it.span
+		hir.HirKind.FnValue _ typeArgs
+			for type:ref in typeArgs
+				reject_open:pass s type it.span
+		_ -> pass
+	for child:ref in (hir.children_of it)
+		reject_open_types:pass s child
+	ret ok unit
+
+fn reject_open s(p.Program) type(t.Type) span(diag.Span) -> result<unit, diag.Wrong>
+	if (t.is_generic type)
+		ret err (wrong span "type `{d.show s.defs type}` is only known inside a call, but a value is needed at build time here")
+	ret ok unit

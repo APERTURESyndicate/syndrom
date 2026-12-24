@@ -1,0 +1,553 @@
+// `name(type)<limit>:markers value`: variables, constants and what may stand under them.
+use diag
+use table
+use wide
+use parse/ast
+use parse/openers
+use parse/parser
+use sema/closest
+use sema/defs as d
+use sema/hir
+use sema/limits as bounds
+use sema/program as p
+use sema/secret
+use sema/types as t
+use check/calls
+use check/cx
+use check/flow
+use check/limits
+use check/literals
+use check/plugins
+use check/values
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+// A declaration without the lines under it.
+struct:pub Head
+	name(ast.Ident):pub
+	type(option<ast.TypeExpr>):pub
+	constraint(option<ast.Constraint>):pub
+	markers(list<ast.Marker>):pub
+	init(option<shared<ast.Expr>>):pub
+	span(diag.Span):pub
+
+// Whether it is the constant of a module that is being computed.
+fn is_constant s(p.Program) -> bool
+	ret s.cx.owner.name starts "the constant"
+
+fn:pub declaration s(p.Program):mut head(Head) tail(ast.Tail) -> result<list<hir.Hir>, diag.Wrong>
+	depth flow.depth s
+	got(result<list<hir.Hir>, diag.Wrong>) declared s:mut head tail
+	match got:own
+		ok made -> ret ok made:own
+		err why
+			flow.rewind s:mut depth
+			// The name is taken as declared, so that its uses are not reported too. A type that is written holds.
+			type written_type s:mut head
+			if type.is_some and (cx.lookup s head.name.name).is_none
+				local cx.declare:pass s:mut head.name (type:own or t.Type.Error) cx.plain
+				cx.mark_read s:mut local true
+			else
+				cx.declare_broken s:mut head.name
+			ret err why:own
+
+fn name_in type(ast.TypeExpr) -> str
+	match type.kind
+		ast.TypeKind.Name path _
+			if path.len == 1
+				ret (table.at path 0).name clone
+		_ -> pass
+	ret ""
+
+fn written_type s(p.Program):mut head(Head) -> option<t.Type>
+	match head.type
+		some written
+			match (cx.type_of s:mut written)
+				ok type -> ret some type:own
+				_ -> ret none
+		none -> ret none
+
+fn declared s(p.Program):mut head(Head) tail(ast.Tail) -> result<list<hir.Hir>, diag.Wrong>
+	name(ref str) head.name.name
+	span head.span
+	marks marks_of:pass s head
+	type(option<t.Type>) none
+	match head.type
+		some written
+			match (cx.type_of s:mut written)
+				ok known -> type = some known:own
+				err why
+					// `show(a)` reads as a declaration with the type `a`.
+					word name_in written
+					if word != "" and (cx.lookup s word).is_some
+						ret err (wrong "E1101" head.name.span "an argument follows a space, without parentheses: `{name} {word}`")
+					ret err why:own
+		none -> pass
+	limit(option<shared<t.Limit>>) none
+	match type
+		some own -> limit = limit_of:pass s:mut head marks own
+		none
+			for mode in ["clamp", "wrap", "strict"]
+				if marks has mode
+					ret err (wrong "E1101" span "`:{mode}` works with a bound: `{name}(int)<0..100>:{mode} …`")
+	what "`{name}`"
+	isComptime marks has "comptime"
+	if isComptime
+		s.cx.buildDepth += 1
+	init initial_value:pass s:mut head tail marks type limit
+	if isComptime
+		s.cx.buildDepth -= 1
+	match tail.onFail
+		some handler
+			match init:own
+				some made -> init = some (flow.handled:pass s:mut made:own handler span)
+				_ -> ret err (wrong "E1101" handler.span "`on_fail` goes below the call")
+		none -> pass
+	value cx.unit_at span
+	match init:own
+		some made -> value = init_fit:pass s:mut made:own type what (is_borrow head)
+		_ -> value = zero_of:pass s:mut type limit what span
+	if (t.is_error value.type)
+		ret err (diag.quiet span)
+	if (t.is_never value.type)
+		cx.declare_broken s:mut head.name
+		ret ok [value:own]
+	own (type clone) or (value.type clone)
+	if type.is_none and head.constraint.is_some
+		limit = limit_of:pass s:mut head marks own
+	made(list<hir.Hir>) []
+	checked cx.keep_temps s:mut (limits.limited:pass s value:own limit what) made:mut
+	if isComptime and !(is_known checked)
+		// What does not fit a literal stays in the program, and the variable is a reference to it.
+		module s.cx.types.module
+		whole cx.block_of made:own (some checked:own) span
+		made = []
+		checked = p.evaluate:pass s:mut whole module
+		checked = without_deref checked:own
+	if marks has "atomic"
+		made add (atomic:pass s:mut head marks checked:own own limit)
+		ret ok made:own
+	more cx.plain
+	more.limit = limit clone
+	more.isFixed = isComptime or (marks has "const")
+	if more.isFixed and (is_known checked)
+		more.known = some (shared (hir.copy checked))
+	if more.isFixed
+		more.range = limits.interval_of s checked
+	// A reference is another name of the same value, not a copy that the program has made on purpose.
+	more.isSecret = (marks has "secret") or ((t.is_ref own) and (secret.is_secret s checked))
+	more.isShadow = marks has "shadow"
+	if (t.is_ref own) or (is_static checked)
+		own = checked.type clone
+	local cx.declare:pass s:mut head.name own:own more:own
+	if !(name starts "_")
+		s.cx.declared add local
+	made add (cx.let_of local checked:own span)
+	ret ok made:own
+
+fn marks_of s(p.Program) head(Head) -> result<list<str>, diag.Wrong>
+	marks(list<str>) []
+	for marker:ref in head.markers
+		if !(parser.is_decl_marker marker.name)
+			ret err (wrong "E1101" marker.span "variables have no `:{marker.name}` marker{closest.near_hint marker.name (parser.decl_markers) ":"}")
+		marks add (marker.name clone)
+	isConst marks has "const"
+	if (marks has "pub") and !(is_constant s)
+		ret err (wrong "E1101" head.span "the `:pub` marker goes on module constants, not on local variables")
+	if (marks has "secret") and (is_constant s)
+		ret err (wrong "E1101" head.span "a secret is not written into the program: read it at run time from the environment, or from a file into a variable with `:secret`")
+	if isConst and (marks has "var")
+		ret err (wrong "E1101" head.span "the `:const` and `:var` markers conflict")
+	modes(list<str>) []
+	for mode in ["strict", "clamp", "wrap"]
+		if marks has mode
+			modes add (mode clone)
+	if modes.len > 1
+		ret err (wrong "E1101" head.span "the markers `:{modes join " and :"}` conflict")
+	ret ok marks:own
+
+fn limit_of s(p.Program):mut head(Head) marks(list<str>) type(t.Type) -> result<option<shared<t.Limit>>, diag.Wrong>
+	defs s.defs clone
+	module s.cx.types.module
+	ret bounds.read_limit s:mut defs head.constraint marks type module head.name.span
+
+fn is_borrow head(Head) -> bool
+	match head.init
+		some it
+			match it.kind
+				ast.ExprKind.Marked _ markers
+					first(ref str) (table.at markers 0).name
+					ret first == "ref" or first == "mut"
+				_ -> ret false
+		none -> ret false
+
+fn:pub is_known it(hir.Hir) -> bool
+	match it.kind
+		hir.HirKind.Int _ -> ret true
+		hir.HirKind.Float _ -> ret true
+		hir.HirKind.Bool _ -> ret true
+		hir.HirKind.Str _ -> ret true
+		hir.HirKind.Static _ -> ret true
+		_ -> ret false
+
+fn is_static it(hir.Hir) -> bool
+	match it.kind
+		hir.HirKind.Static _ -> ret true
+		_ -> ret false
+
+fn without_deref it(hir.Hir):own -> hir.Hir
+	match it.kind
+		hir.HirKind.Deref base
+			if (is_static base)
+				ret hir.copy base
+		_ -> pass
+	ret it:own
+
+fn atomic s(p.Program):mut head(Head) marks(list<str>) value(hir.Hir):own type(t.Type) limit(option<shared<t.Limit>>) -> result<hir.Hir, diag.Wrong>
+	span head.span
+	if (marks has "const") or (marks has "comptime")
+		ret err (wrong "E1101" span "the `:atomic` marker is for what changes: it conflicts with `:const` and `:comptime`")
+	if !(t.is_int type) and !(t.is_bool type)
+		ret err (wrong "E2101" span "`:atomic` is an integer or a bool, but this is `{cx.show s type}`")
+	cell cx.lang_type s "atomic" [(type clone)]
+	more cx.plain
+	more.limit = limit clone
+	more.isSecret = marks has "secret"
+	more.isShadow = marks has "shadow"
+	local cx.declare:pass s:mut head.name (cell clone) more:own
+	if !(head.name.name starts "_")
+		s.cx.declared add local
+	inside cx.fit:pass s:mut value:own type "`{head.name.name}`"
+	ret ok (cx.let_of local (hir.make (hir.HirKind.Make 0 [inside:own]) cell:own span) span)
+
+fn zero_of s(p.Program):mut type(option<t.Type>) limit(option<shared<t.Limit>>) what(str) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	match type
+		some own -> ret calls.zero s:mut own limit what span
+		none -> ret err (wrong "E1101" span "{what} needs a value or a type")
+
+fn init_fit s(p.Program):mut init(hir.Hir):own type(option<t.Type>) what(str) isBorrow(bool) -> result<hir.Hir, diag.Wrong>
+	match type
+		some own -> ret cx.fit s:mut init:own own what
+		none -> pass
+	if isBorrow
+		ret ok init:own
+	// An element of an array and a constant that cannot be copied are looked at, not taken.
+	span init.span
+	value cx.unit_at span
+	if (is_lent init) and !(cx.is_copy s:mut init.type)
+		value = cx.borrow:pass s:mut init:own false
+	else
+		value = cx.settle:pass s:mut init:own
+	if (t.is_result value.type)
+		cx.reject_wrapped:pass s value "{what}: needs the value itself"
+	if (t.is_unit value.type)
+		ret err (wrong "E2101" span "{what} needs a value, but this is `unit`: the function returns nothing")
+	ret ok value:own
+
+fn is_lent it(hir.Hir) -> bool
+	match it.kind
+		hir.HirKind.Item _ _ -> ret true
+		hir.HirKind.Deref base -> ret is_static base
+		_ -> ret false
+
+fn maker_in marks(list<str>) -> str
+	for name in ["words", "map", "set"]
+		if marks has name
+			ret name clone
+	ret ""
+
+fn initial_value s(p.Program):mut head(Head) tail(ast.Tail) marks(list<str>) type(option<t.Type>) limit(option<shared<t.Limit>>) -> result<option<hir.Hir>, diag.Wrong>
+	span head.span
+	maker maker_in marks
+	if (marks has "regex") or (marks has "sql")
+		ret ok (some (marked_literal:pass s:mut head tail marks))
+	if marks has "input"
+		if (cx.is_build_time s)
+			ret err (wrong "E4001" span "`{head.name.name}`: there is no keyboard input at build time, and everything here is computed at build time")
+		ret ok (some (input:pass s:mut head type limit))
+	if maker == "words"
+		ret ok (some (words:pass s:mut head))
+	if tail.block.is_empty
+		ret plain_value s:mut head maker type
+	match head.init
+		some it
+			loaded plugins.plugin_load:pass s:mut it tail.block
+			if loaded.is_some
+				ret ok loaded:own
+		none -> pass
+	entries entries_of:pass s:mut tail.block span
+	if entries.len > 0
+		first number_of (table.at entries 0)
+		for entry:ref in entries
+			if (number_of entry) != first
+				ret err (wrong "E1101" entry.span "a block holds only `- …` items, only `key -> value` pairs or only fields")
+		if first == 2
+			ret ok (some (field_block:pass s:mut head entries type))
+	match head.init
+		some it -> ret err (wrong "E1101" it.span "a value or a block below, not both")
+		none -> pass
+	if entries.len > 0 and (number_of (table.at entries 0)) == 1
+		ret ok (some (map_of:pass s:mut entries type span))
+	items(list<shared<ast.Expr>>) []
+	for entry:ref in entries
+		match entry.kind
+			parser.EntryKind.Item value -> items add (value clone)
+			_ -> pass
+	whole ast.Expr span (ast.ExprKind.List items:own) false
+	if maker == "set"
+		ret ok (some (set_of:pass s:mut whole type))
+	ret ok (some (p.expr:pass s:mut whole type))
+
+fn number_of entry(parser.Entry) -> int
+	match entry.kind
+		parser.EntryKind.Item _ -> ret 0
+		parser.EntryKind.Pair _ _ -> ret 1
+		parser.EntryKind.Field _ _ -> ret 2
+
+fn entries_of s(p.Program):mut block(list<ast.Line>) span(diag.Span) -> result<list<parser.Entry>, diag.Wrong>
+	tree (table.at s.trees s.cx.types.module) clone
+	match (parser.parse_entries tree.file tree.code block)
+		ok entries -> ret ok entries:own
+		err diags
+			for one:own in diags:own
+				s.diags add one:own
+			ret err (diag.quiet span)
+
+fn plain_value s(p.Program):mut head(Head) maker(str) type(option<t.Type>) -> result<option<hir.Hir>, diag.Wrong>
+	span head.span
+	if maker == "map"
+		match head.init
+			some it -> ret err (wrong "E1101" it.span "the entries of a map go in a block on the lines below: \"key\" -> value")
+			none -> pass
+		if type.is_none
+			ret err (wrong "E2101" span "the type of an empty map cannot be inferred: write `scores(map<str, int>)`")
+		ret ok none
+	if maker == "set"
+		match head.init
+			some it
+				match it.kind
+					ast.ExprKind.List _ -> ret ok (some (set_of:pass s:mut it type))
+					_ -> pass
+			none -> pass
+		ret err (wrong "E1101" span "a set is written as a list: tags:set [\"a\", \"b\"]")
+	match head.init
+		some it -> ret ok (some (p.expr:pass s:mut it type))
+		none -> ret ok none
+
+fn marked_literal s(p.Program):mut head(Head) tail(ast.Tail) marks(list<str>) -> result<hir.Hir, diag.Wrong>
+	own "sql"
+	if marks has "regex"
+		own = "regex"
+	span head.span
+	for mark in ["words", "map", "set", "input", "atomic", "comptime", "regex", "sql"]
+		if mark != own and (marks has mark)
+			ret err (wrong "E1101" span "the markers `:{own}` and `:{mark}` conflict")
+	name(ref str) head.name.name
+	if own == "regex" and (is_constant s)
+		advice "declare `{name}:regex` in `main` or in a function, the pattern is already compiled"
+		ret err (wrong "E4001" span "a regular expression keeps working memory and cannot be a module constant: {advice}")
+	if !tail.block.is_empty
+		ret err (wrong "E1101" span "`{name}:{own}` is followed by one string in quotes, without a block")
+	if own == "regex"
+		ret literals.regex_of s:mut head.init span
+	ret literals.sql_of s:mut head.init span
+
+fn items_in it(ast.Expr) -> list<shared<ast.Expr>>
+	match it.kind
+		ast.ExprKind.List items -> ret items clone
+		_ -> ret []
+
+fn set_of s(p.Program):mut whole(ast.Expr) type(option<t.Type>) -> result<hir.Hir, diag.Wrong>
+	items items_in whole
+	if type.is_some
+		ret values.list_of s:mut items (values.bare_wish type) whole.span
+	made p.expr:pass s:mut whole none
+	item t.arg_at made.type 0
+	if (t.is_error item)
+		ret err (diag.quiet whole.span)
+	wanted cx.lang_type s "set" [item:own]
+	ret values.list_of s:mut items (some wanted:own) whole.span
+
+fn field_block s(p.Program):mut head(Head) entries(list<parser.Entry>) type(option<t.Type>) -> result<hir.Hir, diag.Wrong>
+	match head.init
+		none -> ret err (wrong "E1101" head.span ((openers.misspelled_opener head.name.name) or "fields need a type before them: hero Player"))
+		some init
+			first init clone
+			args(list<ast.Arg>) []
+			match init.kind
+				ast.ExprKind.Seq inner given
+					first = inner clone
+					args = given clone
+				_ -> pass
+			seen(set<str>)
+			for entry:ref in entries
+				match entry.kind
+					parser.EntryKind.Field name value
+						if seen has name.name
+							ret err (wrong "E2001" name.span "field `{name.name}` is repeated")
+						seen add (name.name clone)
+						args add (ast.Arg (some (name clone)) (value clone))
+					_ -> pass
+			whole ast.Expr init.span (ast.ExprKind.Seq first:own args:own) false
+			ret p.expr s:mut whole type
+
+// A key that is written as it is: two equal ones are a mistake.
+fn written_key it(ast.Expr) -> option<str>
+	match it.kind
+		ast.ExprKind.Int value -> ret some "\"{wide.show value}\""
+		ast.ExprKind.Str parts _
+			said ""
+			for part:ref in parts
+				match part
+					ast.StrPart.Text piece _ _ -> said add piece
+					_ -> said add "{{}}"
+			ret some "\"{said}\""
+		_ -> ret none
+
+fn map_of s(p.Program):mut entries(list<parser.Entry>) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	types(list<t.Type>) []
+	match want
+		some wanted
+			if !(t.is_adt wanted t.Lang.Map)
+				ret err (wrong "E2101" span "`key -> value` pairs make a map, not `{cx.show s wanted}`")
+			types = t.args_of wanted
+		none
+			match (table.at entries 0).kind
+				parser.EntryKind.Pair key value
+					name cx.settle:pass s:mut (p.expr:pass s:mut key none)
+					inside cx.settle:pass s:mut (p.expr:pass s:mut value none)
+					types = [(name.type clone), (inside.type clone)]
+				_ -> pass
+	keyType types get_clone 0 or t.Type.Unit
+	valueType types get_clone 1 or t.Type.Unit
+	if (t.is_ref keyType) or (t.is_ref valueType)
+		ret err (wrong "E3002" span "a map owns its values: put a copy in with `… clone`")
+	values.expect_key:pass s:mut keyType span
+	type cx.lang_type s "map" (types clone)
+	local cx.hidden s:mut "literal" (type clone) span
+	size cx.int_at entries.len span
+	body [(cx.let_of local (values.call_hook s "_map_new" (types clone) [size:own] span) span)]
+	seen(set<str>)
+	for entry:ref in entries
+		match entry.kind
+			parser.EntryKind.Pair key value
+				match (written_key key)
+					some name
+						if seen has name
+							ret err (wrong "E2001" key.span "key `{name}` is repeated")
+						seen add name:own
+					none -> pass
+				place cx.read_local s:mut local span
+				into hir.make (hir.HirKind.Ref (shared place:own) true none) (t.ref_of (type clone) true) span
+				name calls.value_for:pass s:mut key keyType "a key" none
+				inside calls.value_for:pass s:mut value valueType "the value" none
+				body add (values.call_hook s "_map_put" (types clone) [into:own, name:own, inside:own] entry.span)
+			_ -> pass
+	taken cx.take:pass s:mut (cx.read_local s:mut local span)
+	ret ok (hir.make (hir.HirKind.Block body:own (some (shared taken:own))) type:own span)
+
+fn words s(p.Program):mut head(Head) -> result<hir.Hir, diag.Wrong>
+	found(option<list<shared<ast.Expr>>>) none
+	match head.init
+		some it
+			match it.kind
+				ast.ExprKind.List items -> found = some (items clone)
+				_ -> pass
+		none -> pass
+	match found
+		none -> ret err (wrong "E1101" head.span "words are written as a list: items:words [sword, shield]")
+		some items
+			made(list<hir.Hir>) []
+			for item:ref in items
+				match (word_in item)
+					some word -> made add (cx.str_at s word item.span)
+					none -> ret err (wrong "E1101" item.span "`:words` takes only words and strings without `{{…}}`")
+			type cx.str_type s
+			ret values.collection s:mut "list" type made:own head.span
+
+fn word_in it(ast.Expr) -> option<str>
+	match it.kind
+		ast.ExprKind.Name name -> ret some (name clone)
+		ast.ExprKind.Str parts _ -> ret values.plain_text parts
+		_ -> ret none
+
+// Asks again until the answer can be read and fits the limit.
+fn input s(p.Program):mut head(Head) wanted(option<t.Type>) limit(option<shared<t.Limit>>) -> result<hir.Hir, diag.Wrong>
+	span head.span
+	type (wanted clone) or t.Type.Error
+	if wanted.is_none
+		ret err (wrong "E2101" span "an input needs a type: `{head.name.name}(int):input \"…\"`")
+	if !(cx.has s:mut type "parse")
+		ret err (wrong "E2101" span "`{cx.show s type}` cannot be read from a line of input")
+	str_ cx.str_type s
+	said cx.str_at s "" span
+	match head.init
+		some it -> said = p.expr:pass s:mut it (some (str_ clone))
+		none -> pass
+	prompt cx.hidden s:mut "prompt" (str_ clone) span
+	start cx.let_of prompt (cx.fit:pass s:mut said:own str_ "the prompt") span
+	question cx.borrow:pass s:mut (cx.read_local s:mut prompt span) false
+	ask values.call_hook s "_input" [(type clone)] [question:own] span
+	ask.type = type clone
+	match limit
+		none -> ret ok (hir.make (hir.HirKind.Block [start:own] (some (shared ask:own))) type:own span)
+		some one
+			label cx.new_label s:mut (type clone)
+			answer cx.hidden s:mut "answer" (type clone) span
+			taken cx.take:pass s:mut (cx.read_local s:mut answer span)
+			good cx.leave s:mut label (some taken:own) span
+			retry values.call_hook s "_input_retry" [] [] span
+			fits limit_test:pass s:mut answer one span
+			test_ cx.if_of fits:own good:own (some retry:own) t.Type.Unit span
+			round flow.steps [(cx.let_of answer ask:own span), test_:own] span
+			endless hir.make (hir.HirKind.Loop (shared round:own)) t.Type.Never span
+			value cx.label_of label endless:own (type clone) span
+			ret ok (hir.make (hir.HirKind.Block [start:own] (some (shared value:own))) type:own span)
+
+fn scalar_at value(t.Scalar) type(t.Type) span(diag.Span) -> hir.Hir
+	match value
+		t.Scalar.Int number -> ret hir.make (hir.HirKind.Int number) (type clone) span
+		t.Scalar.Float number -> ret hir.make (hir.HirKind.Float number) (type clone) span
+		t.Scalar.Bool isTrue -> ret cx.bool_at isTrue span
+
+// Whether the value in the variable keeps the limit.
+fn:pub limit_test s(p.Program):mut local(int) limit(t.Limit) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	type cx.local_type s local
+	tests(list<hir.Hir>) []
+	match limit.values
+		some texts
+			contract d.lang_trait s.defs "eq"
+			eq (d.trait_method (d.trait_at s.defs contract) "eq") or -1
+			for said:ref in texts
+				own cx.borrow:pass s:mut (cx.read_local s:mut local span) false
+				other cx.borrow:pass s:mut (cx.str_at s said span) false
+				same hir.HirKind.Call eq [(type clone)] [own:own, other:own]
+				tests add (hir.make same:own t.Type.Bool span)
+			ret ok (joined tests:own false span)
+		none -> pass
+	match limit.min
+		some low
+			left cx.take:pass s:mut (cx.read_local s:mut local span)
+			tests add (flow.compare ast.BinaryOp.Ge left:own (scalar_at low type span) span)
+		none -> pass
+	match limit.max
+		some high
+			left cx.take:pass s:mut (cx.read_local s:mut local span)
+			tests add (flow.compare ast.BinaryOp.Le left:own (scalar_at high type span) span)
+		none -> pass
+	ret ok (joined tests:own true span)
+
+fn joined tests(list<hir.Hir>):own isBoth(bool) span(diag.Span) -> hir.Hir
+	made(option<hir.Hir>) none
+	for one:own in tests:own
+		match made:own
+			some left
+				kind hir.HirKind.Unit
+				if isBoth
+					kind = hir.HirKind.Both (shared left:own) (shared one:own)
+				else
+					kind = hir.HirKind.Either (shared left:own) (shared one:own)
+				made = some (hir.make kind:own t.Type.Bool span)
+			_ -> made = some one:own
+	ret made:own or (cx.bool_at true span)

@@ -1,0 +1,113 @@
+// The calls to Windows that the scheduler needs: fibers, threads, locks and completion ports.
+extern "c" "kernel32.dll"
+	fn ConvertThreadToFiberEx param(ptr<u8>) flags(u32) -> ptr<u8>
+	fn CreateFiberEx commit(int) reserve(int) flags(u32) start(ptr<u8>) param(ptr<func<unit>>) -> ptr<u8>
+	fn SwitchToFiber fiber(ptr<u8>)
+	fn DeleteFiber fiber(ptr<u8>)
+	fn SetThreadStackGuarantee size(u32):mut -> i32
+	fn CreateThread security(ptr<u8>) stack(int) start(ptr<u8>) param(ptr<func<unit>>) flags(u32) id(ptr<u32>) -> ptr<u8>
+	fn GetCurrentThreadId -> u32
+	fn OpenThread access(u32) isInherited(i32) id(u32) -> ptr<u8>
+	fn CancelSynchronousIo thread(ptr<u8>) -> i32
+	fn GetActiveProcessorCount group(u16) -> u32
+	fn CreateIoCompletionPort file(ptr<u8>) port(ptr<u8>) key(u64) threads(u32) -> ptr<u8>
+	fn PostQueuedCompletionStatus port(ptr<u8>) size(u32) key(int) order(ptr<u8>) -> i32
+	fn GetQueuedCompletionStatusEx port(ptr<u8>) events(ptr<int>) size(u32) got(u32):mut ms(u32) isAlertable(i32) -> i32
+	fn AcquireSRWLockExclusive lock(ptr<int>)
+	fn ReleaseSRWLockExclusive lock(ptr<int>)
+	fn CreateWaitableTimerExW security(ptr<u8>) name(ptr<u16>) flags(u32) access(u32) -> ptr<u8>
+	fn SetWaitableTimer timer(ptr<u8>) due(int):mut period(i32) call(ptr<u8>) param(ptr<u8>) isWaking(i32) -> i32
+	fn WaitForSingleObject handle(ptr<u8>) ms(u32) -> u32
+	fn CloseHandle file(ptr<u8>) -> i32
+	fn CancelIoEx file(ptr<u8>) order(ptr<u8>) -> i32
+
+extern "c" "winmm.dll"
+	fn timeBeginPeriod ms(u32) -> u32
+
+fn _os_fiber_here -> ptr<u8>
+	ret _os_made (ConvertThreadToFiberEx (_null<u8>) 0)
+
+// A stack takes memory as it grows; only addresses are set aside for all of it.
+fn _os_fiber_new start(ptr<func<unit>>) -> ptr<u8>
+	ret _os_made (CreateFiberEx 0 1048576 0 _begin start)
+
+fn _os_made what(ptr<u8>) -> ptr<u8>
+	if _is_null what
+		_trap "out of memory"
+	ret what
+
+fn:inline _os_fiber_switch to(ptr<u8>)
+	SwitchToFiber to
+
+fn _os_fiber_free fiber(ptr<u8>)
+	DeleteFiber fiber
+
+fn:inline _os_lock place(ptr<int>)
+	AcquireSRWLockExclusive place
+
+fn:inline _os_unlock place(ptr<int>)
+	ReleaseSRWLockExclusive place
+
+// Room on this stack for the report about its overflow.
+fn _os_fiber_guard
+	size(u32) 16384
+	SetThreadStackGuarantee size:mut
+
+fn _os_thread_start start(ptr<func<unit>>)
+	CloseHandle (_os_made (CreateThread (_null<u8>) 0 _begin start 0 (_null<u32>)))
+
+fn _os_thread_me -> ptr<u8>
+	ret _os_made (OpenThread 1 0 GetCurrentThreadId)
+
+// Ends the reading or writing that keeps the thread, if there is one.
+fn _os_thread_call_off thread(ptr<u8>)
+	CancelSynchronousIo thread
+
+fn _os_processors -> int
+	ret _cast<int, u32> (GetActiveProcessorCount 0xFFFF)
+
+fn _os_port_new -> ptr<u8>
+	nothing _bit_cast<ptr<u8>, int> (-1)
+	ret _os_made (CreateIoCompletionPort nothing (_null<u8>) 0 1)
+
+// Here a program does not run out of them.
+fn _os_port_try -> ptr<u8>
+	ret _os_port_new
+
+// What the system is told to do with the file is reported to the port with this kind.
+fn _os_port_add port(ptr<u8>) file(ptr<u8>) kind(int) -> bool
+	ret !(_is_null (CreateIoCompletionPort file port (_cast<u64, int> kind) 0))
+
+// Nothing happens when the order has been carried out already.
+fn _os_call_off file(ptr<u8>) order(ptr<u8>)
+	CancelIoEx file order
+
+fn _os_port_post port(ptr<u8>) kind(int) what(ptr<u8>)
+	if (PostQueuedCompletionStatus port 0 kind what) == 0
+		_trap "out of memory"
+
+// Waits for messages, `ms` below zero for as long as it takes. Every one is four words: the kind, what it is about
+// and two that belong to Windows.
+fn _os_port_wait port(ptr<u8>) events(ptr<int>) size(int) ms(int) -> int
+	got(u32) 0
+	limit(u32) 0xFFFFFFFF
+	if ms >= 0
+		limit = _cast<u32, int> (ms min 0x7FFFFFFF)
+	if (GetQueuedCompletionStatusEx port events (_cast<u32, int> size) got:mut limit 0) == 0
+		ret 0
+	ret _cast<int, u32> got
+
+// Makes the waits above as exact as a millisecond.
+fn _os_timers_exact
+	timeBeginPeriod 1
+
+// Ordinary waits end with the next tick of the system, up to 16 ms late; this timer does not depend on it.
+fn _os_sleep_ns ns(int)
+	timer CreateWaitableTimerExW (_null<u8>) (_null<u16>) 2 0x1F0003
+	if _is_null timer
+		_os_sleep ((ns + 999999) / 1000000)
+		ret
+	due -((ns + 99) / 100)
+	SetWaitableTimer timer due:mut 0 (_null<u8>) (_null<u8>) 0
+	WaitForSingleObject timer 0xFFFFFFFF
+	CloseHandle timer

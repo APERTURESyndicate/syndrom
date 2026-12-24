@@ -1,0 +1,48 @@
+# What is not there yet
+
+Whatever is missing either answers with the error `E6001` at build time or is named here; there are no silent stubs.
+
+## The language
+
+- `match` and `while` inside shaders. Foreign code is connected only through `extern "c"`.
+- Keys from `.synx` in type bounds; JSON fields whose names are keywords.
+- A channel does not close by itself when no senders are left: it needs `close`. If there is nothing and nobody left to wait for, the program stops with `trap: deadlock` and names the place.
+- A function cannot hide a reference to its parameter where the type does not show it: in a closure inside someone else's list, in a task, in a field behind a contract. A copy is needed.
+- There are no named lifetimes, so the compiler rejects some correct programs with `E3002`:
+  - A `:mut` to a value that may hold other references (`mut list<ref str>`) cannot be put into a field, a list or a tuple: pass it as a separate parameter or capture it with a lambda. Into an `option` and a `result` held in a variable it can.
+  - A lambda, and a function passed as a value, cannot leave in one parameter a reference to another. Inside an argument, such as `list<ref str>`, a reference can be passed.
+  - If a lambda has captured by reference both a list of references and an unrelated text, the text is taken to be possibly in the list. Capture it `:own` or a copy.
+  - A generic function that returns a lambda over `T` (`fn collector<T> -> func<T, unit>`) does not accept `T` = `ref …`: the type does not show whether the lambda keeps the reference. Let the lambda take `ref T`. Callbacks that the function only calls (`map`, `filter`) are not affected.
+  - Dozens of lambdas that capture each other's mutable lists of references take a long time to check: 60 of them in one function, about half a minute.
+- A lambda with `capture […:mut]` called again before it has returned stops the program: this is not ruled out statically.
+- A function that was given a bounded field through `:mut` works with a copy of that field.
+- A `struct` without fields. `exit` from `drop`, from your own `cmp` under `sort`, and with `--hot` ends the program at once, without `defer`.
+
+## Systems
+
+- macOS arm64: programs are built and checked by their contents, but have never run on a real Mac. The [guide](std-guide.md) says how to check.
+- `std/audio`, `std/gpu`, `std/ui` are Windows only. Tasks, the network and files are not available on WebAssembly.
+- Hot reload works on Windows and Linux.
+- Programs for Windows are not signed: Defender now and then takes a fresh `.exe` for a virus (`Bearfoos.A!ml`) and deletes it. Signing cures this.
+- In the `.d.ts` for a web page, an `enum` and structs with type parameters appear as `unknown`: the values themselves arrive correctly.
+
+## The library
+
+- `std/db` for PostgreSQL: no `COPY`, no `LISTEN` notifications, no Unix sockets and no client certificates; a response is read whole, up to 256 MiB.
+- `std/zip` and `std/tar` keep the whole archive in memory, `std/zip` up to 2 GB; `std/crypto` does not export keys.
+- `std/time` has no time zone database; `std/i18n` writes dates of an unknown language as ISO.
+- `std/fs` on Linux and macOS holds open every folder on the way down: walking, `remove_all` and watching deeper than the limit of open files (usually about 1000 levels, about 240 on macOS) answer "Too many open files".
+- `std/proc` on Linux needs kernel 5.3 or newer (`pidfd_open`).
+- `std/gpu` has one window, no 3D graphics and no vertex shaders; no color emoji and no Arabic script. `std/ui` is not visible to screen readers.
+- `std/plugin` does not check signatures; a plugin cannot be given the permissions `net`, `proc`, `ui`.
+- `server` keeps the whole body of a request in memory: up to `max_body` (8 MiB) per request and up to `max_connections` (10,000) connections, with no overall limit. On a machine with little memory, lower both.
+- A `trap` in a route (overflow, out of bounds, division by zero) stops the whole server, not one request.
+- TLS does not ask whether a certificate has been revoked.
+- A password that a function took as a parameter is no longer told apart from ordinary text by the log: `:secret` exists for variables and fields, not for parameters.
+- A `:secret` field is hidden in printing and in the log, and `append_synxl` and `synx.to_text` write `[SECRET]` instead of it, but `to_json` writes the value itself: there is no other way to send it.
+- The sandbox, `std/crypto`, TLS, the server and the memory safety of the compiler have had a review apart from the writing of the code, and what it found is fixed. There has been no external audit by people: without one, do not trust it with hostile code or with money.
+
+## Tools
+
+- `fs.watch` does not notice that the watched folder itself has been renamed.
+- `synd lsp` is only in the built compiler; the VS Code extension is connected by hand, it is not in the marketplace.

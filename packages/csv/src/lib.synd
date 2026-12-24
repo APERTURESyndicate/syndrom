@@ -1,0 +1,175 @@
+// Tables in the format CSV, as RFC 4180 describes it.
+use std/text as strings
+
+BOM:const "\u{FEFF}"
+
+fn:safe expect_separator separator(str)
+	if separator.len != 1 or separator == "\"" or separator == "\n" or separator == "\r"
+		fail Error.Range "csv: the separator is one sign, and it cannot be a quote or the end of a line"
+
+// The rows of a table with their cells. A cell in quotes may hold separators, ends of lines and, written twice, quotes.
+// Empty lines are left out. Give another separator for files of Excel (`;`) or with tabs.
+fn:pub:safe parse source(str) separator(str) "," -> list<list<str>>
+	expect_separator:pass separator
+	rows(list<list<str>>) []
+	row(list<str>) []
+	line 1
+	opened 1
+	cell ""
+	// Whether the cell is in quotes now, whether it began with them, and whether they have been closed.
+	isInside false
+	isQuoted false
+	isClosed false
+	before ""
+	text source clone
+	if text starts BOM
+		text = text cut BOM.bytes text.bytes or ""
+	for sign in text
+		if isInside
+			if sign == "\""
+				isInside = false
+				isClosed = true
+			else
+				cell add sign
+			if sign == "\n"
+				line += 1
+		elif isClosed and sign == "\""
+			// Two quotes in a row are one quote of the cell.
+			cell add "\""
+			isInside = true
+			isClosed = false
+		elif sign == separator
+			row add (cell clone)
+			cell clear
+			isQuoted = false
+			isClosed = false
+		elif sign == "\n" or sign == "\r"
+			if sign == "\r" or before != "\r"
+				if !row.is_empty or !cell.is_empty or isQuoted
+					row add (cell clone)
+					rows add (row clone)
+				row clear
+				cell clear
+				isQuoted = false
+				isClosed = false
+				line += 1
+		elif isClosed
+			fail Error.Decode "csv: line {line}: after the closing quote goes {separator} or the end of the line, not {sign}"
+		elif sign == "\"" and cell.is_empty
+			isInside = true
+			isQuoted = true
+			opened = line
+		elif sign == "\""
+			fail Error.Decode "csv: line {line}: a cell with a quote inside is written in quotes: \"a \"\"b\"\"\""
+		else
+			cell add sign
+		before = sign
+	if isInside
+		fail Error.Decode "csv: the quote opened in line {opened} is never closed"
+	if !row.is_empty or !cell.is_empty or isQuoted
+		row add cell:own
+		rows add row:own
+	ret rows
+
+// The rows as records: the first row gives the names. A row that is longer or shorter than the first one is an error.
+fn:pub:safe parse_records source(str) separator(str) "," -> list<map<str, str>>
+	rows parse:pass source separator
+	names rows get_clone 0 or []
+	if names.unique.len != names.len
+		fail Error.Decode "csv: two columns have one name"
+	records(list<map<str, str>>) []
+	for at, row:ref in rows
+		if at == 0
+			next
+		if row.len != names.len
+			fail Error.Decode "csv: row {at + 1} has {row.len} cells, and the first one has {names.len}"
+		record(map<str, str>)
+		for place, cell:ref in row
+			record set (names get_clone place or "") (cell clone)
+		records add record:own
+	ret records
+
+fn put_cell out(str):mut cell(str) separator(str) isAlone(bool)
+	needsQuotes (cell has "\"") or (cell has separator) or (cell has "\n") or (cell has "\r") or (cell starts " ") or (cell ends " ") or (cell starts BOM)
+	// A line with one empty cell would be read as an empty line.
+	if needsQuotes or (isAlone and cell.is_empty)
+		out add "\"{cell replace "\"" "\"\""}\""
+	else
+		out add cell
+
+// The table as a text. Only the cells that need them get quotes, and lines end as RFC 4180 wants, with `\r\n`.
+fn:pub:safe write rows(list<list<str>>) separator(str) "," -> str
+	expect_separator:pass separator
+	out ""
+	for row:ref in rows
+		for at, cell:ref in row
+			if at > 0
+				out add separator
+			put_cell out:mut cell separator (row.len == 1)
+		out add "\r\n"
+	ret out
+
+// Records as a table: `names` says which columns there are and in what order. What a record does not have stays empty.
+fn:pub:safe write_records names(list<str>) records(list<map<str, str>>) separator(str) "," -> str
+	rows(list<list<str>>) [names clone]
+	for record:ref in records
+		row(list<str>) []
+		for name:ref in names
+			row add (record get_clone name or "")
+		rows add row:own
+	ret write:pass rows separator
+
+// Guards a cell that came from a stranger: a spreadsheet takes what begins with `=`, `+`, `-` or `@` for a formula and
+// runs it. An apostrophe in front makes it a text; numbers stay as they are.
+fn:pub harmless cell(str) -> str
+	isNumber (cell.to_float:safe).is_ok
+	for sign in ["=", "+", "-", "@", "\t", "\r"]
+		if (cell starts sign) and !isNumber
+			ret "'{cell}"
+	ret cell clone
+
+fn why_not text(str) -> str
+	match parse:safe text
+		ok _ -> ret ""
+		err why -> ret "{why}"
+
+test "plain rows"
+	assert (parse:safe "a,b\n1,2\n" or []) == [["a", "b"], ["1", "2"]]
+	assert (parse:safe "a,b\r\n1,2" or []) == [["a", "b"], ["1", "2"]]
+	assert (parse:safe "a\r1" or []) == [["a"], ["1"]]
+	assert (parse:safe "" or [["x"]]) == []
+	assert (parse:safe "\n\na,\n\n" or []) == [["a", ""]]
+	assert (parse:safe "\u{FEFF}a;b" ";" or []) == [["a", "b"]]
+	assert (parse:safe "да,Ж🎈" or []) == [["да", "Ж🎈"]]
+
+test "quotes"
+	assert (parse:safe "\"a,b\",\"say \"\"hi\"\"\"\n\"two\nlines\",\"\"" or []) == [["a,b", "say \"hi\""], ["two\nlines", ""]]
+	assert (parse:safe "\"\"\"\"" or []) == [["\""]]
+	assert (parse:safe "\"\"" or []) == [[""]]
+
+test "mistakes name the line"
+	assert ((why_not "a\nb\"c") has "line 2")
+	assert ((why_not "a\n\"b\"c") has "line 2: after the closing quote")
+	assert ((why_not "a\n\"b\nc") has "opened in line 2")
+	assert (parse:safe "a" "ab").is_err
+
+test "records"
+	records parse_records:safe "name,hp\nLyra,100\nGrom,40" or []
+	assert records.len == 2
+	match records.1
+		some one -> assert (one get_clone "hp" or "") == "40"
+		none -> assert false
+	assert (parse_records:safe "a,b\n1").is_err
+	assert (parse_records:safe "a,a\n1,2").is_err
+	assert (write_records:safe ["hp", "name", "mana"] records or "") == "hp,name,mana\r\n100,Lyra,\r\n40,Grom,\r\n"
+
+test "what is written is read back"
+	rows(list<list<str>>) [["", "a"], [""], [" x ", "1,2"], ["\"", "a\r\nb"], ["\u{FEFF}q", "'"]]
+	assert (parse:safe (write:safe rows or "") or []) == rows
+	assert (parse:safe (write:safe rows "\t" or "") "\t" or []) == rows
+
+test "formulas"
+	assert (harmless "=1+1") == "'=1+1"
+	assert (harmless "-5.5") == "-5.5"
+	assert (harmless "@SUM(A1)") == "'@SUM(A1)"
+	assert (harmless "plain") == "plain"

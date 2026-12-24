@@ -1,0 +1,308 @@
+// SYNX put down as text. What the format has no way to write is an error: the text always reads back as the same value.
+struct _SynxWriter
+	out(str)
+	// The key of the line written last when it stands for an empty record.
+	empty(str)
+	// Under a record of SYNXL a line that begins with `!` is no key.
+	isBlock(bool)
+
+struct _SynxKey
+	text(str)
+	at(int)
+
+impl Eq for _SynxKey
+	fn eq self:ref other(_SynxKey):ref -> bool
+		ret self.text == other.text
+
+impl Ord for _SynxKey
+	fn cmp self:ref other(_SynxKey):ref -> int
+		ret self.text cmp other.text
+
+fn:safe _synx_text value(SynxValue):ref -> str
+	match value
+		SynxValue.Record all
+			writer _SynxWriter (_str_new 256) "" false
+			writer._record:pass all 0 1 false
+			if writer.out.len > _SYNX_BYTES
+				fail Error.Encode "SYNX: the text is larger than 16 MiB"
+			made ""
+			_swap made:mut writer.out:mut
+			ret made
+		_ -> fail Error.Encode "SYNX: a document is a record, but this is {value kind}"
+
+// The way to the first secret, if there is one.
+fn _synx_secret_in value(SynxValue):ref -> option<str>
+	match value
+		SynxValue.List items
+			for at, item in items
+				match _synx_secret_in item
+					some place -> ret some "{at}.{place}"
+					none -> pass
+		SynxValue.Record all
+			for entry in all
+				if entry.isSecret and !(entry.value is_null)
+					ret some (entry.key clone)
+				match _synx_secret_in entry.value
+					some place -> ret some "{entry.key}.{place}"
+					none -> pass
+		_ -> pass
+	ret none
+
+fn _synx_put_pad out(str):mut indent(int)
+	left indent
+	while left > 0
+		out._put_byte 32
+		left -= 1
+
+// How a key would be read back: only as itself.
+fn _synx_is_key key(str):ref -> bool
+	size key.len
+	if size == 0 or (_synx_is_reserved key.data 0 size)
+		ret false
+	first key._byte 0
+	if first == 45 or first == 35 or first == 47
+		ret false
+	// At the beginning of a file this is the mark of the byte order, which is no part of the text.
+	if key starts "\u{FEFF}"
+		ret false
+	if first == 33 and (key == "!active" or key == "!lock" or key == "!tool" or key == "!schema" or key == "!llm" or key == "!include" or key == "!use")
+		ret false
+	if (_synx_trim_start key.data 0 size) > 0 or (_synx_trim_end key.data 0 size) < size
+		ret false
+	at 0
+	while at < size
+		byte key._byte at
+		if byte <= 32 or byte == 127 or byte == 91 or byte == 58 or byte == 40
+			ret false
+		at += 1
+	ret true
+
+fn _synx_is_empty value(SynxValue):ref -> bool
+	match value
+		SynxValue.Record all -> ret all.len == 0
+		_ -> ret false
+
+// Puts a value that fits on one line; false when it does not.
+fn _synx_put_scalar out(str):mut value(SynxValue):ref isSecret(bool) -> bool
+	if isSecret and !(value is_null)
+		out add "[SECRET]"
+		ret true
+	match value
+		SynxValue.Null -> out add "null"
+		SynxValue.Bool flag -> flag.fmt out:mut
+		SynxValue.Integer number -> number.fmt out:mut
+		SynxValue.Float number
+			if number - number != 0.0
+				ret false
+			from out.len
+			if number == 0.0 and (_shr (_bit_cast<u64, float> number) 63) == 1
+				out._put_byte 45
+			_synx_put_float out:mut number
+			at from
+			while at < out.len and (out._byte at) != 46
+				at += 1
+			if at == out.len
+				out add ".0"
+		SynxValue.Text text -> ret _synx_put_line out:mut text
+		_ -> ret false
+	ret true
+
+fn _synx_put_line out(str):mut text(str):ref -> bool
+	size text.len
+	if size == 0
+		out add "\"\""
+		ret true
+	quotes false
+	ticks false
+	at 0
+	while at < size
+		byte text._byte at
+		if byte == 10
+			ret false
+		if byte == 34
+			quotes = true
+		elif byte == 39
+			ticks = true
+		at += 1
+	if (_synx_value_end text.data 0 size) < (_synx_trim_end text.data 0 size)
+		ret false
+	isPlain (_synx_space text.data 0) == 0 and (_synx_trim_end text.data 0 size) == size and text != "|" and text != "|+" and !(_synx_starts text.data 0 size "#") and !(_synx_starts text.data 0 size "//")
+	if isPlain
+		// Only a quote, a digit, a minus and three words can be read as something else.
+		first text._byte 0
+		if first == 34 or first == 39 or first == 45 or (first >= 48 and first <= 57) or size <= 5
+			match _synx_cast text.data size
+				SynxValue.Text there -> isPlain = there == text
+				_ -> isPlain = false
+	if isPlain
+		out add text
+		ret true
+	if quotes and ticks
+		ret false
+	mark(u8) 34
+	if quotes
+		mark = 39
+	out._put_byte mark
+	out add text
+	out._put_byte mark
+	ret true
+
+impl _SynxWriter
+	fn:safe _record self:mut all(fields<SynxValue>):ref indent(int) depth(int) isSecret(bool)
+		for entry in all
+			self._entry:pass entry indent depth isSecret
+
+	fn:safe _key self:mut key(str):ref indent(int)
+		if !(_synx_is_key key) or (self.isBlock and (key._byte 0) == 33)
+			shown _str_new 16
+			_json_put_text shown:mut key
+			fail Error.Encode "SYNX: the key {shown} cannot be written"
+		_synx_put_pad self.out:mut indent
+		self.out add key
+		self.empty clear
+
+	fn:safe _entry self:mut entry(field<SynxValue>):ref indent(int) depth(int) isInside(bool)
+		self._key:pass entry.key indent
+		isSecret isInside or entry.isSecret
+		if !isSecret
+			match entry.value
+				SynxValue.List items
+					if items.len == 0
+						self.out add ":join"
+					self.out._put_byte 10
+					if items.len > _SYNX_ITEMS
+						fail Error.Encode "SYNX: the list `{entry.key}` has more than 1,048,576 elements"
+					for item:ref in items
+						self._item:pass item entry.key (indent + 2) depth
+					ret
+				SynxValue.Record all
+					if depth >= _SYNX_DEPTH
+						fail Error.Encode "SYNX: nesting is deeper than 128 levels"
+					self.out._put_byte 10
+					if all.len == 0
+						self.empty = entry.key clone
+					self._record:pass all (indent + 2) (depth + 1) false
+					ret
+				_ -> pass
+		self.out._put_byte 32
+		if _synx_put_scalar self.out:mut entry.value isSecret
+			self.out._put_byte 10
+			ret
+		match entry.value
+			SynxValue.Text text -> self._block:pass entry.key text indent
+			_ -> fail Error.Encode "SYNX: `{entry.key}` is not a number: {entry.value}"
+
+	// Lines under `|+`: a blank one and white space at the end of one would be lost.
+	fn:safe _block self:mut key(str):ref text(str):ref indent(int)
+		if text.len > _SYNX_BLOCK
+			fail Error.Encode "SYNX: the text `{key}` is larger than 1 MiB"
+		self.out add "|+\n"
+		from 0
+		loop
+			to _synx_line_end text.data from text.len
+			start _synx_trim_start text.data from to
+			if start == to or (_synx_trim_end text.data from to) < to or (from == 0 and start > 0)
+				fail Error.Encode "SYNX: the text `{key}` has an empty line or spaces at the edges, which SYNX would lose"
+			_synx_put_pad self.out:mut (indent + 2)
+			self.out._put (_at text.data from) (to - from)
+			self.out._put_byte 10
+			if to == text.len
+				break
+			from = to + 1
+
+	fn:safe _item self:mut item(SynxValue):ref list(str):ref indent(int) depth(int)
+		if self.empty.len > 0
+			fail Error.Encode "SYNX: an empty record `{self.empty}` at the end of a list element cannot be told apart from a list"
+		match item
+			SynxValue.List _ -> fail Error.Encode "SYNX: the list `{list}` holds a list, which cannot be written there"
+			SynxValue.Record all
+				if all.len == 0
+					fail Error.Encode "SYNX: the list `{list}` holds an empty record, which cannot be written there"
+				if depth >= _SYNX_DEPTH
+					fail Error.Encode "SYNX: nesting is deeper than 128 levels"
+				self._item_record:pass all indent (depth + 1)
+				ret
+			_ -> pass
+		_synx_put_pad self.out:mut indent
+		self.out add "- "
+		if !(_synx_put_scalar self.out:mut item false)
+			fail Error.Encode "SYNX: the list `{list}` has a value that cannot be written on one line"
+		self.out._put_byte 10
+
+	// The first key shares the line with the dash. Empty records go first: before the next dash one would be
+	// read as a list.
+	fn:safe _item_record self:mut all(fields<SynxValue>):ref indent(int) depth(int)
+		_synx_put_pad self.out:mut indent
+		self.out add "- "
+		order(list<int>) []
+		for number, entry in all
+			if !entry.isSecret and (_synx_is_empty entry.value)
+				order._push number
+		for number, entry in all
+			if entry.isSecret or !(_synx_is_empty entry.value)
+				order._push number
+		first _ref (_at all.data (_load order.data))
+		self._key:pass first.key 0
+		length self.out.len
+		self.out._put_byte 32
+		isWhole _synx_put_scalar self.out:mut first.value first.isSecret
+		if !isWhole
+			self.out.len = length
+			isWhole = _synx_is_empty first.value
+		self.out._put_byte 10
+		at 1
+		// A lone key is written twice: only a deeper line makes the item a record.
+		if !isWhole or all.len == 1
+			at = 0
+		while at < order.len
+			self._entry:pass (_ref (_at all.data (_load (_at order.data at)))) (indent + 2) depth false
+			at += 1
+
+// The canonical JSON of SYNX: the keys in the order of their bytes, no spaces, NaN and infinity as null.
+fn _synx_put_sorted out(str):mut value(SynxValue):ref isSecret(bool) depth(int)
+	match value
+		SynxValue.List items
+			if depth > _SYNX_DEPTH
+				out add "null"
+				ret
+			out._put_byte 91
+			at 0
+			while at < items.len
+				if at > 0
+					out._put_byte 44
+				_synx_put_sorted out:mut (_ref (_at items.data at)) isSecret (depth + 1)
+				at += 1
+			out._put_byte 93
+		SynxValue.Record all
+			if depth > _SYNX_DEPTH
+				out add "null"
+				ret
+			keys _synx_sorted all
+			out._put_byte 123
+			at 0
+			while at < keys.len
+				if at > 0
+					out._put_byte 44
+				entry _ref (_at all.data (_load (_at keys.data at)).at)
+				_json_put_text out:mut entry.key
+				out._put_byte 58
+				_synx_put_sorted out:mut entry.value (isSecret or entry.isSecret) (depth + 1)
+				at += 1
+			out._put_byte 125
+		_
+			from out.len
+			if isSecret and !(value is_null)
+				out add "\"[SECRET]\""
+			elif !(_synx_put_json out:mut value false (-1) 0)
+				out.len = from
+				out add "null"
+
+fn _synx_sorted all(fields<SynxValue>):ref -> list<_SynxKey>
+	keys _list_new<_SynxKey> all.len
+	at 0
+	while at < all.len
+		key _addr (_ref (_at all.data at)).key
+		keys._push (_SynxKey (_view (_ref key).data (_ref key).len) at)
+		at += 1
+	_sort keys.data keys.len
+	ret keys

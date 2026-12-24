@@ -1,0 +1,130 @@
+// Runs the tests of a program. Each has a process of its own: a trap ends only that test, and what one test does to its
+// memory another never sees.
+use std/fs
+use std/proc
+use std/text
+use std/time
+use driver/library as lib
+use driver/link
+use driver/temp
+use driver/trouble
+use llvm/output as made
+use system as sys
+use table
+
+HANG_MS:const 60000
+
+struct:pub:json Case
+	title(str):pub
+	isIsolated(bool):pub
+	file(str):pub
+	line(int):pub
+	// Its number in the program.
+	at(int):pub
+
+struct:pub Result
+	title(str):pub
+	file(str):pub
+	line(int):pub
+	isOk(bool):pub
+	ms(float):pub
+	output(str):pub
+
+struct:pub Settings
+	system(sys.System):pub
+	isRelease(bool):pub
+	// Where the tests start that have no folder of their own; empty for the current one.
+	folder(str):pub
+	seed(option<int>):pub
+
+// `known` keeps the tests of shared modules from running twice.
+fn:pub choose cases(list<Case>) filter(option<str>) known(set<str>):mut -> list<Case>
+	part (filter clone) or ""
+	low part.lower
+	chosen(list<Case>) []
+	for one:ref in cases
+		place "{one.file}:{one.line}"
+		if (known has place) or !(one.title.lower has low)
+			next
+		known add place:own
+		chosen add (one clone)
+	ret chosen
+
+struct Running
+	order(int)
+	child(proc.Child)
+	watch(time.Stopwatch)
+
+fn start exe(str) dir(str) one(Case) order(int) settings(Settings) -> result<Running, trouble.Trouble>
+	how proc.options
+	how.timeout = 0_ms
+	how.env set "SYNDROM_TEST" "{one.at}"
+	match settings.seed
+		some seed -> how.env set "SYNDROM_SEED" "{seed}"
+		none -> pass
+	how.cwd = settings.folder clone
+	if one.isIsolated
+		how.cwd = fs.join [dir clone, "test-{one.at}"]
+		trouble.kept:pass (fs.mkdir:safe how.cwd)
+	child trouble.kept:pass (proc.start:safe exe [] how)
+	ret ok (Running order child:own time.start)
+
+// The result, once the test is over.
+fn look it(Running):mut one(Case) -> result<option<Result>, trouble.Trouble>
+	ms it.watch.elapsed_ms
+	isHung ms >= HANG_MS.to_float
+	if isHung
+		trouble.kept:pass (it.child.kill:safe)
+	match trouble.kept:pass (it.child.poll:safe)
+		some code
+			output trouble.kept:pass (it.child.result:safe)
+			parts(list<str>) []
+			for part:own in [output.out.trim_end, output.err.trim_end]
+				if !part.is_empty
+					parts add part:own
+			if isHung
+				parts add "stopped: ran longer than {HANG_MS / 1000} s"
+			ret ok (some (Result (one.title clone) (one.file clone) one.line (code == 0 and !isHung) ms (parts join "\n")))
+		none -> ret ok none
+
+// `show` hears of every result in the order of `cases`, whichever test ends first. The answer is how many have failed.
+fn:pub run library(lib.Library) output(made.Output) cases(list<Case>) settings(Settings) show(func<ref Result, unit>) -> result<int, trouble.Trouble>
+	if cases.is_empty
+		ret ok 0
+	folder trouble.kept:pass (temp.new_folder:safe "syndrom-test-")
+	exe fs.join [folder.path clone, "tests{settings.system.exe}"]
+	link.link_in:pass library output exe (link.plain_options settings.system settings.isRelease) folder.path
+	most ((proc.processors / 2) min 8) max 1
+	running(list<Running>) []
+	finished(map<int, Result>)
+	next_ 0
+	shown 0
+	failed 0
+	while shown < cases.len
+		while running.len < most and next_ < cases.len
+			running add (start:pass exe folder.path (table.at cases next_) next_ settings)
+			next_ += 1
+		isMoved false
+		at 0
+		while at < running.len
+			one table.edit running:mut at
+			order one.order
+			match look:pass one:mut (table.at cases order)
+				some result
+					finished set order result:own
+					drop (running remove_at:safe at)
+					isMoved = true
+				none -> at += 1
+		// Tests that Ctrl+C has ended have not failed.
+		trouble.go_on:pass
+		loop
+			match finished remove shown
+				some result
+					if !result.isOk
+						failed += 1
+					show result
+				none -> break
+			shown += 1
+		if !isMoved
+			sleep 2
+	ret ok failed

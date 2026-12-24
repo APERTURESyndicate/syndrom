@@ -1,0 +1,2325 @@
+// Sockets, HTTP and WebSocket. Whatever waits here lets the other tasks run.
+use std/zip
+use std/time
+use std/log
+use std/crypto
+
+// A connection: bytes go both ways. Dropping it closes it.
+struct:pub Conn
+	socket(ptr<u8>)
+	// What has come and has not been read yet.
+	data(list<u8>)
+	from(int)
+	peer(str)
+	timeoutNs(int)
+	tls(option<_os_tls_Session>)
+	// Closed messages that have not been opened yet.
+	sealed(list<u8>)
+
+impl Drop for Conn
+	fn drop self:mut
+		self._hang_up
+
+fn _net_close socket(ptr<u8>):mut
+	if !(_is_null socket)
+		_os_net_close socket
+		socket = _null<u8>
+
+fn _net_until ns(int) -> int
+	if ns == 0
+		ret 0
+	ret _sat_add _os_now ns
+
+fn _conn_new socket(ptr<u8>) peer(str):take -> Conn
+	ret Conn socket [] 0 peer 0 none []
+
+// Connects to a computer; ten seconds for all its addresses.
+fn:pub:safe:cut connect host(str):ref port(int) timeout(duration) (duration 10000000000) -> Conn
+	_net_port:pass port
+	ns timeout.ns max 1
+	until _net_until ns
+	found _net_find:pass:safe host port false until
+	// The guard comes with the socket: the task may be cancelled at the very moment when there is a connection.
+	one _blocking<result<_os_net_Try, Error>>:pass (fn => _os_net_connect:safe host port found ns until)
+	_os_net_option one.guard.socket 6 1 1
+	_os_net_adopt:pass one.guard.socket
+	made _conn_new one.guard.socket one.address._text
+	one.guard.socket = _null<u8>
+	ret made
+
+// A search for the addresses of a name. Whoever leaves last, the task that waits or the thread that looks, gives it back.
+struct:racy _net_Search
+	refs(int)
+	found(option<result<list<_os_net_Address>, Error>>)
+
+fn _net_search_leave search(ptr<_net_Search>)
+	if (_atomic_add (_addr (_ref search).refs) -1) == 1
+		_drop_at search
+		_free search 1
+
+fn _net_search search(ptr<_net_Search>) host(str):ref port(int) isDatagram(bool)
+	one _ref_mut search
+	one.found = some (_os_net_find:safe host port 0 isDatagram)
+	_net_search_leave search
+
+// The system looks for a name as long as it likes and can't be stopped, so it does that on another thread. Whoever has no
+// more time, or has been cancelled, goes away without it.
+fn:safe:cut _net_find host(str):ref port(int) isDatagram(bool) until(int) -> list<_os_net_Address>
+	_os_net_start
+	// An address in numbers is known at once.
+	match _os_net_find:safe host port _NET_IN_NUMBERS isDatagram
+		ok found -> ret found:own
+		err _ -> pass
+	timer _Timer until (-1) _here
+	_cut_here
+	search _new (_net_Search 2 none)
+	name host clone
+	run(func<unit>) (fn capture [name:own] => _net_search search name port isDatagram)
+	core _start_in (_pool _HELPERS 64) run
+	watched _null<_Timer>
+	if until > 0
+		timer._set
+		watched = _addr timer
+	made(option<result<list<_os_net_Address>, Error>>) none
+	if _join core _place false watched
+		made = (_ref_mut search).found.take
+	_let_go core
+	_net_search_leave search
+	_cut_here
+	match made:own
+		some found
+			match found:own
+				ok all -> ret all:own
+				err wrong -> fail wrong
+		none -> fail Error.Timeout "{host}: address lookup: timed out"
+
+// Reads something more to the end of the list; false when the other side has finished.
+fn:safe:cut _net_more socket(ptr<u8>) into(list<u8>):mut until(int) peer(str):ref -> bool
+	into._reserve 16384
+	got _os_net_recv:pass:safe socket (_at into.data into.len) (into.cap - into.len) until peer
+	into.len += got
+	ret got > 0
+
+fn:safe _net_port port(int)
+	if port < 0 or port > 65535
+		fail Error.Range "port {port}: from 0 to 65535 is needed"
+
+impl Conn
+	// The address of the other side.
+	fn:pub peer self:ref -> str
+		ret self.peer clone
+
+	// How long one reading or writing may take; zero for as long as it takes.
+	fn:pub:track set_timeout self:mut time(duration)
+		self.timeoutNs = _time_to_ns time
+
+	// Reads something more into the buffer; false when the other side has finished.
+	fn:safe:cut _fill self:mut until(int) -> bool
+		if _is_null self.socket
+			fail Error.IO "{self.peer}: the connection is closed"
+		if self.from > 0
+			rest self.data.len - self.from
+			_copy_mem self.data.data (_at self.data.data self.from) rest
+			self.data.len = rest
+			self.from = 0
+		if self.tls.is_some
+			ret self._fill_sealed:pass:safe until
+		ret _net_more:pass:safe self.socket self.data:mut until self.peer
+
+	fn:safe:cut _fill_sealed self:mut until(int) -> bool
+		before self.data.len
+		loop
+			state _TLS_MORE
+			match self.tls:mut
+				some session -> state = session._open:pass self.sealed:mut self.data:mut
+				none -> pass
+			if state == _TLS_AGAIN
+				self._shake:pass:safe until
+			if state == _TLS_CLOSED
+				ret false
+			if self.data.len > before
+				ret true
+			if state == _TLS_MORE
+				if !(_net_more:pass:safe self.socket self.sealed:mut until self.peer)
+					fail Error.IO "{self.peer}: the connection broke off"
+
+	// The handshake: steps back and forth until both sides agree.
+	fn:safe:cut _shake self:mut until(int)
+		loop
+			output(list<u8>) []
+			state _TLS_DONE
+			wrong(option<Error>) none
+			match self.tls:mut
+				some session
+					match session._step:safe self.sealed:mut output:mut
+						ok next_state -> state = next_state
+						err why -> wrong = some why:own
+				none -> ret
+			// A refusal comes with a message for the other side: why.
+			if output.len > 0
+				match _os_net_send:safe self.socket output.data output.len until self.peer
+					ok _ -> pass
+					err why
+						if wrong.is_none
+							fail why
+			match wrong:own
+				some why -> fail why
+				none -> pass
+			if state == _TLS_DONE
+				ret
+			if state == _TLS_MORE or self.sealed.len == 0
+				if !(_net_more:pass:safe self.socket self.sealed:mut until self.peer)
+					fail Error.IO "{self.peer}: the connection broke off while the encryption was being set up"
+
+	// From here on everything is encrypted, and the other side has proved that it is `host`.
+	fn:pub:safe:cut secure self:mut host(str):ref root(str):ref ""
+		self._secure:pass:safe host root (_net_until self.timeoutNs)
+
+	// What has come before this moment has come from anybody: it is a part of the handshake or nothing at all, never a
+	// text that was encrypted.
+	fn _seal_rest self:mut
+		_ws_append self.sealed:mut self._start self._ready
+		self.data.len = 0
+		self.from = 0
+
+	fn:safe:cut _secure self:mut host(str):ref root(str):ref until(int)
+		self._cover:pass:safe (_os_tls_new:safe host root) until
+
+	// Hides what is said, but does not ask who hears it: for databases that are told to be content with that.
+	fn:safe:cut _secure_blind self:mut host(str):ref until(int)
+		self._cover:pass:safe (_os_tls_new_blind:safe host) until
+
+	fn:safe:cut _cover self:mut made(result<_os_tls_Session, Error>):take until(int)
+		if _is_null self.socket
+			fail Error.IO "{self.peer}: the connection is closed"
+		// Nobody answers a hello that has not been sent: this was put in on the way.
+		if self._ready > 0
+			self._mistrust:pass (Error.Decode "{self.peer}: something extra arrived before encryption began")
+		match made:own
+			ok session -> self.tls = some session:own
+			err wrong -> self._mistrust:pass wrong
+		self._agree:pass:safe until
+
+	// Whoever goes on after a refusal must neither talk to a stranger nor talk without a cipher, nor read
+	// what has come before it.
+	fn:safe _mistrust self:mut wrong(Error):take
+		_net_close self.socket:mut
+		self.data.len = 0
+		self.from = 0
+		fail wrong
+
+	fn:safe:cut _agree self:mut until(int)
+		self._seal_rest
+		match self._shake:safe until
+			ok _ -> pass
+			err wrong -> self._mistrust:pass wrong
+
+	// The same for the side that has been called: it shows who it is.
+	fn:pub:safe:cut secure_as self:mut identity(Identity):ref
+		self._secure_as:pass:safe identity (_net_until self.timeoutNs)
+
+	fn:safe:cut _secure_as self:mut identity(Identity):ref until(int)
+		match identity.core
+			some core -> self.tls = some (_os_tls_answer core)
+			none -> ret
+		self._agree:pass:safe until
+
+	fn:inline _ready self:ref -> int
+		ret self.data.len - self.from
+
+	fn:inline _start self:ref -> ptr<u8>
+		ret _at self.data.data self.from
+
+	// What has come, up to `most` bytes; empty when the other side has finished.
+	fn:pub:safe:cut read self:mut most(int) -> buf<u8>
+		if self._ready == 0 and most > 0
+			self._fill:pass:safe (_net_until self.timeoutNs)
+		size (self._ready) min (most max 0)
+		made _buf_new<u8> size
+		made.items._reserve size
+		_copy_mem made.items.data self._start size
+		made.items.len = size
+		self.from += size
+		ret made
+
+	// Exactly as many bytes as that.
+	fn:pub:safe:cut read_exact self:mut count(int) -> buf<u8>
+		until _net_until self.timeoutNs
+		while self._ready < count
+			if !(self._fill:pass:safe until)
+				fail Error.IO "{self.peer}: the connection closed too early"
+		ret self.read:pass:safe count
+
+	// The next line without its end; none when the other side has finished.
+	fn:pub:safe:cut read_line self:mut -> option<str>
+		until _net_until self.timeoutNs
+		seen 0
+		loop
+			size self._ready
+			start self._start
+			while seen < size and (_load (_at start seen)) != 10
+				seen += 1
+			if seen < size
+				line self._text:pass seen
+				self.from += 1
+				ret some line:own
+			if size > 16777216
+				fail Error.Range "{self.peer}: a line is longer than 16 MiB"
+			if !(self._fill:pass:safe until)
+				if size == 0
+					ret none
+				ret some (self._text:pass size)
+
+	fn:safe _text self:mut size(int) -> str
+		start self._start
+		self.from += size
+		kept size
+		if kept > 0 and (_load (_at start (kept - 1))) == 13
+			kept -= 1
+		if (_utf8_until start kept) < kept
+			fail Error.Decode "{self.peer}: what arrived is not UTF-8 text"
+		ret _str_of start kept
+
+	fn:safe:cut _send self:mut data(ptr<u8>) size(int) until(int)
+		if _is_null self.socket
+			fail Error.IO "{self.peer}: the connection is closed"
+		match self.tls:mut
+			none -> _os_net_send:pass:safe self.socket data size until self.peer
+			some session
+				output(list<u8>) []
+				session._seal:pass data size output:mut
+				_os_net_send:pass:safe self.socket output.data output.len until self.peer
+
+	fn:pub:safe:cut write self:mut text(str):ref
+		self._send:pass:safe text.data text.len (_net_until self.timeoutNs)
+
+	fn:pub:safe:cut write self:mut data(buf<u8>):ref
+		self._send:pass:safe data.items.data data.items.len (_net_until self.timeoutNs)
+
+	// Nothing more will be written; what the other side still sends can be read.
+	fn:pub:cut finish self:mut
+		if _is_null self.socket
+			ret
+		output self._farewell
+		if output.len > 0
+			_os_net_send:safe self.socket output.data output.len (_net_until (self.timeoutNs max 1000000000)) self.peer or unit
+		_os_net_finish self.socket
+
+	fn:pub close self:mut
+		self._hang_up
+
+	// Under TLS the end is said too: without that the other side can't tell it from a connection that somebody has cut.
+	fn _farewell self:mut -> list<u8>
+		output(list<u8>) []
+		match self.tls:mut
+			some session -> session._finish output:mut
+			none -> pass
+		ret output
+
+	// Waits for nobody.
+	fn _hang_up self:mut
+		if _is_null self.socket
+			ret
+		output self._farewell
+		if output.len > 0
+			_os_net_try_send self.socket output.data output.len
+		_net_close self.socket:mut
+
+// Who this side is for TLS: a certificate and its private key.
+struct:pub Identity
+	// None for whoever shows nothing: such a server speaks without TLS.
+	core(option<shared<_os_tls_Identity>>)
+
+impl Identity
+	fn _nobody -> Identity
+		ret Identity none
+
+	// Both as the text of a .pem file: first the own certificate, then those that lead to a known one.
+	fn:pub:safe new certificate(str):ref key(str):ref -> Identity
+		ret Identity (some (shared.new (_os_tls_identity:pass certificate key)))
+
+	fn:pub:safe:cut load certificate(str):ref key(str):ref -> Identity
+		ret Identity.new:pass (read_file:pass certificate) (read_file:pass key)
+
+impl Clone for Identity
+	fn clone self:ref -> Identity
+		ret Identity (self.core clone)
+
+// Waits for connections on a port.
+struct:pub Listener
+	socket(ptr<u8>)
+	address(_os_net_Address)
+
+impl Drop for Listener
+	fn drop self:mut
+		_net_close self.socket:mut
+
+// By default only programs of this computer can connect; "0.0.0.0" opens the port to the network. Port 0 takes any
+// free one.
+fn:pub:safe listen port(int) host(str):ref "127.0.0.1" -> Listener
+	_net_port:pass port
+	socket _os_net_listen:pass host port
+	ret Listener socket (_os_net_own socket)
+
+impl Listener
+	fn:pub port self:ref -> int
+		ret self.address._port
+
+	fn:pub:safe:cut accept self:ref -> Conn
+		if _is_null self.socket
+			fail Error.IO "the port is already closed"
+		socket, peer _os_net_accept:pass:safe self.socket self.address._is_v6
+		ret _conn_new socket peer._text
+
+	fn:pub close self:mut
+		_net_close self.socket:mut
+
+// Letters without a connection: each comes whole or does not come at all.
+struct:pub Udp
+	socket(ptr<u8>)
+	address(_os_net_Address)
+	timeoutNs(int)
+
+struct:pub Datagram
+	data(buf<u8>):pub
+	host(str):pub
+	port(int):pub
+
+impl Drop for Udp
+	fn drop self:mut
+		_net_close self.socket:mut
+
+fn:pub:safe udp port(int) 0 host(str):ref "127.0.0.1" -> Udp
+	_net_port:pass port
+	socket _os_net_datagrams:pass host port
+	ret Udp socket (_os_net_own socket) 0
+
+impl Udp
+	fn:pub port self:ref -> int
+		ret self.address._port
+
+	fn:pub:track set_timeout self:mut time(duration)
+		self.timeoutNs = _time_to_ns time
+
+	fn:pub:safe:cut send self:ref host(str):ref port(int) data(buf<u8>):ref
+		_net_port:pass port
+		if _is_null self.socket
+			fail Error.IO "the port is already closed"
+		found _net_find:pass:safe host port true (_net_until self.timeoutNs)
+		// A name may have addresses of both kinds, and the socket sends to its own kind only.
+		for address in found
+			if address._is_v6 == self.address._is_v6
+				_os_net_send_to:pass:safe self.socket data.items.data data.items.len address
+				ret
+		fail Error.IO "{host}: there is no address of the same family as the socket: IPv4 or IPv6"
+
+	fn:pub:safe:cut recv self:ref -> Datagram
+		if _is_null self.socket
+			fail Error.IO "the port is already closed"
+		data _buf_new<u8> 65536
+		data.items._reserve 65536
+		size, from _os_net_recv_from:pass:safe self.socket data.items.data 65536 (_net_until self.timeoutNs)
+		data.items.len = size
+		ret Datagram data from._host from._port
+
+	fn:pub close self:mut
+		_net_close self.socket:mut
+
+// ---- HTTP: what both sides share ----
+
+// How the body of a message comes: `left` bytes, or in chunks, or until the connection is closed.
+struct _net_Body
+	kind(int)
+	left(int)
+	isDone(bool)
+	// As for the head: a server takes nothing that somebody before it could have read in another way.
+	isStrict(bool)
+
+fn _net_body kind(int) isStrict(bool) -> _net_Body
+	if kind >= 0
+		ret _net_Body 0 kind (kind == 0) isStrict
+	ret _net_Body kind 0 false isStrict
+
+impl _net_Body
+	// Moves the next piece of the body, at most `most` bytes, to the end of the list; nothing comes after the end.
+	fn:safe:cut _more self:mut conn(Conn):mut into(list<u8>):mut most(int) until(int)
+		if self.isDone
+			ret
+		if self.kind == _HTTP_CHUNKED and self.left == 0
+			line conn._line:pass:safe 4096 self.isStrict until
+			self.left = _http_chunk line
+			if self.left < 0
+				fail Error.Decode "{conn.peer}: invalid size of a body chunk"
+			if self.left == 0
+				self._finish:pass:safe conn:mut until
+				ret
+		if conn._ready == 0
+			if !(conn._fill:pass:safe until)
+				if self.kind == _HTTP_TO_THE_END
+					self.isDone = true
+					ret
+				fail Error.IO "{conn.peer}: the connection closed in the middle of the body"
+		size (conn._ready) min most
+		if self.kind != _HTTP_TO_THE_END
+			size = size min self.left
+			self.left -= size
+		into._reserve size
+		_copy_mem (_at into.data into.len) conn._start size
+		into.len += size
+		conn.from += size
+		if self.left == 0
+			if self.kind == 0
+				self.isDone = true
+			elif self.kind == _HTTP_CHUNKED
+				end conn._line:pass:safe 2 self.isStrict until
+				if end.len > 0
+					fail Error.Decode "{conn.peer}: a body chunk is longer than promised"
+
+	// Headers after the last chunk are read and forgotten.
+	fn:safe:cut _finish self:mut conn(Conn):mut until(int)
+		size 0
+		nothing(map<str, str>)
+		tail _http_Head "" nothing []
+		loop
+			line conn._line:pass:safe 8192 self.isStrict until
+			if line.len == 0
+				self.isDone = true
+				ret
+			if self.isStrict
+				_http_header:pass tail:mut line true
+			size += line.len
+			if size > 65536
+				fail Error.Decode "{conn.peer}: too many headers after the body"
+
+impl Conn
+	// A line of HTTP; the end of the stream before its end is an error.
+	fn:safe:cut _line self:mut most(int) isStrict(bool) until(int) -> str
+		seen 0
+		loop
+			size self._ready
+			start self._start
+			while seen < size and (_load (_at start seen)) != 10
+				seen += 1
+			if seen < size
+				if isStrict and (seen == 0 or (_load (_at start (seen - 1))) != 13)
+					fail _http_wrong_head "a line does not end with CRLF"
+				line self._text:pass seen
+				self.from += 1
+				ret line
+			if size > most
+				fail Error.Decode "{self.peer}: a line is longer than {most} bytes"
+			if !(self._fill:pass:safe until)
+				fail Error.IO "{self.peer}: the connection closed in the middle of a message"
+
+	// The head of a message; none when the connection has been closed before its first byte.
+	fn:safe:cut _head self:mut most(int) isStrict(bool) until(int) -> option<_http_Head>
+		seen 0
+		mayBeEmpty isStrict
+		loop
+			if mayBeEmpty and self._ready >= 2
+				// Some send an empty line after the body of the request before (RFC 9112, 2.2).
+				mayBeEmpty = false
+				if (_load self._start) == 13 and (_load (_at self._start 1)) == 10
+					self.from += 2
+					seen = 0
+			end _http_head_end self._start self._ready seen:mut
+			if end >= 0
+				if end > most
+					fail Error.Range "{self.peer}: the headers are longer than {most} bytes"
+				top _http_head:pass self._start (end - 1) isStrict
+				self.from += end
+				ret some top:own
+			if self._ready > most
+				fail Error.Range "{self.peer}: the headers are longer than {most} bytes"
+			if !(self._fill:pass:safe until)
+				if self._ready == 0
+					ret none
+				fail Error.IO "{self.peer}: the connection closed in the middle of the headers"
+
+// The text of a body; `isText` tells whether it is one.
+fn _net_text_of type(option<ref str>) data(list<u8>):ref isText(bool):mut -> str
+	isText = true
+	if (_utf8_until data.data data.len) == data.len
+		ret _str_of data.data data.len
+	match type
+		some name
+			small _http_small name
+			if small has "iso-8859-1" or small has "latin1"
+				ret _http_words data.data data.len
+		none -> pass
+	isText = false
+	ret ""
+
+// A body that goes out, with the name of its type.
+struct _net_Payload
+	type(str)
+	data(buf<u8>)
+
+fn _net_text_payload text(str):ref -> _net_Payload
+	ret _net_Payload "text/plain; charset=utf-8" text.to_buf
+
+fn _net_bytes_payload data(buf<u8>):ref -> _net_Payload
+	ret _net_Payload "application/octet-stream" (data clone)
+
+fn:safe _net_json_payload<T:_Data+_Json> value(T):ref -> _net_Payload
+	text to_json:pass:safe value
+	ret _net_Payload "application/json" text.to_buf
+
+// A piece of an address: everything but Latin letters, digits and `-._~` becomes %XX.
+fn:pub url_encode text(str):ref -> str
+	ret _http_encode text
+
+fn:pub:safe url_decode text(str):ref -> str
+	match _http_decode text false
+		some made -> ret made:own
+		none -> fail Error.Decode "`{text}`: invalid %-encoding"
+
+// ---- HTTP client ----
+
+struct:pub RequestOptions
+	headers(map<str, str>):pub
+	// For everything, from the search of the address to the last byte.
+	timeout(duration):pub
+	// How many bytes the body of an answer may have, also after it has been unpacked.
+	max_body(int):pub
+	// How many times an answer may send the request to another address; 0 gives such an answer as it is.
+	redirects(int):pub
+	// Whether the headers with secrets go along to another server; from https to http they never do.
+	keep_secrets(bool):pub
+	// The only certificates to trust instead of those of the system, as a text in the format PEM.
+	root(str):pub
+
+impl Default for RequestOptions
+	fn default -> RequestOptions
+		headers(map<str, str>)
+		ret RequestOptions headers (duration 30000000000) 67108864 10 false ""
+
+struct:pub Response
+	status(int):pub
+	// Names are in small letters.
+	headers(map<str, str>):pub
+	// The values of Set-Cookie.
+	cookies(list<str>):pub
+	// Empty when the answer is not a text.
+	body(str):pub
+	isText(bool)
+	data(buf<u8>)
+	// The address the answer has come from at last.
+	url(str):pub
+
+impl Response
+	fn:pub is_ok self:ref -> bool
+		ret self.status >= 200 and self.status < 300
+
+	fn:pub is_text self:ref -> bool
+		ret self.isText
+
+	fn:pub bytes self:ref -> buf<u8>
+		if self.isText
+			ret self.body.to_buf
+		ret self.data clone
+
+	fn:pub header self:ref name(str):ref -> option<str>
+		ret self.headers get_clone (_http_small name)
+
+	// An error for every status but 2xx.
+	fn:pub:safe require_ok self:ref
+		if !self.is_ok
+			fail Error.IO "{_http_shown self.url}: response {self.status} {_http_reason self.status}"
+
+// An answer whose body has not been read yet: it comes piece by piece.
+struct:pub Stream
+	status(int):pub
+	headers(map<str, str>):pub
+	cookies(list<str>):pub
+	url(str):pub
+	conn(Conn)
+	how(_net_Body)
+	// Where the connection goes back when everything has been read.
+	pool(ptr<_net_Pool>)
+	key(str)
+	canStay(bool)
+	timeoutNs(int)
+	// What is left after a line.
+	rest(list<u8>)
+	from(int)
+
+struct _net_Idle
+	key(str)
+	conn(Conn)
+	since(int)
+
+struct _net_Pool
+	idle(list<_net_Idle>)
+
+_NET_IDLE_NS:const 60000000000
+_NET_IDLE_MOST:const 32
+
+impl _net_Pool
+	// A connection to the same place that is still alive.
+	fn _take self:mut key(str):ref -> option<Conn>
+		now _os_now
+		at self.idle.len - 1
+		while at >= 0
+			one _ref (_at self.idle.data at)
+			isOld now - one.since > _NET_IDLE_NS
+			if isOld or one.key == key
+				match self.idle remove_at:safe at
+					ok old
+						if !isOld and (_os_net_is_fresh old.conn.socket)
+							ret some (_net_conn_of old:own)
+					err _ -> pass
+			at -= 1
+		ret none
+
+fn _net_conn_of idle(_net_Idle):take -> Conn
+	match idle:own
+		_net_Idle _ conn _ -> ret conn:own
+
+impl Stream
+	fn _is_done self:ref -> bool
+		ret self.how.isDone
+
+	// Whatever has come next, up to `most` bytes; empty at the end.
+	fn:pub:safe:cut read self:mut most(int) 65536 -> buf<u8>
+		if self.from == self.rest.len and most > 0
+			self.rest.len = 0
+			self.from = 0
+			until _net_until self.timeoutNs
+			while self.rest.len == 0 and !self.how.isDone
+				self.how._more:pass:safe self.conn:mut self.rest:mut 65536 until
+		size (self.rest.len - self.from) min (most max 0)
+		made _buf_new<u8> size
+		made.items._reserve size
+		_copy_mem made.items.data (_at self.rest.data self.from) size
+		made.items.len = size
+		self.from += size
+		ret made
+
+	// The next line without its end; none after the last one.
+	fn:pub:safe:cut read_line self:mut -> option<str>
+		until _net_until self.timeoutNs
+		seen self.from
+		loop
+			while seen < self.rest.len and (_load (_at self.rest.data seen)) != 10
+				seen += 1
+			isEnd seen == self.rest.len
+			if !isEnd or self.how.isDone
+				if isEnd and seen == self.from
+					ret none
+				start _at self.rest.data self.from
+				size seen - self.from
+				if size > 0 and (_load (_at start (size - 1))) == 13
+					size -= 1
+				if (_utf8_until start size) < size
+					fail Error.Decode "{_http_shown self.url}: what arrived is not UTF-8 text"
+				line _str_of start size
+				self.from = (seen + 1) min self.rest.len
+				ret some line:own
+			if self.from > 0
+				kept self.rest.len - self.from
+				_copy_mem self.rest.data (_at self.rest.data self.from) kept
+				self.rest.len = kept
+				seen -= self.from
+				self.from = 0
+			if self.rest.len > 16777216
+				fail Error.Range "{_http_shown self.url}: a line is longer than 16 MiB"
+			self.how._more:pass:safe self.conn:mut self.rest:mut 65536 until
+
+	fn:pub close self:mut
+		self.how.isDone = true
+		self.conn.close
+
+	// Everything that is left, at most as much as that.
+	fn:safe:cut _all self:mut most(int) until(int) -> list<u8>
+		made(list<u8>) []
+		if self.how.kind == 0
+			if self.how.left > most
+				fail Error.Range "{_http_shown self.url}: the response is larger than {most} bytes"
+			made._reserve self.how.left
+		while !self.how.isDone
+			self.how._more:pass:safe self.conn:mut made:mut 1048576 until
+			if made.len > most
+				fail Error.Range "{_http_shown self.url}: the response is larger than {most} bytes"
+		ret made
+
+// Gives the connection back, so that the next request to the same place does not have to connect.
+fn _net_give_back stream(Stream):take
+	match stream:own
+		Stream _ _ _ _ conn how pool key canStay _ _ _
+			// What has come after the answer, or a connection that has ended together with it, is of no use to the next
+			// request.
+			if !canStay or !how.isDone or how.kind == _HTTP_TO_THE_END or (_is_null pool) or conn._ready > 0 or conn.sealed.len > 0
+				ret
+			to _ref_mut pool
+			if to.idle.len >= _NET_IDLE_MOST
+				drop (to.idle remove_at 0)
+			to.idle add (_net_Idle key conn _os_now)
+
+// One request, ready to be sent again to another address.
+struct _net_Ask
+	method(str)
+	url(_http_Url)
+	headers(map<str, str>)
+	payload(option<_net_Payload>)
+
+fn:safe _net_ask method(str):ref url(str):ref payload(option<_net_Payload>):take options(RequestOptions):ref canUnpack(bool) -> _net_Ask
+	if !(_http_is_token method)
+		fail Error.Range "`{method}` is not an HTTP method"
+	headers(map<str, str>)
+	headers set "user-agent" "syndrom"
+	headers set "accept" "*/*"
+	if canUnpack
+		headers set "accept-encoding" "gzip"
+	match payload
+		some one -> headers set "content-type" (one.type clone)
+		none -> pass
+	for name, value:ref in options.headers
+		small _http_small name
+		if ["content-length", "transfer-encoding", "connection", "upgrade"] has small
+			fail Error.Range "the header `{name}` is set by the library itself"
+		headers set small:own (value clone)
+	ret _net_Ask (method clone) (_http_url:pass url) headers payload
+
+fn _http_is_secret name(str):ref -> bool
+	for part in ["auth", "cookie", "token", "secret", "key", "password", "session", "credential", "signature"]
+		if name has part
+			ret true
+	ret false
+
+impl _net_Ask
+	fn:safe _head self:ref canStay(bool) -> str
+		out "{self.method} {self.url.target} HTTP/1.1\r\n"
+		if !(self.headers has "host")
+			out add "host: {self.url._authority}\r\n"
+		_http_put_headers:pass out:mut self.headers
+		match self.payload
+			some one -> out add "content-length: {len one.data}\r\n"
+			none
+				if ["POST", "PUT", "PATCH"] has self.method
+					out add "content-length: 0\r\n"
+		if canStay
+			out add "\r\n"
+		else
+			out add "connection: close\r\n\r\n"
+		ret out
+
+	// The request after an answer that sends it elsewhere. Services also keep keys in headers of their own, `x-api-key`
+	// or `x-auth-token`, so the name decides.
+	fn:safe _follow self:mut status(int) where(str):ref keepSecrets(bool)
+		to self.url._go:pass where
+		// Whoever lets the secrets go to another server does not mean that they may go there without TLS.
+		isBared self.url.isSecure and !to.isSecure
+		if isBared or (!(self.url._is_same_origin to) and !keepSecrets)
+			names(list<str>) []
+			for name, _ in self.headers
+				if _http_is_secret name
+					names add (name clone)
+			for name in names
+				drop (self.headers del name)
+		drop (self.headers del "host")
+		self.url = to
+		isPost self.method == "POST"
+		if (status == 303 and self.method != "HEAD") or (isPost and (status == 301 or status == 302))
+			self.method = "GET"
+			self.payload = none
+			drop (self.headers del "content-type")
+		if isBared and self.payload.is_some
+			fail Error.IO "{_http_shown self.url._text}: the server redirects a request with a body to an address without TLS"
+
+fn:safe:cut _net_open_conn url(_http_Url):ref root(str):ref until(int) -> Conn
+	left until - _os_now
+	if left <= 0
+		fail _net_late url
+	conn connect:pass:safe url.host url.port (duration left)
+	if url.isSecure
+		conn._secure:pass:safe url.host root until
+	ret conn
+
+fn:cold _net_late url(_http_Url):ref -> Error
+	ret Error.Timeout "{url._text}: timed out"
+
+struct _net_Answer
+	status(int)
+	canStay(bool)
+	top(_http_Head)
+
+fn:safe:cut _net_say conn(Conn):mut ask(_net_Ask):ref top(str):ref until(int)
+	match ask.payload
+		none -> conn._send:pass:safe top.data top.len until
+		some one
+			data _ref (_addr one.data.items)
+			if data.len <= 65536
+				whole _str_new (top.len + data.len)
+				whole add top
+				whole._put data.data data.len
+				conn._send:pass:safe whole.data whole.len until
+			else
+				conn._send:pass:safe top.data top.len until
+				conn._send:pass:safe data.data data.len until
+
+// Sends the request over a connection and reads the head of the answer.
+fn:safe:cut _net_talk conn(Conn):mut ask(_net_Ask):ref top(str):ref until(int) -> _net_Answer
+	match _net_say:safe conn:mut ask top until
+		ok _ -> ret _net_hear:pass:safe conn:mut until
+		err wrong
+			if wrong.code != "IO" or (_is_null conn.socket)
+				fail wrong
+			// Whoever does not want such a long body answers before its end and closes the connection: the answer is there.
+			limit _os_now + 1000000000
+			if until > 0
+				limit = limit min until
+			match _net_hear:safe conn:mut limit
+				err _ -> fail wrong
+				ok answer
+					answer.canStay = false
+					ret answer:own
+
+fn:safe:cut _net_hear conn(Conn):mut until(int) -> _net_Answer
+	loop
+		match conn._head:pass:safe 262144 false until
+			none -> fail Error.IO "{conn.peer}: the connection closed without a response"
+			some answer
+				status _net_status answer.first
+				if status < 0
+					fail Error.Decode "{conn.peer}: this is not an HTTP/1.1 response: `{answer.first}`"
+				// 1xx only announces the answer.
+				if status >= 200 or status == 101
+					isNew answer.first starts "HTTP/1.1"
+					canStay isNew or (_http_lists answer.headers "connection" "keep-alive")
+					if _http_lists answer.headers "connection" "close"
+						canStay = false
+					if (answer.headers has "transfer-encoding") and (!isNew or answer.headers has "content-length")
+						canStay = false
+					ret _net_Answer status canStay answer
+
+// The number in `HTTP/1.1 200 OK`, or -1.
+fn _net_status line(str):ref -> int
+	if !(line starts "HTTP/1.") or line.len < 12 or (line._byte 8) != 32
+		ret -1
+	if line.len > 12 and (line._byte 12) != 32
+		ret -1
+	ret _http_number line 9 12 999
+
+fn:safe:cut _net_exchange pool(ptr<_net_Pool>) ask(_net_Ask):ref root(str):ref until(int) -> Stream
+	canStay !(_is_null pool)
+	key "{ask.url.isSecure} {ask.url._authority} {root}"
+	top ask._head:pass canStay
+	loop
+		old(option<Conn>) none
+		if canStay
+			old = (_ref_mut pool)._take key
+		isOld old.is_some
+		conn old:own or (_net_open_conn:pass:safe ask.url root until)
+		match _net_talk:safe conn:mut ask top until
+			ok answer
+				if answer.status == 101
+					fail Error.Decode "{_http_shown ask.url._text}: the server switched to another protocol that was not asked for"
+				isEmpty ask.method == "HEAD" or answer.status == 204 or answer.status == 304
+				ret _net_stream:pass conn answer ask pool key isEmpty
+			err wrong
+				// The server may have closed an old connection just now. A request that changes nothing by being
+				// repeated goes again; the others do not.
+				if !isOld or !(["GET", "HEAD", "PUT", "DELETE", "OPTIONS"] has ask.method) or _os_now >= until
+					fail wrong
+
+fn:safe _net_stream conn(Conn):take answer(_net_Answer):take ask(_net_Ask):ref pool(ptr<_net_Pool>) key(str):take isEmpty(bool) -> Stream
+	match answer:own
+		_net_Answer status canStay top
+			kind 0
+			if !isEmpty
+				kind = _http_length:pass top false _HTTP_TO_THE_END
+			match top:own
+				_http_Head _ headers cookies
+					ret Stream status headers cookies ask.url._text conn (_net_body kind false) pool key canStay 0 [] 0
+
+fn:safe:cut _net_run pool(ptr<_net_Pool>) ask(_net_Ask):take options(RequestOptions):ref until(int) -> Stream
+	left options.redirects
+	loop
+		flow _net_exchange:pass:safe pool ask options.root until
+		isMoved [301, 302, 303, 307, 308] has flow.status
+		where flow.headers get_clone "location" or ""
+		if options.redirects <= 0 or !isMoved or where.len == 0
+			ret flow
+		if left == 0
+			fail Error.IO "{_http_shown ask.url._text}: too many redirects, the limit is {options.redirects}"
+		left -= 1
+		ask._follow:pass flow.status where options.keep_secrets
+		// A short body is worth reading for the sake of the connection, but only when it has an end.
+		if !(_is_null pool) and flow.canStay and flow.how.kind != _HTTP_TO_THE_END
+			match flow._all:safe 65536 until
+				ok _ -> _net_give_back flow:own
+				err _ -> pass
+
+fn:track _net_deadline options(RequestOptions):ref -> int
+	ret _net_until ((_time_to_ns options.timeout) max 1)
+
+fn:safe:cut _net_fetch pool(ptr<_net_Pool>) method(str):ref url(str):ref payload(option<_net_Payload>):take options(RequestOptions):ref until(int) -> Response
+	ask _net_ask:pass method url payload options true
+	isMine (ask.headers get_clone "accept-encoding" or "") == "gzip"
+	flow _net_run:pass:safe pool ask options until
+	data flow._all:pass:safe options.max_body until
+	coding flow.headers get_clone "content-encoding" or ""
+	if isMine and data.len > 0 and (_http_same coding "gzip")
+		data = zip.gunzip:pass:safe data options.max_body
+		drop (flow.headers del "content-encoding")
+		drop (flow.headers del "content-length")
+	isText false
+	text _net_text_of (flow.headers get "content-type") data isText:mut
+	if isText
+		data = []
+	made Response flow.status (flow.headers clone) (flow.cookies clone) text isText (buf<u8> data) (flow.url clone)
+	_net_give_back flow:own
+	ret made
+
+fn _net_nobody -> ptr<_net_Pool>
+	ret _null<_net_Pool>
+
+fn:pub:safe:cut:track get url(str):ref options(RequestOptions):ref RequestOptions.default -> Response
+	ret _net_fetch:pass:safe _net_nobody "GET" url none options (_net_deadline options)
+
+fn:pub:safe:cut:track head url(str):ref options(RequestOptions):ref RequestOptions.default -> Response
+	ret _net_fetch:pass:safe _net_nobody "HEAD" url none options (_net_deadline options)
+
+fn:pub:safe:cut:track post url(str):ref body(str):ref options(RequestOptions):ref RequestOptions.default -> Response
+	ret _net_fetch:pass:safe _net_nobody "POST" url (some (_net_text_payload body)) options (_net_deadline options)
+
+fn:pub:safe:cut:track post url(str):ref body(buf<u8>):ref options(RequestOptions):ref RequestOptions.default -> Response
+	ret _net_fetch:pass:safe _net_nobody "POST" url (some (_net_bytes_payload body)) options (_net_deadline options)
+
+fn:pub:safe:cut:track post<T:_Data+_Json> url(str):ref body(T):ref options(RequestOptions):ref RequestOptions.default -> Response
+	ret _net_fetch:pass:safe _net_nobody "POST" url (some (_net_json_payload:pass body)) options (_net_deadline options)
+
+fn:pub:safe:cut:track put url(str):ref body(str):ref options(RequestOptions):ref RequestOptions.default -> Response
+	ret _net_fetch:pass:safe _net_nobody "PUT" url (some (_net_text_payload body)) options (_net_deadline options)
+
+fn:pub:safe:cut:track put url(str):ref body(buf<u8>):ref options(RequestOptions):ref RequestOptions.default -> Response
+	ret _net_fetch:pass:safe _net_nobody "PUT" url (some (_net_bytes_payload body)) options (_net_deadline options)
+
+fn:pub:safe:cut:track put<T:_Data+_Json> url(str):ref body(T):ref options(RequestOptions):ref RequestOptions.default -> Response
+	ret _net_fetch:pass:safe _net_nobody "PUT" url (some (_net_json_payload:pass body)) options (_net_deadline options)
+
+fn:pub:safe:cut:track patch url(str):ref body(str):ref options(RequestOptions):ref RequestOptions.default -> Response
+	ret _net_fetch:pass:safe _net_nobody "PATCH" url (some (_net_text_payload body)) options (_net_deadline options)
+
+fn:pub:safe:cut:track patch url(str):ref body(buf<u8>):ref options(RequestOptions):ref RequestOptions.default -> Response
+	ret _net_fetch:pass:safe _net_nobody "PATCH" url (some (_net_bytes_payload body)) options (_net_deadline options)
+
+fn:pub:safe:cut:track patch<T:_Data+_Json> url(str):ref body(T):ref options(RequestOptions):ref RequestOptions.default -> Response
+	ret _net_fetch:pass:safe _net_nobody "PATCH" url (some (_net_json_payload:pass body)) options (_net_deadline options)
+
+fn:pub:safe:cut:track delete url(str):ref options(RequestOptions):ref RequestOptions.default -> Response
+	ret _net_fetch:pass:safe _net_nobody "DELETE" url none options (_net_deadline options)
+
+// Any method, without a body or with one.
+fn:pub:safe:cut:track request method(str):ref url(str):ref -> Response
+	options RequestOptions.default
+	ret _net_fetch:pass:safe _net_nobody method url none options (_net_deadline options)
+
+fn:pub:safe:cut:track request method(str):ref url(str):ref options(RequestOptions):ref -> Response
+	ret _net_fetch:pass:safe _net_nobody method url none options (_net_deadline options)
+
+fn:pub:safe:cut:track request method(str):ref url(str):ref body(str):ref options(RequestOptions):ref RequestOptions.default -> Response
+	ret _net_fetch:pass:safe _net_nobody method url (some (_net_text_payload body)) options (_net_deadline options)
+
+fn:pub:safe:cut:track request method(str):ref url(str):ref body(buf<u8>):ref options(RequestOptions):ref RequestOptions.default -> Response
+	ret _net_fetch:pass:safe _net_nobody method url (some (_net_bytes_payload body)) options (_net_deadline options)
+
+fn:pub:safe:cut:track request<T:_Data+_Json> method(str):ref url(str):ref body(T):ref options(RequestOptions):ref RequestOptions.default -> Response
+	ret _net_fetch:pass:safe _net_nobody method url (some (_net_json_payload:pass body)) options (_net_deadline options)
+
+// The answer piece by piece; the time counts anew for every reading.
+fn:pub:safe:cut:track stream method(str):ref url(str):ref options(RequestOptions):ref RequestOptions.default -> Stream
+	ask _net_ask:pass method url none options false
+	made _net_run:pass:safe _net_nobody ask options (_net_deadline options)
+	made.timeoutNs = _time_to_ns options.timeout
+	ret made
+
+// Requests that keep their connections: the next one to the same server does not connect again.
+struct:pub Client
+	options(RequestOptions):pub
+	pool(box<_net_Pool>)
+
+impl Client
+	fn:pub new options(RequestOptions):take RequestOptions.default -> Client
+		ret Client options (box.new (_net_Pool []))
+
+	fn _place self:ref -> ptr<_net_Pool>
+		ret self.pool.data
+
+	fn:pub:safe:cut:track get self:ref url(str):ref -> Response
+		ret _net_fetch:pass:safe self._place "GET" url none self.options (_net_deadline self.options)
+
+	fn:pub:safe:cut:track head self:ref url(str):ref -> Response
+		ret _net_fetch:pass:safe self._place "HEAD" url none self.options (_net_deadline self.options)
+
+	fn:pub:safe:cut:track delete self:ref url(str):ref -> Response
+		ret _net_fetch:pass:safe self._place "DELETE" url none self.options (_net_deadline self.options)
+
+	fn:pub:safe:cut:track post self:ref url(str):ref body(str):ref -> Response
+		ret _net_fetch:pass:safe self._place "POST" url (some (_net_text_payload body)) self.options (_net_deadline self.options)
+
+	fn:pub:safe:cut:track post self:ref url(str):ref body(buf<u8>):ref -> Response
+		ret _net_fetch:pass:safe self._place "POST" url (some (_net_bytes_payload body)) self.options (_net_deadline self.options)
+
+	fn:pub:safe:cut:track post<T:_Data+_Json> self:ref url(str):ref body(T):ref -> Response
+		ret _net_fetch:pass:safe self._place "POST" url (some (_net_json_payload:pass body)) self.options (_net_deadline self.options)
+
+	fn:pub:safe:cut:track put self:ref url(str):ref body(str):ref -> Response
+		ret _net_fetch:pass:safe self._place "PUT" url (some (_net_text_payload body)) self.options (_net_deadline self.options)
+
+	fn:pub:safe:cut:track put self:ref url(str):ref body(buf<u8>):ref -> Response
+		ret _net_fetch:pass:safe self._place "PUT" url (some (_net_bytes_payload body)) self.options (_net_deadline self.options)
+
+	fn:pub:safe:cut:track put<T:_Data+_Json> self:ref url(str):ref body(T):ref -> Response
+		ret _net_fetch:pass:safe self._place "PUT" url (some (_net_json_payload:pass body)) self.options (_net_deadline self.options)
+
+	fn:pub:safe:cut:track patch self:ref url(str):ref body(str):ref -> Response
+		ret _net_fetch:pass:safe self._place "PATCH" url (some (_net_text_payload body)) self.options (_net_deadline self.options)
+
+	fn:pub:safe:cut:track patch self:ref url(str):ref body(buf<u8>):ref -> Response
+		ret _net_fetch:pass:safe self._place "PATCH" url (some (_net_bytes_payload body)) self.options (_net_deadline self.options)
+
+	fn:pub:safe:cut:track patch<T:_Data+_Json> self:ref url(str):ref body(T):ref -> Response
+		ret _net_fetch:pass:safe self._place "PATCH" url (some (_net_json_payload:pass body)) self.options (_net_deadline self.options)
+
+	fn:pub:safe:cut:track request self:ref method(str):ref url(str):ref -> Response
+		ret _net_fetch:pass:safe self._place method url none self.options (_net_deadline self.options)
+
+	fn:pub:safe:cut:track request self:ref method(str):ref url(str):ref body(str):ref -> Response
+		ret _net_fetch:pass:safe self._place method url (some (_net_text_payload body)) self.options (_net_deadline self.options)
+
+	fn:pub:safe:cut:track request self:ref method(str):ref url(str):ref body(buf<u8>):ref -> Response
+		ret _net_fetch:pass:safe self._place method url (some (_net_bytes_payload body)) self.options (_net_deadline self.options)
+
+	fn:pub:safe:cut:track request<T:_Data+_Json> self:ref method(str):ref url(str):ref body(T):ref -> Response
+		ret _net_fetch:pass:safe self._place method url (some (_net_json_payload:pass body)) self.options (_net_deadline self.options)
+
+// ---- HTTP server ----
+// The block `server` of the language makes a plan, puts the routes into it and runs it: compiler/src/check/server.ts.
+
+struct:pub Request
+	method(str):pub
+	// Without the question. What needs no % has none: one route has one path, whichever way it has been asked.
+	path(str):pub
+	query(map<str, str>):pub
+	params(map<str, str>):pub
+	// Names are in small letters.
+	headers(map<str, str>):pub
+	// Empty when the body is not a text.
+	body(str):pub
+	// What `before` wants the route to know.
+	notes(map<str, str>):pub
+	peer(str):pub
+	isText(bool)
+	data(buf<u8>)
+
+impl Request
+	fn:pub is_text self:ref -> bool
+		ret self.isText
+
+	fn:pub bytes self:ref -> buf<u8>
+		if self.isText
+			ret self.body.to_buf
+		ret self.data clone
+
+	fn:pub header self:ref name(str):ref -> option<str>
+		ret self.headers get_clone (_http_small name)
+
+	fn:pub cookie self:ref name(str):ref -> option<str>
+		all _http_cookies (self.headers get_clone "cookie" or "")
+		ret all get_clone name
+
+fn _net_response status(int) type(str):ref data(buf<u8>):take -> Response
+	headers(map<str, str>)
+	if type.len > 0
+		headers set "content-type" (type clone)
+	ret Response status headers [] "" false data ""
+
+fn:pub text_response text(str):ref status(int) 200 -> Response
+	ret _net_response status "text/plain; charset=utf-8" text.to_buf
+
+fn:pub html_response text(str):ref status(int) 200 -> Response
+	ret _net_response status "text/html; charset=utf-8" text.to_buf
+
+fn:pub bytes_response data(buf<u8>):ref type(str):ref "application/octet-stream" -> Response
+	ret _net_response 200 type (data clone)
+
+// A value that can't be written as JSON becomes an answer 500; what was wrong goes into the log only.
+fn:pub json_response<T:_Data+_Json> value(T):ref status(int) 200 -> Response
+	match to_json:safe value
+		ok text -> ret _net_response status "application/json" text.to_buf
+		err wrong
+			log.err "json_response: {wrong}"
+			ret _reply 500
+
+fn:pub redirect_response url(str):ref status(int) 303 -> Response
+	made _net_response status "" (_buf_new<u8> 0)
+	made.headers set "location" (url clone)
+	ret made
+
+// What stands after `ret` in a route.
+fn _reply status(int) -> Response
+	if status < 400
+		ret _net_response status "" (_buf_new<u8> 0)
+	ret text_response (_http_reason status) status
+
+fn _reply status(int) text(str):ref -> Response
+	ret text_response text status
+
+fn _reply status(int) data(buf<u8>):ref -> Response
+	ret _net_response status "application/octet-stream" (data clone)
+
+// A failed `json_response` stays what it is.
+fn _reply status(int) made(Response):take -> Response
+	if made.status != 500
+		made.status = status
+	ret made
+
+fn _reply text(str):ref -> Response
+	ret text_response text
+
+fn _reply data(buf<u8>):ref -> Response
+	ret bytes_response data
+
+fn _reply made(Response):take -> Response
+	ret made
+
+// The running server. All copies of the handle lead to the same one.
+struct:pub Server
+	core(ptr<_ServerCore>)
+
+struct:racy _ServerCore
+	refs(int)
+	port(int)
+	isStopping(int)
+	// The task that waits for the stop, while the server runs.
+	runner(ptr<_Task>)
+	// The next one of those that Ctrl+C stops.
+	after(ptr<_ServerCore>)
+	sockets(list<ptr<_ws_Core>>)
+
+impl Drop for Server
+	fn drop self:mut
+		if (_atomic_add (_addr (_ref self.core).refs) -1) == 1
+			for socket in (_ref self.core).sockets
+				one _ref_mut socket
+				one.server = _null<_ServerCore>
+			_drop_at self.core
+			_free self.core 1
+
+impl Clone for Server
+	fn clone self:ref -> Server
+		drop (_atomic_add (_addr (_ref self.core).refs) 1)
+		ret Server self.core
+
+impl Server
+	fn:pub port self:ref -> int
+		ret (_ref self.core).port
+
+	// No new connections; the requests that are being answered get their time to finish.
+	fn:pub stop self:ref
+		_os_lock (_word _SERVERS_LOCK)
+		_server_stop self.core
+		_os_unlock (_word _SERVERS_LOCK)
+
+	fn:pub is_stopping self:ref -> bool
+		ret (_atomic_load (_addr (_ref self.core).isStopping)) != 0
+
+	// How many talk by WebSocket now.
+	fn:pub clients self:ref -> int
+		count 0
+		for socket in (_ref self.core).sockets
+			if (_ref socket).state == 0
+				count += 1
+		ret count
+
+	// To everybody who talks by WebSocket. It waits for nobody: whoever is too slow to take the messages is let go,
+	// and then there is an error.
+	fn:pub:safe broadcast self:ref text(str):ref
+		_server_broadcast:pass self.core 1 text.data text.len
+
+	fn:pub:safe broadcast self:ref data(buf<u8>):ref
+		_server_broadcast:pass self.core 2 data.items.data data.items.len
+
+// Whoever calls it holds the lock of the servers, so the task that is woken is still there.
+fn _server_stop core(ptr<_ServerCore>)
+	one _ref core
+	_atomic_store (_addr one.isStopping) 1
+	if !(_is_null one.runner)
+		_wake one.runner
+
+// Ctrl+C: runs on a thread of the system. The second time ends the program at once.
+fn _server_break
+	_os_lock (_word _SERVERS_LOCK)
+	at _bit_cast<ptr<_ServerCore>, int> (_load (_word _SERVERS))
+	isSecond false
+	while !(_is_null at)
+		if (_atomic_load (_addr (_ref at).isStopping)) != 0
+			isSecond = true
+		_server_stop at
+		at = (_ref at).after
+	_os_unlock (_word _SERVERS_LOCK)
+	if isSecond
+		_exit 130
+
+// Stands in the list of the servers for Ctrl+C as long as it lives.
+struct _ServerSign
+	core(ptr<_ServerCore>)
+
+fn _server_sign core(ptr<_ServerCore>) -> _ServerSign
+	_os_lock (_word _SERVERS_LOCK)
+	first _load (_word _SERVERS)
+	if (_load (_word _ON_BREAK)) == 0
+		hook(func<unit>) _server_break
+		_store (_word _ON_BREAK) (_bit_cast<int, ptr<func<unit>>> (_new<func<unit>> hook))
+	if first == 0
+		_os_on_break true
+	one _ref_mut core
+	one.runner = _here
+	one.after = _bit_cast<ptr<_ServerCore>, int> first
+	_store (_word _SERVERS) (_bit_cast<int, ptr<_ServerCore>> core)
+	_os_unlock (_word _SERVERS_LOCK)
+	ret _ServerSign core
+
+impl Drop for _ServerSign
+	fn drop self:mut
+		_os_lock (_word _SERVERS_LOCK)
+		one _ref_mut self.core
+		one.runner = _null<_Task>
+		at _bit_cast<ptr<_ServerCore>, int> (_load (_word _SERVERS))
+		if _is_same at self.core
+			_store (_word _SERVERS) (_bit_cast<int, ptr<_ServerCore>> one.after)
+			if _is_null one.after
+				_os_on_break false
+		else
+			while !(_is_same (_ref at).after self.core)
+				at = (_ref at).after
+			before _ref_mut at
+			before.after = one.after
+		_os_unlock (_word _SERVERS_LOCK)
+
+struct _ServerRules
+	maxBody(int)
+	maxHead(int)
+	timeoutNs(int)
+	idleNs(int)
+	most(int)
+	shutdownNs(int)
+
+struct _ServerRoute
+	method(str)
+	template(list<str>)
+	// One of the two.
+	answer(option<func<mut Request, result<Response, Error>>>)
+	chat(option<func<WebSocket, result<unit, Error>>>)
+
+struct _ServerPlan
+	server(Server)
+	listener(Listener)
+	rules(_ServerRules)
+	// Other sites whose pages may open a WebSocket.
+	origins(list<str>)
+	// With it the server speaks HTTPS.
+	identity(Identity)
+	before(list<func<mut Request, result<option<Response>, Error>>>)
+	routes(list<_ServerRoute>)
+
+fn:safe:track _server_plan port(int) host(str):ref "127.0.0.1" timeout(duration) (duration 30000000000) idle(duration) (duration 60000000000) max_body(int) 8388608 max_head(int) 65536 max_connections(int) 10000 shutdown(duration) (duration 10000000000) origins(list<str>):ref [] identity(Identity):ref Identity._nobody -> _ServerPlan
+	rules _ServerRules (max_body max 0) (max_head max 256) ((_time_to_ns timeout) max 1) ((_time_to_ns idle) max 1) (max_connections max 1) (_time_to_ns shutdown)
+	listener listen:pass port host
+	core _new (_ServerCore 1 listener.port 0 (_null<_Task>) (_null<_ServerCore>) [])
+	ret _ServerPlan (Server core) listener rules (origins clone) (identity clone) [] []
+
+fn:cold:track _server_cannot wrong(Error):take -> never
+	_trap "server: {wrong}"
+
+fn _server_handle plan(_ServerPlan):ref -> Server
+	ret plan.server clone
+
+fn _server_before plan(_ServerPlan):mut check(func<mut Request, result<option<Response>, Error>>):take
+	plan.before._push check
+
+fn _server_route plan(_ServerPlan):mut method(str):ref template(str):ref answer(func<mut Request, result<Response, Error>>):take
+	tail _http_cut template 1 template.len
+	plan.routes._push (_ServerRoute (method clone) (tail split "/") (some answer) none)
+
+fn _server_chat plan(_ServerPlan):mut template(str):ref chat(func<WebSocket, result<unit, Error>>):take
+	tail _http_cut template 1 template.len
+	plan.routes._push (_ServerRoute "WS" (tail split "/") none (some chat))
+
+struct _ServerSeat
+	isBusy(bool)
+
+// A connection that is being served.
+struct _ServerWork
+	job(_Job<unit>)
+	seat(box<_ServerSeat>)
+
+fn _server_work job(_Job<unit>):take seat(box<_ServerSeat>):take -> _ServerWork
+	ret _ServerWork job seat
+
+// Throws out those that have ended and, if asked, those that wait for a request.
+fn _server_sweep crew(list<_ServerWork>):mut isLast(bool)
+	at 0
+	while at < crew.len
+		work _ref (_at crew.data at)
+		isOver (_atomic_load (_ref work.job.core)._link) == 1
+		if isOver or (isLast and !(_ref work.seat.data).isBusy)
+			drop (crew remove_at:safe at)
+		else
+			at += 1
+
+// Serves until somebody stops the server or the task is cancelled.
+fn:cut:track _server_run plan(_ServerPlan):mut
+	place _place
+	core plan.server.core
+	_sign _server_sign core
+	crew(list<_ServerWork>) []
+	all _addr_mut crew:mut
+	mine _addr plan
+	inbox task _server_accept mine all
+	while !plan.server.is_stopping
+		_cut_here
+		_park place
+	drop inbox
+	plan.listener.close
+	_server_goodbye core
+	until _sat_add _os_now plan.rules.shutdownNs
+	loop
+		_server_sweep crew:mut true
+		if crew.len == 0 or _os_now >= until
+			break
+		_task_sleep 10000000 place
+
+fn:cut _server_accept plan(ptr<_ServerPlan>) to(ptr<list<_ServerWork>>)
+	one _ref plan
+	crew _ref_mut to
+	mark 16
+	loop
+		if crew.len >= mark or crew.len >= one.rules.most
+			_server_sweep crew:mut false
+			mark = crew.len * 2 + 16
+			while crew.len >= one.rules.most
+				_task_sleep 5000000 _place
+				_server_sweep crew:mut false
+		match one.listener.accept:safe
+			ok conn
+				seat box.new (_ServerSeat false)
+				place seat.data
+				job task _server_talk plan place conn:own
+				crew add (_server_work job:own seat)
+			// Something is short in the system: it may get better.
+			err _ -> _task_sleep 50000000 _place
+
+fn:cut _server_talk plan(ptr<_ServerPlan>) seat(ptr<_ServerSeat>) conn(Conn):own
+	match conn._secure_as:safe (_ref plan).identity (_net_until (_ref plan).rules.timeoutNs)
+		ok _ -> pass
+		err _ -> ret
+	loop
+		match _server_turn:safe plan seat conn:mut
+			ok canStay
+				if !canStay
+					ret
+			// The connection is broken or silent: there is nobody to tell.
+			err _ -> ret
+
+// One request and its answer; false when the connection is over.
+fn:safe:cut _server_turn plan(ptr<_ServerPlan>) seat(ptr<_ServerSeat>) conn(Conn):mut -> bool
+	one _ref plan
+	place _ref_mut seat
+	place.isBusy = false
+	if conn._ready == 0
+		if !(conn._fill:pass:safe (_net_until one.rules.idleNs))
+			ret false
+	place.isBusy = true
+	until _net_until one.rules.timeoutNs
+	match conn._head:safe one.rules.maxHead true until
+		err wrong -> ret _server_refuse:pass:safe conn:mut (_server_blame wrong 431) until
+		ok found
+			match found:own
+				none -> ret false
+				some top
+					match _server_read:safe one.rules conn:mut top until
+						err wrong
+							if wrong.code == "IO"
+								fail wrong
+							ret _server_refuse:pass:safe conn:mut (_server_blame wrong 413) until
+						ok asked -> ret _server_answer:pass:safe one conn:mut asked:own
+
+// The status for what is wrong with a request.
+fn _server_blame wrong(Error):ref tooBig(int) -> int
+	if wrong.code == "Range"
+		ret tooBig
+	if wrong.code == "Timeout"
+		ret 408
+	if wrong.code == "Version"
+		ret 505
+	ret 400
+
+// Answers a request that has not been read to its end: the connection can't be used any more. What still comes is
+// swallowed for a moment, or the system would throw the answer away together with it.
+fn:safe:cut _server_refuse conn(Conn):mut status(int) until(int) -> bool
+	limit until max (_os_now + 1000000000)
+	_server_send:pass:safe conn:mut (_reply status) false "close" limit
+	conn.finish
+	last _os_now + 1000000000
+	size 0
+	while size < 1048576 and (conn._fill:pass:safe last)
+		size += conn._ready
+		conn.from += conn._ready
+	ret false
+
+struct _ServerAsked
+	request(Request)
+	isHead(bool)
+	canStay(bool)
+	// HTTP/1.1 and not 1.0.
+	isNew(bool)
+	wantsSocket(bool)
+	parts(list<str>)
+
+fn:safe:cut _server_read rules(_ServerRules):ref conn(Conn):mut top(_http_Head):ref until(int) -> _ServerAsked
+	line _ref (_addr top.first)
+	a _http_find line 32 0 line.len
+	b _http_find line 32 ((a + 1) min line.len) line.len
+	if b == line.len or (_http_find line 32 (b + 1) line.len) < line.len or line has "\t"
+		fail _http_wrong_head "the first line `{line}`"
+	version _http_cut line (b + 1) line.len
+	isNew version == "HTTP/1.1"
+	if !isNew and version != "HTTP/1.0"
+		if version starts "HTTP/"
+			fail Error.Version version
+		fail _http_wrong_head "version `{version}`"
+	method _http_cut line 0 a
+	if !(_http_is_token method) or (isNew and !(top.headers has "host"))
+		fail _http_wrong_head "there is no host, or the method is `{method}`"
+	if !isNew and top.headers has "transfer-encoding"
+		fail _http_wrong_head "transfer-encoding in HTTP/1.0"
+	isGet method == "GET"
+	target _http_cut line (a + 1) b
+	headers top.headers clone
+	if (_http_goes_on target 0 "http://") or (_http_goes_on target 0 "https://")
+		// The address of the first line counts, whatever stands in Host.
+		whole _http_url:pass target
+		headers set "host" whole._authority
+		target = whole.target clone
+	if !(target starts "/") and !(target == "*" and method == "OPTIONS")
+		fail _http_wrong_head "address `{target}`"
+	end _http_find target 63 0 target.len
+	path _http_cut target 0 end
+	parts _http_parts path or []
+	if parts.len == 0 or (_http_climbs parts)
+		fail _http_wrong_head "address `{target}`"
+	if target != "*"
+		path = _http_path parts
+	query(map<str, str>)
+	match _http_query (_http_cut target ((end + 1) min target.len) target.len)
+		some all -> query = all:own
+		none -> fail _http_wrong_head "address `{target}`"
+	length _http_length:pass top true 0
+	if length > rules.maxBody
+		fail Error.Range "the body is larger than {rules.maxBody} bytes"
+	if length != 0 and isNew and (_http_lists top.headers "expect" "100-continue")
+		go "HTTP/1.1 100 Continue\r\n\r\n"
+		conn._send:pass:safe go.data go.len until
+	data(list<u8>) []
+	how _net_body length true
+	while !how.isDone
+		how._more:pass:safe conn:mut data:mut 1048576 until
+		if data.len > rules.maxBody
+			fail Error.Range "the body is larger than {rules.maxBody} bytes"
+	canStay isNew or (_http_lists top.headers "connection" "keep-alive")
+	if _http_lists top.headers "connection" "close"
+		canStay = false
+	isText false
+	text _net_text_of (top.headers get "content-type") data isText:mut
+	if isText
+		data = []
+	isHead method == "HEAD"
+	params(map<str, str>)
+	notes(map<str, str>)
+	made Request method path query params headers text notes (conn.peer clone) isText (buf<u8> data)
+	wantsSocket isGet and isNew and (_http_lists top.headers "upgrade" "websocket") and (_http_lists top.headers "connection" "upgrade")
+	ret _ServerAsked made isHead canStay isNew wantsSocket parts
+
+enum _ServerFound
+	Answer made(Response)
+	Chat at(int)
+
+fn:safe:cut _server_answer plan(_ServerPlan):ref conn(Conn):mut asked(_ServerAsked):own -> bool
+	found _server_find plan asked:mut
+	until _net_until plan.rules.timeoutNs
+	canStay asked.canStay and !plan.server.is_stopping
+	bond "close"
+	if canStay
+		bond = ""
+		if !asked.isNew
+			bond = "keep-alive"
+	match found:own
+		_ServerFound.Chat at
+			match asked:own
+				_ServerAsked asking _ _ _ _ _ -> _server_converse:pass:safe plan conn:mut asking:own at until
+			ret false
+		_ServerFound.Answer made
+			match _server_send:safe conn:mut made asked.isHead bond until
+				ok _ -> ret canStay
+				err wrong
+					if wrong.code != "Decode"
+						fail wrong
+					// A header or a status that can't be sent.
+					log.err "{asked.request.method} {asked.request.path}: {wrong}"
+					_server_send:pass:safe conn:mut (_reply 500) asked.isHead bond until
+					ret canStay
+
+// The first route for the path and the method, or -1. Methods that the path has besides go to `allowed`.
+fn _server_pick plan(_ServerPlan):ref asked(_ServerAsked):mut isChat(bool) allowed(list<str>):mut -> int
+	at 0
+	while at < plan.routes.len
+		route _ref (_at plan.routes.data at)
+		params(map<str, str>)
+		if route.chat.is_some == isChat and (_http_fits route.template asked.parts params:mut)
+			if isChat or route.method == asked.request.method or (asked.isHead and route.method == "GET")
+				asked.request.params = params:own
+				ret at
+			if !(allowed has route.method)
+				allowed add (route.method clone)
+		at += 1
+	ret -1
+
+// Finds the route and asks it; everything that goes wrong inside becomes an answer 500 without details.
+fn:cut _server_find plan(_ServerPlan):ref asked(_ServerAsked):mut -> _ServerFound
+	allowed(list<str>) []
+	chat -1
+	if asked.wantsSocket
+		chat = _server_pick plan asked:mut true allowed:mut
+	chosen chat
+	if chat < 0
+		chosen = _server_pick plan asked:mut false allowed:mut
+	for check:ref in plan.before
+		match check asked.request:mut
+			err wrong -> ret _ServerFound.Answer (_server_lost asked.request wrong)
+			ok found
+				match found:own
+					some made -> ret _ServerFound.Answer made:own
+					none -> pass
+	if chat >= 0
+		ret _server_may_chat plan asked.request chat
+	if chosen >= 0
+		match (_ref (_at plan.routes.data chosen)).answer
+			some answer
+				match answer asked.request:mut
+					ok made -> ret _ServerFound.Answer made:own
+					err wrong -> ret _ServerFound.Answer (_server_lost asked.request wrong)
+			none -> pass
+	if allowed.len == 0
+		if (_server_pick plan asked:mut true allowed:mut) < 0
+			ret _ServerFound.Answer (_reply 404)
+		made _reply 426
+		made.headers set "upgrade" "websocket"
+		ret _ServerFound.Answer made:own
+	made _reply 405
+	if asked.request.method == "OPTIONS"
+		made = _reply 204
+	allowed add "OPTIONS"
+	made.headers set "allow" (allowed join ", ")
+	ret _ServerFound.Answer made:own
+
+// A page of another site may open a WebSocket in the name of whoever looks at it, so only those in `origins` can.
+fn _server_may_chat plan(_ServerPlan):ref request(Request):ref at(int) -> _ServerFound
+	key request.headers get_clone "sec-websocket-key" or ""
+	if key.len != 24 or (request.headers get_clone "sec-websocket-version" or "") != "13"
+		made _reply 426
+		made.headers set "sec-websocket-version" "13"
+		ret _ServerFound.Answer made:own
+	origin request.headers get_clone "origin" or ""
+	if origin.len > 0 and !(plan.origins has origin) and !(plan.origins has "*")
+		host request.headers get_clone "host" or ""
+		if !(_http_same origin "http://{host}") and !(_http_same origin "https://{host}")
+			ret _ServerFound.Answer (_reply 403)
+	ret _ServerFound.Chat at
+
+fn:cold _server_lost request(Request):ref wrong(Error):ref -> Response
+	// What a route could not read is what it was sent: the client is to blame, and it can't fill the journal with errors.
+	if wrong.code == "Decode"
+		log.warn "{request.method} {request.path}: {wrong}"
+		ret _reply 400
+	log.err "{request.method} {request.path}: {wrong}"
+	ret _reply 500
+
+// The connection leaves HTTP; it is over together with the route.
+fn:safe:cut _server_converse plan(_ServerPlan):ref conn(Conn):mut request(Request):own at(int) until(int)
+	accept _ws_accept (request.headers get_clone "sec-websocket-key" or "")
+	consent "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {accept}\r\n\r\n"
+	conn._send:pass:safe consent.data consent.len until
+	place _addr_mut conn:mut
+	mine _load place
+	_store place (_conn_new (_null<u8>) "")
+	path request.path clone
+	socket _ws_new mine false plan.rules.maxBody plan.server.core (some request:own)
+	match (_ref (_at plan.routes.data at)).chat
+		none -> pass
+		some chat
+			match chat (socket clone)
+				ok _ -> socket.close
+				err wrong
+					// The other side has only gone away.
+					if wrong.code != "IO" or (_ref socket.core).state == 0
+						log.err "WS {path}: {wrong}"
+					socket close 1011
+
+// `bond` is the header Connection, if there has to be one.
+fn:safe:cut _server_send conn(Conn):mut made(Response):ref isHead(bool) bond(str):ref until(int)
+	if made.status < 200 or made.status > 599
+		fail _http_wrong_head "response status {made.status}, but from 200 to 599 is needed"
+	data _ref (_addr made.data.items)
+	out _str_new (data.len + 256)
+	out add "HTTP/1.1 {made.status} {_http_reason made.status}\r\ndate: {_net_date}\r\n"
+	// The program may write a name in any letters, but it is the same header.
+	headers(map<str, str>)
+	for name, value:ref in made.headers
+		small _http_small name
+		if ["content-length", "transfer-encoding", "connection", "date"] has small
+			fail _http_wrong_head "`{name}` is set by the library itself"
+		headers set small:own (value clone)
+	_http_put_headers:pass out:mut headers
+	for cookie:ref in made.cookies
+		if !(_http_is_value cookie)
+			fail _http_wrong_head "stray characters in set-cookie"
+		out add "set-cookie: {cookie}\r\n"
+	isBare made.status == 204 or made.status == 304
+	if !isBare
+		out add "content-length: {data.len}\r\n"
+	if bond.len > 0
+		out add "connection: {bond}\r\n"
+	out add "\r\n"
+	if isHead or isBare
+		conn._send:pass:safe out.data out.len until
+	elif data.len <= 65536
+		out._put data.data data.len
+		conn._send:pass:safe out.data out.len until
+	else
+		conn._send:pass:safe out.data out.len until
+		conn._send:pass:safe data.data data.len until
+
+// The moment as HTTP writes it: `Tue, 15 Nov 1994 08:12:31 GMT`.
+fn _net_date -> str
+	now time.now
+	days "Mon Tue Wed Thu Fri Sat Sun"
+	months "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec"
+	day _http_cut days (now.weekday * 4 - 4) (now.weekday * 4 - 1)
+	month _http_cut months (now.month * 4 - 4) (now.month * 4 - 1)
+	ret "{day}, {now.format "DD"} {month} {now.format "YYYY HH:mm:ss"} GMT"
+
+// ---- WebSocket (RFC 6455) ----
+
+// A conversation by messages. All copies of the handle lead to the same connection; it closes with the last of them.
+struct:pub WebSocket
+	core(ptr<_ws_Core>)
+
+struct:racy _ws_Core
+	refs(int)
+	conn(Conn)
+	isClient(bool)
+	// The longest message that may come.
+	most(int)
+	texts(chan<str>)
+	blobs(chan<buf<u8>>)
+	hearsTexts(bool)
+	hearsBlobs(bool)
+	// 0 open, 1 one side has said goodbye, 2 over.
+	state(int)
+	code(int)
+	reason(str)
+	// Why the connection has broken; none after a goodbye.
+	wrong(option<Error>)
+	// Frames that nobody waits for: whoever sends takes them along.
+	pending(list<u8>)
+	gate(mutex<unit>)
+	isFlushing(bool)
+	flusher(option<_Job<unit>>)
+	reader(option<_Job<unit>>)
+	// Closes when there is nothing more to read.
+	over(chan<unit>)
+	// The tasks of `on message` and `on binary`; `quiet` closes after the last of them.
+	handlers(int)
+	hasTextHandler(bool)
+	hasBlobHandler(bool)
+	quiet(chan<unit>)
+	server(ptr<_ServerCore>)
+	request(option<Request>)
+
+_WS_QUEUE:const 16
+_WS_PENDING:const 4194304
+_WS_SEND_NS:const 30000000000
+_WS_PING_NS:const 30000000000
+
+fn _ws_accept key(str):ref -> str
+	ret crypto.base64 (crypto.sha1_bytes "{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+
+fn:cut _ws_new conn(Conn):take isClient(bool) most(int) server(ptr<_ServerCore>) request(option<Request>):take -> WebSocket
+	core _new (_ws_Core 1 conn isClient most (chan<str> _WS_QUEUE) (chan<buf<u8>> _WS_QUEUE) false false 0 1006 "" none [] (mutex.new unit) false none none (chan<unit>.new) 0 false false (chan<unit>.new) server request)
+	made WebSocket core
+	if !(_is_null server)
+		(_ref_mut server).sockets._push core
+	one _ref_mut core
+	one.reader = some (task _ws_read core)
+	ret made
+
+impl Clone for WebSocket
+	fn clone self:ref -> WebSocket
+		one _ref_mut self.core
+		one.refs += 1
+		ret WebSocket self.core
+
+impl Drop for WebSocket
+	fn drop self:mut
+		one _ref_mut self.core
+		one.refs -= 1
+		if one.refs == 0
+			_ws_destroy self.core
+
+// Nobody has a handle any more. What has been cancelled still says goodbye, but not for long.
+fn _ws_destroy core(ptr<_ws_Core>)
+	one _ref_mut core
+	_ws_leave_server core
+	words _words
+	_store (_at words _MY_SHIELD) ((_load (_at words _MY_SHIELD)) + 1)
+	_ws_close core 1001 "" 300000000
+	one.reader = none
+	one.flusher = none
+	_store (_at words _MY_SHIELD) ((_load (_at words _MY_SHIELD)) - 1)
+	_drop_at core
+	_free core 1
+
+fn _ws_leave_server core(ptr<_ws_Core>)
+	one _ref_mut core
+	if _is_null one.server
+		ret
+	all _ref_mut one.server
+	at 0
+	while at < all.sockets.len
+		if _is_same (_load (_at all.sockets.data at)) core
+			drop (all.sockets remove_at:safe at)
+		else
+			at += 1
+	one.server = _null<_ServerCore>
+
+// Opens a WebSocket: ws:// or wss://. The time of the options is for the connection, their size for a message.
+fn:pub:safe:cut:track ws_connect url(str):ref options(RequestOptions):ref RequestOptions.default -> WebSocket
+	target(str) ""
+	if _http_goes_on url 0 "ws://"
+		target = "http://{_http_cut url 5 url.len}"
+	elif _http_goes_on url 0 "wss://"
+		target = "https://{_http_cut url 6 url.len}"
+	else
+		fail Error.Decode "address `{_http_shown url}`: it must start with ws:// or wss://"
+	until _net_deadline options
+	ask _net_ask:pass "GET" target none options false
+	key crypto.base64 (crypto.random_bytes:pass 16)
+	ask.headers set "upgrade" "websocket"
+	ask.headers set "connection" "Upgrade"
+	ask.headers set "sec-websocket-version" "13"
+	ask.headers set "sec-websocket-key" (key clone)
+	top ask._head:pass true
+	conn _net_open_conn:pass:safe ask.url options.root until
+	answer _net_talk:pass:safe conn:mut ask top until
+	if answer.status != 101
+		fail Error.IO "{_http_shown url}: the server answered {answer.status} instead of agreeing to a WebSocket"
+	headers _ref (_addr answer.top.headers)
+	isAgreed (_http_lists headers "upgrade" "websocket") and (_http_lists headers "connection" "upgrade")
+	if !isAgreed or (headers get_clone "sec-websocket-accept" or "") != (_ws_accept key)
+		fail Error.Decode "{_http_shown url}: the server's agreement to a WebSocket is invalid"
+	if headers has "sec-websocket-extensions"
+		fail Error.Decode "{_http_shown url}: the server turned on an extension that was not asked for"
+	protocol headers get_clone "sec-websocket-protocol" or ""
+	if protocol.len > 0 and !(_http_lists ask.headers "sec-websocket-protocol" protocol)
+		fail Error.Decode "{_http_shown url}: the server picked the protocol `{protocol}`, which was not asked for"
+	ret _ws_new conn true options.max_body (_null<_ServerCore>) none
+
+impl WebSocket
+	// Waits until the message has gone to the system; whether it arrives nobody knows.
+	fn:pub:safe:cut send self:ref text(str):ref
+		_ws_send:pass:safe self.core 1 text.data text.len
+
+	fn:pub:safe:cut send self:ref data(buf<u8>):ref
+		_ws_send:pass:safe self.core 2 data.items.data data.items.len
+
+	// The texts that come; the channel closes together with the connection.
+	fn:pub messages self:ref -> chan<str>
+		one _ref_mut self.core
+		one.hearsTexts = true
+		ret one.texts clone
+
+	fn:pub binaries self:ref -> chan<buf<u8>>
+		one _ref_mut self.core
+		one.hearsBlobs = true
+		ret one.blobs clone
+
+	// The request that has opened the socket; only the side of the server has it.
+	fn:pub:track request self:ref -> Request:ref<self>
+		match (_ref self.core).request
+			some asked -> ret asked
+			none -> _trap "this socket was opened by us: it has no request"
+
+	// The next text; none after a goodbye.
+	fn:pub:safe:cut recv self:ref -> option<str>
+		match self.messages.recv:safe
+			ok text -> ret some text:own
+			err _
+				_ws_how:pass self.core
+				ret none
+
+	fn:pub:safe:cut recv_bytes self:ref -> option<buf<u8>>
+		match self.binaries.recv:safe
+			ok data -> ret some data:own
+			err _
+				_ws_how:pass self.core
+				ret none
+
+	fn:pub is_open self:ref -> bool
+		ret (_ref self.core).state == 0
+
+	// 1000 after a usual goodbye, 1006 when the connection has broken.
+	fn:pub close_code self:ref -> int
+		ret (_ref self.core).code
+
+	// Says goodbye and waits a little for the answer.
+	fn:pub:cut:track close self:ref code(int) 1000 reason(str):ref ""
+		if code < 1000 or code > 4999 or (code >= 1004 and code <= 1006) or (code > 1014 and code < 3000)
+			_trap "a code of closing is 1000 or 3000..4999"
+		_ws_close self.core code reason 2000000000
+
+	// Waits for the end of the connection and tells its reason.
+	fn:pub:cut wait_close self:ref -> str
+		one _ref_mut self.core
+		// What nobody listens to would keep the goodbye waiting behind it.
+		if !one.hearsTexts
+			one.texts.close
+		if !one.hearsBlobs
+			one.blobs.close
+		one.over.recv:safe or unit
+		if one.reason.len > 0
+			ret one.reason clone
+		match one.wrong
+			some wrong -> ret wrong.message clone
+			none -> ret _ws_code_text one.code
+
+	// `on socket.message text`: one message after another.
+	fn:cut:track _on_message self:ref into(_Listeners):mut body(func<str, result<unit, Error>>):take
+		one _ref_mut self.core
+		if one.hasTextHandler
+			_trap "on message: the socket has such a handler already"
+		one.hasTextHandler = true
+		holds _ws_handling self
+		texts self.messages
+		into._add (fn capture [holds:own, texts:own, body:own] => _ws_each:safe holds texts body)
+
+	fn:cut:track _on_binary self:ref into(_Listeners):mut body(func<buf<u8>, result<unit, Error>>):take
+		one _ref_mut self.core
+		if one.hasBlobHandler
+			_trap "on binary: the socket has such a handler already"
+		one.hasBlobHandler = true
+		holds _ws_handling self
+		blobs self.binaries
+		into._add (fn capture [holds:own, blobs:own, body:own] => _ws_each:safe holds blobs body)
+
+	// Once, after the last message has been handled.
+	fn:cut _on_close self:ref into(_Listeners):mut body(func<str, result<unit, Error>>):take
+		mine self clone
+		into._add (fn capture [mine:own, body:own] => _ws_at_close:safe mine body)
+
+// Counts a handler until it has nothing more to handle, or until it is thrown away before that.
+struct _ws_Handling
+	socket(WebSocket)
+	isOver(bool)
+
+fn _ws_handling socket(WebSocket):ref -> _ws_Handling
+	one _ref_mut socket.core
+	one.handlers += 1
+	ret _ws_Handling (socket clone) false
+
+impl Drop for _ws_Handling
+	fn drop self:mut
+		self._finish
+
+impl _ws_Handling
+	fn _finish self:mut
+		if self.isOver
+			ret
+		self.isOver = true
+		one _ref_mut self.socket.core
+		one.handlers -= 1
+		if one.handlers == 0
+			one.quiet.close
+
+fn:safe:cut _ws_each<T:_Owned> holds(_ws_Handling):ref bus(chan<T>):ref body(func<T, result<unit, Error>>):ref
+	for item in bus
+		body:pass item:own
+	(_ref_mut (_addr holds))._finish
+
+fn:safe:cut _ws_at_close socket(WebSocket):ref body(func<str, result<unit, Error>>):ref
+	reason socket.wait_close
+	one _ref socket.core
+	if one.handlers > 0
+		one.quiet.recv:safe or unit
+	body:pass reason:own
+
+fn _ws_code_text code(int) -> str
+	if code == 1000
+		ret "the conversation is over"
+	if code == 1001
+		ret "the other side left"
+	if code == 1009
+		ret "the message is too long"
+	if code == 1011
+		ret "an error on the other side"
+	ret "code {code}"
+
+// Whether the conversation has ended well.
+fn:safe _ws_how core(ptr<_ws_Core>)
+	match (_ref core).wrong
+		some wrong -> fail wrong clone
+		none -> pass
+
+fn:cold _ws_gone core(ptr<_ws_Core>) -> Error
+	ret Error.IO "{(_ref core).conn.peer}: the WebSocket is closed"
+
+// ---- Sending ----
+
+fn _ws_append to(list<u8>):mut data(ptr<u8>) size(int)
+	to._reserve size
+	_copy_mem (_at to.data to.len) data size
+	to.len += size
+
+// A client covers what it sends with four random bytes: whatever stands between must not take it for something else.
+fn:safe _ws_frame to(list<u8>):mut kind(int) data(ptr<u8>) size(int) isClient(bool)
+	to._reserve (size + 14)
+	cover 0
+	if isClient
+		cover = 128
+	to._push (_cast<u8, int> (128 + kind))
+	if size < 126
+		to._push (_cast<u8, int> (cover + size))
+	elif size < 65536
+		to._push (_cast<u8, int> (cover + 126))
+		_ws_put_number to:mut size 2
+	else
+		to._push (_cast<u8, int> (cover + 127))
+		_ws_put_number to:mut size 8
+	if !isClient
+		_ws_append to:mut data size
+		ret
+	mask crypto.random_bytes:pass 4
+	_ws_append to:mut mask.items.data 4
+	start to.len
+	_ws_append to:mut data size
+	_ws_uncover (_at to.data start) size (_at to.data (start - 4))
+
+fn _ws_put_number to(list<u8>):mut value(int) bytes(int)
+	at bytes - 1
+	while at >= 0
+		to._push (_cast<u8, int> (_and (_shr value (at * 8)) 255))
+		at -= 1
+
+fn _ws_uncover data(ptr<u8>) size(int) mask(ptr<u8>)
+	a _load mask
+	b _load (_at mask 1)
+	c _load (_at mask 2)
+	d _load (_at mask 3)
+	at 0
+	while at + 4 <= size
+		one _at data at
+		_store one (_xor (_load one) a)
+		_store (_at one 1) (_xor (_load (_at one 1)) b)
+		_store (_at one 2) (_xor (_load (_at one 2)) c)
+		_store (_at one 3) (_xor (_load (_at one 3)) d)
+		at += 4
+	while at < size
+		one _at data at
+		_store one (_xor (_load one) (_load (_at mask (at % 4))))
+		at += 1
+
+fn:safe:cut _ws_send core(ptr<_ws_Core>) kind(int) data(ptr<u8>) size(int)
+	one _ref_mut core
+	if one.state != 0
+		fail _ws_gone core
+	frame(list<u8>) []
+	_ws_frame:pass frame:mut kind data size one.isClient
+	_held one.gate.lock
+	if one.state != 0
+		fail _ws_gone core
+	_ws_push:pass:safe core frame _WS_SEND_NS
+
+// The gate is held. A frame that has gone out only in part breaks the connection.
+struct _ws_Sending
+	core(ptr<_ws_Core>)
+	isDone(bool)
+
+impl Drop for _ws_Sending
+	fn drop self:mut
+		if !self.isDone
+			one _ref_mut self.core
+			one.state = 2
+			_net_close one.conn.socket:mut
+
+fn:safe:cut _ws_push core(ptr<_ws_Core>) frame(list<u8>):ref ns(int)
+	one _ref_mut core
+	until _net_until ns
+	_sending _ws_Sending core false
+	_ws_push_pending:pass:safe core until
+	if frame.len > 0
+		one.conn._send:pass:safe frame.data frame.len until
+	_ws_push_pending:pass:safe core until
+	_sending.isDone = true
+
+fn:safe:cut _ws_push_pending core(ptr<_ws_Core>) until(int)
+	one _ref_mut core
+	while one.pending.len > 0
+		place _addr_mut one.pending:mut
+		all _load place
+		_store place []
+		one.conn._send:pass:safe all.data all.len until
+
+// Leaves a frame to a task of its own; false when too much is waiting already.
+fn _ws_put core(ptr<_ws_Core>) frame(list<u8>):ref -> bool
+	one _ref_mut core
+	if one.pending.len > 0 and one.pending.len + frame.len > _WS_PENDING
+		one.state = 2
+		_net_close one.conn.socket:mut
+		ret false
+	_ws_append one.pending:mut frame.data frame.len
+	if !one.isFlushing
+		one.isFlushing = true
+		one.flusher = some (task _ws_flush core)
+	ret true
+
+fn:cut _ws_flush core(ptr<_ws_Core>)
+	one _ref_mut core
+	_held one.gate.lock
+	nothing(list<u8>) []
+	_ws_push:safe core nothing _WS_SEND_NS or unit
+	one.isFlushing = false
+
+fn:safe _server_broadcast core(ptr<_ServerCore>) kind(int) data(ptr<u8>) size(int)
+	frame(list<u8>) []
+	_ws_frame:pass frame:mut kind data size false
+	lost 0
+	for socket in (_ref core).sockets
+		if (_ref socket).state == 0 and !(_ws_put socket frame)
+			lost += 1
+	if lost > 0
+		fail Error.ChannelFull "too slow to read and disconnected: {lost}"
+
+// The server stops: everybody is told.
+fn _server_goodbye core(ptr<_ServerCore>)
+	frame(list<u8>) []
+	_ws_bye frame:mut 1001 "" false or unit
+	for socket in (_ref core).sockets
+		one _ref_mut socket
+		if one.state == 0
+			one.state = 1
+			one.code = 1001
+			drop (_ws_put socket frame)
+
+fn:safe _ws_bye frame(list<u8>):mut code(int) reason(str):ref isClient(bool)
+	body(list<u8>) []
+	if code != 1005
+		_ws_put_number body:mut code 2
+		size reason.len min 123
+		while size < reason.len and size > 0 and (_and (reason._byte size) 0xC0) == 0x80
+			size -= 1
+		_ws_append body:mut reason.data size
+	_ws_frame:pass frame:mut 8 body.data body.len isClient
+
+fn:cut _ws_close core(ptr<_ws_Core>) code(int) reason(str):ref ns(int)
+	one _ref_mut core
+	if one.state == 0
+		one.state = 1
+		one.code = code
+		one.reason = reason clone
+		// Messages that nobody has taken must not keep the answer waiting behind them.
+		one.texts.close
+		one.blobs.close
+		_ws_say_bye:safe core code reason or unit
+	select
+		on one.over.recv
+			pass
+		on timeout (duration ns)
+			_net_close one.conn.socket:mut
+	one.state = 2
+
+fn:safe:cut _ws_say_bye core(ptr<_ws_Core>) code(int) reason(str):ref
+	one _ref_mut core
+	frame(list<u8>) []
+	_ws_bye:pass frame:mut code reason one.isClient
+	_held one.gate.lock
+	_ws_push:pass:safe core frame 1000000000
+
+// ---- Receiving ----
+
+// The task that reads: it answers pings and goodbyes also when nobody waits for a message.
+fn:cut _ws_read core(ptr<_ws_Core>)
+	one _ref_mut core
+	match _ws_listen:safe core
+		ok _ -> pass
+		err wrong
+			wasOpen one.state == 0
+			if wasOpen
+				one.wrong = some (wrong clone)
+			if wasOpen and one.code != 1006
+				// The other side has broken the rules and is told which.
+				one.state = 1
+				_ws_say_bye:safe core one.code one.reason or unit
+	one.state = 2
+	one.texts.close
+	one.blobs.close
+	one.conn.finish
+	_net_close one.conn.socket:mut
+	one.over.close
+
+fn:cold _ws_refuse core(ptr<_ws_Core>) code(int) why(str):ref -> Error
+	one _ref_mut core
+	if one.state == 0
+		one.code = code
+		one.reason = why clone
+	ret Error.Decode "{one.conn.peer}: {why}"
+
+// Waits for more bytes. Who is silent for long is asked whether they are still there.
+fn:safe:cut _ws_need core(ptr<_ws_Core>) size(int)
+	one _ref_mut core
+	isAsked false
+	while one.conn._ready < size
+		match one.conn._fill:safe (_net_until _WS_PING_NS)
+			ok hasMore
+				if !hasMore
+					fail Error.IO "{one.conn.peer}: the connection broke off"
+				isAsked = false
+			err wrong
+				if wrong.code != "Timeout"
+					fail wrong
+				if isAsked
+					fail Error.Timeout "{one.conn.peer}: not responding"
+				isAsked = true
+				frame(list<u8>) []
+				_ws_frame:pass frame:mut 9 (_null<u8>) 0 one.isClient
+				drop (_ws_put core frame)
+
+fn _ws_number data(ptr<u8>) bytes(int) -> int
+	value 0
+	at 0
+	while at < bytes
+		value = value * 256 + (_cast<int, u8> (_load (_at data at)))
+		at += 1
+	ret value
+
+// Until the other side says goodbye.
+fn:safe:cut _ws_listen core(ptr<_ws_Core>)
+	one _ref_mut core
+	// The parts of a message that has not ended.
+	whole(list<u8>) []
+	started 0
+	loop
+		_ws_need:pass:safe core 2
+		first _cast<int, u8> (_load one.conn._start)
+		second _cast<int, u8> (_load (_at one.conn._start 1))
+		kind _and first 15
+		isLast first >= 128
+		isCovered second >= 128
+		size _and second 127
+		top 2
+		if (_and first 0x70) != 0
+			fail _ws_refuse core 1002 "extra bits in the frame"
+		if isCovered == one.isClient
+			fail _ws_refuse core 1002 "the frame mask breaks the rules"
+		if size >= 126
+			bytes 8
+			if size == 126
+				bytes = 2
+			_ws_need:pass:safe core (2 + bytes)
+			// The highest bit must not be set, and the number would not fit with it.
+			if bytes == 8 and (_load (_at one.conn._start 2)) >= 128
+				fail _ws_refuse core 1002 "the frame length is written against the rules"
+			size = _ws_number (_at one.conn._start 2) bytes
+			top += bytes
+			if size < 126 or (bytes == 8 and size < 65536)
+				fail _ws_refuse core 1002 "the frame length is written against the rules"
+		if isCovered
+			top += 4
+		if kind >= 8
+			if kind > 10 or !isLast or size > 125
+				fail _ws_refuse core 1002 "invalid control frame"
+		elif kind > 2 or (kind == 0) != (started != 0)
+			fail _ws_refuse core 1002 "a frame out of place"
+		elif size > one.most - whole.len
+			fail _ws_refuse core 1009 "the message is longer than {one.most} bytes"
+		_ws_need:pass:safe core (top + size)
+		data _at one.conn._start top
+		if isCovered
+			_ws_uncover data size (_at data -4)
+		one.conn.from += top + size
+		if kind == 8
+			_ws_farewell:pass:safe core data size
+			ret
+		if kind == 9
+			frame(list<u8>) []
+			_ws_frame:pass frame:mut 10 data size one.isClient
+			drop (_ws_put core frame)
+		elif kind < 8
+			if kind != 0
+				started = kind
+			if isLast and whole.len == 0
+				_ws_deliver:pass:safe core started data size
+				started = 0
+			else
+				_ws_append whole:mut data size
+				if isLast
+					_ws_deliver:pass:safe core started whole.data whole.len
+					started = 0
+					whole.len = 0
+
+fn:safe:cut _ws_deliver core(ptr<_ws_Core>) kind(int) data(ptr<u8>) size(int)
+	one _ref_mut core
+	if one.state != 0
+		ret
+	if kind == 1
+		if (_utf8_until data size) < size
+			fail _ws_refuse core 1007 "the text is not UTF-8"
+		if !one.hearsTexts and one.hearsBlobs and one.texts.len == _WS_QUEUE
+			fail _ws_refuse core 1003 "nobody expects text here"
+		match one.texts.send:safe (_str_of data size)
+			ok _ -> ret
+			err _ -> pass
+	else
+		if !one.hearsBlobs and one.hearsTexts and one.blobs.len == _WS_QUEUE
+			fail _ws_refuse core 1003 "nobody expects binary messages here"
+		made _buf_new<u8> size
+		_ws_append made.items:mut data size
+		match one.blobs.send:safe made:own
+			ok _ -> ret
+			err _ -> pass
+	if one.state == 0
+		fail _ws_refuse core 1003 "nobody expects such a message here"
+
+// The goodbye of the other side; it is answered with the same code.
+fn:safe:cut _ws_farewell core(ptr<_ws_Core>) data(ptr<u8>) size(int)
+	one _ref_mut core
+	code 1005
+	reason(str) ""
+	if size == 1
+		fail _ws_refuse core 1002 "invalid closing handshake"
+	if size >= 2
+		code = _ws_number data 2
+		if code < 1000 or code > 4999 or (code >= 1004 and code <= 1006) or (code > 1014 and code < 3000)
+			fail _ws_refuse core 1002 "invalid close code {code}"
+		if (_utf8_until (_at data 2) (size - 2)) < size - 2
+			fail _ws_refuse core 1007 "the close reason is not UTF-8"
+		reason = _str_of (_at data 2) (size - 2)
+	if one.state != 0
+		ret
+	one.state = 1
+	one.code = code
+	if code == 1005
+		one.code = 1000
+	one.reason = reason:own
+	_ws_say_bye:safe core code "" or unit

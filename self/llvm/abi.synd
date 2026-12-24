@@ -1,0 +1,223 @@
+// How values travel in calls of C.
+use llvm/layout as lay
+use sema/defs as d
+use sema/types as t
+use system as sys
+use table
+
+enum:pub Passing
+	// In registers; the offsets are those in the structure.
+	Pieces pieces(list<lay.Piece>)
+	// As one value of LLVM, which never splits it between the registers and the stack; `size` is what the copy needs.
+	Whole ll(str) size(int)
+	// The callee gets the address of a copy.
+	Address
+	// The copy itself lies among the arguments on the stack.
+	Stack
+
+// The registers that are left for the arguments of one call.
+struct:pub Registers
+	abi(sys.Abi)
+	whole(int)
+	fractions(int)
+
+fn:pub registers_of abi(sys.Abi) -> Registers
+	ret Registers abi 6 8
+
+fn:pub take_scalar left(Registers):mut ll(str)
+	if (is_fraction ll)
+		left.fractions -= 1
+	else
+		left.whole -= 1
+
+fn:pub argument left(Registers):mut layouts(lay.Layouts):mut defs(d.Defs) type(t.Type) -> Passing
+	size lay.size_of layouts:mut defs type
+	match left.abi
+		sys.Abi.Wasm
+			match (only_number layouts:mut defs type)
+				some only -> ret Passing.Pieces [only:own]
+				none -> ret Passing.Address
+		sys.Abi.Darwin -> ret apple_argument layouts:mut defs type
+		sys.Abi.Win64
+			if (fits_register size)
+				ret Passing.Pieces [(whole_piece 0 size)]
+			ret Passing.Address
+		sys.Abi.Sysv
+			match (eightbytes layouts:mut defs type)
+				some pieces
+					fractions 0
+					for piece:ref in pieces
+						if (is_fraction piece.ll)
+							fractions += 1
+					whole pieces.len - fractions
+					if fractions > (left.fractions max 0) or whole > (left.whole max 0)
+						ret Passing.Stack
+					left.fractions -= fractions
+					left.whole -= whole
+					ret Passing.Pieces pieces
+				none -> ret Passing.Stack
+
+// What does not come back in registers is written by the callee to an address, which takes a register itself.
+fn:pub result left(Registers):mut layouts(lay.Layouts):mut defs(d.Defs) type(t.Type) -> Passing
+	size lay.size_of layouts:mut defs type
+	pieces(option<list<lay.Piece>>) none
+	match left.abi
+		sys.Abi.Wasm
+			match (only_number layouts:mut defs type)
+				some only -> pieces = some [only:own]
+				none -> pass
+		sys.Abi.Win64
+			if (fits_register size)
+				pieces = some [(whole_piece 0 size)]
+		sys.Abi.Sysv -> pieces = eightbytes layouts:mut defs type
+		sys.Abi.Darwin -> pieces = apple_result layouts:mut defs type
+	match pieces:own
+		some all -> ret Passing.Pieces all:own
+		_
+			left.whole -= 1
+			ret Passing.Address
+
+fn fits_register size(int) -> bool
+	ret size == 1 or size == 2 or size == 4 or size == 8
+
+fn whole_piece offset(int) size(int) -> lay.Piece
+	ret lay.Piece offset (lay.int_ll size) size
+
+fn is_fraction ll(str) -> bool
+	ret ll == "float" or ll == "double" or ll starts "<"
+
+// WebAssembly: a structure with one number in it is that number.
+fn only_number layouts(lay.Layouts):mut defs(d.Defs) type(t.Type) -> option<lay.Piece>
+	leaves leaves_of layouts:mut defs type
+	if leaves.len != 1
+		ret none
+	ret leaves.pop
+
+// System V: a structure of at most 16 bytes goes by its halves; one of fractions alone goes into a register for those.
+fn eightbytes layouts(lay.Layouts):mut defs(d.Defs) type(t.Type) -> option<list<lay.Piece>>
+	size lay.size_of layouts:mut defs type
+	if size > 16
+		ret none
+	leaves leaves_of layouts:mut defs type
+	// Packed fields that do not lie on their own borders stay in memory.
+	for leaf:ref in leaves
+		if leaf.offset % leaf.size != 0
+			ret none
+	pieces(list<lay.Piece>) []
+	offset 0
+	while offset < size
+		bytes (size - offset) min 8
+		count 0
+		isWhole false
+		first ""
+		for leaf:ref in leaves
+			if leaf.offset < offset or leaf.offset >= offset + 8
+				next
+			count += 1
+			if !(is_fraction leaf.ll)
+				isWhole = true
+			if count == 1
+				first = leaf.ll clone
+		if count == 0 or isWhole
+			pieces add (whole_piece offset bytes)
+		elif count == 2
+			pieces add (lay.Piece offset "<2 x float>" bytes)
+		else
+			pieces add (lay.Piece offset first bytes)
+		offset += 8
+	ret some pieces
+
+// Apple silicon. Up to four fractions of one kind go into the registers for those.
+fn only_fractions layouts(lay.Layouts):mut defs(d.Defs) type(t.Type) -> option<list<lay.Piece>>
+	leaves leaves_of layouts:mut defs type
+	if leaves.is_empty or leaves.len > 4
+		ret none
+	first table.at leaves 0
+	if !(is_fraction first.ll)
+		ret none
+	for at, leaf:ref in leaves
+		if leaf.ll != first.ll or leaf.offset != at * first.size
+			ret none
+	ret some leaves
+
+// Anything else of at most 16 bytes goes as whole words; what is larger - as the address of a copy.
+fn apple_argument layouts(lay.Layouts):mut defs(d.Defs) type(t.Type) -> Passing
+	layout lay.of layouts:mut defs type
+	match (only_fractions layouts:mut defs type)
+		some fractions -> ret Passing.Whole "[{fractions.len} x {(table.at fractions 0).ll}]" layout.size
+		none -> pass
+	if layout.size > 16
+		ret Passing.Address
+	if layout.align == 16
+		ret Passing.Whole "i128" 16
+	if layout.size > 8
+		ret Passing.Whole "[2 x i64]" 16
+	ret Passing.Whole "i64" 8
+
+fn apple_result layouts(lay.Layouts):mut defs(d.Defs) type(t.Type) -> option<list<lay.Piece>>
+	size lay.size_of layouts:mut defs type
+	match (only_fractions layouts:mut defs type)
+		some fractions -> ret some (fractions clone)
+		none -> pass
+	if size > 16
+		ret none
+	if size > 8
+		ret some [(whole_piece 0 8), (whole_piece 8 (size - 8))]
+	ret some [(whole_piece 0 size)]
+
+// C functions with arguments of any number and kind, by how many of these are named: Apple silicon takes the others from
+// the stack alone, so the compiler has to know them by name.
+ONE_NAMED:const " printf scanf sqlite3_config sqlite3_mprintf syscall wprintf "
+TWO_NAMED:const " asprintf curl_easy_getinfo curl_easy_setopt curl_multi_setopt curl_share_setopt dprintf execl execle execlp fcntl fprintf fscanf fwprintf ioctl open sem_open shm_open sprintf sqlite3_db_config sscanf syslog "
+THREE_NAMED:const " openat semctl snprintf sqlite3_snprintf swprintf "
+
+// How many arguments of a call are named when the others have to be told apart.
+fn:pub named_arguments abi(sys.Abi) name(str) -> option<int>
+	if abi != sys.Abi.Darwin
+		ret none
+	word " {name} "
+	if ONE_NAMED has word
+		ret some 1
+	if TWO_NAMED has word
+		ret some 2
+	if THREE_NAMED has word
+		ret some 3
+	ret none
+
+// The numbers that a value consists of.
+fn leaves_of layouts(lay.Layouts):mut defs(d.Defs) type(t.Type) -> list<lay.Piece>
+	leaves(list<lay.Piece>) []
+	add_leaves leaves:mut layouts:mut defs type 0
+	ret leaves
+
+fn add_leaves leaves(list<lay.Piece>):mut layouts(lay.Layouts):mut defs(d.Defs) type(t.Type) base(int)
+	layout lay.of layouts:mut defs type
+	if layout.size == 0
+		ret unit
+	match layout.scalar
+		some ll
+			leaves add (lay.Piece base (ll clone) layout.size)
+			ret unit
+		none -> pass
+	match type
+		t.Type.Array item _
+			one lay.size_of layouts:mut defs item
+			for at in 0..(layout.size / one - 1)
+				add_leaves leaves:mut layouts:mut defs item (base + at * one)
+			ret unit
+		_ -> pass
+	if (has_fields defs type)
+		offsets table.at layout.variants 0
+		for at, part:ref in (d.variant_types defs type 0)
+			add_leaves leaves:mut layouts:mut defs part (base + (table.at offsets at))
+		ret unit
+	from 0
+	while from < layout.size
+		leaves add (whole_piece (base + from) ((layout.size - from) min 8))
+		from += 8
+
+fn has_fields defs(d.Defs) type(t.Type) -> bool
+	match type
+		t.Type.Tuple _ -> ret true
+		t.Type.Adt id _ _ -> ret !(d.adt_at defs id).isEnum
+		_ -> ret false

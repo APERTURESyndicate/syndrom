@@ -1,0 +1,913 @@
+// TOML 1.0: files of settings with tables, lists, dates and comments.
+use std/math
+use std/text as strings
+
+enum:pub Toml
+	Text value(str)
+	Integer value(int)
+	Number value(float)
+	Bool value(bool)
+	// A date, a time or both, as they are written: `1979-05-27`, `07:32:00`, `1979-05-27T07:32:00Z`.
+	Moment value(str)
+	Array items(list<Toml>)
+	Table keys(map<str, Toml>)
+
+// Deeper values are refused, so that a file cannot exhaust the stack.
+_DEEPEST:const 100
+
+BARE:const "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+DIGITS:const "0123456789"
+HEX:const "0123456789abcdef"
+
+// ---- Reading ----
+
+// How a table has come to be: that decides whether somebody may add to it later.
+enum:copy Kind
+	Value
+	// `a` of `[a.b]`: it may still get a header of its own.
+	Implied
+	Header
+	// `a` of `a.b = 1`: only keys with dots of the same table may add to it.
+	Dotted
+	Inline
+	// The list of `[[a]]`.
+	Listed
+
+// The tree while it grows. Values are known by their numbers: a table that is being filled may lie deep inside others.
+struct Node
+	kind(Kind)
+	value(Toml)
+	keys(map<str, int>)
+	items(list<int>)
+
+struct Reader
+	source(str)
+	at(int)
+	line(int)
+	nodes(list<Node>)
+
+fn problem r(Reader) text(str) -> Error
+	ret Error.Decode "toml: line {r.line}: {text}"
+
+// The byte here, or -1 at the end.
+fn here r(Reader) -> int
+	match r.source byte r.at
+		some found -> ret found.to_int:safe or -1
+		none -> ret -1
+
+fn next_is r(Reader) text(str) -> bool
+	ret (r.source cut r.at (r.at + text.bytes) or "") == text
+
+fn is_in code(int) signs(str) -> bool
+	if code < 0 or code > 127
+		ret false
+	for at in 0..(signs.bytes - 1)
+		if ((signs byte at or 0).to_int:safe or -1) == code
+			ret true
+	ret false
+
+fn no_keys -> map<str, int>
+	empty(map<str, int>)
+	ret empty
+
+fn no_values -> map<str, Toml>
+	empty(map<str, Toml>)
+	ret empty
+
+fn new_node r(Reader):mut kind(Kind) value(Toml):own -> int
+	r.nodes add (Node kind value:own (no_keys) [])
+	ret r.nodes.len - 1
+
+fn kind_of r(Reader) number(int) -> Kind
+	match r.nodes get number
+		some node -> ret node.kind
+		none -> ret Kind.Value
+
+fn skip_blank r(Reader):mut
+	while is_in (here r) " \t"
+		r.at += 1
+
+fn:safe skip_comment r(Reader):mut
+	if (here r) != 35
+		ret
+	loop
+		code here r
+		if code < 0 or code == 10 or (code == 13 and (next_is r "\r\n"))
+			ret
+		if (code < 32 and code != 9) or code == 127
+			fail problem r "a control character in a comment"
+		r.at += 1
+
+fn is_line_end r(Reader):mut -> bool
+	if (here r) == 10
+		r.at += 1
+		r.line += 1
+		ret true
+	if next_is r "\r\n"
+		r.at += 2
+		r.line += 1
+		ret true
+	ret false
+
+// Spaces, comments and ends of lines.
+fn:safe skip_lines r(Reader):mut
+	loop
+		skip_blank r:mut
+		skip_comment:pass r:mut
+		if !(is_line_end r:mut)
+			ret
+
+fn:safe end_line r(Reader):mut
+	skip_blank r:mut
+	skip_comment:pass r:mut
+	if (here r) >= 0 and !(is_line_end r:mut)
+		fail problem r "one line holds one key and its value, and something stands after them"
+
+fn:safe read_escape r(Reader):mut -> str
+	code here r
+	r.at += 1
+	match code
+		98 -> ret "\u{8}"
+		116 -> ret "\t"
+		110 -> ret "\n"
+		102 -> ret "\u{C}"
+		114 -> ret "\r"
+		34 -> ret "\""
+		92 -> ret "\\"
+		_ -> pass
+	size 0
+	if code == 117
+		size = 4
+	if code == 85
+		size = 8
+	if size == 0
+		fail problem r "there is no such escape; there are \\b \\t \\n \\f \\r \\\" \\\\ \\uXXXX \\UXXXXXXXX"
+	digits (r.source cut r.at (r.at + size) or "").lower
+	if digits.bytes != size or !(are_digits digits HEX) or (digits has "_")
+		fail problem r "an escape \\u has four hexadecimal digits, and \\U eight"
+	number 0
+	for sign in digits
+		number = number * 16 + (HEX index_of sign or 0)
+	r.at += size
+	match sign_of number
+		some sign -> ret sign clone
+		none -> fail problem r "there is no character with the code {number}"
+
+// The character with this code.
+fn sign_of code(int) -> option<str>
+	if code < 0 or code > 0x10FFFF or (code >= 0xD800 and code <= 0xDFFF)
+		ret none
+	bytes(list<int>) []
+	if code < 0x80
+		bytes = [code]
+	elif code < 0x800
+		bytes = [0xC0 + code / 64, 0x80 + code % 64]
+	elif code < 0x10000
+		bytes = [0xE0 + code / 4096, 0x80 + code / 64 % 64, 0x80 + code % 64]
+	else
+		bytes = [0xF0 + code / 262144, 0x80 + code / 4096 % 64, 0x80 + code / 64 % 64, 0x80 + code % 64]
+	data bytes map (fn one(int) => one.to_u8:safe or 0)
+	match (data clone).to_buf.to_text:safe
+		ok text -> ret some text
+		err _ -> ret none
+
+// A string of any of the four kinds; the reader stands at its first quote.
+fn:safe read_text r(Reader):mut isKey(bool) -> str
+	quote "\""
+	if (here r) == 39
+		quote = "'"
+	isRaw quote == "'"
+	isLong next_is r (quote repeat 3)
+	if isLong and isKey
+		fail problem r "a key stands in one line, and \"\"\" is for texts of several"
+	end quote clone
+	if isLong
+		end = quote repeat 3
+	r.at += end.bytes
+	if isLong
+		drop (is_line_end r:mut)
+	out ""
+	from r.at
+	loop
+		code here r
+		if code < 0
+			fail problem r "a text is not closed: {end} is missing"
+		if next_is r end
+			out add (r.source cut from r.at or "")
+			r.at += end.bytes
+			if isLong
+				// Up to two quotes more belong to the text.
+				for _ in 1..2
+					if next_is r quote
+						out add quote
+						r.at += 1
+			ret out
+		if code == 92 and !isRaw
+			out add (r.source cut from r.at or "")
+			r.at += 1
+			if !(isLong and (skip_folded:pass r:mut))
+				out add (read_escape:pass r:mut)
+			from = r.at
+			next
+		if code == 10 or (code == 13 and (next_is r "\r\n"))
+			if !isLong
+				fail problem r "a text ends in its own line; for several lines there is \"\"\""
+			drop (is_line_end r:mut)
+			next
+		if (code < 32 and code != 9) or code == 127
+			fail problem r "a control character in a text: write it as \\u00XX"
+		r.at += 1
+
+// A backslash at the end of a line takes away all the space up to the next word.
+fn:safe skip_folded r(Reader):mut -> bool
+	start r.at
+	line r.line
+	skip_blank r:mut
+	if !(is_line_end r:mut)
+		r.at = start
+		r.line = line
+		ret false
+	loop
+		skip_blank r:mut
+		if !(is_line_end r:mut)
+			ret true
+
+fn:safe read_key r(Reader):mut -> list<str>
+	parts(list<str>) []
+	loop
+		skip_blank r:mut
+		code here r
+		if code == 34 or code == 39
+			parts add (read_text:pass r:mut true)
+		else
+			from r.at
+			while is_in (here r) BARE
+				r.at += 1
+			if r.at == from
+				fail problem r "a key is missing: write letters, digits, _ and -, or put it in quotes"
+			parts add (r.source cut from r.at or "")
+		skip_blank r:mut
+		if (here r) != 46
+			ret parts
+		r.at += 1
+
+fn:safe read_value r(Reader):mut depth(int) -> int
+	if depth > _DEEPEST
+		fail problem r "values lie deeper than {_DEEPEST} in one another"
+	code here r
+	match code
+		34 -> ret new_node r:mut Kind.Value (Toml.Text (read_text:pass r:mut false))
+		39 -> ret new_node r:mut Kind.Value (Toml.Text (read_text:pass r:mut false))
+		91 -> ret read_array:pass r:mut depth
+		123 -> ret read_inline:pass r:mut depth
+		_ -> pass
+	from r.at
+	while (here r) > 32 and !(is_in (here r) ",]}}#")
+		r.at += 1
+	// A date and a time may have a space between them.
+	if (here r) == 32 and r.at - from == 10 and (is_in ((r.source byte (r.at + 1) or 0).to_int:safe or -1) DIGITS) and (is_date (r.source cut from r.at or ""))
+		r.at += 1
+		while (here r) > 32 and !(is_in (here r) ",]}}#")
+			r.at += 1
+	word r.source cut from r.at or ""
+	if word.is_empty
+		fail problem r "a value is missing"
+	ret new_node r:mut Kind.Value (plain_value:pass r word)
+
+fn:safe plain_value r(Reader) word(str) -> Toml
+	match word
+		"true" -> ret Toml.Bool true
+		"false" -> ret Toml.Bool false
+		"inf" -> ret Toml.Number math.inf
+		"+inf" -> ret Toml.Number math.inf
+		"-inf" -> ret Toml.Number (0.0 - math.inf)
+		"nan" -> ret Toml.Number math.nan
+		"+nan" -> ret Toml.Number math.nan
+		"-nan" -> ret Toml.Number math.nan
+		_ -> pass
+	if is_moment word
+		ret Toml.Moment ((word.upper) replace " " "T")
+	for pair in [("0x", 16), ("0o", 8), ("0b", 2)]
+		if word starts pair.0
+			match whole_of (word cut 2 word.bytes or "") pair.1
+				some value -> ret Toml.Integer value
+				none -> fail problem r "this number does not fit or is written wrong: {word}"
+	if is_whole word
+		match (word replace "_" "").to_int:safe
+			ok value -> ret Toml.Integer value
+			err _ -> fail problem r "this number does not fit into 64 bits: {word}"
+	if is_fraction word
+		match (word replace "_" "").to_float:safe
+			ok value -> ret Toml.Number value
+			err _ -> pass
+	fail problem r "{word} is no value: a text needs quotes"
+
+// Digits, and between two of them there may be one `_`.
+fn are_digits text(str) signs(str) -> bool
+	for part:ref in text split "_"
+		if part.is_empty
+			ret false
+		for sign in part
+			if !(signs has sign)
+				ret false
+	ret true
+
+fn whole_of text(str) base(int) -> option<int>
+	small text.lower
+	if !(are_digits small (HEX cut 0 base or ""))
+		ret none
+	number 0
+	for sign in small
+		if sign != "_"
+			if number > (9223372036854775807 - 15) / base
+				ret none
+			number = number * base + (HEX index_of sign or 0)
+	ret some number
+
+fn without_sign text(str) -> str
+	if (text starts "+") or (text starts "-")
+		ret text cut 1 text.bytes or ""
+	ret text clone
+
+fn is_whole text(str) -> bool
+	digits without_sign text
+	ret (are_digits digits DIGITS) and (digits == "0" or !(digits starts "0"))
+
+fn is_fraction text(str) -> bool
+	parts (text.lower) split "e"
+	if parts.len > 2
+		ret false
+	if parts.len == 2 and !(are_digits (without_sign (parts.1 or "")) DIGITS)
+		ret false
+	halves (parts.0 or "") split "."
+	if halves.len > 2 or !(is_whole (halves.0 or ""))
+		ret false
+	ret halves.len == 1 or (are_digits (halves.1 or "") DIGITS)
+
+fn number_at text(str) from(int) size(int) -> int
+	part text cut from (from + size) or ""
+	if part.bytes != size or !(are_digits part DIGITS)
+		ret -1
+	ret part.to_int:safe or -1
+
+fn is_date text(str) -> bool
+	if text.bytes != 10 or (text cut 4 5 or "") != "-" or (text cut 7 8 or "") != "-"
+		ret false
+	year number_at text 0 4
+	month number_at text 5 2
+	day number_at text 8 2
+	if year < 0 or month < 1 or month > 12 or day < 1
+		ret false
+	days [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+	most days.(month - 1) or 0
+	if month == 2 and year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+		most = 29
+	ret day <= most
+
+// `07:32:00`, with parts of a second if there are any.
+fn is_time text(str) -> bool
+	if text.bytes < 8 or (text cut 2 3 or "") != ":" or (text cut 5 6 or "") != ":"
+		ret false
+	hour number_at text 0 2
+	minute number_at text 3 2
+	second number_at text 6 2
+	if hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 60
+		ret false
+	if text.bytes == 8
+		ret true
+	rest text cut 9 text.bytes or ""
+	ret (text cut 8 9 or "") == "." and !(rest has "_") and (are_digits rest DIGITS)
+
+fn is_moment text(str) -> bool
+	if (is_date text) or (is_time text)
+		ret true
+	if text.bytes < 19 or !(is_date (text cut 0 10 or "")) or !("Tt " has (text cut 10 11 or "-"))
+		ret false
+	time text cut 11 text.bytes or ""
+	if time.upper ends "Z"
+		ret is_time (time cut 0 (time.bytes - 1) or "")
+	zone time cut (time.bytes - 6) time.bytes or ""
+	if ((zone starts "+") or (zone starts "-")) and (zone cut 3 4 or "") == ":"
+		hour number_at zone 1 2
+		minute number_at zone 4 2
+		ret hour >= 0 and hour < 24 and minute >= 0 and minute < 60 and (is_time (time cut 0 (time.bytes - 6) or ""))
+	ret is_time time
+
+fn:safe read_array r(Reader):mut depth(int) -> int
+	r.at += 1
+	items(list<int>) []
+	loop
+		skip_lines:pass r:mut
+		if (here r) == 93
+			break
+		items add (read_value:pass r:mut (depth + 1))
+		skip_lines:pass r:mut
+		if (here r) == 44
+			r.at += 1
+		elif (here r) != 93
+			fail problem r "between the values of a list goes a comma, and ] ends it"
+	r.at += 1
+	made new_node r:mut Kind.Value (Toml.Array [])
+	match r.nodes get_mut made
+		some node -> node.items = items:own
+		none -> pass
+	ret made
+
+fn:safe read_inline r(Reader):mut depth(int) -> int
+	r.at += 1
+	made new_node r:mut Kind.Implied (Toml.Table (no_values))
+	skip_blank r:mut
+	if (here r) == 125
+		r.at += 1
+	else
+		loop
+			read_pair:pass r:mut made depth
+			skip_blank r:mut
+			if (here r) == 44
+				r.at += 1
+			elif (here r) == 125
+				r.at += 1
+				break
+			else
+				fail problem r "between the keys of {{…}} goes a comma, and }} ends them in the same line"
+	close r:mut made
+	ret made
+
+// Nothing may be added to a table in braces after its end.
+fn close r(Reader):mut number(int)
+	inside(list<int>) []
+	match r.nodes get_mut number
+		some node
+			node.kind = Kind.Inline
+			for _, one in node.keys
+				inside add one
+		none -> pass
+	for one in inside
+		if (kind_of r one) == Kind.Dotted
+			close r:mut one
+
+fn child_of r(Reader) table(int) key(str) -> option<int>
+	match r.nodes get table
+		some node -> ret node.keys get_clone key
+		none -> ret none
+
+fn put_child r(Reader):mut table(int) key(str) child(int)
+	match r.nodes get_mut table
+		some node -> node.keys set (key clone) child
+		none -> pass
+
+fn set_kind r(Reader):mut number(int) kind(Kind)
+	match r.nodes get_mut number
+		some node -> node.kind = kind
+		none -> pass
+
+// `a.b.c = value`, put into the table.
+fn:safe read_pair r(Reader):mut table(int) depth(int)
+	path read_key:pass r:mut
+	if (here r) != 61
+		fail problem r "after a key goes = and its value"
+	if path.len + depth > _DEEPEST
+		fail problem r "values lie deeper than {_DEEPEST} in one another"
+	r.at += 1
+	skip_blank r:mut
+	into table
+	for key:ref in path take (path.len - 1)
+		match child_of r into key
+			some child
+				if (kind_of r child) != Kind.Dotted
+					fail problem r "{key} is there already, and keys with dots cannot add to it"
+				into = child
+			none
+				child new_node r:mut Kind.Dotted (Toml.Table (no_values))
+				put_child r:mut into key child
+				into = child
+	last path get_clone (path.len - 1) or ""
+	if (child_of r into last).is_some
+		fail problem r "the key {last} is written twice"
+	value read_value:pass r:mut (depth + 1)
+	put_child r:mut into last value
+
+// `[a.b]` and `[[a.b]]`: the number of the table that the next lines fill.
+fn:safe read_header r(Reader):mut -> int
+	isListed next_is r "[["
+	r.at += 1
+	if isListed
+		r.at += 1
+	path read_key:pass r:mut
+	end "]"
+	if isListed
+		end = "]]"
+	if !(next_is r end)
+		fail problem r "the name of a table ends with {end}"
+	r.at += end.bytes
+	if path.len > _DEEPEST
+		fail problem r "values lie deeper than {_DEEPEST} in one another"
+	into 0
+	for key:ref in path take (path.len - 1)
+		match child_of r into key
+			some child
+				into = child
+				match kind_of r child
+					Kind.Listed -> into = last_item r child
+					Kind.Value -> fail problem r "{key} is a value, and a table cannot lie in it"
+					Kind.Inline -> fail problem r "{key} is a table in braces, and nothing can be added to it"
+					_ -> pass
+			none
+				child new_node r:mut Kind.Implied (Toml.Table (no_values))
+				put_child r:mut into key child
+				into = child
+	last path get_clone (path.len - 1) or ""
+	found child_of r into last
+	if isListed
+		all -1
+		match found
+			some child
+				if (kind_of r child) != Kind.Listed
+					fail problem r "{last} is there already, and it is not a list of tables"
+				all = child
+			none
+				all = new_node r:mut Kind.Listed (Toml.Array [])
+				put_child r:mut into last all
+		made new_node r:mut Kind.Header (Toml.Table (no_values))
+		match r.nodes get_mut all
+			some node -> node.items add made
+			none -> pass
+		ret made
+	match found
+		some child
+			if (kind_of r child) != Kind.Implied
+				fail problem r "{last} is there already"
+			set_kind r:mut child Kind.Header
+			ret child
+		none
+			made new_node r:mut Kind.Header (Toml.Table (no_values))
+			put_child r:mut into last made
+			ret made
+
+fn last_item r(Reader) number(int) -> int
+	match r.nodes get number
+		some node -> ret node.items get_clone (node.items.len - 1) or 0
+		none -> ret 0
+
+fn grown r(Reader) number(int) -> Toml
+	match r.nodes get number
+		some node
+			match node.value
+				Toml.Array _ -> ret Toml.Array (node.items map (fn one(int) => grown r one))
+				Toml.Table _
+					keys(map<str, Toml>)
+					for key, one in node.keys
+						keys set (key clone) (grown r one)
+					ret Toml.Table keys:own
+				_ -> ret node.value clone
+		none -> ret Toml.Bool false
+
+// Reads a file. The answer is always a table; what breaks the rules of TOML is an error with its line.
+fn:pub:safe parse source(str) -> Toml
+	r Reader (source clone) 0 1 []
+	if source starts "\u{FEFF}"
+		r.at = 3
+	table new_node r:mut Kind.Header (Toml.Table (no_values))
+	loop
+		skip_lines:pass r:mut
+		if (here r) < 0
+			ret grown r 0
+		if (here r) == 91
+			table = read_header:pass r:mut
+		else
+			read_pair:pass r:mut table 0
+		end_line:pass r:mut
+
+// ---- What is inside ----
+
+// The value by its path: `get config "servers.0.port"`. Keys with dots inside cannot be named this way; for them there
+// is `match`.
+fn:pub get from(Toml) path(str) -> option<Toml>
+	now from clone
+	for part:ref in path split "."
+		found(option<Toml>) none
+		match now
+			Toml.Table keys -> found = keys get_clone part
+			Toml.Array items
+				match part.to_int:safe
+					ok at
+						if at >= 0
+							found = items get_clone at
+					err _ -> pass
+			_ -> pass
+		match found
+			some deeper -> now = deeper clone
+			none -> ret none
+	ret some now
+
+// The text at the path; none when there is nothing or something else.
+fn:pub text_at from(Toml) path(str) -> option<str>
+	match get from path
+		some found
+			match found
+				Toml.Text value -> ret some (value clone)
+				Toml.Moment value -> ret some (value clone)
+				_ -> ret none
+		none -> ret none
+
+fn:pub int_at from(Toml) path(str) -> option<int>
+	match get from path
+		some found
+			match found
+				Toml.Integer value -> ret some value
+				_ -> ret none
+		none -> ret none
+
+// A whole number is good as a fractional one too.
+fn:pub float_at from(Toml) path(str) -> option<float>
+	match get from path
+		some found
+			match found
+				Toml.Number value -> ret some value
+				Toml.Integer value -> ret some value.to_float
+				_ -> ret none
+		none -> ret none
+
+fn:pub bool_at from(Toml) path(str) -> option<bool>
+	match get from path
+		some found
+			match found
+				Toml.Bool value -> ret some value
+				_ -> ret none
+		none -> ret none
+
+// The same as a text of JSON, so that a struct can be made of it: `Config:from_json:safe text`.
+// Dates become texts. JSON has no infinity: such a number is an error.
+fn:pub:safe to_json from(Toml) -> str
+	match from
+		Toml.Text value -> ret json_text value
+		Toml.Moment value -> ret json_text value
+		Toml.Integer value -> ret "{value}"
+		Toml.Number value
+			if (math.is_inf value) or value.is_nan
+				fail Error.Convert "toml: JSON has no number {value}"
+			ret shown_float value
+		Toml.Bool value -> ret "{value}"
+		Toml.Array items
+			parts(list<str>) []
+			for one:ref in items
+				parts add (to_json:pass one)
+			ret "[{parts join ","}]"
+		Toml.Table keys
+			parts(list<str>) []
+			for key, one:ref in keys
+				parts add "{json_text key}:{to_json:pass one}"
+			ret "{{{parts join ","}}}"
+
+fn hex_of code(int) size(int) -> str
+	out ""
+	left code
+	for _ in 1..size
+		out = "{HEX cut (left % 16) (left % 16 + 1) or ""}{out}"
+		left = left / 16
+	ret out
+
+// Both formats write a text in quotes alike.
+fn json_text text(str) -> str
+	out "\""
+	for sign in text
+		code sign code 0 or 0
+		match sign
+			"\"" -> out add "\\\""
+			"\\" -> out add "\\\\"
+			"\n" -> out add "\\n"
+			"\r" -> out add "\\r"
+			"\t" -> out add "\\t"
+			_
+				if code < 32 or code == 127
+					out add "\\u{hex_of code 4}"
+				else
+					out add sign
+	out add "\""
+	ret out
+
+// ---- Writing ----
+
+fn shown_key key(str) -> str
+	if key.is_empty
+		ret "\"\""
+	for sign in key
+		if !(BARE has sign)
+			ret json_text key
+	ret key clone
+
+fn shown_float value(float) -> str
+	if value.is_nan
+		ret "nan"
+	out "{value}"
+	if !(out has ".") and !(out has "e") and !(out has "inf")
+		out add ".0"
+	ret out
+
+fn is_table one(Toml) -> bool
+	match one
+		Toml.Table _ -> ret true
+		_ -> ret false
+
+// A list that is written as `[[name]]`: not empty, and tables alone.
+fn is_table_list one(Toml) -> bool
+	match one
+		Toml.Array items
+			for item:ref in items
+				if !(is_table item)
+					ret false
+			ret !items.is_empty
+		_ -> ret false
+
+fn inline_of one(Toml) -> str
+	match one
+		Toml.Text value -> ret json_text value
+		Toml.Moment value -> ret value clone
+		Toml.Integer value -> ret "{value}"
+		Toml.Number value -> ret shown_float value
+		Toml.Bool value -> ret "{value}"
+		Toml.Array items
+			parts items map (fn item(Toml):ref => inline_of item)
+			ret "[{parts join ", "}]"
+		Toml.Table keys
+			parts(list<str>) []
+			for key, value:ref in keys
+				parts add "{shown_key key} = {inline_of value}"
+			if parts.is_empty
+				ret "{{}}"
+			ret "{{ {parts join ", "} }}"
+
+fn write_table out(str):mut keys(map<str, Toml>) path(str)
+	for key, value:ref in keys
+		if !(is_table value) and !(is_table_list value)
+			out add "{shown_key key} = {inline_of value}\n"
+	for key, value:ref in keys
+		name shown_key key
+		if !path.is_empty
+			name = "{path}.{name}"
+		match value
+			Toml.Table inside
+				isOnlyTables !inside.is_empty
+				for _, one:ref in inside
+					if !(is_table one) and !(is_table_list one)
+						isOnlyTables = false
+				if !isOnlyTables
+					put_header out:mut "[{name}]"
+				write_table out:mut inside name
+			Toml.Array items
+				if is_table_list value
+					for item:ref in items
+						match item
+							Toml.Table inside
+								put_header out:mut "[[{name}]]"
+								write_table out:mut inside name
+							_ -> pass
+			_ -> pass
+
+fn put_header out(str):mut text(str)
+	if !out.is_empty
+		out add "\n"
+	out add "{text}\n"
+
+// The table as a file. Plain values go first and tables after them, both in their order; comments are not kept.
+fn:pub:safe write from(Toml) -> str
+	match from
+		Toml.Table keys
+			out ""
+			write_table out:mut keys ""
+			ret out
+		_ -> fail Error.Convert "toml: a file is a table, and this is another value"
+
+fn why_not source(str) -> str
+	match parse:safe source
+		ok _ -> ret ""
+		err why -> ret "{why}"
+
+fn sure source(str) -> Toml
+	match parse:safe source
+		ok made -> ret made
+		err why
+			print "{why}"
+			ret Toml.Bool false
+
+SAMPLE:const "# This is a TOML document\n\ntitle = \"TOML Example\"\n\n[owner]\nname = \"Tom Preston-Werner\"\ndob = 1979-05-27T07:32:00-08:00\n\n[database]\nenabled = true\nports = [ 8000, 8001, 8002 ]\ndata = [ [\"delta\", \"phi\"], [3.14] ]\ntemp_targets = {{ cpu = 79.5, case = 72.0 }}\n\n[servers]\n\n[servers.alpha]\nip = \"10.0.0.1\"\nrole = \"frontend\"\n\n[servers.beta]\nip = \"10.0.0.2\"\nrole = \"backend\"\n"
+
+test "the example of toml.io"
+	file sure SAMPLE
+	assert (text_at file "title" or "") == "TOML Example"
+	assert (text_at file "owner.dob" or "") == "1979-05-27T07:32:00-08:00"
+	assert (int_at file "database.ports.1" or 0) == 8001
+	assert (float_at file "database.temp_targets.cpu" or 0.0) == 79.5
+	assert (float_at file "database.ports.0" or 0.0) == 8000.0
+	assert (bool_at file "database.enabled" or false)
+	assert (text_at file "servers.beta.role" or "") == "backend"
+	assert (text_at file "servers.gamma.role").is_none
+	assert (int_at file "title").is_none
+
+test "what a file means"
+	pairs(list<tuple<str, str>>) [
+		("a = \"\\u00E9\\t\\\"\\U0001F388\\b\\f\\\\\"", "{{\"a\":\"é\\t\\\"🎈\\u0008\\u000c\\\\\"}}"),
+		("a = 'C:\\new'\nb = ''", "{{\"a\":\"C:\\\\new\",\"b\":\"\"}}"),
+		("a = \"\"\"\nRoses\nViolets\"\"\"", "{{\"a\":\"Roses\\nViolets\"}}"),
+		("a = \"\"\"\r\nRoses\r\nViolets\"\"\"", "{{\"a\":\"Roses\\r\\nViolets\"}}"),
+		("a = \"\"\"one \\\n\n   two \\   \n three\"\"\"", "{{\"a\":\"one two three\"}}"),
+		("a = \"\"\"\"quoted\"\"\"\"\nb = \"\"\"\"\"two\"\"\"\"\"", "{{\"a\":\"\\\"quoted\\\"\",\"b\":\"\\\"\\\"two\\\"\\\"\"}}"),
+		("a = '''\nraw \\n 'x''''", "{{\"a\":\"raw \\\\n 'x'\"}}"),
+		("a = +99\nb = -17\nc = 1_000\nd = 0xDEAD_beef\ne = 0o755\nf = 0b1101\ng = -0", "{{\"a\":99,\"b\":-17,\"c\":1000,\"d\":3735928559,\"e\":493,\"f\":13,\"g\":0}}"),
+		("a = 9223372036854775807\nb = -9223372036854775808\nc = 0x7fffffffffffffff", "{{\"a\":9223372036854775807,\"b\":-9223372036854775808,\"c\":9223372036854775807}}"),
+		("a = 1.5\nb = -0.25\nc = 25e-1\nd = 6.5E+0\ne = 1_0.2_5", "{{\"a\":1.5,\"b\":-0.25,\"c\":2.5,\"d\":6.5,\"e\":10.25}}"),
+		("a = 1979-05-27 07:32:00.5z\nb = 1979-05-27\nc = 07:32:00\nd = 2024-02-29T23:59:60", "{{\"a\":\"1979-05-27T07:32:00.5Z\",\"b\":\"1979-05-27\",\"c\":\"07:32:00\",\"d\":\"2024-02-29T23:59:60\"}}"),
+		("a = 1979-05-27 # a date\nb = [1979-05-27, 07:32:00]", "{{\"a\":\"1979-05-27\",\"b\":[\"1979-05-27\",\"07:32:00\"]}}"),
+		("\"a b\" = 1\n'c' . d = 2\n1234 = 3\n\"\" = 4\nc.\"e.f\" = 5", "{{\"a b\":1,\"c\":{{\"d\":2,\"e.f\":5}},\"1234\":3,\"\":4}}"),
+		("3.14 = \"pi\"", "{{\"3\":{{\"14\":\"pi\"}}}}"),
+		("a = [\n 1, # one\n\n 2\n , ]\nb = []\nc = [[1], [\"x\", {{d = 1}}]]", "{{\"a\":[1,2],\"b\":[],\"c\":[[1],[\"x\",{{\"d\":1}}]]}}"),
+		("a = {{}}\nb = {{ c.d = 1, c.e = 2 }}", "{{\"a\":{{}},\"b\":{{\"c\":{{\"d\":1,\"e\":2}}}}}}"),
+		("[a.b.c]\nx = 1\n[a]\ny = 2\n[ a . d ]", "{{\"a\":{{\"b\":{{\"c\":{{\"x\":1}}}},\"y\":2,\"d\":{{}}}}}}"),
+		("[[f]]\nn = 1\n[f.p]\nc = 1\n[[f.v]]\nn = 2\n[[f.v]]\nn = 3\n[[f]]\nn = 4\n[[f.v]]\nn = 5", "{{\"f\":[{{\"n\":1,\"p\":{{\"c\":1}},\"v\":[{{\"n\":2}},{{\"n\":3}}]}},{{\"n\":4,\"v\":[{{\"n\":5}}]}}]}}"),
+		("[a]\nb.c = 1\n[a.b.d]\ne = 2", "{{\"a\":{{\"b\":{{\"c\":1,\"d\":{{\"e\":2}}}}}}}}"),
+		("﻿a = 1\r\n\r\n# x\r\nb = 2", "{{\"a\":1,\"b\":2}}"),
+		("", "{{}}"),
+	]
+	for pair:ref in pairs
+		assert (to_json:safe (sure pair.0) or "") == pair.1
+
+test "what is written is read back"
+	for source in [SAMPLE, "a = \"\\u00E9\\t\\\"\\U0001F388\\b\\f\\\\\"", "\"a b\" = 1\n'c' . d = 2\n1234 = 3\n\"\" = 4\nc.\"e.f\" = 5", "a = {{}}\nb = {{ c.d = 1, c.e = 2 }}", "[[f]]\nn = 1\n[f.p]\nc = 1\n[[f.v]]\nn = 2\n[[f.v]]\nn = 3\n[[f]]\nn = 4\n[[f.v]]\nn = 5"]
+		file sure source
+		text write:safe file or ""
+		assert (sure text) == file
+	assert (write:safe (sure "a = inf\nb = 1.0\nc = 1979-05-27") or "") == "a = inf\nb = 1.0\nc = 1979-05-27\n"
+	assert (write:safe (sure SAMPLE) or "") has "[servers.alpha]\nip = \"10.0.0.1\""
+	assert (write:safe (Toml.Bool true)).is_err
+
+test "what is no TOML"
+	for source in [
+		"a",
+		"a =",
+		"= 1",
+		"a = 1 b = 2",
+		"a = 1\na = 2",
+		"a.b = 1\na = 2",
+		"a = 1\na.b = 2",
+		"[a]\n[a]",
+		"[a]\nb = 1\n[a.b]",
+		"a = {{b = 1}}\n[a.c]",
+		"a = {{b = 1}}\na.c = 1",
+		"a = {{b.c = 1}}\n[a.b]",
+		"[a.b.c]\nz = 1\n[a]\nb.c.t = 1",
+		"a.b = 1\n[a]",
+		"a = []\n[[a]]",
+		"[[a]]\n[a]",
+		"[a]\n[[a]]",
+		"a = 01",
+		"a = 1__0",
+		"a = _1",
+		"a = 1_",
+		"a = 1.",
+		"a = .5",
+		"a = 1.e2",
+		"a = 0x",
+		"a = +0x1",
+		"a = 9223372036854775808",
+		"a = 0xffffffffffffffff",
+		"a = True",
+		"a = abc",
+		"a = \"x",
+		"a = \"x\ny\"",
+		"a = \"\\q\"",
+		"a = \"\\u12\"",
+		"a = \"\\ud800\"",
+		"a = \"\\U00110000\"",
+		"a = 'x\ny'",
+		"a = \"\"\"x",
+		"a = \"\u{1}\"",
+		"a = 1 # \u{1}",
+		"a = 1979-02-30",
+		"a = 1979-13-01",
+		"a = 24:00:00",
+		"a = 07:32",
+		"a = 1979-05-27T07:32",
+		"a = 1979-05-27T07:32:00+25:00",
+		"a = [1 2]",
+		"a = [1",
+		"a = {{b = 1",
+		"a = {{b = 1,}}",
+		"a = {{b = 1\n}}",
+		"a = {{b = 1, b = 2}}",
+		"\"\"\"a\"\"\" = 1",
+		"a b = 1",
+		"[a",
+		"[a]]",
+		"[[a]",
+		"[]",
+		"[a.]",
+		"a. = 1",
+		"a = 1\rb = 2",
+	]
+		if (why_not source).is_empty
+			print "taken for a good one: {source}"
+			assert false
+	assert ((why_not "a = 1\nb = [\n1\n2]") has "line 4")
+	assert ((why_not "a = {"[" repeat 200}") has "deeper than 100")
+	assert ((why_not "{"a." repeat 200}b = 1") has "deeper than 100")
+	assert (to_json:safe (sure "a = nan")).is_err

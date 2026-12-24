@@ -1,0 +1,179 @@
+// What a program says and hears: the console, the command line, files, time and chance.
+fn:pub print text(str):ref
+	_lock (_word _OUT_LOCK)
+	_stdout_put text.data text.len
+	_stdout_put _NEWLINE.data 1
+	_unlock (_word _OUT_LOCK)
+
+_NEWLINE:const "\n"
+
+fn:pub print<T:Display> value(T):ref
+	out _str_new 64
+	value.fmt out:mut
+	out._put_byte 10
+	_out_put out
+
+fn _out_put text(str):ref
+	_lock (_word _OUT_LOCK)
+	_stdout_put text.data text.len
+	_unlock (_word _OUT_LOCK)
+
+fn _out_flush
+	_lock (_word _OUT_LOCK)
+	_stdout_flush
+	_unlock (_word _OUT_LOCK)
+
+fn:pub args -> list<str>
+	ret _os_args
+
+fn:pub env name(str):ref -> option<str>
+	ret _os_env name
+
+// Waits so many milliseconds.
+fn:pub:cut:track sleep ms(int)
+	if ms < 0
+		_trap "sleep: negative time"
+	_pause ((ms min 9000000000000) * 1000000) _place
+
+fn:pub:cut:track sleep time(duration)
+	if time.ns < 0
+		_trap "sleep: negative time"
+	_pause time.ns _place
+
+fn:cut _pause ns(int) place(ptr<u8>)
+	if _has_tasks
+		_task_sleep ns place
+	else
+		_out_flush
+		_os_sleep_ns ns
+
+// Ends the program with a code from 0 to 255. First the functions in progress run their `defer` and release what they
+// have. An `exit` during that, or in a `drop`, ends the program at once.
+fn:pub:cut:track exit code(int) -> never
+	if code < 0 or code > 255
+		_trap "exit code out of range 0..255"
+	if _has_tasks
+		_quit_later code
+	_quit code
+
+// Ends the program at once: nothing is released.
+fn:pub abort -> never
+	_abort
+
+// Memory that the program looks after by itself: room for so many values, with nothing in it yet.
+fn:pub:unsafe:track alloc<T> count(int) -> ptr<T>
+	if count < 0
+		_trap "alloc: negative count"
+	ret _alloc<T> count
+
+// Gives back what `alloc` gave, for as many values. The values themselves are not dropped.
+fn:pub:unsafe free<T> at(ptr<T>) count(int)
+	_free at count
+
+// Takes the value out of the memory; what is left there does not count as a value any more.
+fn:pub:unsafe:inline ptr_read<T> from(ptr<T>) -> T
+	ret _load from
+
+// Puts the value into the memory; what was there is not dropped.
+fn:pub:unsafe:inline ptr_write<T> to(ptr<T>) value(T):own
+	_store to value:own
+
+fn:pub:safe:cut read_file path(str):ref -> str
+	bytes _os_read_file:pass path
+	if (_utf8_until bytes.items.data bytes.items.len) < bytes.items.len
+		fail Error.Decode "{path}: the text is not UTF-8"
+	data bytes.items.data
+	size bytes.items.len
+	cap bytes.items.cap
+	_forget bytes
+	if cap == 0
+		ret ""
+	ret str data size cap
+
+fn:pub:safe write_file path(str):ref text(str):ref
+	_os_write_file:pass path text.data text.len
+
+// Asks again until the answer can be read.
+fn:track _input<T:Parse> prompt(str):ref -> T
+	loop
+		_stdout_put prompt.data prompt.len
+		_stdout_flush
+		match _read_line
+			none -> _trap "input: no more data"
+			some line
+				match T.parse:safe line
+					ok value -> ret value
+					err wrong -> print wrong
+
+fn _input_retry
+	print "the value is out of bounds"
+
+// The generator is xoshiro256++ (Blackman, Vigna); it is quick and even, but no secret is safe with it.
+fn _rotate value(u64) by(u64) -> u64
+	ret _or (_shl value by) (_shr value (64 - by))
+
+fn:pub _rand_next -> u64
+	_lock (_word _RAND_LOCK)
+	made _rand_step
+	_unlock (_word _RAND_LOCK)
+	ret made
+
+fn _rand_step -> u64
+	ready _at _globals _RAND_READY
+	if (_load ready) == 0
+		_rand_start (_os_entropy)
+	place _at _globals _RAND
+	s0 _load place
+	s1 _load (_at place 1)
+	s2 _load (_at place 2)
+	s3 _load (_at place 3)
+	made _wrap_add (_rotate (_wrap_add s0 s3) 23) s0
+	kept _shl s1 17
+	s2 = _xor s2 s0
+	s3 = _xor s3 s1
+	s1 = _xor s1 s2
+	s0 = _xor s0 s3
+	s2 = _xor s2 kept
+	s3 = _rotate s3 45
+	_store place s0
+	_store (_at place 1) s1
+	_store (_at place 2) s2
+	_store (_at place 3) s3
+	ret made
+
+fn:pub _seed value(u64)
+	_lock (_word _RAND_LOCK)
+	_rand_start value
+	_unlock (_word _RAND_LOCK)
+
+fn _rand_start value(u64)
+	state value
+	at 0
+	while at < 4
+		state = _wrap_add state 0x9E3779B97F4A7C15
+		z _wrap_mul (_xor state (_shr state 30)) 0xBF58476D1CE4E5B9
+		z = _wrap_mul (_xor z (_shr z 27)) 0x94D049BB133111EB
+		_store (_at _globals (_RAND + at)) (_xor z (_shr z 31))
+		at += 1
+	_store (_at _globals _RAND_READY) 1
+
+// Which test this process is to run, as the runner says.
+fn _test_start -> int
+	seed int.parse:safe ((_os_env "SYNDROM_SEED") or "") or (-1)
+	if seed >= 0
+		_seed (_cast<u64, int> seed)
+	ret int.parse:safe ((_os_env "SYNDROM_TEST") or "") or (-1)
+
+// A whole number from the range, both ends included.
+fn:pub:track rand among(range) -> int
+	if among.to < among.from
+		_trap "rand: empty range"
+	size _wrap_add (_wrap_sub (_cast<u64, int> among.to) (_cast<u64, int> among.from)) 1
+	if size == 0
+		ret _cast<int, u64> _rand_next
+	// Without the draws below this border every number is equally likely (Lemire).
+	border (_wrap_sub 0 size) % size
+	loop
+		drawn _rand_next
+		if (_wrap_mul drawn size) >= border
+			ret _wrap_add among.from (_cast<int, u64> (_mul_high drawn size))

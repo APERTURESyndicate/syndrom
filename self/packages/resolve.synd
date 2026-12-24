@@ -1,0 +1,169 @@
+// Picks one version of every package that is asked for, by the project or by other packages: the one that the lock has,
+// and otherwise the newest that suits everybody. What suits nobody is told with the names of those who asked.
+use packages/registry
+use packages/spec
+use packages/version as ver
+use voice
+
+MOST_STEPS:const 10000
+MOST_SHOWN:const 10
+
+// `by` is who asks: `project.synx`, the manifest of a package on the disk or `@bob/table 1.2.0`.
+struct:pub Asked
+	need(spec.Need):pub
+	by(str):pub
+
+struct:pub Search
+	from(registry.Registry):pub
+	language(str):pub
+	// Versions that the lock has already.
+	kept(map<str, str>):pub
+	// What the registry has said.
+	known(map<str, list<shared<registry.Release>>>)
+	steps(int)
+	firstTrouble(str)
+
+fn:pub new_search from(registry.Registry) language(str) kept(map<str, str>):own -> Search
+	s Search
+		from from clone
+		language language clone
+		kept kept:own
+	ret s
+
+fn:pub:safe releases_of s(Search):mut name(str) -> list<shared<registry.Release>>
+	match s.known get name
+		some all -> ret all clone
+		none -> pass
+	all(list<shared<registry.Release>>) []
+	for one:own in registry.releases_of:pass s.from name
+		all add (shared one:own)
+	s.known set (name clone) (all clone)
+	ret all
+
+fn:pub:safe choose s(Search):mut asked(list<Asked>) -> map<str, shared<registry.Release>>
+	nothing(map<str, shared<registry.Release>>)
+	match pick:pass s:mut asked asked nothing
+		some choice
+			circle circle_in choice
+			if !circle.is_empty
+				fail voice.wrong "packages use each other in a circle: {circle join " -> "}"
+			ret choice
+		none -> fail Error.Config (voice.clean_lines s.firstTrouble)
+
+// `waiting` is what has not been looked at, `all` is everything that has been asked for on the way here.
+fn:safe pick s(Search):mut waiting(list<Asked>) all(list<Asked>) chosen(map<str, shared<registry.Release>>) -> option<map<str, shared<registry.Release>>>
+	if waiting.is_empty
+		ret some (chosen clone)
+	s.steps += 1
+	if s.steps > MOST_STEPS
+		fail voice.wrong "the packages ask for each other in too many ways: name exact versions in deps"
+	rest waiting skip 1
+	name ""
+	asked(list<Asked>) []
+	match waiting.0
+		some first
+			name = first.need.name clone
+			match chosen get name
+				some known
+					if ver.is_in_range known.version first.need.range
+						ret pick:pass s:mut rest all chosen
+				none -> pass
+		none -> pass
+	for one:ref in all
+		if one.need.name == name
+			asked add (one clone)
+	if chosen has name
+		note_trouble:pass s:mut name asked
+		ret none
+	good suitable:pass s:mut name asked
+	if good.is_empty
+		note_trouble:pass s:mut name asked
+	for release:ref in good
+		by "{name} {release.version.text}"
+		longer rest clone
+		more all clone
+		for need:ref in release.needs
+			longer add (Asked (need clone) (by clone))
+			more add (Asked (need clone) (by clone))
+		picked chosen clone
+		picked set (name clone) (release clone)
+		match pick:pass s:mut longer more picked
+			some found -> ret some found
+			none -> pass
+	ret none
+
+// The first trouble is about the newest versions, and that is what the reader has in mind.
+fn:safe note_trouble s(Search):mut name(str) asked(list<Asked>)
+	if s.firstTrouble.is_empty
+		s.firstTrouble = why_none:pass s:mut name asked
+
+fn:safe suitable s(Search):mut name(str) asked(list<Asked>) -> list<shared<registry.Release>>
+	kept s.kept get_clone name or ""
+	first(list<shared<registry.Release>>) []
+	others(list<shared<registry.Release>>) []
+	for one:ref in releases_of:pass s:mut name
+		isKept one.version.text == kept
+		if one.language != s.language or (one.isYanked and !isKept)
+			next
+		suits true
+		for who:ref in asked
+			if !(ver.is_in_range one.version who.need.range)
+				suits = false
+		if suits and isKept
+			first add (one clone)
+		elif suits
+			others add (one clone)
+	first add others:own
+	ret first
+
+fn:safe why_none s(Search):mut name(str) asked(list<Asked>) -> str
+	lines(list<str>) []
+	for one:ref in asked
+		lines add "  {one.by} asks for {one.need.range.text}"
+	has(list<str>) []
+	all releases_of:pass s:mut name
+	for one:ref in all take MOST_SHOWN
+		why ""
+		if one.isYanked
+			why = " (yanked)"
+		elif one.language.is_empty
+			why = " (for Syndrom ?)"
+		elif one.language != s.language
+			why = " (for Syndrom {one.language})"
+		has add "{one.version.text}{why}"
+	if all.len > MOST_SHOWN
+		has add "…"
+	if has.is_empty
+		has add "none"
+	ret "no version of {name} suits everybody:\n{(lines.unique) join "\n"}\n  the registry has {has join ", "}"
+
+fn circle_in choice(map<str, shared<registry.Release>>) -> list<str>
+	done(set<str>)
+	path(list<str>) []
+	for name in choice.keys
+		circle follow choice name path:mut done:mut
+		if !circle.is_empty
+			ret circle
+	ret []
+
+// Empty when there is no circle.
+fn follow choice(map<str, shared<registry.Release>>) name(str) path(list<str>):mut done(set<str>):mut -> list<str>
+	match path.index_of name
+		some at
+			circle path skip at
+			circle add (name clone)
+			ret circle
+		none -> pass
+	if done has name
+		ret []
+	path add (name clone)
+	match choice get name
+		some release
+			for need:ref in release.needs
+				circle follow choice need.name path:mut done:mut
+				if !circle.is_empty
+					ret circle
+		none -> pass
+	drop path.pop
+	done add (name clone)
+	ret []

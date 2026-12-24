@@ -1,0 +1,129 @@
+// The module beside a WebAssembly program that loads it, and its types.
+use std/fs
+use std/json
+use std/text
+use driver/js
+use llvm/output as made
+
+// `template` is runtime/wasm/glue.js.
+fn:pub write_js wasm(str) host(made.Host) template(str) -> str
+	functions(list<str>) []
+	for one:ref in host.functions
+		params(list<str>) []
+		for param:ref in one.params
+			fields "\"name\":{js.quoted param.name},\"kind\":{js.quoted param.kind}"
+			match param.min
+				some value -> fields add ",\"min\":{js.number value}"
+				none -> pass
+			match param.max
+				some value -> fields add ",\"max\":{js.number value}"
+				none -> pass
+			params add "{{{fields}}}"
+		all params join ","
+		functions add "{{\"name\":{js.quoted one.name},\"params\":[{all}],\"ret\":{js.quoted one.kind},\"isSafe\":{one.isSafe}}}"
+	program "{{\"file\":{js.quoted (fs.file_name wasm)},\"hasMain\":{host.hasMain},\"functions\":[{functions join ","}]}}"
+	ret template replace "/* program */ null" program
+
+fn:pub write_types host(made.Host) -> str
+	out "{head}\nexport interface Program {{\n"
+	if host.hasMain
+		out add "  /** Runs the block `main` and returns its exit code. */\n  main(): number;\n"
+	for one:ref in host.functions
+		params(list<str>) []
+		for param:ref in one.params
+			params add "{safe_name param.name}: {taken param.kind param.shape}"
+		out add "  {one.name}({params join ", "}): {given one.kind one.shape};\n"
+	if !host.hasMain and host.functions.is_empty
+		out add "\n"
+	ret "{out}}}\n{tail}"
+
+// Words of JavaScript that a parameter cannot be called by.
+fn is_reserved name(str) -> bool
+	words "break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public await arguments eval"
+	ret (words split " ") has name
+
+fn safe_name name(str) -> str
+	if is_reserved name
+		ret "{name}_"
+	ret name clone
+
+fn array_of item(str) -> str
+	match item
+		"i8" -> ret "Int8Array"
+		"i16" -> ret "Int16Array"
+		"i32" -> ret "Int32Array"
+		"u8" -> ret "Uint8Array"
+		"u16" -> ret "Uint16Array"
+		"u32" -> ret "Uint32Array"
+		"f32" -> ret "Float32Array"
+		"f64" -> ret "Float64Array"
+		_ -> ret "number[]"
+
+fn is_wide kind(str) -> bool
+	ret kind == "i64" or kind == "u64"
+
+fn taken kind(str) shape(str) -> str
+	match kind
+		"buf" -> ret "ArrayBuffer | ArrayBufferView"
+		"str" -> ret "string"
+		"bool" -> ret "boolean"
+		"json" -> ret shape clone
+		_ -> pass
+	if kind starts "list:"
+		ret "Iterable<number | bigint>"
+	ret "number | bigint"
+
+// Numbers of 64 bits come as `bigint` when `load` was asked for that.
+fn given kind(str) shape(str) -> str
+	match kind
+		"buf" -> ret "Uint8Array"
+		"str" -> ret "string"
+		"bool" -> ret "boolean"
+		"unit" -> ret "void"
+		"json" -> ret shape clone
+		_ -> pass
+	if !(kind starts "list:")
+		if is_wide kind
+			ret "Int"
+		ret "number"
+	item kind cut 5 kind.bytes or ""
+	if is_wide item
+		ret "Int[]"
+	ret array_of item
+
+fn head -> str
+	lines(list<str>) [
+		"// Written by synd.",
+		"",
+		"/** The program has ended by itself: `exit`, `abort` or a trap. Its functions cannot be called any more. */",
+		"export declare class ProgramExit extends Error {{",
+		"  readonly code: number;",
+		"}}",
+		"",
+		"/** A number of 64 bits; `load({{ bigint: true }})` gives it as `bigint`. */",
+		"export type Int = number;",
+		"",
+	]
+	ret lines join "\n"
+
+fn tail -> str
+	lines(list<str>) [
+		"",
+		"export interface Options {{",
+		"  /** The program itself, if it does not lie beside this file. */",
+		"  wasm?: BufferSource | Response | WebAssembly.Module | Promise<BufferSource | Response | WebAssembly.Module>;",
+		"  args?: string[];",
+		"  env?: Record<string, string | undefined>;",
+		"  stdout?: (text: string) => void;",
+		"  stderr?: (text: string) => void;",
+		"  stdin?: string | ((size: number) => Uint8Array);",
+		"  /** Functions for `extern \"c\" \"module\"`. */",
+		"  imports?: Record<string, Record<string, Function>>;",
+		"  bigint?: boolean;",
+		"}}",
+		"",
+		"export declare function load(options?: Options): Promise<Program>;",
+		"export default load;",
+		"",
+	]
+	ret lines join "\n"

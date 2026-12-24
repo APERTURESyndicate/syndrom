@@ -1,0 +1,83 @@
+// The memory of a plugin, and how std/plugin opens files for it and std/zip those of a folder: from an open folder downwards, name by name, and never through a link. Every
+// folder on the way is held open, so nobody can put a link in between a look and the opening.
+extern "c" "libc"
+	fn close file(i32) -> i32
+	fn ftruncate file(i32) size(int) -> i32
+	fn mmap address(ptr<u8>) size(int) access(i32) flags(i32) file(i32) from(int) -> ptr<u8>
+	fn munmap address(ptr<u8>) size(int) -> i32
+	fn mprotect address(ptr<u8>) size(int) access(i32) -> i32
+
+// Addresses without memory behind them; null when there are none.
+fn _os_pages_new size(int) -> ptr<u8>
+	made mmap (_null<u8>) size 0 _sys_PAGES_FLAGS (-1) 0
+	if _os_is_absent made
+		ret _null<u8>
+	ret made
+
+// Puts cleared memory behind some of them.
+fn _os_pages_open from(ptr<u8>) size(int) -> bool
+	ret (mprotect from size 3) == 0
+
+fn _os_pages_free from(ptr<u8>) size(int)
+	munmap from size
+
+fn:safe _os_plugin_folder path(str):ref -> ptr<u8>
+	named _os_fs_named:pass path
+	folder _sys_open named.items.data (_cast<i32, int> (_sys_FOLDER + _sys_CLOSE_ON_EXEC)) 0
+	if folder < 0
+		fail _os_error path _os_code
+	ret _os_file folder
+
+fn _os_plugin_is_name name(str):ref -> bool
+	ret name.len > 0 and name.len < 256 and name != ".." and name != "." and !(name has "/") and !(name has "\u{0}")
+
+// Below zero after a failure. The file is not emptied here: nobody knows yet what it is.
+fn _os_plugin_step folder(i32) name(str):ref flags(int) -> i32
+	named _os_path name
+	loop
+		made _sys_open_new folder named.items.data (_cast<i32, int> (flags + _sys_NO_FOLLOW + _sys_CLOSE_ON_EXEC)) 420
+		if made >= 0 or _os_code != 4
+			ret made
+
+// `how`: 0 - reading, 1 - a new or an emptied file, 2 - adding to the end.
+fn:safe _os_plugin_open root(ptr<u8>) parts(list<str>):ref how(int) -> ptr<u8>
+	if how < 0 or how > 2
+		fail Error.IO "a file has no such mode: {how}"
+	path parts.join "/"
+	folder _os_number root
+	last parts.len - 1
+	at 0
+	while at < last
+		next_one _os_plugin_step folder (_ref (_at parts.data at)) _sys_FOLDER
+		code _os_code
+		if at > 0
+			close folder
+		if next_one < 0
+			fail _os_plugin_error path code
+		folder = next_one
+		at += 1
+	// Opening a pipe would wait for its other end.
+	flags _sys_NOT_WAITING
+	if how == 1
+		flags += 1 + _sys_CREATE
+	elif how == 2
+		flags += 1 + _sys_CREATE + _sys_APPEND
+	made _os_plugin_step folder (_ref (_at parts.data last)) flags
+	code _os_code
+	if last > 0
+		close folder
+	if made < 0
+		fail _os_plugin_error path code
+	if !(_os_fs_is (_sys_stat_file made).mode _os_fs_FILE)
+		close made
+		fail Error.IO "{path}: this is not a file"
+	if how == 1 and (ftruncate made 0) != 0
+		wrong _os_error path _os_code
+		close made
+		fail wrong
+	ret _os_file made
+
+fn:cold _os_plugin_error path(str):ref code(u32) -> Error
+	if code == _sys_IS_LINK
+		ret Error.IO "there is a link on the path, and links are not followed here"
+	ret _os_error path code

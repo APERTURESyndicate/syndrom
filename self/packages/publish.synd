@@ -1,0 +1,161 @@
+// `synd publish`, `login` and `logout`.
+use std/fs
+use std/io
+use std/tar
+use std/text as strings
+use std/zip
+use driver/project
+use packages/home
+use packages/registry
+use packages/spec
+use packages/store
+use packages/version as ver
+use voice
+
+// What nobody means to publish: what a build makes, what the system leaves, locks and keys. Everything that begins with
+// a dot stays at home too: `.git`, `.env` and the like.
+fn is_left_out name(str) isFolder(bool) -> bool
+	small name.lower
+	if small starts "."
+		ret true
+	if isFolder
+		ret small == "out" or small == "node_modules"
+	if [project.LOCK, "desktop.ini", "thumbs.db"] has small
+		ret true
+	for ending in [".lock", ".env", ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".ppk", ".kdbx"]
+		if small ends ending
+			ret true
+	for start in ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"]
+		if small starts start
+			ret true
+	ret false
+
+struct Content
+	files(list<tuple<str, list<u8>>>)
+	leftOut(list<str>)
+	size(int)
+
+fn:safe collect it(Content):mut root(str) dir(str)
+	for full:ref in fs.list:pass:safe (fs.join [root clone, dir clone])
+		own fs.file_name full
+		name own clone
+		if !dir.is_empty
+			name = "{dir}/{own}"
+		isLink fs.is_link:pass:safe full
+		isFolder !isLink and (fs.is_dir:pass:safe full)
+		if is_left_out own isFolder
+			if isFolder
+				name add "/"
+			it.leftOut add name:own
+		elif isFolder
+			collect:pass it:mut root name
+		elif isLink
+			fail voice.wrong "{name} is a link, and a package holds only plain files"
+		else
+			file io.open:pass:safe full
+			data (file.read_all:pass:safe).to_list
+			it.size += data.len
+			it.files add (name:own, data:own)
+			if it.files.len > store.MOST_FILES
+				fail voice.wrong "the package has more than {store.MOST_FILES} files"
+			if it.size > store.MOST_UNPACKED
+				fail voice.wrong "the package is larger than {store.MOST_UNPACKED / 1048576} MB"
+
+struct:pub Ready
+	root(str)
+	name(str)
+	version(str)
+	// Empty for a dry run.
+	token(str)
+	from(registry.Registry)
+
+// What the registry would refuse is told before anything is sent. The program is compiled between this and `finish`: a
+// package that does not build helps nobody.
+fn:pub:safe begin root(str) isDryRun(bool) -> Ready
+	manifest project.read_manifest:pass:safe root
+	title manifest.title clone
+	if !(spec.is_package_name manifest.name)
+		fail voice.wrong "{title}: project.name is \"{manifest.name}\", and the registry takes names like @scope/name"
+	if (ver.parse manifest.version).is_none
+		fail voice.wrong "{title}: project.version is \"{manifest.version}\", and the registry takes versions like 1.0.0"
+	if manifest.language.is_empty
+		fail voice.wrong "{title}: say which Syndrom the package is for: language \"{project.LANGUAGE}\" in project"
+	for dep:ref in manifest.deps
+		if dep.need.is_none
+			fail voice.wrong "{title}: deps.{dep.alias} is a folder on this computer: publish it first and write \"@scope/name ^1.0.0\""
+	if !(fs.exists:pass:safe (fs.join [root clone, manifest.entry clone]))
+		fail voice.wrong "{title}: there is no {manifest.entry}, and project.entry names it"
+	if !(fs.exists:pass:safe (fs.join [root clone, "README.md"]))
+		fail voice.wrong "there is no README.md: it is the page of the package in the registry"
+	from registry.open_registry:pass:safe
+	token ""
+	if !isDryRun
+		token = token_for:pass from
+	ret Ready (root clone) (manifest.name clone) (manifest.version clone) token:own from:own
+
+fn:pub:safe finish it(Ready)
+	content Content
+	collect:pass content:mut it.root ""
+	known(set<str>)
+	for file:ref in content.files
+		known add (file.0 clone)
+	if !(known has "README.md") or !(known has project.MANIFEST)
+		fail voice.wrong "README.md and {project.MANIFEST} are written in small and capital letters just so"
+	archive zip.gzip:pass:safe (tar.pack:pass:safe content.files)
+	if archive.len > registry.MOST_PACKED
+		fail voice.wrong "the archive has {archive.len} bytes, and the registry takes up to {registry.MOST_PACKED / 1048576} MB"
+	voice.say "{it.name} {it.version}"
+	for file:ref in content.files
+		voice.say "{"{file.1.len}" pad_left 9}  {file.0}"
+	if !content.leftOut.is_empty
+		voice.say "left out: {content.leftOut join ", "}"
+	files "files"
+	if content.files.len == 1
+		files = "file"
+	voice.say "{content.files.len} {files}, {content.size} bytes, {archive.len} packed"
+	if it.token.is_empty
+		voice.say "a dry run: nothing has been sent"
+		ret
+	integrity store.integrity_of archive
+	counted registry.publish:pass:safe it.from it.token archive
+	if counted != integrity
+		fail voice.wrong "the registry has got another archive: its hash there is {counted}, and here {integrity}"
+	voice.say "published {it.name} {it.version}"
+	voice.say integrity
+
+fn is_token text(str) -> bool
+	for sign in text
+		if sign <= " " or sign > "~"
+			ret false
+	ret !text.is_empty and text.bytes <= 4096
+
+fn:safe token_for from(registry.Registry) -> str
+	match home.read_token:pass:safe
+		some token
+			own token.registry clone
+			if own.is_empty
+				own = registry.USUAL
+			if own != from.address
+				fail voice.wrong "the token is for {own}: sign in to {from.address} with synd login"
+			if !(is_token token.text)
+				fail voice.wrong "the file with the token is broken: sign in again with synd login"
+			ret token.text clone
+		none -> fail voice.wrong "sign in first: synd login"
+
+fn:pub:safe login
+	from registry.open_registry:pass:safe
+	voice.complain "open {registry.token_page from}, copy the token and paste it here:"
+	token ((io.read_line:pass:safe) or "").trim
+	if token.is_empty
+		fail voice.wrong "no token was given"
+	if !(is_token token)
+		fail voice.wrong "this does not look like a token"
+	nickname registry.name_of:pass:safe from token
+	home.write_token:pass:safe (home.Token (token clone) (from.address clone))
+	voice.say "signed in as {nickname}"
+
+fn:pub:safe logout
+	if home.drop_token:pass:safe
+		voice.say "signed out"
+	else
+		voice.say "nobody was signed in"

@@ -1,0 +1,96 @@
+use std/json
+
+// What came out of the text: the shortest text of the value or the mistake.
+fn read text(str):ref -> str
+	match json.parse:safe text
+		ok value -> ret "{value}"
+		err wrong -> ret "{wrong.code}: {wrong}"
+
+test "values and the order of keys"
+	assert (read " {{\"b\": 1, \"a\": [true, false, null], \"\": -2.5e-3}} \n") == "{{\"b\":1,\"a\":[true,false,null],\"\":-0.0025}}"
+	assert (read "[]") == "[]"
+	assert (read "{{}}") == "{{}}"
+	assert (read "\"\"") == "\"\""
+	assert (read "9223372036854775807") == "9223372036854775807"
+	assert (read "-9223372036854775808") == "-9223372036854775808"
+	assert (read "[0, -0, 1e2, 1E+2, 0.1, 1.7976931348623157e308, 5e-324]") == "[0,-0.0,100.0,100.0,0.1,1.7976931348623157e308,5e-324]"
+
+test "strings"
+	assert (read "\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"") == "\"\\\"\\\\/\\u0008\\u000c\\n\\r\\t\""
+	assert (read "\"\\u0416\\ud83d\\ude00\\u0000 мир\"") == "\"Ж😀\\u0000 мир\""
+	assert (read "\"\\ud83d\"") == "Decode: JSON, line 1, column 2: half of a surrogate pair stands alone"
+	assert (read "\"\\ude00\\ud83d\"") == "Decode: JSON, line 1, column 2: half of a surrogate pair stands alone"
+	assert (read "\"\\u12g4\"") == "Decode: JSON, line 1, column 2: four hexadecimal digits are needed after \\u"
+	assert (read "\"\\x\"") == "Decode: JSON, line 1, column 2: unknown escape code"
+	assert (read "\"а\tб\"") == "Decode: JSON, line 1, column 3: control character 9 in a string is written as an escape code"
+	assert (read "\"abc") == "Decode: JSON, line 1, column 1: the string is not closed"
+
+test "errors name the place"
+	assert (read "{{\n  \"а\": 1,\n  \"а\": 2\n}}") == "Decode: JSON, line 3, column 3: key `а` is repeated"
+	assert (read "[1, 2] x") == "Decode: JSON, line 1, column 8: there is something extra after the value"
+	assert (read "[1, 2,]") == "Decode: JSON, line 1, column 7: found `]`, expected: a value"
+	assert (read "{{\"a\" 1}}") == "Decode: JSON, line 1, column 6: found `1`, expected: `:`"
+	assert (read "") == "Decode: JSON, line 1, column 1: the text broke off, expected: a value"
+	assert (read "[01]") == "Decode: JSON, line 1, column 2: an extra zero at the start of a number"
+	assert (read "9223372036854775808") == "Decode: JSON, line 1, column 1: the integer does not fit in an int"
+	assert (read "1e999") == "Decode: JSON, line 1, column 1: the number does not fit in a float"
+	for text in ["NaN", "Infinity", "-", "1.", ".5", "+1", "tru", "'a'", "// c\n1", "\u{FEFF}1", "\u{A0}1", "{{a:1}}"]
+		assert ((read text) starts "Decode: JSON, line 1, column ")
+
+test "a repeated key in a big record"
+	parts(list<str>) []
+	for number in 0..100
+		parts add "\"k{number}\":{number}"
+	good parts join ","
+	assert (read "{{{good}}}") == "{{{good}}}"
+	assert ((read "{{{good},\"k42\":0}}") ends "key `k42` is repeated")
+
+test "limits"
+	deep ("[" repeat 512)
+	shut ("]" repeat 512)
+	assert (read "{deep}{shut}") == "{deep}{shut}"
+	assert ((read "[{deep}{shut}]") ends "nesting is too deep")
+	assert (json.parse:safe "[1,2,3]" 7 1 4).is_ok
+	assert (json.parse:safe "[1,2,3]" 6 1 4).is_err
+	assert (json.parse:safe "[1,2,3]" 7 0 4).is_err
+	assert (json.parse:safe "[1,2,3]" 7 1 3).is_err
+
+test "access"
+	value json.parse:safe "{{\"a\":{{\"b\":[10,{{\"c\":\"да\"}}]}},\"n\":2,\"f\":1.5,\"t\":true,\"z\":null}}" or JsonValue.Null
+	assert ((value at "a.b.1.c" or JsonValue.Null).as_text or "") == "да"
+	assert ((value at "a.b.0" or JsonValue.Null).as_int or 0) == 10
+	assert (value at "a.b.2").is_none
+	assert (value at "a.x").is_none
+	assert (value at "n.x").is_none
+	assert ((value get "n" or JsonValue.Null).as_float or 0.0) == 2.0
+	assert ((value get "f" or JsonValue.Null).as_int).is_none
+	assert ((value get "f" or JsonValue.Null).as_float or 0.0) == 1.5
+	assert ((value get "t" or JsonValue.Null).as_bool or false)
+	assert (value get "z" or (JsonValue.Bool true)) is_null
+	assert (value has "z")
+	assert !(value has "y")
+	assert value.len == 5
+	match value at "a.b"
+		some items -> assert (items.as_list).is_some
+		none -> assert false
+
+test "editing, copying and comparing"
+	value json.parse:safe "{{\"a\":1,\"b\":[1]}}" or JsonValue.Null
+	other value clone
+	assert value == other
+	assert (other set "c" (JsonValue.Text "x"))
+	assert (other set "a" (JsonValue.Integer 5))
+	assert value != other
+	assert "{other}" == "{{\"a\":5,\"b\":[1],\"c\":\"x\"}}"
+	assert "{value}" == "{{\"a\":1,\"b\":[1]}}"
+	same json.parse:safe "{{\"b\":[1],\"a\":1}}" or JsonValue.Null
+	assert value == same
+	assert !(value add JsonValue.Null)
+
+test "printing"
+	value json.parse:safe "{{\"a\":[1,{{}}],\"b\":[],\"c\":{{\"d\":null}}}}" or JsonValue.Null
+	assert (json.pretty:safe value or "") == "{{\n  \"a\": [\n    1,\n    {{}}\n  ],\n  \"b\": [],\n  \"c\": {{\n    \"d\": null\n  }}\n}}"
+	assert (json.to_text:safe value or "") == "{value}"
+	zero 0.0
+	assert (json.to_text:safe (JsonValue.Number (zero / zero))).is_err
+	assert (json.to_text:safe (JsonValue.Array [JsonValue.Number (1.0 / zero)])).is_err

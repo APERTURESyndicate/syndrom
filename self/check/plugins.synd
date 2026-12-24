@@ -1,0 +1,252 @@
+// Plugins: the block of rights and limits under `plugin.load`, and `mod.call:safe "name" 3 "text"`, whose arguments
+// may be of any types. The work itself is done by std/plugin, in the functions whose names start with `_plugin_`.
+use diag
+use table
+use parse/ast
+use parse/cursor as cur
+use parse/expr as reading
+use sema/closest
+use sema/defs as d
+use sema/hir
+use sema/program as p
+use sema/types as t
+use check/calls
+use check/cx
+use check/paths
+use check/results
+
+PATH:const "std/plugin"
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+fn is_plugin s(p.Program) type(t.Type) -> bool
+	match (d.adt_of s.defs type)
+		some adt -> ret adt.name == "Plugin" and (d.module_at s.defs adt.module).path == PATH
+		none -> ret false
+
+// A call of a method; `call` of a plugin is one of its own.
+fn:pub call_method s(p.Program):mut site(calls.CallSite):own nameSpan(diag.Span) -> result<hir.Hir, diag.Wrong>
+	if site.name != "call" or (cx.module_of s).isStd
+		ret calls.call_method s:mut site:own nameSpan
+	place(option<hir.Hir>) none
+	match site.receiver
+		some receiver -> place = some (cx.strip (hir.copy receiver.it))
+		none -> pass
+	loop
+		match place:own
+			some it
+				if (is_plugin s it.type)
+					ret plugin_call s:mut site:own
+				if !(t.is_boxed it.type) or (calls.has_method s:mut it.type "call")
+					ret calls.call_method s:mut site:own nameSpan
+				inner cx.unbox s:mut it:own
+				site.receiver = some (calls.Receiver (hir.copy inner) "")
+				place = some (cx.strip inner:own)
+			_ -> ret calls.call_method s:mut site:own nameSpan
+
+fn hook s(p.Program):mut name(str) args(list<calls.CallArg>):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	shown name clone
+	if name starts "add"
+		shown = "call"
+	ret calls.call_std s:mut PATH "_plugin_{name}" shown args:own span
+
+// The function goes by its name, so the types of what it takes and gives are checked when it is called.
+fn plugin_call s(p.Program):mut site(calls.CallSite):own -> result<hir.Hir, diag.Wrong>
+	span site.span
+	if site.args.len == 0
+		ret err (wrong "E2101" span "`call` needs the name of a plugin function: mod.call:safe \"area\" 3 4")
+	for arg:ref in site.args
+		match arg.tag
+			some tag -> ret err (wrong "E1101" tag.span "the arguments of a plugin function go in order, without names")
+			none -> pass
+	match site.explicit
+		some types
+			if types.len != 1
+				ret err (wrong "E2101" span "`call` has one type parameter, the type of the answer: mod.call<int>:safe …")
+		none -> pass
+	made hook:pass s:mut "values" [] span
+	values cx.hidden s:mut "values" (made.type clone) span
+	body [(cx.let_of values made:own span)]
+	for at in 1..(site.args.len - 1)
+		body add (add_value:pass s:mut values (table.at site.args at) span)
+	result_ answer_of site
+	kind "_call_data"
+	if (t.is_unit result_)
+		kind = "_call_unit"
+	elif (t.is_adt result_ t.Lang.Buf)
+		kind = "_call_bytes"
+	given [((table.at site.args 0) clone)]
+	given add (calls.given (cx.take:pass s:mut (cx.read_local s:mut values span)))
+	call calls.plain_site kind given:own span
+	call.isSafe = site.isSafe
+	call.receiver = site.receiver clone
+	if kind == "_call_data"
+		call.explicit = some [result_:own]
+	done calls.call_method:pass s:mut call:own span
+	ret ok (cx.block_of body:own (some done:own) span)
+
+fn add_value s(p.Program):mut values(int) arg(calls.CallArg) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	it(option<hir.Hir>) arg.it clone
+	if it.is_none
+		it = some (p.expr:pass s:mut arg.value none)
+	found it or (cx.unit_at span)
+	name "add"
+	if (t.is_adt (t.deref_type found.type) t.Lang.Buf)
+		name = "add_bytes"
+	given [(calls.marked (cx.read_local s:mut values span) "mut")]
+	given add (calls.given found:own)
+	ret hook s:mut name given:own arg.value.span
+
+fn answer_of site(calls.CallSite) -> t.Type
+	match site.explicit
+		some types -> ret (table.at types 0) clone
+		none -> pass
+	match site.want
+		some want
+			type t.deref_type want
+			if (t.is_result type)
+				ret t.arg_at type 0
+			ret type
+		none -> ret t.Type.Unit
+
+// `plugin.load:safe path` with a block under it; nothing for any other call.
+fn:pub plugin_load s(p.Program):mut it(ast.Expr) block(list<ast.Line>) -> result<option<hir.Hir>, diag.Wrong>
+	match it.kind
+		ast.ExprKind.Seq head args
+			if !(is_load:pass s:mut head)
+				ret ok none
+			ret ok (some (loaded:pass s:mut head args block it.span))
+		_ -> ret ok none
+
+fn is_load s(p.Program):mut head(ast.Expr) -> result<bool, diag.Wrong>
+	def(option<int>) none
+	match head.kind
+		ast.ExprKind.Marked base _ -> def = paths.path_def:pass s:mut base
+		_ -> def = paths.path_def:pass s:mut head
+	match def
+		some id
+			match (d.def_at s.defs id).kind
+				d.DefKind.Fns set_
+					all calls.fns_of s set_
+					if all.len > 0
+						first(ref d.Fn) table.at all 0
+						ret ok (first.name == "load" and (d.module_at s.defs first.module).path == PATH)
+				_ -> pass
+		none -> pass
+	ret ok false
+
+fn has_mark head(ast.Expr) name(str) -> bool
+	match head.kind
+		ast.ExprKind.Marked _ markers
+			for marker:ref in markers
+				if marker.name == name
+					ret true
+		_ -> pass
+	ret false
+
+fn loaded s(p.Program):mut head(ast.Expr) args(list<ast.Arg>) block(list<ast.Line>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	isPass has_mark head "pass"
+	if !isPass and !(has_mark head "safe")
+		ret err (wrong "E2301" span "a plugin may fail to load: write `plugin.load:safe` and `on_fail` below the permissions")
+	if args.len != 1
+		ret err (wrong "E2101" span "`plugin.load` needs one path: plugin.load:safe \"mods/better_ui.syndp\"")
+	made hook:pass s:mut "rules" [] span
+	rules cx.hidden s:mut "rules" (made.type clone) span
+	body [(cx.let_of rules made:own span)]
+	seen(map<str, int>)
+	for line:ref in block
+		got(result<list<hir.Hir>, diag.Wrong>) rule_line s:mut line rules seen:mut
+		match (p.keep s:mut got:own)
+			some steps -> body add steps:own
+			none -> pass
+	path (table.at args 0).value clone
+	given [(calls.CallArg path:own none none none false)]
+	given add (calls.given (cx.take:pass s:mut (cx.read_local s:mut rules span)))
+	call hook:pass s:mut "load" given:own span
+	whole cx.block_of body:own (some call:own) span
+	if isPass
+		ret results.unwrap_pass s:mut whole:own span
+	ret ok whole:own
+
+fn hook_of word(str) -> str
+	match word
+		"limit_mem" -> ret "memory"
+		"limit_steps" -> ret "steps"
+		"limit_time" -> ret "time"
+		"digest" -> ret "digest"
+		_ -> ret ""
+
+fn meaning_of word(str) -> str
+	match word
+		"limit_mem" -> ret "the amount of memory: limit_mem 64_mb"
+		"limit_steps" -> ret "the number of steps: limit_steps 10000000"
+		"limit_time" -> ret "the time of one call: limit_time 2000_ms"
+		_ -> ret "a string from `plugin.digest`: digest \"sha256:…\""
+
+// What a plugin may be allowed. std/plugin has the same list for the packages that others have made.
+fn rights -> list<str>
+	ret ["fs_read", "fs_write", "net", "proc", "ui"]
+
+// These have a name already and nothing behind it yet.
+fn is_planned right(str) -> bool
+	ret right == "net" or right == "proc" or right == "ui"
+
+fn rule_line s(p.Program):mut line(ast.Line) rules(int) seen(map<str, int>):mut -> result<list<hir.Hir>, diag.Wrong>
+	if line.children.len > 0
+		ret err (wrong "E1101" (table.at line.children 0).span "the permissions and limits of a plugin take one line each")
+	tree (table.at s.trees s.cx.types.module) clone
+	reader cur.begin tree.code line.from line.to line.span
+	word cur.read_ident:pass reader:mut "permissions and limits go under `plugin.load`: allow, deny, limit_mem …"
+	limit hook_of word.name
+	if limit != ""
+		match seen.(word.name)
+			some known -> ret err (wrong "E2001" word.span "{word.name} is already on line {known}")
+			none -> pass
+		seen set (word.name clone) word.span.line
+		if (cur.at_end reader)
+			ret err (wrong "E1101" word.span "expected {meaning_of word.name}")
+		value reading.read_atom_slot:pass reader:mut
+		cur.expect_end:pass reader
+		ret ok [(rule:pass s:mut limit rules [(plain_arg value:own)] line.span)]
+	if word.name != "allow" and word.name != "deny"
+		words ["allow", "deny", "limit_mem", "limit_steps", "limit_time", "digest"]
+		ret err (wrong "E7001" word.span "there is no `{word.name}` line under `plugin.load`{known_or_near word.name words}")
+	names rights
+	right cur.read_ident:pass reader:mut "a permission is expected after `{word.name}`: {names join ", "}"
+	if !(names has right.name)
+		ret err (wrong "E7001" right.span "there is no permission `{right.name}`{known_or_near right.name names}")
+	folders(list<ast.Expr>) []
+	while !(cur.at_end reader)
+		folders add (reading.read_atom_slot:pass reader:mut)
+	if word.name == "deny"
+		if folders.len > 0
+			ret err (wrong "E7001" (table.at folders 0).span "`deny` forbids a whole permission: `deny {right.name}`")
+		ret ok [(rule:pass s:mut "deny" rules [(right_arg right)] line.span)]
+	if (is_planned right.name)
+		ret err (wrong "E6001" right.span "the permission `{right.name}` cannot be given to plugins yet")
+	if folders.len == 0
+		ret err (wrong "E7001" right.span "the permission `{right.name}` needs a folder: `allow {right.name} \"mods/better_ui/assets\"`")
+	steps(list<hir.Hir>) []
+	for folder:own in folders:own
+		given [(right_arg right)]
+		given add (plain_arg folder:own)
+		steps add (rule:pass s:mut "folder" rules given:own line.span)
+	ret ok steps
+
+fn plain_arg it(ast.Expr):own -> calls.CallArg
+	ret calls.CallArg (shared it:own) none none none false
+
+fn right_arg right(ast.Ident) -> calls.CallArg
+	part ast.StrPart.Text (right.name clone) (right.name clone) right.span
+	ret plain_arg (ast.Expr right.span (ast.ExprKind.Str [part:own] false) false)
+
+fn rule s(p.Program):mut name(str) rules(int) args(list<calls.CallArg>):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	given [(calls.marked (cx.read_local s:mut rules span) "mut")]
+	given add args:own
+	ret hook s:mut name given:own span
+
+fn known_or_near name(str) words(list<str>) -> str
+	match (closest.closest_name name words)
+		some near -> ret "; did you mean `{near}`?"
+		none -> ret ": there is {words join ", "}"

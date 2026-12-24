@@ -1,0 +1,169 @@
+// What the types of Syndrom are called in HLSL. `int` keeps 32 bits there: cards have no wider numbers.
+use diag
+use table
+use sema/defs as d
+use sema/types as t
+
+struct:pub Vector
+	name(str):pub
+	parts(str):pub
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+fn is_of defs(d.Defs) type(t.Type) path(str) name(str) -> bool
+	match (d.adt_of defs type)
+		some adt -> ret adt.name == name and (d.module_at defs adt.module).path == path
+		none -> ret false
+
+fn:pub vector_of defs(d.Defs) type(t.Type) -> option<Vector>
+	match (d.adt_of defs type)
+		some adt
+			if (d.module_at defs adt.module).path != "std/math"
+				ret none
+			match adt.name
+				"vec2" -> ret some (Vector "float2" "xy")
+				"vec3" -> ret some (Vector "float3" "xyz")
+				"vec4" -> ret some (Vector "float4" "xyzw")
+				"color_linear" -> ret some (Vector "float4" "rgba")
+				_ -> ret none
+		none -> ret none
+
+fn:pub scalar_of type(t.Type) -> option<str>
+	match type
+		t.Type.Bool -> ret some "bool"
+		t.Type.Float bits
+			if bits == 32
+				ret some "float"
+			ret none
+		t.Type.Int bits isSigned
+			if bits == 32 and !isSigned
+				ret some "uint"
+			if bits >= 32 and isSigned
+				ret some "int"
+			ret none
+		_ -> ret none
+
+fn:pub is_texture defs(d.Defs) type(t.Type) -> bool
+	ret is_of defs (t.deref_type type) "std/gpu" "Texture"
+
+fn:pub is_buffer defs(d.Defs) type(t.Type) -> bool
+	ret is_of defs (t.deref_type type) "std/gpu" "Buffer"
+
+fn:pub is_resource defs(d.Defs) type(t.Type) -> bool
+	ret (is_texture defs type) or (is_buffer defs type)
+
+fn:pub item_of buffer(t.Type) -> t.Type
+	ret t.arg_at (t.deref_type buffer) 0
+
+// A structure of the program with plain values inside.
+fn:pub plain_struct defs(d.Defs) type(t.Type) -> option<ref d.Adt>:ref<defs>
+	match (d.adt_of defs type)
+		some adt
+			if adt.isEnum or adt.isStd or adt.params.len > 0
+				ret none
+			ret some adt
+		none -> ret none
+
+fn why_not defs(d.Defs) type(t.Type) -> str
+	match type
+		t.Type.Float _ -> ret "this is 64 bits, and the GPU computes in f32"
+		t.Type.Int _ _ -> ret "the integers of a shader are i32, u32 and int (there it is 32 bits too)"
+		_ -> pass
+	match (d.adt_of defs type)
+		some adt
+			if adt.name == "color"
+				ret "these are bytes; a colour in a shader is color_linear (on the CPU: `c to_linear`)"
+		none -> pass
+	ret "a shader allows f32, i32, u32, int, bool, vec2, vec3, vec4, color_linear, Texture, Buffer and structs of these"
+
+fn:pub reject_type defs(d.Defs) type(t.Type) what(str) span(diag.Span) -> diag.Wrong
+	ret wrong "E2101" span "{what}: {d.show defs type} — {why_not defs type}"
+
+struct:pub Leaf
+	type(t.Type):pub
+	path(list<int>):pub
+
+// The numbers and vectors that a value consists of, in the order of its fields.
+fn:pub leaves_of defs(d.Defs) outer(t.Type) -> list<Leaf>
+	made(list<Leaf>) []
+	add_leaves defs outer [] made:mut
+	ret made
+
+fn add_leaves defs(d.Defs) outer(t.Type) path(list<int>) made(list<Leaf>):mut
+	type t.deref_type outer
+	match (plain_struct defs type)
+		some adt
+			for at, field:ref in (table.at adt.variants 0).fields
+				inner path clone
+				inner add at
+				add_leaves defs field.type inner made:mut
+		none -> made add (Leaf type:own (path clone))
+
+// Whether a buffer keeps such values just as the card reads them: parts of four bytes in the order of the source.
+fn:pub expect_item defs(d.Defs) type(t.Type) span(diag.Span) -> result<unit, diag.Wrong>
+	match (plain_struct defs type)
+		some adt
+			if !(adt.markers has "repr_c")
+				ret err (wrong "E2101" span "a buffer of structs: the field order of `{adt.name}` must be fixed, use `struct:repr_c {adt.name}`")
+			for field:ref in (table.at adt.variants 0).fields
+				expect_item:pass defs field.type span
+			ret ok
+		none -> pass
+	isWide false
+	match type
+		t.Type.Int bits _ -> isWide = bits != 32
+		_ -> pass
+	if isWide or (t.is_bool type) or ((scalar_of type).is_none and (vector_of defs type).is_none)
+		ret err (wrong "E2101" span "a GPU buffer holds f32, i32, u32, vec2, vec3, vec4, color_linear and `:repr_c` structs of them, not `{d.show defs type}`")
+	ret ok
+
+// The names of types in one shader and the structures that it has met, each with a maker of its values.
+struct:pub Names
+	known(map<int, str>)
+	// The functions that have a number.
+	fns(list<int>)
+	texts(list<str>):pub
+
+fn:pub no_names -> Names
+	known(map<int, str>)
+	ret Names known [] []
+
+fn:pub fn_name names(Names):mut id(int) -> str
+	match names.fns index_of id
+		some at -> ret "f{at}"
+		none -> pass
+	names.fns add id
+	ret "f{names.fns.len - 1}"
+
+// `what` is said when the type has no place in a shader.
+fn:pub name_of defs(d.Defs) names(Names):mut outer(t.Type) what(str) span(diag.Span) -> result<str, diag.Wrong>
+	type t.deref_type outer
+	match (scalar_of type)
+		some name -> ret ok name:own
+		none -> pass
+	match (vector_of defs type)
+		some vector -> ret ok (vector.name clone)
+		none -> pass
+	match (plain_struct defs type)
+		some adt -> ret struct_name defs names:mut adt what span
+		none -> ret err (reject_type defs type what span)
+
+fn struct_name defs(d.Defs) names(Names):mut adt(d.Adt) what(str) span(diag.Span) -> result<str, diag.Wrong>
+	match (names.known get adt.id)
+		some known -> ret ok (known clone)
+		none -> pass
+	fields(ref list<d.FieldDef>) (table.at adt.variants 0).fields
+	if fields.is_empty
+		ret err (wrong "E2101" span "{what}: the struct {adt.name} has no fields")
+	params(list<str>) []
+	sets(list<str>) []
+	for at, field:ref in fields
+		inner name_of:pass defs names:mut field.type "{what}: field {adt.name}.{field.name}" span
+		params add "{inner} m{at}"
+		sets add "s.m{at} = m{at};"
+	name "S{names.known.len}"
+	names.known set adt.id (name clone)
+	names.texts add "struct {name} {{ {params join "; "}; }};"
+	names.texts add "{name} new_{name}({params join ", "}) {{ {name} s; {sets join " "} return s; }}"
+	ret ok name:own

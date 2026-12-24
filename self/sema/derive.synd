@@ -1,0 +1,434 @@
+// The code of `:json`, `:synx` and `:debug`: text of Syndrom, which goes the usual way from there on. The names
+// `_It0` (the type), `_T0_1_2` (the type of a field) and `_D0_1_2` (its default) are put into the scope of the text.
+use sema/defs as d
+use sema/solve
+use sema/types as t
+use wide
+
+struct:pub Named
+	name(str):pub
+	def(d.Def):pub
+
+struct:pub Derived
+	text(str):pub
+	names(list<Named>):pub
+
+// `isRow`: read from the rows of a database without a marker.
+struct:pub:copy Asked
+	adt(int):pub
+	isRow(bool):pub
+
+struct Writer
+	out(str)
+	hasLines(bool)
+	depth(int)
+	adt(int)
+	key(str)
+	it(str)
+	args(str)
+	names(list<Named>)
+
+fn quote text(str) -> str
+	made text replace "\\" "\\\\"
+	made = made replace "\"" "\\\""
+	made = made replace "{{" "{{{{"
+	made = made replace "}}" "}}}}"
+	made = made replace "\n" "\\n"
+	ret "\"{made}\""
+
+fn:pub derive facts(solve.Facts):mut defs(d.Defs) adts(list<Asked>) -> Derived
+	w Writer "" false 0 0 "" "" "" []
+	for at, asked in adts
+		adt d.adt_at defs asked.adt
+		params(list<str>) []
+		for param in adt.params
+			params add ((d.param_at defs param).name clone)
+		w.adt = asked.adt
+		w.key = "{at}"
+		w.it = "_It{at}"
+		w.args = ""
+		if params.len > 0
+			w.args = "<{params join ", "}>"
+		if at > 0
+			w.out add "\n"
+		w.hasLines = false
+		write w:mut facts:mut defs adt asked.isRow
+	for at, asked in adts
+		put_name w:mut "_It{at}" (d.DefKind.Adt asked.adt) (d.adt_at defs asked.adt)
+	ret Derived (w.out clone) (w.names clone)
+
+fn put_name w(Writer):mut name(str):own kind(d.DefKind):own adt(d.Adt)
+	w.names add (Named name:own (d.Def kind:own adt.span false))
+
+fn write w(Writer):mut facts(solve.Facts):mut defs(d.Defs) adt(d.Adt) isRow(bool)
+	isJson adt.markers has "json"
+	isSynx adt.markers has "synx"
+	if isRow or isJson or isSynx
+		data w:mut facts:mut defs adt
+	if isJson
+		mark w:mut defs adt "_Json"
+	if isSynx
+		mark w:mut defs adt "_Synx"
+	// Its own Display is what the author wants to see.
+	if adt.markers has "debug"
+		debug w:mut defs adt (solve.has_lang facts:mut defs (d.self_type adt) "display")
+
+fn mark w(Writer):mut defs(d.Defs) adt(d.Adt) contract(str)
+	open_impl w:mut defs adt contract
+	line w:mut "pass"
+	close_impl w:mut
+
+fn line w(Writer):mut text(str)
+	if w.hasLines
+		w.out add "\n"
+	w.hasLines = true
+	if text.is_empty
+		ret
+	for _ in 1..w.depth
+		w.out add "\t"
+	w.out add text
+
+fn open w(Writer):mut head(str)
+	line w:mut head
+	w.depth += 1
+
+fn close w(Writer):mut
+	w.depth -= 1
+
+fn bounded defs(d.Defs) adt(d.Adt) contract(str) -> str
+	if adt.params.len == 0
+		ret ""
+	bound contract
+	if contract == "Display"
+		bound = "_Show"
+	parts(list<str>) []
+	for param in adt.params
+		parts add "{(d.param_at defs param).name}:{bound}"
+	ret "<{parts join ", "}>"
+
+fn open_impl w(Writer):mut defs(d.Defs) adt(d.Adt) contract(str)
+	open w:mut "impl{bounded defs adt contract} {contract} for {w.it}{w.args}"
+
+fn close_impl w(Writer):mut
+	close w:mut
+	line w:mut ""
+
+// Structures.
+
+fn data w(Writer):mut facts(solve.Facts):mut defs(d.Defs) adt(d.Adt)
+	for at, variant:ref in adt.variants
+		if !adt.isEnum or variant.fields.len > 0
+			maker w:mut facts:mut defs adt variant at
+	open_impl w:mut defs adt "_Data"
+	open w:mut "fn:safe _from_data value(SynxValue):take -> {w.it}{w.args}"
+	if adt.isEnum
+		pick_variant w:mut adt
+	else
+		line w:mut "ret _make{w.key}_0{w.args}:pass value"
+	close w:mut
+	line w:mut ""
+	open w:mut "fn:safe _to_data self:ref -> SynxValue"
+	to_data w:mut adt
+	close w:mut
+	line w:mut ""
+	open w:mut "fn:safe _to_json self:ref out(str):mut"
+	to_json w:mut adt
+	close w:mut
+	close_impl w:mut
+
+fn type_name w(Writer) variant(int) index(int) -> str
+	ret "_T{w.key}_{variant}_{index}{w.args}"
+
+// Reads the fields of the structure or of one variant.
+fn maker w(Writer):mut facts(solve.Facts):mut defs(d.Defs) adt(d.Adt) variant(d.Variant) at(int)
+	title adt.name clone
+	if adt.isEnum
+		title = "{adt.name}.{variant.name}"
+	open w:mut "fn:safe _make{w.key}_{at}{bounded defs adt "_Data"} value(SynxValue):take -> {w.it}{w.args}"
+	line w:mut "left _open_record:pass value"
+	values(list<str>) []
+	for index, field:ref in variant.fields
+		kind d.DefKind.Alias (field.type clone) (adt.params clone)
+		w.names add (Named "_T{w.key}_{at}_{index}" (d.Def kind:own field.span false))
+		line w:mut "got{index}(option<{type_name w at index}>) none"
+		values add (value_of w:mut facts:mut defs adt field at index)
+	open w:mut "loop"
+	open w:mut "match left._raw_next"
+	line w:mut "none -> break"
+	open_entry w:mut
+	sort_out w:mut defs adt variant at title
+	close_entry w:mut
+	close w:mut
+	close w:mut
+	made "ret {w.it}{w.args}"
+	if adt.isEnum
+		made add ".{variant.name}"
+	for value:ref in values
+		made add " {value}"
+	line w:mut made
+	close w:mut
+	line w:mut ""
+
+// One field of a record, taken apart: `key`, `part` (its value) and `place`.
+fn open_entry w(Writer):mut
+	open w:mut "some one"
+	open w:mut "match one:own"
+	open w:mut "field key part place _"
+
+fn close_entry w(Writer):mut
+	close w:mut
+	close w:mut
+	close w:mut
+
+fn sort_out w(Writer):mut defs(d.Defs) adt(d.Adt) variant(d.Variant) at(int) title(str)
+	other "fail _wrong_key key place {quote title}"
+	if adt.markers has "allow_extra"
+		other = "pass"
+	if variant.fields.len == 0
+		line w:mut other
+		ret
+	for index, field:ref in variant.fields
+		word "elif"
+		if index == 0
+			word = "if"
+		open w:mut "{word} key == {quote field.name}"
+		type type_name w at index
+		if field.isSecret
+			line w:mut "found({type}) _in_secret<{type}>:pass key place part {quote (d.show defs field.type)}"
+		else
+			line w:mut "found({type}) _in_field<{type}>:pass key place part"
+		match field.limit
+			some limit
+				match (outside limit)
+					some check
+						open w:mut "if {check}"
+						line w:mut "fail _wrong_limit key place {quote (t.show_limit limit)}"
+						close w:mut
+					none -> pass
+			none -> pass
+		line w:mut "got{index} = some found"
+		close w:mut
+	open w:mut "else"
+	line w:mut other
+	close w:mut
+
+// What the constructor gets for a field, also when the text has none.
+fn value_of w(Writer):mut facts(solve.Facts):mut defs(d.Defs) adt(d.Adt) field(d.FieldDef) at(int) index(int) -> str
+	if field.isRequired
+		ret "(_got:pass got{index} {quote field.name})"
+	if field.default.is_some
+		w.names add (Named "_D{w.key}_{at}_{index}" (d.Def (d.DefKind.Default adt.id at index) field.span false))
+		ret "(got{index} or _D{w.key}_{at}_{index})"
+	isNeeded adt.isEnum and !(t.is_option field.type)
+	if isNeeded or !(has_zero facts:mut defs field)
+		ret "(_got:pass got{index} {quote field.name})"
+	line w:mut "zero{index}({type_name w at index})"
+	ret "(got{index} or zero{index})"
+
+fn has_zero facts(solve.Facts):mut defs(d.Defs) field(d.FieldDef) -> bool
+	match field.limit
+		some limit
+			if limit.values.is_some or (side_of limit.min) > 0.0 or (side_of limit.max) < 0.0
+				ret false
+		none -> pass
+	ret solve.has_zero facts:mut defs field.type
+
+fn side_of bound(option<t.Scalar>) -> float
+	match bound
+		some value
+			match value
+				t.Scalar.Int whole -> ret wide.to_float whole
+				t.Scalar.Float number -> ret number
+				_ -> ret 0.0
+		none -> ret 0.0
+
+// Enumerations: the name alone, or a record with one field, which is named after the variant.
+fn pick_variant w(Writer):mut adt(d.Adt)
+	title quote adt.name
+	line w:mut "kind _kind_of value"
+	open w:mut "match value:own"
+	open w:mut "SynxValue.Text name"
+	for variant:ref in adt.variants
+		open w:mut "if name == {quote variant.name}"
+		if variant.fields.len == 0
+			line w:mut "ret {w.it}{w.args}.{variant.name}"
+		else
+			names variant.fields map (fn field(ref d.FieldDef) => field.name clone)
+			line w:mut "fail _needs_fields {quote variant.name} {quote (names join ", ")}"
+		close w:mut
+	line w:mut "fail _wrong_variant name {title}"
+	close w:mut
+	open w:mut "SynxValue.Record all"
+	open w:mut "if all.len != 1"
+	line w:mut "fail _wrong \"expected one {adt.name} variant, but there are {{all.len}} fields\""
+	close w:mut
+	line w:mut "left all:own _drain"
+	open w:mut "match left._raw_next"
+	line w:mut "none -> fail _wrong_variant \"\" {title}"
+	open_entry w:mut
+	for at, variant:ref in adt.variants
+		open w:mut "if key == {quote variant.name}"
+		if variant.fields.len == 0
+			line w:mut "fail _has_no_fields key"
+			close w:mut
+			next
+		open w:mut "match _make{w.key}_{at}{w.args}:safe part"
+		line w:mut "ok made -> ret made"
+		line w:mut "err wrong -> fail _under key place wrong"
+		close w:mut
+		close w:mut
+	line w:mut "fail _wrong_variant key {title}"
+	close_entry w:mut
+	close w:mut
+	close w:mut
+	line w:mut "_ -> fail _wrong_kind \"a {adt.name} variant\" kind"
+	close w:mut
+
+// Where the fields are: names of the arm for an enumeration, fields of `self` for a structure.
+fn open_all w(Writer):mut adt(d.Adt)
+	if adt.isEnum
+		open w:mut "match self"
+
+fn close_all w(Writer):mut adt(d.Adt)
+	if adt.isEnum
+		close w:mut
+
+fn open_one w(Writer):mut adt(d.Adt) variant(d.Variant) -> list<str>
+	places(list<str>) []
+	if !adt.isEnum
+		for field:ref in variant.fields
+			places add "self.{field.name}"
+		ret places
+	head "{w.it}.{variant.name}"
+	for index, _ in variant.fields
+		places add "part{index}"
+		head add " part{index}"
+	open w:mut head
+	ret places
+
+fn close_one w(Writer):mut adt(d.Adt)
+	if adt.isEnum
+		close w:mut
+
+fn to_data w(Writer):mut adt(d.Adt)
+	open_all w:mut adt
+	for variant:ref in adt.variants
+		places open_one w:mut adt variant
+		if adt.isEnum and places.len == 0
+			line w:mut "ret SynxValue.Text {quote variant.name}"
+			close_one w:mut adt
+			next
+		line w:mut "all _fields_new<SynxValue> {places.len} 0"
+		for index, field:ref in variant.fields
+			place(str) places get_clone index or ""
+			line w:mut "all._push (field<SynxValue> {quote field.name} ({place}._to_data:pass) 0 {field.isSecret})"
+		if adt.isEnum
+			line w:mut "whole _fields_new<SynxValue> 1 0"
+			line w:mut "whole._push (field<SynxValue> {quote variant.name} (SynxValue.Record all) 0 false)"
+			line w:mut "ret SynxValue.Record whole"
+		else
+			line w:mut "ret SynxValue.Record all"
+		close_one w:mut adt
+	close_all w:mut adt
+
+fn to_json w(Writer):mut adt(d.Adt)
+	open_all w:mut adt
+	for variant:ref in adt.variants
+		places open_one w:mut adt variant
+		if adt.isEnum and places.len == 0
+			line w:mut "out add {quote "\"{variant.name}\""}"
+			close_one w:mut adt
+			next
+		start "{{"
+		end "}}"
+		if adt.isEnum
+			start = "{{\"{variant.name}\":{{"
+			end = "}}}}"
+		for index, field:ref in variant.fields
+			before ","
+			if index == 0
+				before = start clone
+			line w:mut "out add {quote "{before}\"{field.name}\":"}"
+			place(str) places get_clone index or ""
+			line w:mut "{place}._to_json:pass out:mut"
+		if places.len == 0
+			end = "{start}{end}"
+		line w:mut "out add {quote end}"
+		close_one w:mut adt
+	close_all w:mut adt
+
+// `Settings(theme: "dark", size: 14)`; a secret has only its name.
+fn debug w(Writer):mut defs(d.Defs) adt(d.Adt) hasDisplay(bool)
+	open_impl w:mut defs adt "_Show"
+	open w:mut "fn _show self:ref out(str):mut"
+	line w:mut "self.fmt out:mut"
+	close w:mut
+	close_impl w:mut
+	if hasDisplay
+		ret
+	open_impl w:mut defs adt "Display"
+	open w:mut "fn fmt self:ref out(str):mut"
+	open_all w:mut adt
+	for variant:ref in adt.variants
+		places open_one w:mut adt variant
+		title variant.name clone
+		if adt.isEnum
+			title = "{adt.name}.{variant.name}"
+		if adt.isEnum and places.len == 0
+			line w:mut "out add {quote title}"
+			close_one w:mut adt
+			next
+		for index, field:ref in variant.fields
+			start ", {field.name}: "
+			if index == 0
+				start = "{title}({field.name}: "
+			if field.isSecret
+				line w:mut "out add {quote "{start}***"}"
+				next
+			line w:mut "out add {quote start}"
+			how "_show"
+			match (d.adt_of defs field.type)
+				some part
+					if !part.isStd and !(part.markers has "debug")
+						how = "fmt"
+				none -> pass
+			place(str) places get_clone index or ""
+			line w:mut "{place}.{how} out:mut"
+		end ")"
+		if places.len == 0
+			end = "{title}()"
+		line w:mut "out add {quote end}"
+		close_one w:mut adt
+	close_all w:mut adt
+	close w:mut
+	close_impl w:mut
+
+// The test for a value that the limit does not let in; `:clamp` and `:wrap` are left to the constructor.
+fn outside limit(t.Limit) -> option<str>
+	checks(list<str>) []
+	match limit.values
+		some values
+			for value:ref in values
+				checks add "found == {quote value}"
+			ret some "!({checks join " or "})"
+		none -> pass
+	if limit.mode != t.LimitMode.Strict
+		ret none
+	match limit.min
+		some min -> checks add "found < {edge min}"
+		none -> pass
+	match limit.max
+		some max -> checks add "found > {edge max}"
+		none -> pass
+	if checks.len == 0
+		ret none
+	ret some (checks join " or ")
+
+fn edge value(t.Scalar) -> str
+	text t.show_scalar value
+	match value
+		t.Scalar.Float number -> text = "{number}"
+		_ -> pass
+	if text starts "-"
+		ret "({text})"
+	ret text

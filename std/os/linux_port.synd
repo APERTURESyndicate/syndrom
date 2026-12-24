@@ -1,0 +1,85 @@
+// What Linux does for std/os/posix_port.synd: the locks, and epoll, which says which files are ready.
+extern "c" "libc"
+	fn syscall number(int) place(ptr<int>) what(int) value(int) time(ptr<int>) -> int
+	fn epoll_create1 flags(i32) -> i32
+	fn epoll_ctl port(i32) what(i32) file(i32) event(ptr<u32>) -> i32
+	fn epoll_wait port(i32) events(ptr<u32>) size(i32) ms(i32) -> i32
+	fn eventfd value(u32) flags(i32) -> i32
+	fn close file(i32) -> i32
+	fn write file(i32) from(ptr<u8>) size(int) -> int
+
+// A lock is free at 0, held at 1, and held with others waiting for it at 2.
+fn:inline _os_lock place(ptr<int>)
+	if !(_atomic_swap place 0 1)
+		_os_lock_slowly place
+
+fn:cold _os_lock_slowly place(ptr<int>)
+	// Locks are held for a few steps, so whoever holds this one is probably almost done.
+	tries 0
+	while tries < 64
+		if (_atomic_load place) == 0 and (_atomic_swap place 0 1)
+			ret
+		tries += 1
+	while (_atomic_put place 2) != 0
+		syscall 202 place 128 2 (_null<int>)
+
+fn:inline _os_unlock place(ptr<int>)
+	if (_atomic_put place 0) == 2
+		syscall 202 place 129 1 (_null<int>)
+
+// Takes the lock when it is free.
+fn:inline _os_try_lock place(ptr<int>) -> bool
+	ret _atomic_swap place 0 1
+
+struct:copy _sys_Port
+	epoll(i32)
+	// Rings when the queue is not empty any more.
+	bell(i32)
+
+// Nothing when the system has no files left for it.
+fn _sys_port_new -> option<_sys_Port>
+	epoll epoll_create1 0x80000
+	if epoll < 0
+		ret none
+	bell eventfd 0 0x80800
+	if bell >= 0
+		if _sys_port_ask epoll bell 0x80000001 0
+			ret some (_sys_Port epoll bell)
+		close bell
+	close epoll
+	ret none
+
+fn _sys_port_ring port(_sys_Port)
+	one 1
+	write port.bell (_ptr_cast<u8, int> (_addr one)) 8
+
+fn _sys_port_add port(_sys_Port) number(i32) file(ptr<_os_File>) -> bool
+	ret _sys_port_ask port.epoll number 0x80002005 (_bit_cast<int, ptr<_os_File>> file)
+
+fn _sys_port_ask epoll(i32) number(i32) events(u32) data(int) -> bool
+	event(array<u32, 3>)
+	_store event._first events
+	_store (_at event._first 1) (_cast<u32, int> (_and<int> data 0xFFFFFFFF))
+	_store (_at event._first 2) (_cast<u32, int> (_shr<int> data 32))
+	ret (epoll_ctl epoll 1 number event._first) == 0
+
+// Waits for news about files and gives them to `_os_port_hear`, or for the bell. False when nothing has come.
+fn _sys_port_wait port(_sys_Port) events(ptr<int>) got(int):mut size(int) ms(int) -> bool
+	news(array<u32, 48>)
+	// News about one file may be for two.
+	room (size - got) / 2
+	count epoll_wait port.epoll news._first (_cast<i32, int> room) (_cast<i32, int> ms)
+	at 0
+	while at < (_cast<int, i32> count)
+		one _at news._first (at * 3)
+		low _cast<int, u32> (_load (_at one 1))
+		file _bit_cast<ptr<_os_File>, int> ((_cast<int, u32> (_load (_at one 2))) * 4294967296 + low)
+		if !(_is_null file)
+			what _load one
+			// It can be read, it has been closed by the other side, or it is broken.
+			if (_and<u32> what 0x2019) != 0
+				_os_port_hear (_addr (_ref file).reader) events got:mut
+			if (_and<u32> what 0x1C) != 0
+				_os_port_hear (_addr (_ref file).writer) events got:mut
+		at += 1
+	ret count > 0

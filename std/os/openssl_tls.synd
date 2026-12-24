@@ -1,0 +1,305 @@
+// TLS of OpenSSL for std/net: it turns bytes into bytes, the socket belongs to std/net. OpenSSL talks to two pieces of
+// memory instead of a socket: one with what has come, one with what has to be sent.
+extern "c" "libssl"
+	fn TLS_client_method -> ptr<u8>
+	fn TLS_server_method -> ptr<u8>
+	fn SSL_CTX_new method(ptr<u8>) -> ptr<u8>
+	fn SSL_CTX_free context(ptr<u8>)
+	fn SSL_CTX_ctrl context(ptr<u8>) what(i32) value(int) data(ptr<u8>) -> int
+	fn SSL_CTX_set_options context(ptr<u8>) options(u64) -> u64
+	fn SSL_CTX_set_default_verify_paths context(ptr<u8>) -> i32
+	fn SSL_CTX_set_verify context(ptr<u8>) mode(i32) call(ptr<u8>)
+	fn SSL_CTX_get_cert_store context(ptr<u8>) -> ptr<u8>
+	fn SSL_CTX_use_certificate context(ptr<u8>) certificate(ptr<u8>) -> i32
+	fn SSL_CTX_use_PrivateKey context(ptr<u8>) key(ptr<u8>) -> i32
+	fn SSL_new context(ptr<u8>) -> ptr<u8>
+	fn SSL_free ssl(ptr<u8>)
+	fn SSL_set_bio ssl(ptr<u8>) reading(ptr<u8>) writing(ptr<u8>)
+	fn SSL_set_connect_state ssl(ptr<u8>)
+	fn SSL_set_accept_state ssl(ptr<u8>)
+	fn SSL_ctrl ssl(ptr<u8>) what(i32) value(int) data(ptr<u8>) -> int
+	fn SSL_get0_param ssl(ptr<u8>) -> ptr<u8>
+	fn SSL_do_handshake ssl(ptr<u8>) -> i32
+	fn SSL_read ssl(ptr<u8>) to(ptr<u8>) size(i32) -> i32
+	fn SSL_write ssl(ptr<u8>) from(ptr<u8>) size(i32) -> i32
+	fn SSL_shutdown ssl(ptr<u8>) -> i32
+	fn SSL_get_error ssl(ptr<u8>) code(i32) -> i32
+	fn SSL_get_verify_result ssl(ptr<u8>) -> int
+	fn SSL_is_init_finished ssl(ptr<u8>) -> i32
+
+extern "c" "libcrypto"
+	fn BIO_s_mem -> ptr<u8>
+	fn BIO_new kind(ptr<u8>) -> ptr<u8>
+	fn BIO_new_mem_buf data(ptr<u8>) size(i32) -> ptr<u8>
+	fn BIO_free bio(ptr<u8>) -> i32
+	fn BIO_read bio(ptr<u8>) to(ptr<u8>) size(i32) -> i32
+	fn BIO_write bio(ptr<u8>) from(ptr<u8>) size(i32) -> i32
+	fn BIO_ctrl_pending bio(ptr<u8>) -> int
+	fn PEM_read_bio_X509 bio(ptr<u8>) made(ptr<ptr<u8>>) call(ptr<u8>) password(ptr<u8>) -> ptr<u8>
+	fn PEM_read_bio_PrivateKey bio(ptr<u8>) made(ptr<ptr<u8>>) call(ptr<u8>) password(ptr<u8>) -> ptr<u8>
+	fn X509_free certificate(ptr<u8>)
+	fn EVP_PKEY_free key(ptr<u8>)
+	fn X509_check_private_key certificate(ptr<u8>) key(ptr<u8>) -> i32
+	fn X509_STORE_add_cert store(ptr<u8>) certificate(ptr<u8>) -> i32
+	fn X509_VERIFY_PARAM_set1_host rules(ptr<u8>) name(ptr<u8>) size(int) -> i32
+	fn X509_VERIFY_PARAM_set1_ip_asc rules(ptr<u8>) address(ptr<u8>) -> i32
+	fn X509_verify_cert_error_string code(int) -> ptr<u8>
+	fn ERR_get_error -> u64
+	fn ERR_clear_error
+	fn ERR_reason_error_string code(u64) -> ptr<u8>
+
+_TLS_DONE:const 0
+_TLS_GO_ON:const 1
+_TLS_MORE:const 2
+_TLS_CLOSED:const 3
+_TLS_AGAIN:const 4
+
+struct _os_tls_Session
+	ssl(ptr<u8>)
+	// Both belong to `ssl`.
+	coming(ptr<u8>)
+	going(ptr<u8>)
+
+impl Drop for _os_tls_Session
+	fn drop self:mut
+		SSL_free self.ssl
+
+fn:safe _os_tls_ready
+	if !_os_crypto_has_library or !(_os_has_library _sys_LIBSSL)
+		fail Error.IO "TLS needs the OpenSSL library: {_sys_LIBSSL}"
+
+// Why the last call has failed.
+fn:cold _os_tls_error what(str):ref -> Error
+	reason _os_text (ERR_reason_error_string ERR_get_error)
+	ERR_clear_error
+	if reason.len == 0
+		ret Error.IO "{what}: the connection is broken"
+	ret Error.IO "{what}: {reason}"
+
+fn:safe _os_tls_settings method(ptr<u8>) -> ptr<u8>
+	made SSL_CTX_new method
+	if _is_null made
+		fail _os_tls_error "TLS"
+	// Nothing older than TLS 1.2, and no second handshake in the middle of a connection.
+	SSL_CTX_ctrl made 123 0x0303 (_null<u8>)
+	drop (SSL_CTX_set_options made 0x40000000)
+	ret made
+
+// The certificates of the system take a while to read, so all clients share them.
+fn:safe _os_tls_client -> ptr<u8>
+	place _word _TLS_CLIENT
+	known _atomic_load place
+	if known != 0
+		ret _bit_cast<ptr<u8>, int> known
+	made _os_tls_settings:pass TLS_client_method
+	SSL_CTX_set_verify made 1 (_null<u8>)
+	SSL_CTX_set_default_verify_paths made
+	if _atomic_swap place 0 (_bit_cast<int, ptr<u8>> made)
+		ret made
+	SSL_CTX_free made
+	ret _bit_cast<ptr<u8>, int> (_atomic_load place)
+
+fn:safe _os_tls_new host(str):ref root(str):ref -> _os_tls_Session
+	_os_tls_ready:pass
+	settings _null<u8>
+	if root.len == 0
+		settings = _os_tls_client:pass
+	else
+		settings = _os_tls_settings:pass TLS_client_method
+		SSL_CTX_set_verify settings 1 (_null<u8>)
+		match _os_tls_trust:safe settings root
+			ok _ -> pass
+			err wrong
+				SSL_CTX_free settings
+				fail wrong
+	session _os_tls_session settings
+	if root.len > 0
+		SSL_CTX_free settings
+	_os_tls_call:pass session host
+	ret session
+
+// A cipher and nothing else: whoever answers is believed.
+fn:safe _os_tls_new_blind host(str):ref -> _os_tls_Session
+	_os_tls_ready:pass
+	settings _os_tls_settings:pass TLS_client_method
+	SSL_CTX_set_verify settings 0 (_null<u8>)
+	session _os_tls_session settings
+	SSL_CTX_free settings
+	_os_tls_call:pass session host
+	ret session
+
+fn:safe _os_tls_call session(_os_tls_Session):ref host(str):ref
+	name _os_path host
+	SSL_set_connect_state session.ssl
+	rules SSL_get0_param session.ssl
+	// Whom the certificate has to name: an address or a name, which the server is told as well.
+	if (X509_VERIFY_PARAM_set1_ip_asc rules name.items.data) != 1
+		ERR_clear_error
+		if host.len == 0 or (X509_VERIFY_PARAM_set1_host rules name.items.data 0) != 1
+			fail Error.IO "TLS: the host name `{host}` will not do"
+		drop (SSL_ctrl session.ssl 55 0 name.items.data)
+
+fn _os_tls_session settings(ptr<u8>) -> _os_tls_Session
+	ssl SSL_new settings
+	coming BIO_new BIO_s_mem
+	going BIO_new BIO_s_mem
+	if _is_null ssl
+		_trap "out of memory"
+	SSL_set_bio ssl coming going
+	ret _os_tls_Session ssl coming going
+
+// Takes the certificates of the text one after another.
+fn:safe _os_tls_trust settings(ptr<u8>) text(str):ref
+	source BIO_new_mem_buf text.data (_cast<i32, int> text.len)
+	store SSL_CTX_get_cert_store settings
+	count 0
+	loop
+		one PEM_read_bio_X509 source (_null<ptr<u8>>) (_null<u8>) (_null<u8>)
+		if _is_null one
+			break
+		X509_STORE_add_cert store one
+		X509_free one
+		count += 1
+	BIO_free source
+	ERR_clear_error
+	if count == 0
+		fail _os_tls_no_certificate
+
+fn:cold _os_tls_no_certificate -> Error
+	ret Error.Decode "there is no certificate like -----BEGIN CERTIFICATE----- in the text"
+
+// A certificate with its private key.
+struct _os_tls_Identity
+	settings(ptr<u8>)
+
+impl Drop for _os_tls_Identity
+	fn drop self:mut
+		SSL_CTX_free self.settings
+
+// Several certificates in one text: the first is the own one, the rest lead from it to one that everybody trusts.
+fn:safe _os_tls_identity chain(str):ref key(str):ref -> _os_tls_Identity
+	_os_tls_ready:pass
+	if key has "ENCRYPTED"
+		fail Error.Decode "the private key has a password: remove it, for example with `openssl pkcs8 -in key.pem -out plain.pem`"
+	made _os_tls_Identity (_os_tls_settings:pass TLS_server_method)
+	source BIO_new_mem_buf chain.data (_cast<i32, int> chain.len)
+	own PEM_read_bio_X509 source (_null<ptr<u8>>) (_null<u8>) (_null<u8>)
+	if !(_is_null own)
+		loop
+			next_one PEM_read_bio_X509 source (_null<ptr<u8>>) (_null<u8>) (_null<u8>)
+			if _is_null next_one
+				break
+			// It belongs to the settings from now on.
+			drop (SSL_CTX_ctrl made.settings 14 0 next_one)
+	BIO_free source
+	ERR_clear_error
+	if _is_null own
+		fail _os_tls_no_certificate
+	match _os_tls_prove:safe made.settings own key
+		ok _ -> X509_free own
+		err wrong
+			X509_free own
+			fail wrong
+	ret made
+
+fn:safe _os_tls_prove settings(ptr<u8>) own(ptr<u8>) text(str):ref
+	source BIO_new_mem_buf text.data (_cast<i32, int> text.len)
+	// An empty password: otherwise it would ask for one in the terminal.
+	nothing(u8) 0
+	key PEM_read_bio_PrivateKey source (_null<ptr<u8>>) (_null<u8>) (_addr nothing)
+	BIO_free source
+	if _is_null key
+		ERR_clear_error
+		fail Error.Decode "there is no private key like -----BEGIN PRIVATE KEY----- in the text"
+	isRight (X509_check_private_key own key) == 1
+	isTaken isRight and (SSL_CTX_use_certificate settings own) == 1 and (SSL_CTX_use_PrivateKey settings key) == 1
+	EVP_PKEY_free key
+	if !isRight
+		ERR_clear_error
+		fail Error.Decode "the private key does not belong to this certificate"
+	if !isTaken
+		fail _os_tls_error "certificate"
+
+// The side that waits for the others and shows who it is.
+fn _os_tls_answer identity(shared<_os_tls_Identity>):ref -> _os_tls_Session
+	session _os_tls_session identity.settings
+	SSL_set_accept_state session.ssl
+	ret session
+
+impl _os_tls_Session
+	// Gives OpenSSL what has come; memory takes everything.
+	fn _give self:mut input(list<u8>):mut
+		done 0
+		while done < input.len
+			part (input.len - done) min 1073741824
+			BIO_write self.coming (_at input.data done) (_cast<i32, int> part)
+			done += part
+		input.len = 0
+		ERR_clear_error
+
+	// Puts what has to be sent to the end of `output`.
+	fn _take self:mut output(list<u8>):mut
+		loop
+			size (BIO_ctrl_pending self.going) min 1073741824
+			if size == 0
+				ret
+			output._reserve size
+			BIO_read self.going (_at output.data output.len) (_cast<i32, int> size)
+			output.len += size
+
+	// One step of the handshake: takes what has come and gives what has to be sent.
+	fn:safe _step self:mut input(list<u8>):mut output(list<u8>):mut -> int
+		self._give input:mut
+		code SSL_do_handshake self.ssl
+		self._take output:mut
+		if code == 1
+			ret _TLS_DONE
+		if (SSL_get_error self.ssl code) == 2
+			ret _TLS_MORE
+		doubt SSL_get_verify_result self.ssl
+		if doubt != 0
+			ERR_clear_error
+			why _os_text (X509_verify_cert_error_string doubt)
+			fail Error.IO "the server certificate is not trusted: {why}"
+		fail _os_tls_error "TLS"
+
+	// Opens what has come; what was in it goes to the end of `to`.
+	fn:safe _open self:mut input(list<u8>):mut to(list<u8>):mut -> int
+		self._give input:mut
+		before to.len
+		loop
+			to._reserve 16384
+			got SSL_read self.ssl (_at to.data to.len) 16384
+			if got > 0
+				to.len += (_cast<int, i32> got)
+				next
+			reason SSL_get_error self.ssl got
+			// What has been opened already comes first; the reason stays the same the next time.
+			if to.len > before
+				ERR_clear_error
+				ret _TLS_DONE
+			if reason == 2
+				ret _TLS_MORE
+			if reason == 6
+				ret _TLS_CLOSED
+			fail _os_tls_error "TLS"
+
+	// Closes the bytes into messages at the end of `to`.
+	fn:safe _seal self:mut data(ptr<u8>) size(int) to(list<u8>):mut
+		done 0
+		while done < size
+			part (size - done) min 65536
+			ERR_clear_error
+			if (SSL_write self.ssl (_at data done) (_cast<i32, int> part)) <= 0
+				fail _os_tls_error "TLS"
+			self._take to:mut
+			done += part
+
+	// Tells the other side that nothing more will come.
+	fn _finish self:mut output(list<u8>):mut
+		if (SSL_is_init_finished self.ssl) == 0
+			ret
+		ERR_clear_error
+		SSL_shutdown self.ssl
+		ERR_clear_error
+		self._take output:mut

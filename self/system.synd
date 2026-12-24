@@ -1,0 +1,125 @@
+// What programs are built for.
+
+enum:pub:copy Family
+	Windows
+	Linux
+	Macos
+	Wasm
+
+// How structures travel in calls of C.
+enum:pub:copy Abi
+	Win64
+	Sysv
+	Darwin
+	Wasm
+
+// The runtime of a system as text of LLVM. What is missing does not work there yet; `windows` are those on the screen.
+struct:pub Runtime
+	base(str):pub
+	// For `exit` in a program without tasks.
+	quit(str):pub
+	tasks(option<str>):pub
+	windows(option<str>):pub
+	profile(option<str>):pub
+
+struct:pub System
+	name(str):pub
+	family(Family):pub
+	// Which parts of the standard library it takes.
+	files(str):pub
+	triple(str):pub
+	// Of every function: the oldest processors that programs have to run on, and how a big frame meets the end of the stack.
+	attributes(str):pub
+	abi(Abi):pub
+	// The bytes of an address in memory, 4 or 8. The slot for one always takes 8.
+	pointer(int):pub
+	// The end of the name of a program.
+	exe(str):pub
+	runtime(Runtime):pub
+	// The same libraries have other names on other systems. `?` in front: the program starts without it too, and takes the
+	// first of these that is there when it needs one.
+	libraries(map<str, str>):pub
+
+fn:pub names -> list<str>
+	ret ["windows-x64", "linux-x64", "macos-arm64", "wasm", "wasm-plugin"]
+
+// The files of the runtime, by their places in its folder; those of one part follow each other, with a line break between.
+struct:pub RuntimeFiles
+	base(list<str>):pub
+	quit(list<str>):pub
+	tasks(list<str>):pub
+	windows(list<str>):pub
+	profile(list<str>):pub
+
+fn:pub runtime_files name(str) -> RuntimeFiles
+	folder "wasm"
+	match name
+		"windows-x64" -> folder = "win64"
+		"linux-x64" -> folder = "linux"
+		"macos-arm64" -> folder = "macos"
+		_ -> ret RuntimeFiles ["common.ll", "wasm/rt.ll"] ["quit.ll"] [] [] []
+	windows(list<str>) []
+	if folder == "win64"
+		windows add "win64/gpu.ll"
+	ret RuntimeFiles ["common.ll", "{folder}/rt.ll"] ["quit.ll"] ["tasks.ll", "{folder}/tasks.ll"] windows ["profile.ll", "{folder}/profile.ll"]
+
+X64:const "\"target-cpu\"=\"x86-64-v2\" \"no-trapping-math\"=\"true\""
+
+// The first Mac without a processor of Intel. Debuggers and crash reports walk along the frames.
+APPLE_SILICON:const "\"target-cpu\"=\"apple-m1\" \"no-trapping-math\"=\"true\" \"probe-stack\"=\"inline-asm\" \"frame-pointer\"=\"non-leaf\""
+
+// The C library, the threads and the mathematics are one library here.
+LIB_SYSTEM:const "/usr/lib/libSystem.B.dylib"
+
+// Where Homebrew, those who build it by hand, and MacPorts put OpenSSL. Never the bare name: the system has a file of
+// its own with a similar one and ends every program that opens it.
+fn late_dylib name(str) -> str
+	places(list<str>) []
+	for folder in ["/opt/homebrew/lib", "/opt/homebrew/opt/openssl@3/lib", "/usr/local/lib", "/opt/local/lib"]
+		places add "{folder}/{name}"
+	ret "?{places join "|"}"
+
+fn wasm_attributes more(str) -> str
+	features "+bulk-memory,+bulk-memory-opt,+sign-ext,+mutable-globals,+nontrapping-fptoint{more}"
+	ret "\"target-cpu\"=\"generic\" \"target-features\"=\"{features}\""
+
+// The system by the name in `--target` and in project.synx.
+fn:pub find name(str) runtime(Runtime):own -> option<System>
+	libraries(map<str, str>)
+	match name
+		"windows-x64"
+			libraries set "libc" "ucrtbase.dll"
+			libraries set "libm" "ucrtbase.dll"
+			libraries set "sqlite" "winsqlite3.dll"
+			triple "x86_64-pc-windows-msvc"
+			ret some (System (name clone) Family.Windows "windows" triple X64 Abi.Win64 8 ".exe" runtime:own libraries)
+		"linux-x64"
+			libraries set "libc" "libc.so.6"
+			libraries set "libm" "libm.so.6"
+			libraries set "libpthread" "libpthread.so.0"
+			libraries set "libdl" "libdl.so.2"
+			libraries set "sqlite" "?libsqlite3.so.0|libsqlite3.so"
+			libraries set "libssl" "?libssl.so.3|libssl.so.1.1"
+			libraries set "libcrypto" "?libcrypto.so.3|libcrypto.so.1.1"
+			triple "x86_64-unknown-linux-gnu"
+			attributes "{X64} \"probe-stack\"=\"inline-asm\""
+			ret some (System (name clone) Family.Linux "linux" triple attributes Abi.Sysv 8 "" runtime:own libraries)
+		"macos-arm64"
+			for library in ["libc", "libm", "libpthread", "libdl"]
+				libraries set (library clone) LIB_SYSTEM
+			libraries set "sqlite" "/usr/lib/libsqlite3.dylib"
+			libraries set "libssl" (late_dylib "libssl.3.dylib")
+			libraries set "libcrypto" (late_dylib "libcrypto.3.dylib")
+			triple "arm64-apple-macosx13.0.0"
+			ret some (System (name clone) Family.Macos "macos" triple APPLE_SILICON Abi.Darwin 8 "" runtime:own libraries)
+		// For browsers and for whatever else runs JavaScript.
+		"wasm" -> ret some (wasm_system name "wasm" (wasm_attributes ",+simd128") ".wasm" runtime:own)
+		// For the machine inside of a program that has std/plugin.
+		"wasm-plugin" -> ret some (wasm_system name "plugin" (wasm_attributes "") ".syndp" runtime:own)
+		_ -> ret none
+
+// A library is a module of imports here.
+fn wasm_system name(str) files(str) attributes(str) exe(str) runtime(Runtime):own -> System
+	libraries(map<str, str>)
+	triple "wasm32-unknown-unknown"
+	ret System (name clone) Family.Wasm (files clone) triple (attributes clone) Abi.Wasm 4 (exe clone) runtime:own libraries

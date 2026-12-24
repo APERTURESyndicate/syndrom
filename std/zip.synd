@@ -1,0 +1,1070 @@
+// ZIP archives and packed data: Zstandard, gzip, zlib.
+use std/_names
+use std/_zstd
+use std/fs
+use std/io
+use std/text as strings
+use std/time
+
+// The limits of `unpack` unless others are given.
+_ZIP_FILES:const 100000
+_ZIP_BYTES:const 4294967296
+// How many times a file may grow. Deflate cannot exceed this, so only zstd or a forged size does.
+_ZIP_RATIO:const 1100
+// Files smaller than this are not judged by their ratio.
+_ZIP_RATIO_FLOOR:const 16777216
+_ZIP_DEPTH:const 64
+// The most `decompress` and one entry of an archive give unless asked for more.
+_ZIP_ONE:const 1073741824
+// What `pack` takes from one file: it is held in memory whole.
+_ZIP_SOURCE:const 2147483647
+// The most an archive may have in its central directory.
+_ZIP_ENTRIES:const 1000000
+_ZIP_DIRECTORY:const 268435456
+// Sizes, offsets and counts from these up need Zip64.
+_ZIP_WIDE:const 4294967295
+_ZIP_MANY:const 65535
+
+// ---- Check sums ----
+
+fn _zip_crc_table -> list<u32>
+	table _zeros<u32> 2048
+	at 0
+	while at < 256
+		value(u32) _cast<u32, int> at
+		bit 0
+		while bit < 8
+			if (_and value 1) == 1
+				value = _xor (_shr value 1) 0xEDB88320
+			else
+				value = _shr value 1
+			bit += 1
+		_store (_at table.data at) value
+		at += 1
+	at = 256
+	while at < 2048
+		before _load (_at table.data (at - 256))
+		low _load (_at table.data (_cast<int, u32> (_and before 255)))
+		_store (_at table.data at) (_xor (_shr before 8) low)
+		at += 1
+	ret table
+
+fn:inline _zip_crc_cell table(list<u32>):ref slice(int) value(u64) -> u32
+	ret _load (_at table.data (slice * 256 + (_cast<int, u64> (_and value 255))))
+
+// Eight bytes a step. A short text is not worth the table: an archive of a hundred thousand of them would build it as
+// many times.
+fn _zip_crc data(ptr<u8>) size(int) -> int
+	if size < 512
+		ret _zip_crc_short data size
+	table _zip_crc_table
+	crc(u64) 0xFFFFFFFF
+	at 0
+	while at + 8 <= size
+		word _xor (_load64 (_at data at)) crc
+		made _xor (_zip_crc_cell table 7 word) (_zip_crc_cell table 6 (_shr word 8))
+		made = _xor made (_xor (_zip_crc_cell table 5 (_shr word 16)) (_zip_crc_cell table 4 (_shr word 24)))
+		made = _xor made (_xor (_zip_crc_cell table 3 (_shr word 32)) (_zip_crc_cell table 2 (_shr word 40)))
+		made = _xor made (_xor (_zip_crc_cell table 1 (_shr word 48)) (_zip_crc_cell table 0 (_shr word 56)))
+		crc = _cast<u64, u32> made
+		at += 8
+	while at < size
+		byte _cast<u64, u8> (_load (_at data at))
+		crc = _xor (_shr crc 8) (_cast<u64, u32> (_zip_crc_cell table 0 (_xor crc byte)))
+		at += 1
+	ret _cast<int, u64> (_xor crc 0xFFFFFFFF)
+
+fn _zip_adler data(ptr<u8>) size(int) -> int
+	a 1
+	b 0
+	at 0
+	while at < size
+		stop (at + 4096) min size
+		while at < stop
+			a += _cast<int, u8> (_load (_at data at))
+			b += a
+			at += 1
+		a = a % 65521
+		b = b % 65521
+	ret b * 65536 + a
+
+fn _zip_crc_short data(ptr<u8>) size(int) -> int
+	crc(u64) 0xFFFFFFFF
+	at 0
+	while at < size
+		crc = _xor crc (_cast<u64, u8> (_load (_at data at)))
+		bit 0
+		while bit < 8
+			crc = _xor (_shr crc 1) (_and 0xEDB88320 (_wrap_sub 0 (_and crc 1)))
+			bit += 1
+		at += 1
+	ret _cast<int, u64> (_xor crc 0xFFFFFFFF)
+
+fn:pub crc32 data(list<u8>):ref -> int
+	ret _zip_crc data.data data.len
+
+fn:pub crc32 data(buf<u8>):ref -> int
+	ret _zip_crc data.items.data data.items.len
+
+// ---- Bytes ----
+
+fn:inline _zip_le data(ptr<u8>) count(int) -> int
+	ret _cast<int, u64> (_zstd._zstd_le data count)
+
+fn:inline _zip_put out(list<u8>):mut value(int) count(int)
+	_zstd._zstd_put_le out:mut value count
+
+fn _zip_put_text out(list<u8>):mut text(str):ref
+	size text.bytes
+	out._reserve size
+	_copy_mem (_at out.data out.len) text.data size
+	out.len += size
+
+// ---- Packed data ----
+
+// One Zstandard frame; levels go from 1, the fastest, to 9.
+fn:pub:safe compress data(list<u8>):ref level(int) 3 -> list<u8>
+	if level < 1 or level > 9
+		fail Error.Range "zstd: the compression level is from 1 to 9, not {level}"
+	if data.len > _ZIP_SOURCE
+		fail Error.Range "zstd: no more than {_ZIP_SOURCE} bytes are compressed at once"
+	ret _zstd._zstd_pack data.data data.len level
+
+fn:pub:safe compress data(buf<u8>):ref level(int) 3 -> buf<u8>
+	made compress:pass:safe data.items level
+	ret buf<u8> made
+
+fn:pub:safe gzip data(list<u8>):ref -> list<u8>
+	if data.len > _ZIP_SOURCE
+		fail Error.Range "gzip: no more than {_ZIP_SOURCE} bytes are compressed at once"
+	out _list_new<u8> (data.len / 3 + 32)
+	// The magic number, deflate, no name and no time, an unknown system.
+	_zip_put out:mut 0x00088B1F 4
+	_zip_put out:mut 0 4
+	out._push 0
+	out._push 255
+	packed _deflate data.data data.len
+	_zstd._zstd_append out:mut packed
+	_zip_put out:mut (_zip_crc data.data data.len) 4
+	_zip_put out:mut (_and data.len 0xFFFFFFFF) 4
+	ret out
+
+fn:pub:safe gzip data(buf<u8>):ref -> buf<u8>
+	made gzip:pass:safe data.items
+	ret buf<u8> made
+
+// `room`: the most to take for the result before it is known how big it is.
+fn:safe _zip_inflate data(ptr<u8>) size(int) limit(int) room(int) used(int):mut what(str):ref -> list<u8>
+	match _inflate_used data size limit room used:mut
+		some out
+			if out.len > limit
+				fail Error.Range "{what}: the unpacked data is larger than {limit} bytes"
+			ret out
+		none -> fail Error.Decode "{what}: the compressed data is damaged, cut off or larger than {limit} bytes"
+
+// Where the deflate stream of a member begins, or -1.
+fn _zip_gzip_start data(ptr<u8>) size(int) -> int
+	if size < 18 or (_zip_le data 3) != 0x088B1F
+		ret -1
+	flags _cast<int, u8> (_load (_at data 3))
+	if (_and flags 0xE0) != 0
+		ret -1
+	at 10
+	if (_and flags 4) != 0
+		at += 2 + (_zip_le (_at data at) 2)
+	// The name, then the comment: each ends with a zero.
+	texts (_and (_shr flags 3) 1) + (_and (_shr flags 4) 1)
+	while texts > 0
+		while at < size and (_load (_at data at)) != 0
+			at += 1
+		at += 1
+		texts -= 1
+	if (_and flags 2) != 0
+		at += 2
+	if at >= size
+		ret -1
+	ret at
+
+fn:safe _zip_gunzip data(ptr<u8>) size(int) limit(int) -> list<u8>
+	out(list<u8>) []
+	at 0
+	// Parts after the first are rare and small, and there may be a hundred thousand of them.
+	room _ZIP_SOURCE
+	loop
+		start _zip_gzip_start (_at data at) (size - at)
+		if start < 0
+			fail Error.Decode "gzip: invalid header"
+		at += start
+		used 0
+		part _zip_inflate:pass (_at data at) (size - at) (limit - out.len) room used:mut "gzip"
+		room = 4096
+		at += used
+		if at + 8 > size
+			fail Error.Decode "gzip: the data is cut off"
+		if (_zip_le (_at data at) 4) != (_zip_crc part.data part.len)
+			fail Error.Decode "gzip: the checksum does not match"
+		if (_zip_le (_at data (at + 4)) 4) != (_and part.len 0xFFFFFFFF)
+			fail Error.Decode "gzip: the size does not match"
+		at += 8
+		out add part:own
+		if at == size
+			break
+	ret out
+
+fn:safe _zip_zlib data(ptr<u8>) size(int) limit(int) -> list<u8>
+	if size < 6
+		fail Error.Decode "zlib: the data is cut off"
+	if (_and (_cast<int, u8> (_load (_at data 1))) 32) != 0
+		fail Error.Decode "zlib: the stream is compressed with a dictionary, dictionaries are not supported"
+	used 0
+	out _zip_inflate:pass (_at data 2) (size - 2) limit _ZIP_SOURCE used:mut "zlib"
+	at used + 2
+	if at + 4 != size
+		fail Error.Decode "zlib: invalid end of stream"
+	sum 0
+	i 0
+	while i < 4
+		sum = sum * 256 + (_cast<int, u8> (_load (_at data (at + i))))
+		i += 1
+	if sum != (_zip_adler out.data out.len)
+		fail Error.Decode "zlib: the checksum does not match"
+	ret out
+
+fn:safe _zip_unpack_any data(ptr<u8>) size(int) limit(int) -> list<u8>
+	if size >= 4
+		magic _zstd._zstd_le data 4
+		if magic == _zstd._ZSTD_MAGIC or (_and magic 0xFFFFFFF0) == _zstd._ZSTD_SKIP
+			ret _zstd._zstd_unpack:pass data size limit
+	if size >= 2
+		first _cast<int, u8> (_load data)
+		second _cast<int, u8> (_load (_at data 1))
+		if first == 0x1F and second == 0x8B
+			ret _zip_gunzip:pass data size limit
+		if (_and first 15) == 8 and first < 128 and (first * 256 + second) % 31 == 0
+			ret _zip_zlib:pass data size limit
+	fail Error.Decode "decompression: this is not zstd, gzip or zlib"
+
+// Zstandard, gzip or zlib, told apart by the first bytes; more than `limit` bytes is an error.
+fn:pub:safe decompress data(list<u8>):ref limit(int) 1073741824 -> list<u8>
+	ret _zip_unpack_any:pass data.data data.len (limit max 0)
+
+fn:pub:safe decompress data(buf<u8>):ref limit(int) 1073741824 -> buf<u8>
+	made decompress:pass:safe data.items limit
+	ret buf<u8> made
+
+fn:pub:safe gunzip data(list<u8>):ref limit(int) 1073741824 -> list<u8>
+	ret _zip_gunzip:pass data.data data.len (limit max 0)
+
+fn:pub:safe gunzip data(buf<u8>):ref limit(int) 1073741824 -> buf<u8>
+	made gunzip:pass:safe data.items limit
+	ret buf<u8> made
+
+// ---- Names ----
+
+_ZIP_CP437:const "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{A0}"
+
+// A name of an entry as text: UTF-8, or the old code page of DOS when it is not and does not claim to be.
+fn:safe _zip_name data(ptr<u8>) size(int) isUtf(bool) -> str
+	if (_utf8_until data size) == size
+		ret _str_of data size
+	if isUtf
+		fail Error.Decode "zip: the name of a record is not UTF-8"
+	table _ZIP_CP437
+	out _str_new (size * 3)
+	at 0
+	while at < size
+		byte _cast<int, u8> (_load (_at data at))
+		if byte < 128
+			out._put_byte (_load (_at data at))
+		else
+			out add (table get (byte - 128) or "?")
+		at += 1
+	ret out
+
+// The name with `/` between its parts, or an error when it could lead anywhere but down into the folder.
+fn:safe _zip_safe_name blob(str):ref -> str
+	name blob replace "\\" "/"
+	if name.len == 0
+		fail Error.Decode "zip: empty record name"
+	size name.bytes
+	at 0
+	while at < size
+		byte name._byte at
+		if byte < 32
+			fail Error.Decode "zip: a control character in the record name `{blob}`"
+		if byte == 58
+			fail Error.Decode "zip: a drive letter or a stream in the record name `{blob}`"
+		if byte == 34 or byte == 42 or byte == 60 or byte == 62 or byte == 63 or byte == 124
+			fail Error.Decode "zip: a character that Windows forbids in the record name `{blob}`"
+		at += 1
+	if name.starts "/"
+		fail Error.Decode "zip: absolute path `{blob}`"
+	isFolder name.ends "/"
+	parts name split "/"
+	count parts.len
+	if isFolder
+		count -= 1
+	if count > _ZIP_DEPTH
+		fail Error.Range "zip: folders are nested deeper than {_ZIP_DEPTH}: `{blob}`"
+	i 0
+	for part:ref in parts
+		if i == count
+			break
+		i += 1
+		if part.len == 0 or part == "."
+			fail Error.Decode "zip: an empty part of the path in `{blob}`"
+		if part == ".."
+			fail Error.Decode "zip: `..` leaves the folder in `{blob}`"
+		if (part.ends ".") or (part.ends " ")
+			fail Error.Decode "zip: a dot or a space at the end of a name in `{blob}`"
+		if part.len > 255
+			fail Error.Range "zip: a name is too long in `{blob}`"
+		if _names._names_is_device part
+			fail Error.Decode "zip: a Windows device name in `{blob}`"
+	ret name
+
+// ---- Times ----
+
+struct:copy _zip_Stamp
+	date(int)
+	clock(int)
+
+// Date and time of DOS, in the local time, as archives keep them.
+fn _zip_stamp seconds(int) -> _zip_Stamp
+	moment time.from_unix ((seconds max 0) min 4102444800)
+	local moment.local
+	year local.year
+	if year < 1980
+		ret _zip_Stamp 33 0
+	date (year - 1980) * 512 + local.month * 32 + local.day
+	clock local.hour * 2048 + local.minute * 32 + local.second / 2
+	ret _zip_Stamp date clock
+
+// Unix seconds of a DOS date, or -1 when there is no such date.
+fn _zip_seconds date(int) clock(int) -> int
+	year 1980 + (_shr date 9)
+	month _and (_shr date 5) 15
+	day _and date 31
+	match time.DateTime.of:safe year month day (_shr clock 11) (_and (_shr clock 5) 63) ((_and clock 31) * 2)
+		ok made
+			// The offset is the one of that day, not of today: summer time comes and goes.
+			near made.unix - (_zip_offset made.unix)
+			ret made.unix - (_zip_offset near)
+		err wrong -> ret -1
+
+// How far the local clock was ahead of UTC at that moment, in seconds.
+fn _zip_offset seconds(int) -> int
+	moment time.from_unix seconds
+	local moment.local
+	ahead local offset
+	ret ahead.ns / 1000000000
+
+// ---- Reading ----
+
+struct _zip_Entry
+	name(str)
+	method(int)
+	flags(int)
+	crc(int)
+	packed(int)
+	size(int)
+	offset(int)
+	// Unix seconds, -1 when unknown.
+	written(int)
+	// The mode of Unix, 0 when the archive was not made there.
+	mode(int)
+
+impl _zip_Entry
+	fn _is_folder self:ref -> bool
+		ret (self.name.ends "/") or (self.name.ends "\\")
+
+struct:pub Limits
+	files(int):pub
+	// All unpacked bytes together.
+	bytes(int):pub
+	// How many times one file may grow.
+	ratio(int):pub
+
+fn:pub limits -> Limits
+	ret Limits _ZIP_FILES _ZIP_BYTES _ZIP_RATIO
+
+// An open archive. It closes itself when it goes.
+struct:pub Archive
+	file(io.File)
+	path(str)
+	size(int)
+	// Bytes before the archive proper, as in one that unpacks itself.
+	shift(int)
+	entries(list<_zip_Entry>)
+	names(map<str, int>)
+
+fn:safe _zip_read file(io.File):mut at(int) count(int) -> list<u8>
+	drop (file.seek:pass at)
+	got file.read:pass count
+	if got.items.len != count
+		fail Error.Decode "zip: the archive is cut off"
+	made(list<u8>) []
+	_swap made:mut got.items:mut
+	ret made
+
+// The place of the end record in the tail of the file, or -1.
+fn _zip_find_end tail(list<u8>):ref -> int
+	at tail.len - 22
+	while at >= 0
+		if (_zip_le (_at tail.data at) 4) == 0x06054B50 and at + 22 + (_zip_le (_at tail.data (at + 20)) 2) == tail.len
+			ret at
+		at -= 1
+	ret -1
+
+fn:safe _zip_wide data(ptr<u8>) -> int
+	value _zstd._zstd_le data 8
+	if (_shr value 62) != 0
+		fail Error.Decode "zip: impossible size"
+	ret _cast<int, u64> value
+
+struct _zip_End
+	count(int)
+	size(int)
+	offset(int)
+	// Where the central directory ends in the file.
+	stop(int)
+	isWide(bool)
+
+fn:safe _zip_end file(io.File):mut size(int) -> _zip_End
+	if size < 22
+		fail Error.Decode "zip: this is not an archive"
+	length size min 65557
+	tail _zip_read:pass file:mut (size - length) length
+	found _zip_find_end tail
+	if found < 0
+		fail Error.Decode "zip: this is not an archive, or it is cut off"
+	data _at tail.data found
+	at size - length + found
+	count _zip_le (_at data 10) 2
+	cdSize _zip_le (_at data 12) 4
+	cdOffset _zip_le (_at data 16) 4
+	if (_zip_le (_at data 4) 2) != 0 and (_zip_le (_at data 4) 2) != _ZIP_MANY
+		fail Error.Decode "zip: multi-volume archives are not supported"
+	if at >= 20
+		locator _zip_read:pass file:mut (at - 20) 20
+		if (_zip_le locator.data 4) == 0x07064B50
+			ret _zip_end_wide:pass file:mut size at (_zip_wide:pass (_at locator.data 8))
+	ret _zip_End count cdSize cdOffset at false
+
+fn:safe _zip_end_wide file(io.File):mut size(int) end(int) said(int) -> _zip_End
+	// Data put before the archive shifts the record from where the locator says.
+	places [said, end - 76]
+	for place in places
+		if place < 0 or place > size - 56
+			next
+		record _zip_read:pass file:mut place 56
+		if (_zip_le record.data 4) == 0x06064B50
+			count _zip_wide:pass (_at record.data 32)
+			cdSize _zip_wide:pass (_at record.data 40)
+			cdOffset _zip_wide:pass (_at record.data 48)
+			ret _zip_End count cdSize cdOffset place true
+	fail Error.Decode "zip: a Zip64 record is damaged"
+
+// The extra fields of an entry: wide sizes and the time of writing in UTC.
+fn:safe _zip_extra entry(_zip_Entry):mut data(ptr<u8>) size(int)
+	at 0
+	while at + 4 <= size
+		id _zip_le (_at data at) 2
+		length _zip_le (_at data (at + 2)) 2
+		at += 4
+		if at + length > size
+			break
+		field _at data at
+		if id == 1
+			_zip_extra_wide:pass entry:mut field length
+		elif id == 0x5455 and length >= 5 and (_and (_cast<int, u8> (_load field)) 1) == 1
+			seconds _zip_le (_at field 1) 4
+			if seconds < 2147483648
+				entry.written = seconds
+		at += length
+
+fn:safe _zip_extra_wide entry(_zip_Entry):mut data(ptr<u8>) size(int)
+	at 0
+	if entry.size == _ZIP_WIDE and at + 8 <= size
+		entry.size = _zip_wide:pass (_at data at)
+		at += 8
+	if entry.packed == _ZIP_WIDE and at + 8 <= size
+		entry.packed = _zip_wide:pass (_at data at)
+		at += 8
+	if entry.offset == _ZIP_WIDE and at + 8 <= size
+		entry.offset = _zip_wide:pass (_at data at)
+
+fn:safe _zip_entry data(ptr<u8>) nameSize(int) extraSize(int) -> _zip_Entry
+	flags _zip_le (_at data 8) 2
+	name _zip_name:pass (_at data 46) nameSize ((_and flags 0x800) != 0)
+	written _zip_seconds (_zip_le (_at data 14) 2) (_zip_le (_at data 12) 2)
+	mode _shr (_zip_le (_at data 38) 4) 16
+	entry _zip_Entry name (_zip_le (_at data 10) 2) flags (_zip_le (_at data 16) 4) (_zip_le (_at data 20) 4) (_zip_le (_at data 24) 4) (_zip_le (_at data 42) 4) written mode
+	_zip_extra:pass entry:mut (_at data (46 + nameSize)) extraSize
+	ret entry
+
+fn:safe _zip_directory directory(list<u8>):ref -> list<_zip_Entry>
+	entries(list<_zip_Entry>) []
+	at 0
+	while at < directory.len
+		if at + 46 > directory.len or (_zip_le (_at directory.data at) 4) != 0x02014B50
+			fail Error.Decode "zip: the directory is damaged"
+		data _at directory.data at
+		nameSize _zip_le (_at data 28) 2
+		extraSize _zip_le (_at data 30) 2
+		commentSize _zip_le (_at data 32) 2
+		step 46 + nameSize + extraSize + commentSize
+		if at + step > directory.len
+			fail Error.Decode "zip: the directory is damaged"
+		if entries.len >= _ZIP_ENTRIES
+			fail Error.Range "zip: more than {_ZIP_ENTRIES} records"
+		entries add (_zip_entry:pass data nameSize extraSize)
+		at += step
+	ret entries
+
+fn:pub:safe open path(str):ref -> Archive
+	ret _zip_open:pass path _ZIP_DIRECTORY
+
+// `most`: bytes of its central directory.
+fn:safe _zip_open path(str):ref most(int) -> Archive
+	file io.open:pass path
+	size file.size:pass
+	end _zip_end:pass file:mut size
+	shift end.stop - end.size - end.offset
+	if end.size > most or shift < 0
+		fail Error.Decode "{path}: the directory of the archive is damaged"
+	directory _zip_read:pass file:mut (end.stop - end.size) end.size
+	entries _zip_directory:pass directory
+	count entries.len
+	if !end.isWide
+		count = count % 65536
+	if count != end.count
+		fail Error.Decode "{path}: the archive does not have as many records as declared"
+	names(map<str, int>)
+	for at, entry in entries
+		names set (entry.name replace "\\" "/") at
+	ret Archive file (path clone) size shift entries names
+
+// The bytes of an entry, unpacked and checked.
+fn:safe _zip_body file(io.File):mut size(int) shift(int) entry(_zip_Entry):ref -> list<u8>
+	name entry.name clone
+	if (_and entry.flags 1) != 0
+		fail Error.Decode "{name}: the record is encrypted, encryption is not supported"
+	at entry.offset + shift
+	if at < 0 or at > size - 30
+		fail Error.Decode "{name}: the record is outside of the archive"
+	head _zip_read:pass file:mut at 30
+	if (_zip_le head.data 4) != 0x04034B50
+		fail Error.Decode "{name}: the record header is damaged"
+	start at + 30 + (_zip_le (_at head.data 26) 2) + (_zip_le (_at head.data 28) 2)
+	if entry.packed > size - start
+		fail Error.Decode "{name}: the record is cut off"
+	blob _zip_read:pass file:mut start entry.packed
+	out _zip_method:pass blob:own entry.method entry.size name
+	if out.len != entry.size
+		fail Error.Decode "{name}: the size does not match the declared one"
+	if (_zip_crc out.data out.len) != entry.crc
+		fail Error.Decode "{name}: the checksum does not match"
+	ret out
+
+fn:safe _zip_method blob(list<u8>):own method(int) size(int) name(str):ref -> list<u8>
+	if method == 0
+		ret blob
+	if method == 8
+		used 0
+		out _zip_inflate:pass blob.data blob.len size _ZIP_SOURCE used:mut name
+		if used != blob.len
+			fail Error.Decode "{name}: there is something extra after the compressed data"
+		ret out
+	if method != 93
+		fail Error.Decode "{name}: compression method {method} is not supported"
+	match _zstd._zstd_unpack:safe blob.data blob.len size
+		ok out -> ret out
+		err wrong -> fail (wrong:own wrap "{name}")
+
+fn:safe _zip_check_one entry(_zip_Entry):ref ratio(int)
+	if entry.size > _ZIP_RATIO_FLOOR and entry.size / ratio > entry.packed
+		fail Error.Range "{entry.name}: compressed more than {ratio} times, this looks like a zip bomb"
+
+impl Archive
+	// The names of the files in the order of the archive; folders are left out.
+	fn:pub list self:ref -> list<str>
+		found(list<str>) []
+		for entry:ref in self.entries
+			if !entry._is_folder
+				found add (entry.name replace "\\" "/")
+		ret found
+
+	fn:pub has self:ref name(str):ref -> bool
+		ret self.names has name
+
+	fn:safe _index self:ref name(str):ref -> int
+		match self.names get name
+			some at -> ret at
+			none -> fail Error.Missing "{name}: there is no such record in the archive {self.path}"
+
+	// Bytes of the file when unpacked.
+	fn:pub:safe size self:ref name(str):ref -> int
+		at self._index:pass name
+		entry _ref (_at self.entries.data at)
+		ret entry.size
+
+	// Bytes that it takes in the archive.
+	fn:safe _packed self:ref name(str):ref -> int
+		at self._index:pass name
+		entry _ref (_at self.entries.data at)
+		ret entry.packed
+
+	fn:pub:safe read self:mut name(str):ref -> list<u8>
+		at self._index:pass name
+		entry _ref (_at self.entries.data at)
+		if entry.size > _ZIP_ONE
+			fail Error.Range "{name}: the record is larger than {_ZIP_ONE} bytes"
+		_zip_check_one:pass entry _ZIP_RATIO
+		ret _zip_body:pass self.file:mut self.size self.shift entry
+
+	fn:pub:safe read_text self:mut name(str):ref -> str
+		data self.read:pass:safe name
+		if (_utf8_until data.data data.len) < data.len
+			fail Error.Decode "{name}: the text is not UTF-8"
+		ret _str_of data.data data.len
+
+	// Closing a closed archive does nothing.
+	fn:pub:safe close self:mut
+		self.file.close:pass
+
+// ---- Unpacking ----
+
+// Refuses the whole archive before anything is written: names, links, collisions, limits.
+fn:safe _zip_check archive(Archive):ref most(Limits):ref -> list<str>
+	if archive.entries.len > most.files
+		fail Error.Range "{archive.path}: more than {most.files} records"
+	_zip_apart:pass archive
+	names(list<str>) []
+	seen(map<str, str>)
+	total 0
+	for entry:ref in archive.entries
+		name _zip_safe_name:pass entry.name
+		if (_and entry.mode 0xF000) == 0xA000
+			fail Error.Decode "{name}: a symbolic link in the archive"
+		if (_and entry.flags 1) != 0
+			fail Error.Decode "{name}: the record is encrypted, encryption is not supported"
+		if entry.method != 0 and entry.method != 8 and entry.method != 93
+			fail Error.Decode "{name}: compression method {entry.method} is not supported"
+		if entry.size > most.bytes - total or entry.size > _ZIP_SOURCE
+			fail Error.Range "{name}: the unpacked data is larger than allowed"
+		total += entry.size
+		_zip_check_one:pass entry (most.ratio max 1)
+		_zip_claim:pass seen:mut name
+		names add name:own
+	ret names
+
+// Entries that share bytes make a small archive cost as much as a huge one: each is read from the disk anew.
+fn:safe _zip_apart archive(Archive):ref
+	places(list<tuple<int, int>>) []
+	for entry:ref in archive.entries
+		places add (entry.offset, entry.packed)
+	places.sort
+	taken 0
+	for place in places
+		if place.0 < taken
+			fail Error.Decode "{archive.path}: records of the archive overlap"
+		// The head of an entry takes 30 bytes and its name.
+		taken = place.0 + 30 + place.1
+
+// Takes the path and the folders above it; two entries must not land on one path. In `seen` stands by the folded
+// path how it is spelled, for folders, and nothing for files.
+fn:safe _zip_claim seen(map<str, str>):mut name(str):ref
+	parts name split "/"
+	isFolder name.ends "/"
+	last parts.len - 1
+	if isFolder
+		last -= 1
+	path _str_new name.len
+	for at, part in parts
+		if at > last
+			break
+		if at > 0
+			path add "/"
+		path add part
+		isDir at < last or isFolder
+		spelled ""
+		if isDir
+			spelled = path clone
+		key _names._names_fold path
+		match seen get key
+			some before
+				if !isDir or before != spelled
+					fail Error.Decode "zip: names coincide once case and letter forms are folded: `{name}`"
+			none -> seen set key:own spelled:own
+
+fn:safe _zip_free_name beside(str):ref mark(str):ref -> str
+	tries 0
+	while tries < 100
+		number rand (100000..999999)
+		path "{beside}.{mark}-{number}"
+		if !(fs.exists:pass path)
+			ret path
+		tries += 1
+	fail Error.IO "{beside}: no free name was found for a temporary folder"
+
+fn:safe _zip_write_new path(str):ref data(list<u8>):ref written(int)
+	file io._io_file:pass path 0xC0000000 1 true
+	file._put:pass data.data data.len
+	if written >= 0
+		_os_zip_stamp file.handle written
+	file.close:pass
+
+fn:safe _zip_extract archive(Archive):mut names(list<str>):ref folder(str):ref
+	fs.mkdir:pass folder
+	for at, name in names
+		path "{folder}{_os_fs_SEPARATOR}{name}"
+		if name.ends "/"
+			fs.mkdir:pass path
+			next
+		above fs.parent path
+		fs.mkdir:pass above
+		entry _ref (_at archive.entries.data at)
+		data _zip_body:pass archive.file:mut archive.size archive.shift entry
+		match _zip_write_new:safe path data entry.written
+			ok done -> pass
+			err wrong -> fail (wrong:own wrap "{name}")
+
+fn:pub:safe unpack archive(str):ref folder(str):ref
+	most limits
+	unpack:pass:safe archive folder most
+
+// Unpacks beside the target and moves the folder there, or into the target and moves what is in it one level up.
+fn:safe _zip_settle archive(Archive):mut names(list<str>):ref temp(str):ref full(str):ref isThere(bool)
+	_zip_extract:pass archive:mut names temp
+	if !isThere
+		fs.move:pass:safe temp full
+		ret
+	moved(list<str>) []
+	for entry:ref in _os_fs_entries:pass temp
+		path "{full}{_os_fs_SEPARATOR}{entry.name}"
+		match fs.move:safe "{temp}{_os_fs_SEPARATOR}{entry.name}" path
+			ok done -> moved add path:own
+			err wrong
+				for one:ref in moved
+					drop (fs.remove_all:safe one)
+				fail wrong
+	fs.remove:pass temp
+
+// Unpacks into a folder that is not there yet or is empty; on any error nothing appears.
+fn:pub:safe unpack archive(str):ref folder(str):ref most(Limits):ref
+	opened open:pass:safe archive
+	names _zip_check:pass opened most
+	full fs.absolute:pass folder
+	// `absolute` keeps a trailing separator, which would put the temporary folder inside the target.
+	while (full.ends _os_fs_SEPARATOR) and full.len > 3
+		full = _str_of full.data (full.bytes - 1)
+	isThere fs.exists:pass full
+	above(list<str>) []
+	beside full clone
+	if isThere
+		inside fs.list:pass full
+		if !inside.is_empty
+			fail Error.IO "{folder}: the folder already exists and is not empty"
+		// The folder itself stays: it may have rights of its own, be a link, or be where the program stands.
+		beside = "{full}{_os_fs_SEPARATOR}"
+	else
+		parent fs.parent full
+		up parent clone
+		while up.len > 0 and !(fs.exists:pass up)
+			above add (up clone)
+			up = fs.parent up
+		if parent.len > 0
+			fs.mkdir:pass parent
+	temp _zip_free_name:pass beside "unpack"
+	match _zip_settle:safe opened:mut names temp full isThere
+		ok done -> pass
+		err wrong
+			drop (fs.remove_all:safe temp)
+			// Only what is still empty goes, the innermost first.
+			for one:ref in above
+				drop (fs.remove:safe one)
+			fail wrong
+
+// ---- Packing ----
+
+struct _zip_Source
+	path(str)
+	name(str)
+	isFolder(bool)
+
+fn:safe _zip_collect folder(str):ref prefix(str):ref skip(str):ref found(list<_zip_Source>):mut
+	entries _os_fs_entries:pass folder
+	if entries.is_empty and prefix.len > 0
+		found add (_zip_Source (folder clone) (prefix clone) true)
+	for entry:ref in entries
+		path fs.join [folder clone, entry.name clone]
+		if entry.isLink
+			fail Error.IO "{path}: this is a link, and links are not packed"
+		if entry.name has "\\"
+			fail Error.IO "{path}: a file with a backslash in its name cannot be packed: in an archive it separates folders"
+		name "{prefix}{entry.name}"
+		if entry.isDir
+			inner "{name}/"
+			_zip_collect:pass path inner skip found:mut
+			next
+		full fs.absolute:pass path
+		if !(_os_fs_is_one full skip)
+			found add (_zip_Source path name false)
+
+struct _zip_Writer
+	file(io.File)
+	directory(list<u8>)
+	at(int)
+	count(int)
+
+// What the two headers of an entry share: from the needed version to the length of the name.
+fn _zip_shared out(list<u8>):mut entry(_zip_Entry):ref version(int)
+	_zip_put out:mut version 2
+	_zip_put out:mut 0x800 2
+	_zip_put out:mut entry.method 2
+	stamp _zip_stamp entry.written
+	_zip_put out:mut stamp.clock 2
+	_zip_put out:mut stamp.date 2
+	_zip_put out:mut entry.crc 4
+	_zip_put out:mut (entry.packed min _ZIP_WIDE) 4
+	_zip_put out:mut (entry.size min _ZIP_WIDE) 4
+	_zip_put out:mut entry.name.bytes 2
+
+fn _zip_put_time out(list<u8>):mut seconds(int)
+	_zip_put out:mut 0x5455 2
+	_zip_put out:mut 5 2
+	out._push 1
+	_zip_put out:mut ((seconds max 0) min 2147483647) 4
+
+impl _zip_Writer
+	fn:safe _add self:mut entry(_zip_Entry):mut body(list<u8>):ref
+		entry.offset = self.at
+		isWide entry.size >= _ZIP_WIDE or entry.packed >= _ZIP_WIDE
+		version 20
+		if isWide or entry.offset >= _ZIP_WIDE
+			version = 45
+		head(list<u8>) []
+		_zip_put head:mut 0x04034B50 4
+		if isWide
+			// A local header gives both wide sizes or none.
+			plain _zip_Entry (entry.name clone) entry.method 0x800 entry.crc _ZIP_WIDE _ZIP_WIDE 0 entry.written 0
+			_zip_shared head:mut plain version
+			_zip_put head:mut 29 2
+		else
+			_zip_shared head:mut entry version
+			_zip_put head:mut 9 2
+		_zip_put_text head:mut entry.name
+		if isWide
+			_zip_put head:mut 1 2
+			_zip_put head:mut 16 2
+			_zip_put head:mut entry.size 8
+			_zip_put head:mut entry.packed 8
+		_zip_put_time head:mut entry.written
+		self.file._put:pass head.data head.len
+		self.file._put:pass body.data body.len
+		self.at += head.len + body.len
+		self.count += 1
+		self._list entry version
+
+	// The record of the entry in the central directory.
+	fn _list self:mut entry(_zip_Entry):ref version(int)
+		wide(list<u8>) []
+		if entry.size >= _ZIP_WIDE
+			_zip_put wide:mut entry.size 8
+		if entry.packed >= _ZIP_WIDE
+			_zip_put wide:mut entry.packed 8
+		if entry.offset >= _ZIP_WIDE
+			_zip_put wide:mut entry.offset 8
+		extra 9
+		if wide.len > 0
+			extra += 4 + wide.len
+		_zip_put self.directory:mut 0x02014B50 4
+		_zip_put self.directory:mut version 2
+		_zip_shared self.directory:mut entry version
+		_zip_put self.directory:mut extra 2
+		// No comment, the first disk, no attributes of a text.
+		_zip_put self.directory:mut 0 6
+		attributes 0x20
+		if entry._is_folder
+			attributes = 0x10
+		_zip_put self.directory:mut attributes 4
+		_zip_put self.directory:mut (entry.offset min _ZIP_WIDE) 4
+		_zip_put_text self.directory:mut entry.name
+		if wide.len > 0
+			_zip_put self.directory:mut 1 2
+			_zip_put self.directory:mut wide.len 2
+			_zstd._zstd_append self.directory:mut wide
+		_zip_put_time self.directory:mut entry.written
+
+	fn:safe _finish self:mut
+		size self.directory.len
+		end(list<u8>) []
+		if self.count >= _ZIP_MANY or self.at >= _ZIP_WIDE or size >= _ZIP_WIDE
+			_zip_put end:mut 0x06064B50 4
+			_zip_put end:mut 44 8
+			_zip_put end:mut 45 2
+			_zip_put end:mut 45 2
+			_zip_put end:mut 0 8
+			_zip_put end:mut self.count 8
+			_zip_put end:mut self.count 8
+			_zip_put end:mut size 8
+			_zip_put end:mut self.at 8
+			// The locator of that record.
+			_zip_put end:mut 0x07064B50 4
+			_zip_put end:mut 0 4
+			_zip_put end:mut (self.at + size) 8
+			_zip_put end:mut 1 4
+		_zip_put end:mut 0x06054B50 4
+		_zip_put end:mut 0 4
+		_zip_put end:mut (self.count min _ZIP_MANY) 2
+		_zip_put end:mut (self.count min _ZIP_MANY) 2
+		_zip_put end:mut (size min _ZIP_WIDE) 4
+		_zip_put end:mut (self.at min _ZIP_WIDE) 4
+		_zip_put end:mut 0 2
+		self.file._put:pass self.directory.data size
+		self.file._put:pass end.data end.len
+		self.file.close:pass
+
+// The folder that is being packed. Between the look at what is in it and the reading somebody may put a link in the place
+// of a file, so files are opened from here downwards and never through a link.
+struct _zip_Root
+	folder(ptr<u8>)
+	path(str)
+
+impl Drop for _zip_Root
+	fn drop self:mut
+		drop (_os_io_close:safe self.folder self.path)
+
+fn:safe _zip_open root(option<_zip_Root>):ref source(_zip_Source):ref -> io.File
+	match root
+		some whole
+			match _os_plugin_open:safe whole.folder (source.name.split "/") 0
+				ok handle -> ret io._io_of handle source.path true false
+				err wrong -> fail Error.IO "{source.path}: {wrong}"
+		none -> ret io.open:pass source.path
+
+fn:safe _zip_add writer(_zip_Writer):mut root(option<_zip_Root>):ref source(_zip_Source):ref
+	found _os_fs_stat:pass source.path
+	seconds found.modified / 1000000000
+	name _zip_safe_name:pass source.name
+	if name.bytes > _ZIP_MANY
+		fail Error.Range "{name}: the record name is too long"
+	entry _zip_Entry name 0 0 0 0 0 0 seconds 0
+	if source.isFolder
+		nothing(list<u8>) []
+		writer._add:pass entry:mut nothing
+		ret
+	if found.size > _ZIP_SOURCE
+		fail Error.Range "{source.path}: the file is larger than {_ZIP_SOURCE} bytes"
+	file _zip_open:pass root source
+	data file.read_all:pass
+	file.close:pass
+	if data.items.len > _ZIP_SOURCE
+		fail Error.Range "{source.path}: the file is larger than {_ZIP_SOURCE} bytes"
+	entry.size = data.items.len
+	entry.crc = _zip_crc data.items.data data.items.len
+	packed _deflate data.items.data data.items.len
+	// What does not get smaller is stored as it is.
+	if packed.len < data.items.len
+		entry.method = 8
+		entry.packed = packed.len
+		writer._add:pass entry:mut packed
+		ret
+	entry.packed = data.items.len
+	writer._add:pass entry:mut data.items
+
+fn:safe _zip_write root(option<_zip_Root>):ref sources(list<_zip_Source>):ref path(str):ref
+	file io._io_file:pass path 0xC0000000 1 true
+	directory(list<u8>) []
+	writer _zip_Writer file directory 0 0
+	for source:ref in sources
+		_zip_add:pass writer:mut root source
+	writer._finish:pass
+
+fn:safe _zip_pack from(str):ref to(str):ref overwrite(bool)
+	found _os_fs_attributes:pass from
+	if found < 0
+		fail Error.IO "{from}: there is no such path"
+	if !overwrite and (fs.exists:pass to)
+		fail Error.IO "{to}: already exists, call `pack_over` to replace it"
+	target fs.absolute:pass to
+	sources(list<_zip_Source>) []
+	root(option<_zip_Root>) none
+	if (_and found 0x10) != 0
+		root = some (_zip_Root (_os_plugin_folder:pass from) (from clone))
+		_zip_collect:pass from "" target sources:mut
+	else
+		sources add (_zip_Source (from clone) (fs.file_name from) false)
+	temp _zip_free_name:pass target "part"
+	match _zip_write:safe root sources temp
+		ok done -> pass
+		err wrong
+			drop (fs.remove:safe temp)
+			fail wrong
+	match fs.move:safe temp target overwrite
+		ok done -> pass
+		err wrong
+			drop (fs.remove:safe temp)
+			fail wrong
+
+// A file, or everything in a folder, into a new archive; one that is there already stays.
+fn:pub:safe pack from(str):ref to(str):ref
+	_zip_pack:pass from to false
+
+fn:pub:safe pack_over from(str):ref to(str):ref
+	_zip_pack:pass from to true
+
+// An archive as bytes, out of names and what lies under them, in this order. It has no times and nothing about the
+// computer, so the same contents always give the same bytes.
+fn:pub:safe pack_bytes parts(list<tuple<str, list<u8>>>):ref -> list<u8>
+	out(list<u8>) []
+	directory(list<u8>) []
+	seen(map<str, str>)
+	if parts.len >= _ZIP_MANY
+		fail Error.Range "zip: more than {_ZIP_MANY - 1} records"
+	for part:ref in parts
+		name _zip_safe_name:pass part.0
+		if name ends "/"
+			fail Error.Decode "zip: there is no file itself in the name `{name}`"
+		if name.bytes > _ZIP_MANY
+			fail Error.Range "{name}: the record name is too long"
+		// What `unpack` would refuse is not made here.
+		_zip_claim:pass seen:mut name
+		data _ref (_addr part.1)
+		if data.len > _ZIP_SOURCE
+			fail Error.Range "{name}: more than {_ZIP_SOURCE} bytes"
+		entry _zip_Entry name 0 0 (_zip_crc data.data data.len) data.len data.len out.len 0 0
+		packed _deflate data.data data.len
+		isSmaller packed.len < data.len
+		if isSmaller
+			entry.method = 8
+			entry.packed = packed.len
+		_zip_put out:mut 0x04034B50 4
+		_zip_shared out:mut entry 20
+		_zip_put out:mut 0 2
+		_zip_put_text out:mut entry.name
+		if isSmaller
+			_zstd._zstd_append out:mut packed
+		else
+			_zstd._zstd_append out:mut data
+		if out.len >= _ZIP_WIDE
+			fail Error.Range "zip: the archive is larger than {_ZIP_WIDE - 1} bytes"
+		_zip_put directory:mut 0x02014B50 4
+		_zip_put directory:mut 20 2
+		_zip_shared directory:mut entry 20
+		// No extra field, no comment, the first disk, no attributes.
+		_zip_put directory:mut 0 8
+		_zip_put directory:mut 0 4
+		_zip_put directory:mut entry.offset 4
+		_zip_put_text directory:mut entry.name
+	from out.len
+	_zstd._zstd_append out:mut directory
+	_zip_put out:mut 0x06054B50 4
+	_zip_put out:mut 0 4
+	_zip_put out:mut parts.len 2
+	_zip_put out:mut parts.len 2
+	_zip_put out:mut directory.len 4
+	_zip_put out:mut from 4
+	_zip_put out:mut 0 2
+	ret out

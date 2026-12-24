@@ -1,0 +1,108 @@
+// Writes the code of a program that `tools/self-world.ts` has checked.
+use std/time
+use debug/world
+use diag
+use llvm/program as code
+use sema/program as p
+use sema/types as t
+use system as sys
+
+fn:safe text_of folder(str) names(list<str>) -> str
+	texts(list<str>) []
+	for name:ref in names
+		texts add (read_file:pass "{folder}/{name}")
+	ret texts join "\n"
+
+fn:safe maybe_text folder(str) names(list<str>) -> option<str>
+	if names.is_empty
+		ret none
+	ret some (text_of:pass folder names)
+
+// A system with the runtime from the folder `runtime` of the project.
+fn:safe system_of name(str) folder(str) -> sys.System
+	files sys.runtime_files name
+	base text_of:pass folder files.base
+	quit text_of:pass folder files.quit
+	tasks maybe_text:pass folder files.tasks
+	windows maybe_text:pass folder files.windows
+	profile maybe_text:pass folder files.profile
+	match (sys.find name (sys.Runtime base quit tasks windows profile))
+		some system -> ret system
+		none -> fail "there is no system {name}"
+
+struct:json AboutParam
+	name(str)
+	kind(str)
+	min(option<str>)
+	max(option<str>)
+
+struct:json AboutFn
+	name(str)
+	params(list<AboutParam>)
+	kind(str)
+	isSafe(bool)
+
+// What the linker and JavaScript need to know besides the text.
+struct:json About
+	imports(map<str, list<str>>)
+	functions(list<AboutFn>)
+	hasMain(option<bool>)
+
+fn shown limit(option<t.Scalar>) -> option<str>
+	match limit
+		some value -> ret some (t.show_scalar value)
+		none -> ret none
+
+fn about output(code.Output) -> About
+	imports(map<str, list<str>>)
+	for one:ref in output.imports
+		imports set (one.library clone) (one.names clone)
+	functions(list<AboutFn>) []
+	match output.host
+		some host
+			for it:ref in host.functions
+				params(list<AboutParam>) []
+				for param:ref in it.params
+					params add (AboutParam (param.name clone) (param.kind clone) (shown param.min) (shown param.max))
+				functions add (AboutFn (it.name clone) params (it.kind clone) it.isSafe)
+			ret About imports functions (some host.hasMain)
+		none -> ret About imports functions none
+
+struct:json HotReport
+	rest(str)
+	moduleRest(str)
+	shapes(map<str, str>)
+	shared_(list<str>)
+
+fn why_not failure(code.Failure):own files(diag.Files) -> str
+	match failure:own
+		code.Failure.Wrong why -> ret diag.render (diag.taken why:own) files
+		code.Failure.Message text -> ret text
+
+// `what` is `program`, `tests` or the number of a build for `--hot`; that one gives a module and a report beside the
+// program. Prints how long the writing took without the reading of the world.
+fn:pub:safe write_code from(str) to(str) runtime(str) target(str) what(str)
+	it world.read:pass from
+	system system_of:pass target runtime
+	s world.program_of it p.no_late
+	watch time.start
+	made(result<code.Output, code.Failure>) err (code.Failure.Message "")
+	match what
+		"program" -> made = code.emit_program s:mut it.startSir system
+		"tests" -> made = code.emit_tests s:mut it.testSirs system
+		_
+			match (code.emit_hot s:mut it.startSir system (what.to_int:pass)):own
+				ok build
+					write_file:pass "{to}.module" build.module.text
+					write_file:pass to build.program.text
+					report HotReport (build.program.rest clone) (build.module.rest clone) (build.shapes clone) (build.shared_ clone)
+					write_file:pass "{to}.report" (to_json:pass report)
+					write_file:pass "{to}.about" (to_json:pass (about build.program))
+					ret unit
+				err why -> fail (why_not why:own s.files)
+	match made:own
+		ok output
+			print "{watch.elapsed_us / 1000} ms, {output.text.bytes}"
+			write_file:pass to output.text
+			write_file:pass "{to}.about" (to_json:pass (about output))
+		err why -> fail (why_not why:own s.files)

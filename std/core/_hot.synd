@@ -1,0 +1,83 @@
+// Replacing functions `:hot` while the program runs. Only a program built with `--hot` has this in it.
+//
+// The variable SYNDROM_HOT names a folder. Whoever changes the program puts libraries there, 1.dll, 2.dll and so on, each
+// with all functions `:hot` built anew. A call from the rest of the program takes the newest of them; whoever is inside
+// already stays where it is, and old libraries are never let go.
+//
+// A table is the number of the build, the count of functions, and three words for each: what its name and its shape come
+// to, and its address. compiler/src/llvm/module.ts makes it.
+
+_HOT_EACH_NS:const 100000000
+_HOT_BUSY:const 9223372036854775807
+
+// The runtime calls this before every call of a function `:hot`; `own` is the table the program was built with.
+fn _hot_now own(ptr<int>) -> ptr<int>
+	looked _atomic_load (_word _HOT_LOOKED)
+	if looked != _HOT_BUSY and _os_clock - looked >= _HOT_EACH_NS
+		if _atomic_swap (_word _HOT_LOOKED) looked _HOT_BUSY
+			_hot_look own
+			_atomic_store (_word _HOT_LOOKED) _os_clock
+	table _atomic_load (_word _HOT)
+	if table == 0
+		ret own
+	ret _bit_cast<ptr<int>, int> table
+
+fn:cold _hot_look own(ptr<int>)
+	match _os_env "SYNDROM_HOT"
+		some folder
+			number (_load (_word _HOT_NUMBER)) + 1
+			found ""
+			loop
+				path "{folder}/{number}{_HOT_ENDING}"
+				if !(_os_hot_exists path)
+					break
+				found = path
+				number += 1
+			if !(found is_empty)
+				_store (_word _HOT_NUMBER) (number - 1)
+				_hot_take own found
+		none
+			pass
+
+fn:cold _hot_take own(ptr<int>) path(str):ref
+	table _os_hot_open path
+	if _is_null table
+		_hot_refuse path "cannot be opened"
+		ret
+	if (_load table) != (_load own)
+		_hot_refuse path "was built by a different compiler"
+		ret
+	count _load (_at own 1)
+	size 2 + count * 3
+	made _alloc<int> size
+	_copy_mem made own size
+	each 0
+	while each < count
+		at 2 + each * 3
+		from _hot_find table (_load (_at own at))
+		if from < 0
+			_free made size
+			_hot_refuse path "it lacks a `:hot` function that the program has; a restart is needed"
+			ret
+		if (_load (_at table (from + 1))) != (_load (_at own (at + 1)))
+			_free made size
+			_hot_refuse path "the `:hot` functions have different parameters or types; a restart is needed"
+			ret
+		_store (_at made (at + 2)) (_load (_at table (from + 2)))
+		each += 1
+	// The old table stays: somebody may be reading it.
+	_atomic_store (_word _HOT) (_bit_cast<int, ptr<int>> made)
+
+fn _hot_find table(ptr<int>) name(int) -> int
+	left _load (_at table 1)
+	at 2
+	while left > 0
+		if (_load (_at table at)) == name
+			ret at
+		at += 3
+		left -= 1
+	ret -1
+
+fn:cold _hot_refuse path(str):ref why(str)
+	text "hot: {path}: {why}\n"
+	_stderr_put text.data text.len

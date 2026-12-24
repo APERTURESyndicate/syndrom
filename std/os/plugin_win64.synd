@@ -1,0 +1,102 @@
+// The memory of a plugin, and how std/plugin opens files for it and std/zip those of a folder: from an open folder downwards, and never through a link. What the path leads
+// to is decided by the system in one step, so nobody can put a link in between a look and the opening.
+extern "c" "kernel32.dll"
+	fn CreateFileW path(ptr<u16>) access(u32) share(u32) security(ptr<u8>) mode(u32) flags(u32) like(ptr<u8>) -> ptr<u8>
+	fn GetLastError -> u32
+	fn VirtualAlloc address(ptr<u8>) size(int) kind(u32) access(u32) -> ptr<u8>
+	fn VirtualFree address(ptr<u8>) size(int) kind(u32) -> i32
+
+extern "c" "ntdll.dll"
+	fn NtCreateFile file(ptr<ptr<u8>>) access(u32) object(ptr<u64>) state(ptr<u64>) size(ptr<int>) attributes(u32) share(u32) how(u32) options(u32) more(ptr<u8>) length(u32) -> i32
+	fn RtlNtStatusToDosError status(i32) -> u32
+
+_os_plugin_FOLDER:const 0x10
+
+fn:safe _os_plugin_folder path(str):ref -> ptr<u8>
+	attributes _os_fs_attributes:pass path
+	if attributes < 0
+		fail Error.IO "{path}: there is no such folder"
+	if (_and attributes _os_plugin_FOLDER) == 0
+		fail Error.IO "{path}: permissions are given for a folder, but this is a file"
+	wide _os_fs_wide:pass path
+	// Reading its list and waiting for it; backup semantics is what opens a folder at all.
+	folder CreateFileW wide.items.data 0x100081 7 (_null<u8>) 3 0x02000000 (_null<u8>)
+	if _os_is_absent folder
+		fail _os_error path GetLastError
+	ret folder
+
+// Names that mean something else to Windows: other streams of a file, devices, and those that it cuts at the end.
+fn _os_plugin_is_name name(str):ref -> bool
+	if name.len == 0 or name.len > 255 or name == ".."
+		ret false
+	at 0
+	while at < name.len
+		byte name._byte at
+		if byte < 32 or byte == 127 or byte == 58 or byte == 34 or byte == 42 or byte == 47 or byte == 60 or byte == 62 or byte == 63 or byte == 92 or byte == 124
+			ret false
+		at += 1
+	last name._byte (name.len - 1)
+	if last == 46 or last == 32
+		ret false
+	size 0
+	while size < name.len and (name._byte size) != 46
+		size += 1
+	while size > 0 and (name._byte (size - 1)) == 32
+		size -= 1
+	stem (_str_of name.data size).lower
+	if stem == "con" or stem == "prn" or stem == "aux" or stem == "nul" or stem == "conin$" or stem == "conout$"
+		ret false
+	if !((stem.starts "com") or (stem.starts "lpt"))
+		ret true
+	if stem.len == 4
+		ret (stem._byte 3) < 48 or (stem._byte 3) > 57
+	// The digit may also be a small raised one.
+	ret !(stem.len == 5 and (stem._byte 3) == 0xC2)
+
+// Addresses without memory behind them; null when there are none.
+fn _os_pages_new size(int) -> ptr<u8>
+	ret VirtualAlloc (_null<u8>) size 0x2000 1
+
+// Puts cleared memory behind some of them.
+fn _os_pages_open from(ptr<u8>) size(int) -> bool
+	ret !(_is_null (VirtualAlloc from size 0x1000 4))
+
+fn _os_pages_free from(ptr<u8>) _size(int)
+	VirtualFree from 0 0x8000
+
+// `how`: 0 - reading, 1 - a new or an emptied file, 2 - adding to the end.
+fn:safe _os_plugin_open root(ptr<u8>) parts(list<str>):ref how(int) -> ptr<u8>
+	if how < 0 or how > 2
+		fail Error.IO "a file has no such mode: {how}"
+	path parts.join "\\"
+	wide _os_wide path
+	bytes (wide.items.len - 1) * 2
+	if bytes > 65000
+		fail Error.IO "the path is too long"
+	// UNICODE_STRING, OBJECT_ATTRIBUTES, IO_STATUS_BLOCK and the place for the handle.
+	name _zeros<u64> 2
+	_store name.data (_cast<u64, int> (bytes + bytes * 65536))
+	_store (_at name.data 1) (_bit_cast<u64, ptr<u16>> wide.items.data)
+	object _zeros<u64> 6
+	_store object.data 48
+	_store (_at object.data 1) (_bit_cast<u64, ptr<u8>> root)
+	_store (_at object.data 2) (_bit_cast<u64, ptr<u64>> name.data)
+	// The case of letters does not matter, and any link on the way is a refusal.
+	_store (_at object.data 3) 0x1040
+	state _zeros<u64> 2
+	made _null<u8>
+	access(u32) 0x120089
+	mode(u32) 1
+	if how == 1
+		access = 0x120196
+		mode = 5
+	elif how == 2
+		access = 0x100084
+		mode = 3
+	// Not a folder, and every call waits for its end.
+	status NtCreateFile (_addr made) access object.data state.data (_null<int>) 128 7 mode 0x60 (_null<u8>) 0
+	if status < 0
+		if status == -1073740533
+			fail Error.IO "there is a link on the path, and links are not followed here"
+		fail _os_error path (RtlNtStatusToDosError status)
+	ret made

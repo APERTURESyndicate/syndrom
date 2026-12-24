@@ -1,0 +1,269 @@
+// The program after type checking. Everything the source leaves unsaid is explicit here: which function is called,
+// where a reference is taken or followed, what is copied and what is moved, and all sugar is gone.
+use diag
+use wide
+use parse/ast
+use sema/types as t
+
+// A variable. Expressions name it by its number in `Body.locals`.
+struct:pub:json Local
+	name(str):pub
+	type(t.Type):pub
+	limit(option<shared<t.Limit>>):pub
+	// `:const`, loop variables and the like cannot be written or borrowed as `:mut`.
+	isFixed(bool):pub
+	span(diag.Span):pub
+	// Names the compiler made up are not reported as unused.
+	isHidden(bool):pub
+	isRead(bool):pub
+	isWritten(bool):pub
+	// The function or closure it belongs to, a number in `Body.frames`: another one can only capture it.
+	frame(int):pub
+	// `:secret`: the log does not show it.
+	isSecret(bool):pub
+	// The value of a `:const`, when it is known, and the bounds of a loop variable.
+	known(option<shared<Hir>>):pub
+	range(option<t.Bounds>):pub
+
+enum:pub:copy:json CaptureMode
+	Copy
+	Own
+	Ref
+	Mut
+
+struct:pub:json:copy Capture
+	outer(int):pub
+	inner(int):pub
+	mode(CaptureMode):pub
+	span(diag.Span):pub
+
+struct:pub:json Frame
+	parent(option<int>):pub
+	captures(list<Capture>):pub
+
+struct:pub:json Hir
+	type(t.Type):pub
+	span(diag.Span):pub
+	kind(HirKind):pub
+
+enum:pub:json HirKind
+	Int value(wide.Wide)
+	Float value(float)
+	Bool value(bool)
+	Str text(str)
+	Unit
+	// A reference to a value that was computed at build time: its number in the table of such values.
+	Static data(int)
+	// Places.
+	Local id(int)
+	Field base(shared<Hir>) variant(int) index(int)
+	Deref base(shared<Hir>)
+	Item base(shared<Hir>) index(shared<Hir>)
+	// A value that is kept until the end of the statement so that it can be borrowed.
+	Temp value(shared<Hir>)
+	// Values.
+	Copy place(shared<Hir>)
+	Move place(shared<Hir>)
+	// `limit`: of the place, for an argument of a function that does not know it. The function gets a copy, and what it
+	// has left there is checked before it goes into the place.
+	Ref place(shared<Hir>) isMut(bool) limit(option<shared<t.Limit>>)
+	Call callee(int) typeArgs(list<t.Type>) args(list<Hir>)
+	Invoke callee(shared<Hir>) args(list<Hir>)
+	FnValue callee(int) typeArgs(list<t.Type>)
+	Make variant(int) fields(list<Hir>)
+	Negate arg(shared<Hir>)
+	Not arg(shared<Hir>)
+	// `isProved`: the result is known to fit, as in the counter of a loop.
+	Math op(ast.BinaryOp) left(shared<Hir>) right(shared<Hir>) isProved(bool)
+	Compare op(ast.BinaryOp) left(shared<Hir>) right(shared<Hir>)
+	Both left(shared<Hir>) right(shared<Hir>)
+	Either left(shared<Hir>) right(shared<Hir>)
+	// A conversion of a number that cannot fail.
+	Convert arg(shared<Hir>)
+	Limit arg(shared<Hir>) limit(shared<t.Limit>)
+	Closure frame(int) params(list<int>) body(shared<Hir>)
+	Dyn arg(shared<Hir>)
+	// Control flow.
+	Block body(list<Hir>) value(option<shared<Hir>>)
+	Let local(int) init(option<shared<Hir>>)
+	Assign place(shared<Hir>) value(shared<Hir>)
+	// The parts of a tuple move into variables of their own; a part without one is dropped.
+	Unpack locals(list<option<int>>) value(shared<Hir>)
+	If cond(shared<Hir>) then(shared<Hir>) otherwise(option<shared<Hir>>)
+	Match subject(shared<Hir>) isOwn(bool) arms(list<Arm>)
+	Loop body(shared<Hir>)
+	// `Leave` jumps past the end of its label, with a value when the label has one.
+	Label id(int) body(shared<Hir>)
+	Leave id(int) value(option<shared<Hir>>)
+	Ret value(shared<Hir>)
+	Defer body(shared<Hir>)
+	Trap reason(str)
+
+struct:pub:json Arm
+	pattern(Pattern):pub
+	guard(option<shared<Hir>>):pub
+	body(shared<Hir>):pub
+	span(diag.Span):pub
+
+enum:pub:copy:json BindMode
+	Copy
+	Ref
+	Own
+
+struct:pub:json Pattern
+	type(t.Type):pub
+	span(diag.Span):pub
+	kind(PatternKind):pub
+
+enum:pub:json PatternKind
+	Any
+	Bind local(int) mode(BindMode)
+	Value value(t.Scalar)
+	Text text(str)
+	Range min(wide.Wide) max(wide.Wide)
+	// A structure and a tuple have the only variant 0.
+	Variant variant(int) fields(list<Pattern>)
+
+struct:pub:json Body
+	params(list<int>):pub
+	value(shared<Hir>):pub
+	locals(list<Local>):pub
+	// The function itself has the frame 0.
+	frames(list<Frame>):pub
+
+fn:pub make kind(HirKind):own type(t.Type):own span(diag.Span) -> Hir
+	ret Hir type:own span kind:own
+
+// A copy of a tree that lies in a `shared`; its parts stay common to both.
+fn:pub copy hir(Hir) -> Hir
+	ret hir clone
+
+// The parts of an expression, from left to right.
+fn:pub children_of hir(Hir) -> list<Hir>
+	match hir.kind
+		HirKind.Field base _ _ -> ret [copy base]
+		HirKind.Deref base -> ret [copy base]
+		HirKind.Item base index -> ret [(copy base), (copy index)]
+		HirKind.Temp value -> ret [copy value]
+		HirKind.Leave _ value -> ret given value
+		HirKind.Ret value -> ret [copy value]
+		HirKind.Unpack _ value -> ret [copy value]
+		HirKind.Copy place -> ret [copy place]
+		HirKind.Move place -> ret [copy place]
+		HirKind.Ref place _ _ -> ret [copy place]
+		HirKind.Call _ _ args -> ret args clone
+		HirKind.Invoke callee args
+			all [copy callee]
+			all add (args clone)
+			ret all
+		HirKind.Make _ fields -> ret fields clone
+		HirKind.Negate arg -> ret [copy arg]
+		HirKind.Not arg -> ret [copy arg]
+		HirKind.Convert arg -> ret [copy arg]
+		HirKind.Limit arg _ -> ret [copy arg]
+		HirKind.Dyn arg -> ret [copy arg]
+		HirKind.Math _ left right _ -> ret [(copy left), (copy right)]
+		HirKind.Compare _ left right -> ret [(copy left), (copy right)]
+		HirKind.Both left right -> ret [(copy left), (copy right)]
+		HirKind.Either left right -> ret [(copy left), (copy right)]
+		HirKind.Closure _ _ body -> ret [copy body]
+		HirKind.Loop body -> ret [copy body]
+		HirKind.Label _ body -> ret [copy body]
+		HirKind.Defer body -> ret [copy body]
+		HirKind.Block body value
+			all body clone
+			all add (given value)
+			ret all
+		HirKind.Let _ init -> ret given init
+		HirKind.Assign place value -> ret [(copy place), (copy value)]
+		HirKind.If cond then otherwise
+			all [(copy cond), (copy then)]
+			all add (given otherwise)
+			ret all
+		HirKind.Match subject _ arms
+			all [copy subject]
+			for arm:ref in arms
+				match arm.guard
+					some guard -> all add (copy guard)
+					none -> pass
+				all add (copy arm.body)
+			ret all
+		_ -> ret []
+
+fn given value(option<shared<Hir>>) -> list<Hir>
+	match value
+		some hir -> ret [copy hir]
+		none -> ret []
+
+// The variables that the expression takes from outside, each with the place where it is met first.
+fn:pub free_locals hir(Hir) frames(list<Frame>) -> map<int, diag.Span>
+	seen Seen (no_ids) (no_places)
+	visit seen:mut hir frames
+	match seen:own
+		Seen _ free -> ret free
+
+struct Seen
+	ours(set<int>)
+	free(map<int, diag.Span>)
+
+fn no_ids -> set<int>
+	made(set<int>)
+	ret made
+
+fn no_places -> map<int, diag.Span>
+	made(map<int, diag.Span>)
+	ret made
+
+fn visit seen(Seen):mut hir(Hir) frames(list<Frame>)
+	match hir.kind
+		HirKind.Local id
+			meet seen:mut id hir.span
+			ret unit
+		HirKind.Let local _ -> seen.ours add local
+		HirKind.Unpack locals _
+			for one in locals
+				match one
+					some local -> seen.ours add local
+					none -> pass
+		HirKind.Match _ _ arms
+			for arm:ref in arms
+				for local in (bound_in arm.pattern)
+					seen.ours add local
+		HirKind.Closure frame params _
+			for param in params
+				seen.ours add param
+			match frames.(frame)
+				some inside
+					for capture in inside.captures
+						seen.ours add capture.inner
+						meet seen:mut capture.outer capture.span
+				none -> pass
+		_ -> pass
+	for child:ref in (children_of hir)
+		visit seen:mut child frames
+
+fn meet seen(Seen):mut id(int) span(diag.Span)
+	if !(seen.ours has id) and !(seen.free has id)
+		seen.free set id span
+
+// The variables that a pattern gives values to.
+fn:pub bound_in pattern(Pattern) -> list<int>
+	found(list<int>) []
+	match pattern.kind
+		PatternKind.Bind local _ -> found add local
+		PatternKind.Variant _ fields
+			for field:ref in fields
+				found add (bound_in field)
+		_ -> pass
+	ret found
+
+// Whether the arm takes something out of the value for good.
+fn:pub takes_parts pattern(Pattern) -> bool
+	match pattern.kind
+		PatternKind.Bind _ mode -> ret mode == BindMode.Own
+		PatternKind.Variant _ fields
+			for field:ref in fields
+				if takes_parts field
+					ret true
+			ret false
+		_ -> ret false

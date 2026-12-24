@@ -1,0 +1,225 @@
+// TAR archives of plain files, in the form that POSIX calls ustar. Packing is apart: `zip.gzip` and `zip.gunzip`.
+use std/_names
+use std/text as strings
+
+_TAR_BLOCK:const 512
+_TAR_DEPTH:const 64
+// Eleven octal digits.
+_TAR_MOST:const 8589934591
+
+fn _tar_put_text out(list<u8>):mut text(str):ref width(int)
+	size text.bytes
+	out._reserve width
+	_copy_mem (_at out.data out.len) text.data size
+	out.len += size
+	_tar_put_zeros out:mut (width - size)
+
+fn _tar_put_zeros out(list<u8>):mut count(int)
+	i 0
+	while i < count
+		out._push 0
+		i += 1
+
+fn _tar_octal value(int) width(int) -> str
+	digits(list<u8>) []
+	left value
+	while digits.len < width
+		digits add (_cast<u8, int> (48 + left % 8))
+		left = left / 8
+	digits reverse
+	ret _str_of digits.data digits.len
+
+// The name, or an error when it could lead anywhere but down into the folder where the archive is unpacked, or when
+// Windows would not have it.
+fn:safe _tar_check name(str):ref
+	if name.bytes == 0
+		fail Error.Decode "tar: an entry has no name"
+	for sign in name
+		if sign < " " or (sign >= "\u{7F}" and sign < "\u{A0}")
+			fail Error.Decode "tar: control character in the name of an entry"
+	if name.starts "/"
+		fail Error.Decode "tar: \"{name}\" is an absolute path"
+	for sign in name
+		if "\\:\"*<>?|" has sign
+			fail Error.Decode "tar: \"{name}\" has a character that Windows does not allow in names"
+	parts name split "/"
+	if parts.len > _TAR_DEPTH
+		fail Error.Range "tar: \"{name}\" lies deeper than {_TAR_DEPTH} folders"
+	for part:ref in parts
+		if part == ".."
+			fail Error.Decode "tar: \"{name}\" leads out of the folder"
+		if part.bytes == 0 or part == "."
+			fail Error.Decode "tar: \"{name}\" has an empty part"
+		if (part.ends ".") or (part.ends " ")
+			fail Error.Decode "tar: a part of \"{name}\" ends with a dot or a space"
+		if _names._names_is_device part
+			fail Error.Decode "tar: \"{name}\" is the name of a device on Windows"
+
+// Takes the path and the folders above it. In `seen` stands by the path without letter case how a folder is spelled,
+// and nothing for a file.
+fn:safe _tar_claim seen(map<str, str>):mut name(str):ref isFolder(bool)
+	parts name split "/"
+	path _str_new name.bytes
+	for at, part in parts
+		if at > 0
+			path add "/"
+		path add part
+		spelled ""
+		if at < parts.len - 1 or isFolder
+			spelled = path clone
+		key _names._names_fold path
+		match seen get key
+			some before
+				if spelled.bytes == 0 or before != spelled
+					fail Error.Decode "tar: two entries have the name \"{name}\""
+			none -> seen set key:own spelled:own
+
+// The name goes into two fields, 155 and 100 bytes, that meet at a `/`.
+fn _tar_split name(str):ref -> option<int>
+	size name.bytes
+	if size <= 100
+		ret some 0
+	at (size - 2) min 155
+	while at > 0
+		if (name._byte at) == 47
+			if size - at - 1 <= 100
+				ret some at
+			ret none
+		at -= 1
+	ret none
+
+fn _tar_sum block(ptr<u8>) -> int
+	sum 256
+	at 0
+	while at < _TAR_BLOCK
+		if at < 148 or at > 155
+			sum += _cast<int, u8> (_load (_at block at))
+		at += 1
+	ret sum
+
+// An archive of these files, in this order. It has no times and nothing about the computer, so the same contents
+// always give the same bytes.
+fn:pub:safe pack files(list<tuple<str, list<u8>>>):ref -> list<u8>
+	out(list<u8>) []
+	seen(map<str, str>)
+	for file:ref in files
+		name _ref (_addr file.0)
+		data _ref (_addr file.1)
+		_tar_check:pass name
+		_tar_claim:pass seen:mut name false
+		cut 0
+		match _tar_split name
+			some at -> cut = at
+			none -> fail Error.Range "tar: the name \"{name}\" is too long"
+		if data.len > _TAR_MOST
+			fail Error.Range "tar: \"{name}\" is larger than {_TAR_MOST} bytes"
+		from out.len
+		short name clone
+		folder ""
+		if cut > 0
+			short = name cut (cut + 1) name.bytes or ""
+			folder = name cut 0 cut or ""
+		_tar_put_text out:mut short 100
+		_tar_put_text out:mut "0000644" 8
+		_tar_put_text out:mut "0000000" 8
+		_tar_put_text out:mut "0000000" 8
+		_tar_put_text out:mut (_tar_octal data.len 11) 12
+		_tar_put_text out:mut "00000000000" 12
+		_tar_put_text out:mut "" 8
+		_tar_put_text out:mut "0" 101
+		_tar_put_text out:mut "ustar" 6
+		_tar_put_text out:mut "00" 82
+		_tar_put_text out:mut folder 167
+		sum "{_tar_octal (_tar_sum (_at out.data from)) 6}\u{0} "
+		_copy_mem (_at out.data (from + 148)) sum.data 8
+		out._reserve data.len
+		_copy_mem (_at out.data out.len) data.data data.len
+		out.len += data.len
+		_tar_put_zeros out:mut ((_TAR_BLOCK - data.len % _TAR_BLOCK) % _TAR_BLOCK)
+	_tar_put_zeros out:mut (_TAR_BLOCK * 2)
+	ret out
+
+fn:safe _tar_number field(ptr<u8>) width(int) -> int
+	at 0
+	while at < width and (_load (_at field at)) == 32
+		at += 1
+	from at
+	value 0
+	while at < width
+		byte _cast<int, u8> (_load (_at field at))
+		if byte < 48 or byte > 55
+			break
+		value = value * 8 + byte - 48
+		at += 1
+	isEmpty at == from
+	while at < width
+		byte _load (_at field at)
+		if byte != 0 and byte != 32
+			isEmpty = true
+		at += 1
+	if isEmpty
+		fail Error.Decode "tar: a number in a header is broken"
+	ret value
+
+fn:safe _tar_text field(ptr<u8>) width(int) -> str
+	size 0
+	while size < width and (_load (_at field size)) != 0
+		size += 1
+	if (_utf8_until field size) != size
+		fail Error.Decode "tar: a name is not UTF-8"
+	ret _str_of field size
+
+fn _tar_is_empty data(ptr<u8>) size(int) -> bool
+	at 0
+	while at < size
+		if (_load (_at data at)) != 0
+			ret false
+		at += 1
+	ret true
+
+// The files of an archive with their names, folders left out. Links, devices and names that lead out of the folder are
+// refused, so that everything here may be written to the disk as it is.
+fn:pub:safe read archive(list<u8>):ref most(int) 100000 -> list<tuple<str, list<u8>>>
+	made(list<tuple<str, list<u8>>>) []
+	seen(map<str, str>)
+	entries 0
+	at 0
+	loop
+		if archive.len - at < _TAR_BLOCK
+			fail Error.Decode "tar: the archive breaks off"
+		block _at archive.data at
+		if _tar_is_empty block _TAR_BLOCK
+			break
+		if (_tar_number:pass (_at block 148) 8) != (_tar_sum block)
+			fail Error.Decode "tar: the check sum of a header is wrong"
+		if (_tar_text:pass (_at block 257) 8) != "ustar" or (_tar_text:pass (_at block 263) 2) != "00"
+			fail Error.Decode "tar: only archives in the ustar form are read"
+		name _tar_text:pass block 100
+		folder _tar_text:pass (_at block 345) 155
+		if folder.bytes > 0
+			name = "{folder}/{name}"
+		kind _cast<int, u8> (_load (_at block 156))
+		if kind == 53 and (name.ends "/")
+			name = name cut 0 (name.bytes - 1) or ""
+		_tar_check:pass name
+		if kind == 49 or kind == 50
+			fail Error.Decode "tar: \"{name}\" is a link"
+		if kind != 0 and kind != 48 and kind != 53
+			fail Error.Decode "tar: \"{name}\" is not a plain file"
+		_tar_claim:pass seen:mut name (kind == 53)
+		entries += 1
+		if entries > most
+			fail Error.Range "tar: more than {most} files"
+		size _tar_number:pass (_at block 124) 12
+		at += _TAR_BLOCK
+		if size > archive.len - at or (kind == 53 and size > 0)
+			fail Error.Decode "tar: \"{name}\" breaks off"
+		if kind != 53
+			data _list_new<u8> size
+			_copy_mem data.data (_at archive.data at) size
+			data.len = size
+			made add (name:own, data:own)
+		at += (size + _TAR_BLOCK - 1) / _TAR_BLOCK * _TAR_BLOCK
+	if archive.len - at < _TAR_BLOCK * 2 or !(_tar_is_empty (_at archive.data at) (archive.len - at))
+		fail Error.Decode "tar: the end of the archive is broken"
+	ret made

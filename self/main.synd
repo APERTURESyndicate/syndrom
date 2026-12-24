@@ -1,0 +1,214 @@
+use std/io
+use cli
+use debug/bounds
+use debug/bridge
+use debug/checked
+use debug/code as writer
+use debug/collect
+use debug/compile
+use debug/driver
+use debug/emitted
+use debug/evals
+use debug/inspect as asking
+use debug/lowered
+use debug/parts as pieces
+use debug/shapes
+use debug/texts
+use debug/tokens
+use debug/tree
+use debug/world
+use diag
+use lex/lexer
+use parse/parser
+use parts
+use source
+
+// What test/self.test.ts asks about one file.
+fn answer what(str) path(str) files(diag.Files):mut -> result<str, list<diag.Diag>>
+	file diag.add_file files:mut path
+	text source.read:pass path file
+	code lexer.lex_file:pass file text:own
+	match what
+		"tokens" -> ret ok (tokens.show code)
+		"ast"
+			program parser.parse_program:pass file (shared code:own)
+			ret ok "{tree.show program:own}\n"
+		_ -> ret ok "?"
+
+// `synd debug tokens list.txt out`: the answers about the files of the list, one after another.
+fn debug what(str) list(str) to(str)
+	files diag.Files []
+	out ""
+	paths read_file:safe list or ""
+	for path:ref in paths split "\n"
+		if path.is_empty
+			next
+		out add "=== {path}\n"
+		match answer what path files:mut
+			ok text -> out add text
+			err diags
+				for one:ref in diags
+					out add (diag.render one files)
+					out add "\n"
+	write_file:safe to out
+		on_fail err
+			io.print_err err
+			exit 1
+
+// `synd debug world in.json out.json`: whether everything survives the way in and out.
+fn world_and_back from(str) to(str)
+	it world.read:safe from
+		on_fail why
+			io.print_err "{from}: {why}"
+			exit 1
+	text world.write:safe it or ""
+	write_file:safe to text
+		on_fail why
+			io.print_err why
+			exit 1
+
+// The parts of the driver: `synd debug modules list.txt out` and the like.
+fn answer_driver what(str) list(str) to(str) -> bool
+	text(result<str, Error>) ok ""
+	match what
+		"modules" -> text = driver.modules_of:safe list
+		"args" -> text = driver.args_of:safe list
+		"link" -> text = driver.link_of:safe list
+		"inspect" -> text = asking.answers_of:safe list
+		"shapes" -> text = shapes.shapes_of:safe list
+		"output" -> text = emitted.outputs_of:safe list
+		_ -> ret false
+	match text
+		ok found
+			write_file:safe to found
+				on_fail why
+					io.print_err why
+					exit 1
+		err why
+			io.print_err why
+			exit 1
+	ret true
+
+// `synd debug collect list.txt out`: every line of the list names a program that is read, and where its tables go.
+fn collect_all list(str)
+	paths read_file:safe list or ""
+	for line:ref in paths split "\n"
+		if line.is_empty
+			next
+		both line split "\t"
+		collect.run:safe (both.0 or "") (both.1 or "")
+			on_fail why
+				io.print_err "{line}: {why}"
+				exit 1
+
+// `synd debug check list.txt how`: the same, where the trees of the program go; `how` is `program`, `tests` or `library`.
+fn check_all list(str) how(str)
+	paths read_file:safe list or ""
+	for line:ref in paths split "\n"
+		if line.is_empty
+			next
+		both line split "\t"
+		checked.run:safe (both.0 or "") (both.1 or "") (how == "tests") (how == "library")
+			on_fail why
+				io.print_err "{line}: {why}"
+				exit 1
+
+// `synd debug texts fmt|lint|doc|page list.txt`: what these commands say about every file of the list.
+// `synd debug parts world.json parts.json out.json`: the same questions answered here.
+fn answer_parts worldPath(str) partsPath(str) to(str)
+	text pieces.answer:safe worldPath partsPath
+		on_fail why
+			io.print_err "{partsPath}: {why}"
+			exit 1
+	write_file:safe to text
+		on_fail why
+			io.print_err why
+			exit 1
+
+// `synd debug ll world.json out.ll runtime windows-x64 program`: the code of the program.
+fn write_ll from(str) to(str) runtime(str) target(str) what(str)
+	writer.write_code:safe from to runtime target what
+		on_fail why
+			io.print_err "{from}: {why}"
+			exit 1
+
+// `synd debug evals world.json questions.json out.json`: what expressions give while the program is being built.
+fn answer_evals worldPath(str) questionsPath(str) to(str)
+	text evals.answer:safe worldPath questionsPath
+		on_fail why
+			io.print_err "{questionsPath}: {why}"
+			exit 1
+	write_file:safe to text
+		on_fail why
+			io.print_err why
+			exit 1
+
+// `synd debug sir in.json out.json`: the middle form of all the functions in it, made anew.
+fn lower_again from(str) to(str)
+	it world.read:safe from
+		on_fail why
+			io.print_err "{from}: {why}"
+			exit 1
+	match (lowered.all_of it):own
+		ok made
+			text to_json:safe made or ""
+			write_file:safe to text
+				on_fail why
+					io.print_err why
+					exit 1
+		err why
+			io.print_err (diag.render (diag.taken why:own) (diag.Files (it.files clone)))
+			exit 1
+
+// `synd debug ranges in.json out`: what is known about the variables of all the functions in it.
+fn show_ranges from(str) to(str)
+	it world.read:safe from
+		on_fail why
+			io.print_err "{from}: {why}"
+			exit 1
+	write_file:safe to (bounds.show it)
+		on_fail why
+			io.print_err why
+			exit 1
+
+// `synd debug compile order`: see self/debug/compile.synd.
+fn compile_for_tests order(str)
+	told compile.answer_to:safe order
+		on_fail why
+			io.print_err why
+			exit 1
+	print told
+
+main
+	given args
+	if given.len >= 2 and given.0 == (some "debug") and given.1 == (some "cli")
+		exit (cli.run_command (given skip 2) bridge.all_parts)
+	elif given.len == 4 and given.0 == (some "debug") and given.1 == (some "world")
+		world_and_back (given.2 or "") (given.3 or "")
+	elif given.len == 4 and given.0 == (some "debug") and (answer_driver (given.1 or "") (given.2 or "") (given.3 or ""))
+		pass
+	elif given.len == 4 and given.0 == (some "debug") and given.1 == (some "texts")
+		texts.run:safe (given.2 or "") (given.3 or "")
+			on_fail why
+				io.print_err why
+				exit 1
+	elif given.len == 3 and given.0 == (some "debug") and given.1 == (some "compile")
+		compile_for_tests (given.2 or "")
+	elif given.len == 3 and given.0 == (some "debug") and given.1 == (some "collect")
+		collect_all (given.2 or "")
+	elif given.len == 5 and given.0 == (some "debug") and given.1 == (some "parts")
+		answer_parts (given.2 or "") (given.3 or "") (given.4 or "")
+	elif given.len == 7 and given.0 == (some "debug") and given.1 == (some "ll")
+		write_ll (given.2 or "") (given.3 or "") (given.4 or "") (given.5 or "") (given.6 or "")
+	elif given.len == 4 and given.0 == (some "debug") and given.1 == (some "check")
+		check_all (given.2 or "") (given.3 or "")
+	elif given.len == 5 and given.0 == (some "debug") and given.1 == (some "evals")
+		answer_evals (given.2 or "") (given.3 or "") (given.4 or "")
+	elif given.len == 4 and given.0 == (some "debug") and given.1 == (some "sir")
+		lower_again (given.2 or "") (given.3 or "")
+	elif given.len == 4 and given.0 == (some "debug") and given.1 == (some "ranges")
+		show_ranges (given.2 or "") (given.3 or "")
+	elif given.len == 4 and given.0 == (some "debug")
+		debug (given.1 or "") (given.2 or "") (given.3 or "")
+	else
+		exit (cli.run_command given parts.real)

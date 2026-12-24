@@ -1,0 +1,97 @@
+// The keys and buttons of a window by their names, and calls that hold the picture.
+use diag
+use table
+use parse/ast
+use sema/closest
+use sema/const_expr as consts
+use sema/defs as d
+use sema/program as p
+use check/cx
+
+LIBRARY:const:pub "std/gpu"
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+// The text of a string without anything put into it.
+fn:pub text_in it(ast.Expr) -> option<str>
+	match it.kind
+		ast.ExprKind.Str parts _
+			whole ""
+			for part:ref in parts
+				match part
+					ast.StrPart.Text text _ _ -> whole add text
+					_ -> ret none
+			ret some whole
+		_ -> ret none
+
+// The number of the module std/gpu, which the file must have taken.
+fn:pub gpu_module s(p.Program):mut span(diag.Span) what(str) -> result<int, diag.Wrong>
+	own s.cx.types.module
+	if (d.module_at s.defs own).path == LIBRARY
+		ret ok own
+	for _, id in (d.module_at s.defs own).scope
+		match (d.def_at s.defs id).kind
+			d.DefKind.Module module
+				if (d.module_at s.defs module).path == LIBRARY
+					s.usedImports add id
+					ret ok module
+			_ -> pass
+	ret err (wrong "E2001" span "{what} is a part of std/gpu: add `use std/gpu` at the top of the file")
+
+// The lists of names stand in std/gpu.synd: `A=65 B=66 …`.
+fn:pub input_code s(p.Program):mut isKey(bool) name(str) span(diag.Span) -> result<int, diag.Wrong>
+	gpu gpu_module:pass s:mut span name
+	names(list<str>) []
+	for pair in ((list_of s gpu isKey) split " ")
+		parts pair split "="
+		known parts get_clone 0 or ""
+		if known == name
+			ret ok ((parts get_clone 1 or "").to_int or 0)
+		names add known:own
+	near(option<str>) none
+	small name lower
+	for known:ref in names
+		if near.is_none and known.lower == small
+			near = some (known clone)
+	if near.is_none
+		near = closest.closest_name name names
+	what "mouse buttons"
+	advice "there are: {names join ", "}"
+	if isKey
+		what = "keys"
+		advice = "key names are listed in docs/std-gpu.md"
+	match near
+		some known -> advice = "did you mean `{known}`?"
+		none -> pass
+	ret err (wrong "E7001" span "there is no {what} `{name}`; {advice}")
+
+fn list_of s(p.Program) gpu(int) isKey(bool) -> str
+	name "_GPU_BUTTONS"
+	if isKey
+		name = "_GPU_KEYS"
+	id (d.module_at s.defs gpu).scope get_clone name or -1
+	match (d.def_at s.defs id).kind
+		d.DefKind.Const number
+			match (d.const_at s.defs number).decl
+				some decl
+					match (consts.init_of decl)
+						some init -> ret (text_in init) or ""
+						none -> pass
+				none -> pass
+		_ -> pass
+	ret ""
+
+// They read or write files on the spot; other functions that wait are marked with `:cut`.
+fn is_slow_call name(str) -> bool
+	ret name == "read_file" or name == "write_file" or name == "load_texture"
+
+// Whatever waits inside `frame` holds the picture.
+fn:pub check_slow s(p.Program):mut one(d.Fn) span(diag.Span)
+	if s.cx.timedIn != (some s.cx.frame) or !one.isStd
+		ret unit
+	isSlow is_slow_call one.name
+	if !isSlow and (d.module_at s.defs one.module).path != LIBRARY
+		isSlow = (d.has_marker one "cut") and one.name != "exit"
+	if isSlow
+		p.warn s:mut false "W7001" span "`{one.name}` in a frame holds up the picture until it finishes: move it into a `task` or before the loop"

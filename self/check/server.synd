@@ -1,0 +1,477 @@
+// The block `server` with its routes. Everything that can be known about them is checked here; the work itself is
+// done by std/net.synd, whose hooks start with `_server_`.
+use std/regex
+use diag
+use table
+use wide
+use parse/ast
+use parse/walk
+use sema/defs as d
+use sema/hir
+use sema/program as p
+use sema/types as t
+use check/calls
+use check/cx
+use check/flow
+use check/results
+use check/tasks
+use check/values
+
+LIBRARY:const "std/net"
+METHODS:const:words [get, post, put, patch, delete, head, options, ws]
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+// A part of the path between two `/`; `name` is empty when it is not a parameter.
+struct Part
+	text(str)
+	name(str)
+	isTail(bool)
+
+struct Route
+	method(str)
+	text(str)
+	parts(list<Part>)
+	// The number among the parts of the server.
+	source(int)
+	span(diag.Span)
+
+fn:pub server_stmt s(p.Program):mut markers(list<ast.Marker>) args(list<ast.Arg>) parts(list<ast.ServerPart>) onFail(option<ast.OnFail>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	if (cx.is_build_time s)
+		ret err (wrong "E4001" span "there is no network at build time: a `server` cannot start here")
+	isSafe false
+	isPass false
+	for marker:ref in markers
+		match marker.name
+			"safe" -> isSafe = true
+			"pass" -> isPass = true
+			_ -> ret err (wrong "E1101" marker.span "`server` has no `:{marker.name}` marker, only `:safe` and `:pass`")
+	match onFail
+		some handler
+			if !isSafe and !isPass
+				ret err (wrong "E1101" handler.span "without `:safe` a failure of `server` stops the program; with `on_fail` write `server:safe`")
+		none
+			if isSafe and !isPass
+				ret err (wrong "E2301" span "the error of `server:safe` gets lost: add `on_fail` or `:pass`")
+	net net_module:pass s:mut span
+	site calls.plain_site "server" (calls.split_marks args) span
+	site.isSafe = true
+	made calls.call_fns:pass s:mut (calls.std_fns s LIBRARY "_server_plan") site:own
+	if isPass
+		cx.open_scope s:mut
+		plan results.unwrap_pass:pass s:mut made:own span
+		all served:pass s:mut net parts plan:own span
+		cx.close_scope s:mut
+		ret ok all:own
+	match onFail
+		none
+			cx.open_scope s:mut
+			plan or_stop:pass s:mut made:own span
+			all served:pass s:mut net parts plan:own span
+			cx.close_scope s:mut
+			ret ok all:own
+		some handler
+			// After the handler the program goes on without the server.
+			over cx.new_label s:mut t.Type.Unit
+			cx.open_scope s:mut
+			plan tasks.or_handled:pass s:mut made:own handler over span
+			all served:pass s:mut net parts plan:own span
+			cx.close_scope s:mut
+			if !(cx.is_used s over)
+				ret ok all:own
+			ret ok (cx.label_of over all:own t.Type.Unit span)
+
+// The plan itself; without it the program stops.
+fn or_stop s(p.Program):mut made(hir.Hir):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	plan t.arg_at made.type 0
+	opened results.open s:mut made:own span
+	good results.value_in:pass s:mut opened span
+	cause (results.error_in:pass s:mut opened span) or (results.missing_error s span)
+	stop net_call s "cannot" [cause:own] span
+	ret ok (results.close s:mut opened:own good:own stop:own plan:own span)
+
+fn net_call s(p.Program) name(str) args(list<hir.Hir>):own span(diag.Span) -> hir.Hir
+	ret values.call_in s LIBRARY "_server_{name}" [] args:own span
+
+fn net_module s(p.Program):mut span(diag.Span) -> result<int, diag.Wrong>
+	for _, id in (cx.module_of s).scope
+		match (d.def_at s.defs id).kind
+			d.DefKind.Module module
+				if (d.module_at s.defs module).path == LIBRARY
+					s.usedImports add id
+					ret ok module
+			_ -> pass
+	ret err (wrong "E2001" span "`server` is a part of std/net: add `use std/net` at the top of the file")
+
+fn net_type s(p.Program) net(int) name(str) -> t.Type
+	id (d.module_at s.defs net).scope get_clone name or 0
+	match (d.def_at s.defs id).kind
+		d.DefKind.Adt adt -> ret d.adt_type (d.adt_at s.defs adt) []
+		_ -> ret t.Type.Error
+
+// Puts the routes into the plan and runs it. `server` inside is a handle to what runs.
+fn served s(p.Program):mut net(int) parts(list<ast.ServerPart>) made(hir.Hir):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	type made.type clone
+	first cx.hidden s:mut "plan" (type clone) span
+	start [(cx.let_of first made:own span)]
+	handle net_call s "handle" [(cx.look s:mut (cx.read_local s:mut first span))] span
+	server cx.declare:pass s:mut (ast.Ident "server" span) (handle.type clone) cx.plain
+	hide s:mut server
+	start add (cx.let_of server handle:own span)
+	// The routes look at `server`, so what holds them goes first.
+	plan cx.hidden s:mut "plan" type:own span
+	kept cx.take:pass s:mut (cx.read_local s:mut first span)
+	start add (cx.let_of plan kept:own span)
+	outer s.cx.net
+	s.cx.net = some net
+	got(result<list<hir.Hir>, diag.Wrong>) put_routes s:mut net parts plan span
+	s.cx.net = outer
+	start add got:pass
+	start add (net_call s "run" [(cx.borrow:pass s:mut (cx.read_local s:mut plan span) true)] span)
+	ret ok (cx.block_of start:own none span)
+
+fn hide s(p.Program):mut id(int)
+	local table.edit s.cx.locals:mut id
+	local.isHidden = true
+
+fn put_routes s(p.Program):mut net(int) parts(list<ast.ServerPart>) plan(int) span(diag.Span) -> result<list<hir.Hir>, diag.Wrong>
+	steps(list<hir.Hir>) []
+	routes(list<Route>) []
+	for at, one:ref in parts
+		match one.route
+			some route
+				match (p.keep s:mut (read_route one route at))
+					some known -> routes add known:own
+					_ -> pass
+			none
+				depth flow.depth s
+				got(result<hir.Hir, diag.Wrong>) put_before s:mut net one plan span
+				match (p.keep s:mut got:own)
+					some step -> steps add step:own
+					_ -> flow.rewind s:mut depth
+	check_conflicts:pass routes
+	for at in (by_precision routes)
+		route(ref Route) table.at routes at
+		depth flow.depth s
+		got(result<hir.Hir, diag.Wrong>) put_route s:mut net (table.at parts route.source) route plan span
+		match (p.keep s:mut got:own)
+			some step -> steps add step:own
+			_ -> flow.rewind s:mut depth
+	ret ok steps
+
+fn put_before s(p.Program):mut net(int) one(ast.ServerPart) plan(int) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	into cx.borrow:pass s:mut (cx.read_local s:mut plan span) true
+	check answerer:pass s:mut net one "before" []
+	ret ok (net_call s "before" [into:own, check:own] one.span)
+
+fn put_route s(p.Program):mut net(int) one(ast.ServerPart) route(Route) plan(int) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	name "route {route.method} \"{route.text}\""
+	into cx.borrow:pass s:mut (cx.read_local s:mut plan span) true
+	path cx.look s:mut (cx.str_at s route.text route.span)
+	if route.method == "ws"
+		talk talker:pass s:mut net one name route.parts
+		ret ok (net_call s "chat" [into:own, path:own, talk:own] route.span)
+	act answerer:pass s:mut net one name route.parts
+	method cx.look s:mut (cx.str_at s route.method.upper route.span)
+	ret ok (net_call s "route" [into:own, method:own, path:own, act:own] route.span)
+
+fn name_of one(ast.ServerPart) -> str
+	match one.name
+		some name -> ret name.name clone
+		none -> ret ""
+
+// What answers a request, or looks at it before that.
+fn answerer s(p.Program):mut net(int) one(ast.ServerPart) name(str) parts(list<Part>) -> result<hir.Hir, diag.Wrong>
+	span one.span
+	owner p.plain_owner name
+	owner.okType = net_type s net "Response"
+	owner.answers = p.Answers.Route
+	if one.route.is_none
+		owner.okType = cx.lang_type s "option" [(owner.okType clone)]
+		owner.answers = p.Answers.Before
+	gives results.result_of s owner.okType
+	owner.gives = gives clone
+	owner.isSafe = true
+	named name_of one
+	if named != "" and one.route.is_some
+		check_params:pass s one.body named false parts
+	request t.ref_of (net_type s net "Request") true
+	aside cx.enter_frame s:mut owner:own [] none
+	got(result<Inside, diag.Wrong>) answering s:mut one (request clone) span
+	frame cx.leave_frame s:mut aside:own
+	ret ok (closure_of frame got:pass request:own gives:own span)
+
+struct Inside
+	param(int)
+	body(hir.Hir)
+
+fn closure_of frame(int) inside(Inside):own takes(t.Type):own gives(t.Type):own span(diag.Span) -> hir.Hir
+	match inside:own
+		Inside param body -> ret hir.make (hir.HirKind.Closure frame [param] (shared body:own)) (t.fn_type [takes:own] gives:own) span
+
+fn param_of s(p.Program):mut one(ast.ServerPart) other(str) type(t.Type):own -> result<int, diag.Wrong>
+	match one.name
+		some name -> ret cx.declare s:mut name type:own cx.plain
+		none -> ret ok (cx.hidden s:mut other type:own one.span)
+
+fn answering s(p.Program):mut one(ast.ServerPart) request(t.Type):own span(diag.Span) -> result<Inside, diag.Wrong>
+	param param_of:pass s:mut one "request" request:own
+	if one.route.is_some
+		gives s.cx.owner.gives clone
+		ret ok (Inside param (p.body:pass s:mut one.body gives span))
+	body p.body:pass s:mut one.body t.Type.Unit span
+	if (t.is_never body.type)
+		ret ok (Inside param body:own)
+	end flow.finish s (no_answer s span) span
+	ret ok (Inside param (cx.block_of [body:own, end:own] none span))
+
+// What talks by WebSocket; the socket closes together with it.
+fn talker s(p.Program):mut net(int) one(ast.ServerPart) name(str) parts(list<Part>) -> result<hir.Hir, diag.Wrong>
+	span one.span
+	owner p.plain_owner name
+	gives results.result_of s t.Type.Unit
+	owner.gives = gives clone
+	owner.isSafe = true
+	socket net_type s net "WebSocket"
+	named name_of one
+	if named != ""
+		check_params:pass s one.body named true parts
+	outer s.cx.net
+	s.cx.net = none
+	aside cx.enter_frame s:mut owner:own [] none
+	got(result<Inside, diag.Wrong>) talking s:mut one (socket clone) span
+	frame cx.leave_frame s:mut aside:own
+	s.cx.net = outer
+	ret ok (closure_of frame got:pass socket:own gives:own span)
+
+fn talking s(p.Program):mut one(ast.ServerPart) socket(t.Type):own span(diag.Span) -> result<Inside, diag.Wrong>
+	param param_of:pass s:mut one "socket" socket:own
+	gives s.cx.owner.gives clone
+	ret ok (Inside param (p.body:pass s:mut one.body gives span))
+
+fn no_answer s(p.Program) span(diag.Span) -> hir.Hir
+	ret hir.make (hir.HirKind.Make 1 []) (s.cx.owner.okType clone) span
+
+// `ret 200 "pong"`, `ret 204`, `ret (json_response x)`.
+fn:pub answer s(p.Program):mut given(list<shared<ast.Expr>>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	isBefore s.cx.owner.answers == p.Answers.Before
+	if given.is_empty
+		if isBefore
+			ret ok (flow.finish s (no_answer s span) span)
+		ret err (wrong "E2101" span "a route answers with `ret`: `ret 200 \"text\"` or `ret 204`")
+	if given.len > 1
+		ret err (wrong "E1101" (table.at given 1).span "the status and the body of a response are separated by a space: ret 200 \"text\"")
+	sent status_and_body s (table.at given 0)
+	check_status:pass (table.at sent 0).value
+	last sent.len - 1
+	body (table.at sent last).value clone
+	if !(is_int body)
+		it p.expr:pass s:mut body none
+		check_body:pass s it body.span (sent.len == 1)
+		arg table.edit sent:mut last
+		arg.it = some it:own
+	made calls.call_std:pass s:mut LIBRARY "_reply" "ret" sent:own span
+	if isBefore
+		made = hir.make (hir.HirKind.Make 0 [made:own]) (s.cx.owner.okType clone) span
+	ret ok (flow.finish s made:own span)
+
+fn is_int it(ast.Expr) -> bool
+	match it.kind
+		ast.ExprKind.Int _ -> ret true
+		_ -> ret false
+
+fn check_status it(ast.Expr) -> result<unit, diag.Wrong>
+	match it.kind
+		ast.ExprKind.Int value
+			if (wide.less value (wide.of 200)) or (wide.less (wide.of 599) value)
+				ret err (wrong "E2101" it.span "a response status is from 200 to 599, but this is {wide.show value}")
+		_ -> pass
+	ret ok
+
+fn check_body s(p.Program) it(hir.Hir) span(diag.Span) isAlone(bool) -> result<unit, diag.Wrong>
+	type t.deref_type it.type
+	if (t.is_error type) or (t.is_never type) or (type == t.int_type and isAlone)
+		ret ok
+	if (t.is_str type) or (t.is_adt type t.Lang.Buf) or (t.is_adt type t.Lang.Response)
+		ret ok
+	cx.reject_wrapped:pass s it "the response body needs the value itself"
+	ret err (wrong "E2101" span "a response body is a string, a buf<u8> or a ready response, but this is `{cx.show s type}`: for example, `ret 200 (json_response x)`")
+
+// A number before another value is the status.
+fn status_and_body s(p.Program) it(shared<ast.Expr>) -> list<calls.CallArg>
+	match it.kind
+		ast.ExprKind.Seq head args
+			if (is_status s head)
+				made [(plain_arg head)]
+				made add (calls.split_marks args)
+				ret made
+			ret [(plain_arg it)]
+		_ -> ret [(calls.split_mark (ast.Arg none (it clone)))]
+
+fn plain_arg it(shared<ast.Expr>) -> calls.CallArg
+	ret calls.CallArg (it clone) none none none false
+
+fn is_status s(p.Program) head(ast.Expr) -> bool
+	match head.kind
+		ast.ExprKind.Int _ -> ret true
+		ast.ExprKind.Name name
+			match (cx.lookup_local s name)
+				some id -> ret (t.deref_type (cx.local_type s id)) == t.int_type
+				none -> ret false
+		_ -> ret false
+
+// Paths.
+
+fn read_route one(ast.ServerPart) route(ast.Route) at(int) -> result<Route, diag.Wrong>
+	method(ref ast.Ident) route.method
+	if !(METHODS has method.name)
+		ret err (wrong "E2001" method.span "there is no method `{method.name}`; there are: {METHODS join ", "}")
+	if method.name == "ws" and one.name.is_none
+		ret err (wrong "E1101" method.span "a `ws` route needs a name for the socket: route ws \"/chat\" client")
+	span route.path.span
+	match route.path.kind
+		ast.ExprKind.Str parts _
+			match (values.plain_text parts)
+				some text -> ret ok (Route (method.name clone) (text clone) (read_template:pass text span) at span)
+				none -> ret err (wrong "E1101" span "the path of a route is known in advance: a parameter is written in double braces, {{{{id}}}}")
+		_ -> ret err (wrong "E1101" span "a path in quotes follows the method: route get \"/ping\" req")
+
+fn read_template text(str) span(diag.Span) -> result<list<Part>, diag.Wrong>
+	other_re:regex raw "[?#\s]"
+	param_re:regex raw "^\{[\p{L}_][\p{L}\p{N}_]*(\.\.\.)?\}$"
+	if !(text starts "/")
+		ret err (wrong "E1101" span "the path of a route starts with `/`")
+	if (other_re has_match text)
+		ret err (wrong "E1101" span "the path of a route has no `?`, `#` or spaces: what follows `?` is in `query`")
+	if text has "%"
+		ret err (wrong "E1101" span "the path of a route is written already decoded, without `%`")
+	pieces (text slice 1 (text.len - 1) or "") split "/"
+	parts(list<Part>) []
+	for at, piece:ref in pieces
+		if piece starts ":"
+			name piece slice 1 (piece.len - 1) or ""
+			if name.is_empty
+				name = "id"
+			ret err (wrong "E1101" span "a path parameter is written in double braces: `/{{{{{name}}}}}`, not `{piece}`")
+		if !(piece has "{{") and !(piece has "}}")
+			parts add (Part (piece clone) "" false)
+			next
+		if !(param_re has_match piece)
+			ret err (wrong "E1101" span "a parameter takes a whole segment of the path: `/{{{{id}}}}`, not `{piece}`")
+		isTail piece ends "...}}"
+		size piece.len - 2
+		if isTail
+			size -= 3
+		name piece slice 1 size or ""
+		if isTail and at < pieces.len - 1
+			ret err (wrong "E1101" span "`{piece}` takes the whole rest of the path and comes last")
+		for known:ref in parts
+			if known.name == name
+				ret err (wrong "E2001" span "parameter `{name}` is repeated in the path")
+		parts add (Part (piece clone) name:own isTail)
+	ret ok parts
+
+// The numbers of the routes in the order in which they are asked: `/user/me` before `/user/{id}`, and that one before
+// `/user/{rest...}`; a path that ends earlier goes first.
+fn by_precision routes(list<Route>) -> list<int>
+	ranks(list<tuple<list<int>, int>>) []
+	for at, route:ref in routes
+		rank(list<int>) []
+		for part:ref in route.parts
+			if part.name == ""
+				rank add 1
+			elif part.isTail
+				rank add 3
+			else
+				rank add 2
+		ranks add (rank:own, at)
+	ranks sort
+	order(list<int>) []
+	for one:ref in ranks
+		order add one.1
+	ret order
+
+fn shape_of route(Route) -> str
+	shape(list<str>) []
+	for part:ref in route.parts
+		if part.name == ""
+			shape add "={part.text}"
+		elif part.isTail
+			shape add "..."
+		else
+			shape add "*"
+	ret "{route.method} {shape join "/"}"
+
+fn check_conflicts routes(list<Route>) -> result<unit, diag.Wrong>
+	known(map<str, int>)
+	for at, route:ref in routes
+		shape shape_of route
+		match known.(shape)
+			some number
+				other(ref Route) table.at routes number
+				ret err (wrong "E2001" route.span "route `{other.text}` on line {other.span.line} already answers `{route.method} {route.text}`")
+			none -> known set shape:own at
+	ret ok
+
+// `req.params get "id"` has to name a parameter of the path. In a conversation it is `client.request.params`.
+fn check_params s(p.Program) body(list<ast.Stmt>) named(str) isSocket(bool) parts(list<Part>) -> result<unit, diag.Wrong>
+	names(list<str>) []
+	for part:ref in parts
+		if part.name != ""
+			names add (part.name clone)
+	found(option<ast.Ident>) none
+	seen fn capture [named:ref, names:ref, found:mut] it(ref ast.Expr) => is_unknown_param it named isSocket names found:mut
+	look walk.Look ((table.at s.trees s.cx.types.module) clone) (fn _it(ref ast.Stmt) => false) seen:own
+	walk.in_stmts look body
+	drop look:own
+	match found
+		some wanted
+			advice "it has none"
+			if !names.is_empty
+				advice = "there are: {names join ", "}"
+			ret err (wrong "E2001" wanted.span "the route path has no parameter `{wanted.name}`; {advice}")
+		none -> ret ok
+
+fn is_unknown_param it(ast.Expr) named(str) isSocket(bool) names(list<str>) found(option<ast.Ident>):mut -> bool
+	match it.kind
+		ast.ExprKind.Seq head args
+			if args.len < 2 or !(is_params head named isSocket)
+				ret false
+			how name_in (table.at args 0).value
+			if how != "get" and how != "get_clone" and how != "has"
+				ret false
+			key(ref ast.Expr) (table.at args 1).value
+			match (text_of key)
+				some wanted
+					if names has wanted
+						ret false
+					found = some (ast.Ident wanted:own key.span)
+					ret true
+				_ -> ret false
+		_ -> ret false
+
+fn text_of key(ast.Expr) -> option<str>
+	match key.kind
+		ast.ExprKind.Str parts _
+			if parts.len != 1
+				ret none
+			ret values.plain_text parts
+		_ -> ret none
+
+fn name_in it(ast.Expr) -> str
+	match it.kind
+		ast.ExprKind.Name name -> ret name clone
+		_ -> ret ""
+
+fn is_params head(ast.Expr) named(str) isSocket(bool) -> bool
+	match head.kind
+		ast.ExprKind.Field base name
+			if name.name != "params"
+				ret false
+			if !isSocket
+				ret (name_in base) == named
+			match base.kind
+				ast.ExprKind.Field socket field -> ret field.name == "request" and (name_in socket) == named
+				_ -> ret false
+		_ -> ret false

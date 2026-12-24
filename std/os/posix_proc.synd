@@ -1,0 +1,440 @@
+// Starting other programs and talking to them, for std/proc on systems with the calls of POSIX.
+extern "c" "libc"
+	fn posix_spawn_file_actions_init actions(ptr<u64>) -> i32
+	fn posix_spawn_file_actions_destroy actions(ptr<u64>) -> i32
+	fn posix_spawn_file_actions_adddup2 actions(ptr<u64>) from(i32) to(i32) -> i32
+	fn posix_spawn_file_actions_addchdir_np actions(ptr<u64>) folder(ptr<u8>) -> i32
+	fn posix_spawnattr_init settings(ptr<u64>) -> i32
+	fn posix_spawnattr_destroy settings(ptr<u64>) -> i32
+	fn posix_spawnattr_setflags settings(ptr<u64>) flags(i16) -> i32
+	fn posix_spawnattr_setsigdefault settings(ptr<u64>) signals(ptr<u64>) -> i32
+	fn posix_spawnattr_setsigmask settings(ptr<u64>) signals(ptr<u64>) -> i32
+	fn sigemptyset signals(ptr<u64>) -> i32
+	fn sigaddset signals(ptr<u64>) signal(i32) -> i32
+	fn waitpid id(i32) status(ptr<i32>) how(i32) -> i32
+	fn kill id(i32) signal(i32) -> i32
+	fn access path(ptr<u8>) what(i32) -> i32
+	fn read file(i32) to(ptr<u8>) size(int) -> int
+	fn write file(i32) from(ptr<u8>) size(int) -> int
+	fn close file(i32) -> i32
+	fn strlen text(ptr<u8>) -> int
+
+// Where programs are when the environment does not say it.
+_PROC_FOLDERS:const "/usr/local/bin:/usr/bin:/bin"
+// 128 and the number of the signal.
+_os_proc_BREAK_CODE:const 130
+// Which streams of a program come here: none, its input and output, its errors too. The others are those of this program.
+_PROC_NONE:const 0
+_PROC_TALK:const 1
+_PROC_ALL:const 2
+// No structure of the C library that is needed here is larger, in words.
+_PROC_ROOM:const 64
+
+// The files of a child; a null one is closed or was never there.
+struct _os_proc_Child
+	// It can be read when the program has ended.
+	process(ptr<u8>)
+	input(ptr<u8>)
+	output(ptr<u8>)
+	error(ptr<u8>)
+	id(int)
+	// The thread of the task has been asked to hear about them.
+	isHeard(bool)
+	// Where its number stands for the handler of signals, or null.
+	ward(ptr<int>)
+
+fn:safe _os_proc_no_zero text(str):ref
+	if text has "\u{0}"
+		fail Error.IO "there is a zero character in the start arguments"
+
+// The file of a program: a name alone is looked for in the folders of PATH only, never in the current one.
+fn:safe _os_proc_find program(str):ref -> str
+	_os_proc_no_zero:pass program
+	if program has "/"
+		full program clone
+		if (program._byte 0) != 47
+			// As it is written: a `..` after a link means what is above the target.
+			here _os_fs_current_dir:pass
+			full = "{here}/{program}"
+		found _os_fs_attributes:pass full
+		if found >= 0 and (_and found 0x10) == 0
+			ret full
+	elif program.len > 0
+		folders _PROC_FOLDERS
+		given _os_env_raw "PATH"
+		if !(_is_null given)
+			folders = _str_of given (strlen given)
+		for folder in (folders split ":")
+			// An empty one would be the current folder, and one that is no text cannot be named.
+			if !(folder starts "/") or !(_os_fs_is_text folder)
+				next
+			full "{folder}/{program}"
+			named _os_path full
+			found _sys_stat _sys_HERE named.items.data true
+			if (_os_fs_is found.mode _os_fs_FILE) and (access named.items.data 1) == 0
+				ret full
+	fail Error.IO "{program}: program not found"
+
+// The arguments, each with a zero at its end; the first is the program itself.
+fn:safe _os_proc_line program(str):ref args(list<str>):ref -> str
+	line "{program}\u{0}"
+	for arg:ref in args
+		_os_proc_no_zero:pass arg
+		line add arg
+		line._put_byte 0
+	ret line
+
+fn:safe _os_proc_system_shell -> str
+	ret "/bin/sh"
+
+fn _os_proc_shell_line shell(str):ref command(str):ref -> str
+	// A command that begins with a minus is no option of the shell.
+	ret "{shell}\u{0}-c\u{0}--\u{0}{command}\u{0}"
+
+// The variables of this process with the changes laid over them, each with a zero at its end; none when nothing changes.
+fn:safe _os_proc_environment changes(map<str, str>):ref unset(list<str>):ref isClear(bool) -> option<str>
+	if !isClear and changes.len == 0 and unset.len == 0
+		ret none
+	made ""
+	each _sys_environment
+	while !isClear and !(_is_null (_load each))
+		entry _load each
+		size strlen entry
+		name 0
+		while name < size and (_load (_at entry name)) != 61
+			name += 1
+		known _view entry name
+		if !(changes has known) and !(unset has known)
+			made._put entry (size + 1)
+		each = _at each 1
+	for name, value in changes
+		if name.len == 0 or (name has "=") or (name has "\u{0}") or (value has "\u{0}")
+			fail Error.IO "invalid environment variable `{name}`"
+		made add "{name}={value}\u{0}"
+	ret some made
+
+// Where every text of the line begins, and a null at the end.
+fn _os_proc_texts line(str):ref -> list<ptr<u8>>
+	found(list<ptr<u8>>) []
+	at 0
+	while at < line.len
+		found add (_at line.data at)
+		at += (strlen (_at line.data at)) + 1
+	found add (_null<u8>)
+	ret found
+
+fn _os_proc_close file(ptr<u8>):mut
+	if !(_is_null file)
+		_os_wait_close file
+		file = _null<u8>
+
+fn:safe _os_proc_start program(str):ref line(str):ref folder(str):ref environment(option<str>):ref streams(int) -> _os_proc_Child
+	if folder.len > 0
+		named _os_path folder
+		if !(_os_fs_is (_sys_stat _sys_HERE named.items.data true).mode _os_fs_FOLDER)
+			fail Error.IO "{folder}: there is no such folder"
+	_os_proc_forget_left
+	child _os_proc_Child (_null<u8>) (_null<u8>) (_null<u8>) (_null<u8>) 0 false (_null<int>)
+	theirs(list<i32>) []
+	match _os_proc_open:safe child:mut theirs:mut streams
+		ok _ -> pass
+		err wrong
+			_os_proc_close_all theirs
+			_os_proc_release child:mut
+			fail wrong
+	before _atomic_load (_word _PROC_BREAK)
+	code _os_proc_spawn program line folder environment theirs child.id:mut
+	_os_proc_close_all theirs
+	if code != 0
+		_os_proc_release child:mut
+		fail _os_error program (_cast<u32, i32> code)
+	child.ward = _os_proc_ward child.id
+	// A request to end that has come in between has not found the program.
+	now _atomic_load (_word _PROC_BREAK)
+	if now != before and now != 2
+		kill (_cast<i32, int> child.id) (_cast<i32, int> now)
+	number _sys_process_file child.id
+	if number < 0
+		wrong _os_code
+		kill (_cast<i32, int> child.id) 9
+		_os_proc_release child:mut
+		fail _os_error program wrong
+	child.process = _os_wait_new number
+	ret child
+
+// Puts the number where the handler of signals looks for it.
+fn _os_proc_ward id(int) -> ptr<int>
+	_lock (_word _PROC_LEFT_LOCK)
+	first _word _PROC_WARDS
+	block _load first
+	place _null<int>
+	while block != 0 and (_is_null place)
+		room _bit_cast<ptr<int>, int> block
+		place = _os_proc_free_place room
+		block = _load room
+	if _is_null place
+		room _alloc<int> 64
+		_zero_mem room 64
+		_store room (_load first)
+		place = _at room 1
+		_atomic_store first (_bit_cast<int, ptr<int>> room)
+	_atomic_store place id
+	_unlock (_word _PROC_LEFT_LOCK)
+	ret place
+
+fn _os_proc_free_place room(ptr<int>) -> ptr<int>
+	for at in 1..63
+		if (_atomic_load (_at room at)) == 0
+			ret _at room at
+	ret _null<int>
+
+fn _os_proc_close_all files(list<i32>):ref
+	for file in files
+		close file
+
+// The pipes: our ends go to the child, those of the program to the list.
+fn:safe _os_proc_open child(_os_proc_Child):mut theirs(list<i32>):mut streams(int)
+	if streams == _PROC_NONE
+		ret
+	child.input = _os_proc_pipe:pass theirs:mut true
+	child.output = _os_proc_pipe:pass theirs:mut false
+	if streams == _PROC_ALL
+		child.error = _os_proc_pipe:pass theirs:mut false
+
+fn:safe _os_proc_pipe theirs(list<i32>):mut isInput(bool) -> ptr<u8>
+	ends(array<i32, 2>)
+	if !(_sys_pipe_open ends._first)
+		fail _os_error "pipe" _os_code
+	from _load ends._first
+	to _load (_at ends._first 1)
+	if isInput
+		theirs add from
+		_sys_never_wait to
+		ret _os_wait_new to
+	theirs add to
+	_sys_never_wait from
+	ret _os_wait_new from
+
+// Zero, or the code of the error.
+fn _os_proc_spawn program(str):ref line(str):ref folder(str):ref environment(option<str>):ref theirs(list<i32>):ref id(int):mut -> i32
+	_sys_keep_files
+	_sys_keep_ends
+	actions _alloc<u64> _PROC_ROOM
+	settings _alloc<u64> _PROC_ROOM
+	signals _alloc<u64> _PROC_ROOM
+	posix_spawn_file_actions_init actions
+	posix_spawnattr_init settings
+	at 0
+	while at < theirs.len
+		posix_spawn_file_actions_adddup2 actions (_load (_at theirs.data at)) (_cast<i32, int> at)
+		at += 1
+	_sys_spawn_rest actions theirs.len
+	cwd _os_path folder
+	if folder.len > 0
+		posix_spawn_file_actions_addchdir_np actions cwd.items.data
+	// This program does not want to die of a pipe that nobody reads; others count on that. Nor are any signals held back.
+	sigemptyset signals
+	posix_spawnattr_setsigmask settings signals
+	sigaddset signals 13
+	posix_spawnattr_setsigdefault settings signals
+	posix_spawnattr_setflags settings _sys_SPAWN_FLAGS
+	path _os_path program
+	texts _os_proc_texts line
+	variables(list<ptr<u8>>) []
+	from _sys_environment
+	match environment
+		some text
+			variables = _os_proc_texts text
+			from = variables.data
+		none -> pass
+	made(i32) 0
+	code _sys_spawn (_addr made) path.items.data actions settings texts.data from
+	if code == 0
+		id = _cast<int, i32> made
+	posix_spawn_file_actions_destroy actions
+	posix_spawnattr_destroy settings
+	_free actions _PROC_ROOM
+	_free settings _PROC_ROOM
+	_free signals _PROC_ROOM
+	ret code
+
+// Appends what waits in the pipe, without waiting: the number of bytes, or -1 when nobody will write again.
+fn _os_proc_read pipe(ptr<u8>) into(list<u8>):mut -> int
+	done 0
+	while done < 1048576
+		into._reserve 65536
+		got read (_os_wait_number pipe) (_at into.data into.len) 65536
+		if got > 0
+			into.len += got
+			done += got
+		elif got == 0
+			if done == 0
+				ret -1
+			break
+		elif _sys_errno != 4
+			break
+	ret done
+
+// Writes what the pipe takes now: the number of bytes, or -1 when the child reads no more.
+fn _os_proc_write pipe(ptr<u8>) data(ptr<u8>) size(int) -> int
+	loop
+		got write (_os_wait_number pipe) data size
+		if got >= 0
+			ret got
+		code _sys_errno
+		if code == _sys_AGAIN
+			ret 0
+		if code != 4
+			ret -1
+
+// Waits until there may be something to take or, when `isSending`, room to give, when `isAwaited` also until the program
+// ends, and not after the moment `until`, zero for as long as it takes.
+fn:safe:cut _os_proc_rest child(_os_proc_Child):mut isSending(bool) isAwaited(bool) until(int)
+	if !child.isHeard
+		child.isHeard = true
+		for file in [child.input, child.output, child.error, child.process]
+			if !(_is_null file) and !(_os_wait_begin file)
+				fail _os_error "pipe" _os_code
+	waits(list<_os_Wait>) []
+	if isSending and !(_is_null child.input)
+		waits add (_os_Wait child.input true)
+	if !(_is_null child.output)
+		waits add (_os_Wait child.output false)
+	if !(_is_null child.error)
+		waits add (_os_Wait child.error false)
+	if isAwaited
+		waits add (_os_Wait child.process false)
+	_os_wait_any waits until
+
+// The exit code of a program that has ended; one that a signal has ended has 128 and the number of the signal, as in the
+// shell. Its number is not given to another process until the release.
+fn _os_proc_code child(_os_proc_Child):ref -> option<int>
+	answer(array<i32, 32>)
+	from answer._first
+	_zero_mem from 32
+	loop
+		if (_sys_ask_end child.id (_os_wait_number child.process) from) == 0
+			break
+		// Somebody else has asked first, so nobody knows it now.
+		if _sys_errno != 4
+			ret some (-1)
+	kind _load (_at from _sys_END_KIND)
+	code _cast<int, i32> (_load (_at from _sys_END_CODE))
+	if (_load from) == 0
+		ret none
+	if kind == 1
+		ret some code
+	ret some (128 + code)
+
+// Asks the program to end; false when the system has no way to do that.
+fn _os_proc_ask child(_os_proc_Child):ref -> bool
+	kill (_cast<i32, int> child.id) 15
+	ret true
+
+// Stops the program and all that it has started. They are halted first, or new ones would come while the old ones go.
+fn _os_proc_kill child(_os_proc_Child):ref
+	if (_os_proc_code child).is_some
+		ret
+	kill (_cast<i32, int> child.id) _sys_STOP
+	family(list<int>) [child.id]
+	isGrowing true
+	while isGrowing
+		isGrowing = false
+		all _sys_processes
+		at 0
+		while at < all.len
+			id _load (_at all.data at)
+			above _load (_at all.data (at + 1))
+			at += 2
+			if (family has above) and !(family has id)
+				kill (_cast<i32, int> id) _sys_STOP
+				family add id
+				isGrowing = true
+	isAllowed true
+	for id in family
+		if (kill (_cast<i32, int> id) 9) != 0 and id == child.id
+			isAllowed = false
+	// The end takes a moment; after this the files of the child are free.
+	if isAllowed
+		_os_proc_rest_after_kill child
+
+fn _os_proc_rest_after_kill child(_os_proc_Child):ref
+	until _os_now + 5000000000
+	while (_os_proc_code child).is_none and _os_now < until
+		if _has_tasks
+			_task_sleep 200000 _place
+		else
+			_os_poll (_os_wait_number child.process) false 5000
+
+fn _os_proc_release child(_os_proc_Child):mut
+	_os_proc_close child.input:mut
+	_os_proc_close child.output:mut
+	_os_proc_close child.error:mut
+	_os_proc_close child.process:mut
+	// Before the system may give the number to somebody else.
+	if !(_is_null child.ward)
+		_atomic_store child.ward 0
+		child.ward = _null<int>
+	if child.id > 0 and !(_os_proc_forget child.id)
+		// It lives on. The system keeps its end for this program until somebody asks.
+		place _word _PROC_LEFT
+		_lock (_word _PROC_LEFT_LOCK)
+		if (_load place) == 0
+			_store place (_bit_cast<int, ptr<list<int>>> (_new<list<int>> []))
+		(_ref_mut (_bit_cast<ptr<list<int>>, int> (_load place)))._push child.id
+		_unlock (_word _PROC_LEFT_LOCK)
+	child.id = 0
+
+fn _os_proc_forget id(int) -> bool
+	ret (waitpid (_cast<i32, int> id) (_null<i32>) 1) != 0
+
+// Asks about the programs that were left running.
+fn _os_proc_forget_left
+	_lock (_word _PROC_LEFT_LOCK)
+	place _load (_word _PROC_LEFT)
+	if place != 0
+		left _ref_mut (_bit_cast<ptr<list<int>>, int> place)
+		kept 0
+		at 0
+		while at < left.len
+			id _load (_at left.data at)
+			at += 1
+			if !(_os_proc_forget id)
+				_store (_at left.data kept) id
+				kept += 1
+		left.len = kept
+	_unlock (_word _PROC_LEFT_LOCK)
+
+// Ctrl+C, the wish of the system to end the program, a terminal that is gone. Whoever has started this program may have
+// made it deaf to them already; then those that it starts are deaf too.
+fn _os_proc_outlive_break isOn(bool)
+	wasOn (_load (_word _PROC_DEAF)) != 0
+	if isOn == wasOn
+		ret
+	if isOn
+		_atomic_store (_word _PROC_BREAK) 0
+	for signal in [2, 15, 1]
+		if _sys_is_ignored (_cast<i32, int> signal)
+			next
+		if isOn
+			_sys_note_signal (_cast<i32, int> signal) _break_note
+		else
+			_sys_on_signal (_cast<i32, int> signal) (_null<u8>)
+	if isOn
+		_store (_word _PROC_DEAF) 1
+		ret
+	if _is_profiled
+		_os_profile_on_break _profile_breaker
+	_store (_word _PROC_DEAF) 0
+
+fn:inline _os_proc_system -> str
+	ret _sys_SYSTEM
+
+fn:safe _os_proc_own_path -> str
+	room _buf_new<u8> _os_fs_ROOM
+	size _sys_own_path room.items.data _os_fs_ROOM
+	if size <= 0 or size >= _os_fs_ROOM
+		fail _os_error "file" _os_code
+	if (_utf8_until room.items.data size) < size
+		fail Error.IO "the program file: the path is not UTF-8"
+	ret _str_of room.items.data size

@@ -1,0 +1,119 @@
+// The package of a plugin: a zip archive with its code, the files that it has brought and a manifest that says what
+// it is called, what it wants from the host and how its functions are called. std/plugin.synd reads it.
+use std/crypto
+use std/fs
+use std/io
+use std/text
+use std/zip
+use driver/bytes
+use driver/js
+use driver/paths
+use llvm/output as made
+
+struct:pub PluginInfo
+	name(str):pub
+	version(str):pub
+	needs(list<str>):pub
+	// The folder of the project and what to take from it.
+	root(str):pub
+	files(list<str>):pub
+
+// Changes when a host of one version cannot run the plugins of another.
+HOST_API:const 1
+// The host takes no longer one: it stands before every line that the plugin prints.
+LONGEST_NAME:const 200
+
+struct Packed
+	path(str)
+	data(list<u8>)
+
+fn:pub:safe read_bytes path(str) -> list<u8>
+	file io.open:pass:safe path
+	ret (file.read_all:pass:safe).to_list
+
+// A file, or everything in a folder. Links are refused: what they lead to may lie anywhere.
+fn:safe collect all(list<Packed>):mut root(str) given(str)
+	path paths.slashed (fs.tidy (paths.slashed given))
+	if (fs.is_absolute given) or path == "." or ((path split "/") has "..")
+		fail Error.Custom "plugin.files: {given}, but a path inside the project is needed, from the folder of project.synx"
+	full fs.join [root clone, path clone]
+	if fs.is_link:safe full or false
+		fail Error.Custom "plugin.files: {path} is a link, so it will not get into the package"
+	if !(fs.exists:pass:safe full)
+		fail Error.Custom "plugin.files: there is no {paths.slashed (paths.from_here full full)}"
+	if !(fs.is_dir:pass:safe full)
+		all add (Packed path:own (read_bytes:pass full))
+		ret unit
+	for inner:ref in fs.list:pass:safe full
+		collect:pass all:mut root "{path}/{fs.file_name inner}"
+
+fn is_safe value(float) -> bool
+	ret value.floor == value and value.abs <= 9007199254740991.0
+
+fn side param(made.ExportedParam) value(option<float>) -> str
+	match value
+		some number
+			if (param.kind starts "f") or (is_safe number)
+				ret js.number number
+		none -> pass
+	ret ""
+
+// The limit of a number, so that the host refuses a wrong one before the plugin falls over it: `<0..100>`, `<1..>`.
+// Beyond 2^53 the bound is not exact, and the plugin looks at it alone.
+fn range_of param(made.ExportedParam) -> str
+	low side param param.min
+	high side param param.max
+	if low.is_empty and high.is_empty
+		ret ""
+	ret "<{low}..{high}>"
+
+fn put_list out(str):mut name(str) lines(list<str>)
+	if lines.is_empty
+		ret
+	out add "{name}\n"
+	for line:ref in lines
+		out add "  {line}\n"
+
+fn manifest code(list<u8>) host(made.Host) info(PluginInfo) files(list<Packed>) -> str
+	out "# Written by synd build --target wasm-plugin.\n"
+	out add "name {js.quoted info.name}\nversion {js.quoted info.version}\napi {HOST_API}\nhas_main {host.hasMain}\n"
+	out add "code {js.quoted (crypto.sha256 code)}\n"
+	needs(list<str>) []
+	for one:ref in info.needs
+		needs add "- {js.quoted one}"
+	put_list out:mut "needs" needs
+	functions(list<str>) []
+	for one:ref in host.functions
+		words(list<str>) []
+		for param:ref in one.params
+			words add "{param.name}:{param.kind}{range_of param}"
+		words add "->"
+		if one.isSafe
+			words add "safe:{one.kind}"
+		else
+			words add (one.kind clone)
+		functions add "{one.name} {js.quoted (words join " ")}"
+	put_list out:mut "exports" functions
+	brought(list<str>) []
+	for file:ref in files
+		brought add "- {js.quoted "{crypto.sha256 file.data} {file.path}"}"
+	put_list out:mut "files" brought
+	ret out
+
+fn:pub:safe write out(str) code(list<u8>):own host(made.Host) info(PluginInfo)
+	if info.name.bytes > LONGEST_NAME
+		fail Error.Custom "the plugin name is longer than {LONGEST_NAME} bytes"
+	files(list<Packed>) []
+	for path:ref in info.files
+		collect:pass files:mut info.root path
+	known(set<str>)
+	for file:ref in files
+		if !(known add file.path.lower)
+			fail Error.Custom "plugin.files: {file.path} is listed twice"
+	about manifest code host info files
+	parts(list<tuple<str, list<u8>>>) []
+	parts add ("manifest.synx", bytes.of about)
+	parts add ("plugin.wasm", code:own)
+	for file:own in files:own
+		parts add ("files/{file.path}", file.data clone)
+	bytes.write_file:pass out (zip.pack_bytes:pass:safe parts)

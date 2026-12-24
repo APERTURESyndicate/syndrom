@@ -1,0 +1,196 @@
+// The lines under `cli "name"`; the blocks below them belong to the parser of statements.
+use diag
+use lex/token as tok
+use parse/ast
+use parse/cursor as cur
+use parse/expr
+
+CLI:const "a block is written `cli \"name\" version \"1.0\"`"
+ARG:const "an argument is written `arg input(str) \"description\"`, with a default `arg input(str) \"a.txt\" \"description\"`"
+FLAG:const "an option is written `flag out(str) \"a.txt\" \"description\"`, with a short name at the end: `short \"-o\"`"
+COMMAND:const "a command is written `command \"name\" \"description\"`"
+
+fn wrong span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong "E7001" span message:own
+
+struct Tag
+	name(str)
+	value(ast.Expr)
+
+struct:pub Head
+	name(ast.Ident):pub
+	version(shared<ast.Expr>):pub
+	about(option<shared<ast.Expr>>):pub
+
+// `cli "name"` with a block below; anything else that starts with `cli` is a name like any other.
+fn:pub is_cli code(tok.Code) line(ast.Line) -> bool
+	if line.to - line.from < 2 or !(cur.is_word code (cur.token_at code line.from) "cli")
+		ret false
+	if (cur.token_at code (line.from + 1)).kind != tok.TokenKind.Str
+		ret false
+	match line.children.0
+		some child
+			if child.from >= child.to
+				ret false
+			first (cur.token_at code child.from).sign
+			ret first != tok.Sign.OnFail and first != tok.Sign.Pipe
+		none -> ret false
+
+fn begin code(shared<tok.Code>) line(ast.Line) -> cur.Cursor
+	ret cur.begin code (line.from + 1) line.to line.span
+
+fn take_tag tags(list<Tag>):mut name(str) -> option<ast.Expr>
+	for at in 0..(tags.len - 1)
+		match tags get at
+			some tag
+				if tag.name != name
+					next
+			none -> next
+		match tags.remove_at:safe at
+			ok found
+				match found:own
+					Tag _ value -> ret some value
+			err _ -> pass
+	ret none
+
+fn:pub read_head code(shared<tok.Code>) line(ast.Line) -> result<Head, diag.Wrong>
+	p begin code line
+	name read_text:pass p:mut CLI
+	tags read_tags:pass p:mut ["version", "about"] CLI
+	about(option<shared<ast.Expr>>) none
+	match take_tag tags:mut "about"
+		some text -> about = some (shared text:own)
+		none -> pass
+	match take_tag tags:mut "version"
+		some version -> ret ok (Head name:own (shared version:own) about:own)
+		none -> ret err (wrong line.span "`cli` has no version: {CLI}")
+
+// `short "-o" aliases ["--output"]` up to the end of the line.
+fn read_tags p(cur.Cursor):mut known(list<str>) shape(str) -> result<list<Tag>, diag.Wrong>
+	tags(list<Tag>) []
+	while !(cur.at_end p)
+		token cur.skip p:mut
+		word cur.text p token
+		if !(known has word)
+			ret err (wrong token.span "unexpected `{word}` in the line; {shape}")
+		for tag:ref in tags
+			if tag.name == word
+				ret err (wrong token.span "`{word}` is repeated")
+		if cur.at_end p
+			ret err (wrong token.span "a value is expected after `{word}`")
+		tags add (Tag word:own (expr.read_atom_slot:pass p:mut))
+	ret ok tags
+
+// A text that has to be known while the program is built.
+fn text_of value(ast.Expr) shape(str) -> result<ast.Ident, diag.Wrong>
+	match value.kind
+		ast.ExprKind.Str parts _
+			if parts.is_empty
+				ret ok (ast.Ident "" value.span)
+			match parts.0
+				some part
+					match part
+						ast.StrPart.Text text _ _
+							if parts.len == 1
+								ret ok (ast.Ident (text clone) value.span)
+						_ -> pass
+				none -> pass
+		_ -> pass
+	ret err (wrong value.span "a quoted string without interpolation is needed: {shape}")
+
+fn read_text p(cur.Cursor):mut shape(str) -> result<ast.Ident, diag.Wrong>
+	if cur.at_end p
+		ret err (wrong (cur.last_span p) (shape clone))
+	value expr.read_atom_slot:pass p:mut
+	ret text_of value shape
+
+fn:pub check_run code(shared<tok.Code>) line(ast.Line) block(ast.CliBlock) -> result<unit, diag.Wrong>
+	match block.run
+		some first -> ret err (wrong line.span "a second `run`: the first one is on line {first.span.line}")
+		none -> pass
+	p begin code line
+	ret cur.expect_nothing p "nothing follows `run`: its body is a block on the lines below"
+
+struct:pub Command
+	name(ast.Ident):pub
+	note(shared<ast.Expr>):pub
+
+fn:pub read_command code(shared<tok.Code>) line(ast.Line) -> result<Command, diag.Wrong>
+	p begin code line
+	name read_text:pass p:mut COMMAND
+	if cur.at_end p
+		ret err (wrong (cur.last_span p) "a description for the help is needed: {COMMAND}")
+	note expect_note:pass (expr.read_atom_slot:pass p:mut) COMMAND
+	cur.expect_end:pass p
+	ret ok (Command name:own (shared note:own))
+
+fn expect_note note(ast.Expr):own shape(str) -> result<ast.Expr, diag.Wrong>
+	match note.kind
+		ast.ExprKind.Str _ _ -> pass
+		_ -> ret err (wrong note.span "a description is a quoted string: {shape}")
+	ret ok note
+
+fn:pub read_exclusive code(shared<tok.Code>) line(ast.Line) -> result<list<ast.Ident>, diag.Wrong>
+	p begin code line
+	names(list<ast.Ident>) []
+	while !(cur.at_end p)
+		names add (cur.read_ident:pass p:mut "option names follow `exclusive`: exclusive json xml")
+	if names.len < 2
+		ret err (wrong line.span "at least two options can exclude each other: exclusive json xml")
+	ret ok names
+
+fn:pub read_item code(shared<tok.Code>) line(ast.Line) isFlag(bool) -> result<ast.CliItem, diag.Wrong>
+	shape(str) ARG
+	if isFlag
+		shape = FLAG
+	p begin code line
+	isTyped cur.is_typed_name p 0
+	name cur.read_ident:pass p:mut shape
+	if !isTyped
+		ret err (wrong name.span "a type is needed right against the name: `{name.name}(str)`")
+	type, constraint expr.read_paren_type:pass p:mut
+	if cur.is_marker p
+		markers cur.read_markers:pass p:mut
+		place name.span
+		match markers.0
+			some marker -> place = marker.span
+			none -> pass
+		ret err (wrong place "arguments and options have no markers")
+	values(list<ast.Expr>) []
+	while !(cur.at_end p) and (values.is_empty or !(is_tag p))
+		values add (expr.read_atom_slot:pass p:mut)
+	match values.2
+		some extra -> ret err (wrong extra.span "unexpected value: {shape}")
+		none -> pass
+	default(option<shared<ast.Expr>>) none
+	note(option<ast.Expr>) values pop
+	match values pop
+		some first -> default = some (shared first:own)
+		none -> pass
+	match note:own
+		some text
+			known expect_note:pass text:own shape
+			if !isFlag and !(cur.at_end p)
+				ret err (wrong (cur.peek p 0).span "only a `flag` has a name with a dash: an argument is known by its position")
+			short, aliases read_names:pass p:mut shape
+			ret ok (ast.CliItem isFlag name:own type:own constraint:own default:own (shared known:own) short:own aliases:own line.span)
+		none -> ret err (wrong line.span "a description for the help is needed: {shape}")
+
+fn is_tag p(cur.Cursor) -> bool
+	token cur.peek p 0
+	ret (cur.is_word p.code token "short") or (cur.is_word p.code token "aliases")
+
+fn read_names p(cur.Cursor):mut shape(str) -> result<tuple<option<ast.Ident>, list<ast.Ident>>, diag.Wrong>
+	tags read_tags:pass p:mut ["short", "aliases"] shape
+	names(list<ast.Ident>) []
+	match take_tag tags:mut "aliases"
+		some given
+			match given.kind
+				ast.ExprKind.List items
+					for item:ref in items
+						names add (text_of:pass item "aliases [\"--output\"]")
+				_ -> ret err (wrong given.span "other names are written as a list: aliases [\"--output\"]")
+		none -> pass
+	match take_tag tags:mut "short"
+		some given -> ret ok (some (text_of:pass given "short \"-o\""), names)
+		none -> ret ok (none, names)

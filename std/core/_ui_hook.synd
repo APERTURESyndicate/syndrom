@@ -1,0 +1,521 @@
+// std/ui: what the elements answer while a component is written down: whether they were pressed, what was chosen, which
+// rows are seen. The variables of the program change here and nowhere else.
+use std/gpu
+
+// What `_ui_modal` answers.
+_UI_OPEN:const 1
+_UI_CLOSED:const 2
+// Rows of a list that are drawn beyond the seen ones.
+_UI_SPARE_ROWS:const 1
+
+fn:inline _ui_has bits(int) bit(int) -> bool
+	ret (_and<int> bits bit) != 0
+
+impl _Ui
+	fn _set_active self:mut
+		node _ref_mut (self._node self.now)
+		node.isActive = true
+		node.isSolid = true
+
+	// Whether the element that is being written down was pressed; true only once.
+	fn _is_clicked self:mut -> bool
+		self._set_active
+		node _load (self._node self.now)
+		if self.click != node.id or node.isOff
+			ret false
+		self.click = 0
+		ret true
+
+	// Presses of arrows that have not been seen yet.
+	fn _take_steps self:mut -> int
+		state _ref_mut (self._state_at self.now)
+		steps state.steps
+		state.steps = 0
+		ret steps
+
+	// The value of a slider after the mouse and the arrows.
+	fn _slid self:mut value(f32) -> f32
+		self._set_active
+		node _load (self._node self.now)
+		if node.isOff or node.high <= node.low
+			ret value
+		steps self._take_steps
+		area self._state.area
+		moved value
+		step node.step
+		if steps != 0
+			if step <= 0.0
+				step = (node.high - node.low) / 20.0
+			moved = value + step * (_to_f32 steps)
+		elif self.drag == node.id and area.right > area.left
+			knob self._px 16.0
+			part (self.mouse.x - area.left - knob * 0.5) / ((area.right - area.left - knob) max 1.0)
+			moved = node.low + (node.high - node.low) * ((part max 0.0) min 1.0)
+			if step > 0.0
+				moved = node.low + (_ui_whole ((moved - node.low) / step)) * step
+		else
+			ret value
+		ret (moved max node.low) min node.high
+
+	fn _show_value self:mut value(f32)
+		self._now.value = value
+
+	// What was chosen in a select or in tabs, or -1.
+	fn _chosen self:mut current(int) options(list<str>):ref -> int
+		self._set_active
+		node _load (self._node self.now)
+		steps self._take_steps
+		state _ref_mut (self._state_at self.now)
+		state.count = options.len
+		found -1
+		if self.pick == node.id
+			found = self.pickAt
+			self.pick = 0
+		if steps != 0
+			found = ((current + steps) max 0) min (options.len - 1)
+		if found >= options.len or found == current or node.isOff
+			ret -1
+		ret found
+
+	fn _show_options self:mut current(int) options(list<str>):ref
+		at self.now
+		node _load (self._node at)
+		if node.kind == _UI_TABS
+			place self._enter_node at
+			self._add_options current options
+			drop place
+			self.now = at
+			ret
+		if current >= 0 and current < options.len
+			part self._keep_text (options.(current) or "")
+			self._now.text = part
+		state _ref_mut (self._state_at at)
+		if !state.isOpen or node.isOff
+			state.isOpen = false
+			state.mark = current
+			ret
+		place self._enter_node at
+		popup self._add_inside _UI_POPUP 0
+		it _ref_mut (self._node popup)
+		it.isSolid = true
+		self.parent = popup
+		self.scope = (_ref (self._node popup)).scope
+		inside _ref_mut (self._state_at popup)
+		if inside.isFresh
+			// The chosen one is seen at once, in the middle.
+			inside.target = _ui_far ((_to_f32 (current max 0)) * self._control_height - (self._px (_UI_POPUP_HEIGHT * 0.4)))
+			inside.scroll = inside.target
+		self._add_options current options
+		marked popup + 1 + state.mark
+		if state.mark >= 0 and marked < self.nodes.len
+			that _ref_mut (self._node marked)
+			that.isMarked = true
+		drop place
+		self.now = at
+
+	fn _add_options self:mut current(int) options(list<str>):ref
+		for number, option:ref in options
+			at self._add_inside _UI_OPTION number
+			part self._keep_text option
+			node _ref_mut (self._node at)
+			node.text = part
+			node.count = number
+			node.isOn = number == current
+			node.isActive = true
+			node.isSolid = true
+
+fn _ui_clicked -> bool
+	ui _ref_mut _ui_root
+	ret ui._is_clicked
+
+fn _ui_toggle value(bool):mut -> bool
+	ui _ref_mut _ui_root
+	isHit ui._is_clicked
+	if isHit
+		value = !value
+	ui._now.isOn = value
+	ret isHit
+
+fn _ui_slide value(f32):mut -> bool
+	ui _ref_mut _ui_root
+	old value
+	value = ui._slid value
+	ui._show_value value
+	ret value != old
+
+fn _ui_slide value(float):mut -> bool
+	ui _ref_mut _ui_root
+	old _cast<f32, float> value
+	moved ui._slid old
+	ui._show_value moved
+	if moved == old
+		ret false
+	value = _cast<float, f32> moved
+	ret true
+
+// Whole numbers go by ones.
+fn _ui_slide value(int):mut -> bool
+	ui _ref_mut _ui_root
+	node _ref_mut (ui._node ui.now)
+	if node.step <= 0.0
+		node.step = 1.0
+	old value
+	moved _ui_whole (ui._slid (_to_f32 value))
+	ui._show_value moved
+	if moved == (_to_f32 old)
+		ret false
+	value = _cast<int, f32> moved
+	ret value != old
+
+fn _ui_choose chosen(int):mut options(list<str>):ref -> bool
+	ui _ref_mut _ui_root
+	found ui._chosen chosen options
+	if found >= 0
+		chosen = found
+	ui._show_options chosen options
+	ret found >= 0
+
+fn _ui_choose chosen(str):mut options(list<str>):ref -> bool
+	ui _ref_mut _ui_root
+	current -1
+	for number, option:ref in options
+		if option == chosen
+			current = number
+			break
+	found ui._chosen current options
+	if found >= 0
+		chosen = (options.(found) or "") clone
+		current = found
+	ui._show_options current options
+	ret found >= 0
+
+// Windows inside of the window.
+
+impl _Ui
+	fn _open_modal self:mut
+		node _load (self._node self.now)
+		state _ref_mut (self._state_at self.now)
+		if state.isOpen
+			ret
+		state.isOpen = true
+		state.before = self.focus
+		self.focus = 0
+		self.near = node.id
+		self.wanted = node.id
+
+	// The keyboard goes back to whoever had it.
+	fn _leave_modal self:mut
+		id self._now.id
+		found (self.states get id) or (_null<_UiState>)
+		if _is_null found or !(_ref found).isOpen
+			ret
+		it _ref_mut found
+		it.isOpen = false
+		self.focus = (_ref found).before
+
+fn _ui_modal isShown(bool):mut -> int
+	ui _ref_mut _ui_root
+	node _ref_mut (ui._node ui.now)
+	node.isSolid = true
+	id node.id
+	if isShown and ui.closing == id
+		ui.closing = 0
+		isShown = false
+		node.isHidden = true
+		ui._leave_modal
+		ret _UI_CLOSED
+	if !isShown or node.isHidden
+		node.isHidden = true
+		ui._leave_modal
+		ret 0
+	ui._open_modal
+	ret _UI_OPEN
+
+// A menu that is open, or a tooltip whose time has come.
+fn _ui_is_shown -> bool
+	ui _ref_mut _ui_root
+	node _load (ui._node ui.now)
+	if node.kind == _UI_MENU
+		ui._set_active
+		state _ref_mut (ui._state_at ui.now)
+		if node.isOff or node.isHidden
+			state.isOpen = false
+		ret state.isOpen
+	isShown !node.isHidden and node.parent >= 0 and ui._is_tip_due and (_ref (ui._node node.parent)).id == ui.tip
+	node.owner = node.parent
+	node.isHidden = !isShown
+	_store (ui._node ui.now) node
+	ret isShown
+
+// Children of a container follow, after what the library puts there itself: the title of a panel or of a modal, the popup
+// of a menu.
+fn _ui_enter -> _UiPlace
+	ui _ref_mut _ui_root
+	at ui.now
+	place ui._enter_node at
+	node _load (ui._node at)
+	if node.kind == _UI_PANEL and node.title.len > 0
+		ui._add_title node.title 3
+	elif node.kind == _UI_MODAL and node.title.len > 0
+		ui._add_title_row at node.title
+	elif node.kind == _UI_MENU
+		popup ui._add_inside _UI_POPUP 0
+		ui.parent = popup
+		inside _ref_mut (ui._node ui.now)
+		inside.isSolid = true
+		id inside.id
+		ui.scope = id
+		ui.keys = id
+		if ui.opened == node.id
+			ui.opened = 0
+			ui.wanted = id
+	if node.kind == _UI_PANEL or node.hasBackground
+		it _ref_mut (ui._node at)
+		it.isSolid = true
+	ret place
+
+impl _Ui
+	fn _add_title self:mut title(_UiText) level(int)
+		drop (self._add_inside _UI_HEADING 0)
+		node _ref_mut (self._node self.now)
+		node.text = title
+		node.level = level
+
+	// The title and the cross.
+	fn _add_title_row self:mut modal(int) title(_UiText)
+		row self._add_inside _UI_ROW 1
+		self.parent = row
+		self._add_title title 2
+		self._now.grow = 1.0
+		drop (self._add_inside _UI_CLOSE 2)
+		self._set_active
+		self.parent = modal
+
+// Rows of a list.
+
+impl _Ui
+	// Moves the list first: the rows are written down for the place where it will be drawn.
+	fn _first_row self:mut count(int) -> int
+		at self.parent
+		node _ref_mut (self._node at)
+		node.count = count
+		row _ui_far (self._row_height at)
+		state _ref_mut (self._state_at at)
+		state.whole = row * (_cast<float, int> count)
+		self._ease_scroll state:mut
+		seen state.view
+		if state.isFresh or self.isSized or seen <= 0.0
+			seen = self.height
+		first _cast<int, float> (_floor (state.scroll / row))
+		last _cast<int, float> (_ceil ((state.scroll + (_ui_far seen)) / row))
+		self.rowsTo = (last + _UI_SPARE_ROWS) min count
+		ret (first - _UI_SPARE_ROWS) max 0
+
+	fn _add_row self:mut at(int) -> _UiPlace
+		list self.parent
+		keys (_ref (self._node list)).keys
+		row self._add_inside _UI_LINE at
+		node _ref_mut (self._node row)
+		node.count = at
+		// Keys are names in the whole list: a row that has moved is still the same.
+		node.keys = keys
+		ret self._enter_node row
+
+fn _ui_rows_from count(int) -> int
+	ui _ref_mut _ui_root
+	ret ui._first_row count
+
+fn _ui_rows_to -> int
+	ret (_ref _ui_root).rowsTo
+
+fn _ui_enter_row at(int) -> _UiPlace
+	ui _ref_mut _ui_root
+	ret ui._add_row at
+
+// Own drawing. The block of `canvas` draws at once, into a texture of the size that the element had in the last layout.
+
+// What std/gpu was doing before.
+struct _UiCanvas
+	age(int)
+	target(ptr<_OsPicture>)
+	eye(gpu._GpuCamera)
+	clip(gpu._GpuArea)
+	clips(list<gpu._GpuArea>)
+
+impl Drop for _UiCanvas
+	fn drop self:mut
+		card _ref_mut gpu._gpu_root
+		if card.age != self.age
+			ret
+		card._aim self.target
+		card._let_views
+		card.camera = self.eye
+		card.clip = self.clip
+		card.clips = self.clips clone
+
+fn _ui_aim at(ptr<_OsPicture>) -> _UiCanvas
+	card _ref_mut gpu._gpu_root
+	kept _UiCanvas card.age card.target card.camera card.clip (card.clips clone)
+	card._aim at
+	card._let_views
+	ret kept
+
+impl _Ui
+	fn _canvas_size self:mut -> vec2
+		node _load (self._node self.now)
+		area self._state.area
+		wide area.right - area.left
+		high area.bottom - area.top
+		if self._state.isFresh
+			wide = _ui_whole (self._px (node.width max 0.0))
+			high = _ui_whole (self._px (node.height max 0.0))
+		ret vec2 wide high
+
+	// Makes the texture if there is none of this size; false when there is nothing to draw into yet.
+	fn _prepare_canvas self:mut -> bool
+		size self._canvas_size
+		if size.x < 1.0 or size.y < 1.0 or self._now.isHidden
+			ret false
+		wide _cast<int, f32> size.x
+		high _cast<int, f32> size.y
+		card _ref_mut gpu._gpu_root
+		state _ref_mut (self._state_at self.now)
+		if !(_is_null state.canvas)
+			core _ref (_ref state.canvas).core
+			if core.age == card.age and core.picture.width == wide and core.picture.height == high
+				ret true
+			_drop_at state.canvas
+			_free state.canvas 1
+			state.canvas = _null<gpu.Texture>
+		match gpu.canvas:safe wide high
+			ok made
+				state.canvas = _new made:own
+				ret true
+			err wrong
+				card._fail wrong:own
+				ret false
+
+fn _ui_canvas_ready -> bool
+	ui _ref_mut _ui_root
+	if !ui._prepare_canvas
+		ret false
+	core _ref (_ref ui._state.canvas).core
+	node _ref_mut (ui._node ui.now)
+	_com_hold core.picture.view
+	node.view = core.picture.view
+	node.isOn = true
+	ret true
+
+fn _ui_canvas -> _UiCanvas
+	ui _ref_mut _ui_root
+	core _ref (_ref ui._state.canvas).core
+	kept _ui_aim (_addr core.picture)
+	card _ref_mut gpu._gpu_root
+	empty(array<f32, 4>)
+	card._os._clear (_ref (_addr core.picture)) empty._first
+	ret kept
+
+fn _ui_canvas_size -> vec2
+	ui _ref_mut _ui_root
+	core _ref (_ref ui._state.canvas).core
+	ret vec2 (_to_f32 core.picture.width) (_to_f32 core.picture.height)
+
+// The whole interface.
+
+impl _Ui
+	fn _measure_window self:mut win(_GpuWindow):ref
+		width _to_f32 win.width
+		height _to_f32 win.height
+		self.isSized = width != self.width or height != self.height
+		self.width = width
+		self.height = height
+		self.scale = win._scale * self.zoom
+
+	fn _is_tip_due self:ref -> bool
+		if self.tip == 0 or self.tipSince == _UI_NEVER
+			ret false
+		ret self.isStill or self.last - self.tipSince > _UI_TIP_DELAY
+
+	// The text of the tag `tooltip`: it stands at the end, where it does not get between other elements.
+	fn _add_tip self:mut root(int)
+		if !self._is_tip_due
+			ret
+		at self._place_of self.tip
+		if at < root or (_ref (self._node at)).tip.len == 0 or (_ref (self._node at)).isHidden
+			ret
+		self.parent = root
+		tip self._add _UI_TOOLTIP (_ui_mix self.tip 0x746970)
+		it _ref_mut (self._node tip)
+		it.owner = at
+		self.parent = tip
+		drop (self._add_inside _UI_LABEL 0)
+		self._now.text = (_ref (self._node at)).tip
+
+	// What the program has asked for by its key.
+	fn _focus_asked self:mut
+		if self.asked == 0
+			ret
+		at 0
+		while at < self.nodes.len
+			if (_ref (self._node at)).mark == self.asked and (self._can_focus at)
+				self.focus = (_ref (self._node at)).id
+				self._reveal at
+				self.asked = 0
+				ret
+			at += 1
+		if self.frame > self.askedFrame + 1
+			self.asked = 0
+
+	// A field in a modal that has just opened gets the keyboard, and so does the first command of a menu that was opened by
+	// a key.
+	fn _focus_wanted self:mut
+		if self.wanted == 0
+			ret
+		top self._place_of self.wanted
+		self.wanted = 0
+		if top < 0
+			ret
+		isMenu (_ref (self._node top)).kind == _UI_POPUP
+		at top + 1
+		while at < (_ref (self._node top)).end
+			node _load (self._node at)
+			isField node.kind == _UI_INPUT or node.kind == _UI_TEXT_AREA
+			if (isMenu or isField) and (self._can_focus at)
+				if self.focus == 0 or isMenu
+					self.focus = node.id
+				ret
+			at += 1
+
+fn:track _ui_draw site(int) -> _UiPlace
+	ui _ref_mut _ui_root
+	if ui.isBusy
+		_trap "draw_ui: a component is being drawn already"
+	card _ref_mut gpu._gpu_ready
+	if (_is_null card.window) or (_is_null card.screen) or !(_is_same card.target (_addr (_ref card.screen).picture))
+		_trap "draw_ui: the interface is drawn into the window, not into a canvas"
+	if !ui.isDrawn
+		ui._begin_frame
+	ui._measure_window (_ref card.window)
+	place _UiPlace -1 0 0 true
+	ui.parent = -1
+	ui.scope = 0
+	ui.keys = 0
+	ui.isBusy = true
+	root ui._add _UI_ROOT (ui._name site)
+	node _load (ui._node root)
+	ui.parent = root
+	ui.scope = node.scope
+	ui.keys = node.keys
+	ui.root = root
+	ret place
+
+fn _ui_draw_end _place(_UiPlace):mut
+	ui _ref_mut _ui_root
+	root ui.root
+	ui._add_tip root
+	from ui.layers.len
+	ui._lay_out root
+	ui._focus_wanted
+	ui._focus_asked
+	ui._paint from
+	ui.isBusy = false

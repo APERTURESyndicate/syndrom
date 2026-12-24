@@ -1,0 +1,670 @@
+// SYNX in the active mode: what is declared beside the keys is carried out once the text has been read. A broken
+// rule and a marker that is not known here are errors; the value never becomes a text about the error.
+_SYNX_PATTERN:const 256
+_SYNX_FILLED:const 4194304
+_SYNX_GROWN:const 67108864
+// How much of a text an error quotes.
+_SYNX_SHOWN:const 60
+
+// Markers of the format that are not carried out here, between colons.
+_SYNX_FOREIGN:const ":alias:calc:clamp:fallback:format:geo:i18n:import:include:join:map:once:prompt:random:ref:replace:round:sort:spam:split:sum:unique:version:watch:inherit:"
+
+struct _SynxRules
+	low(option<float>)
+	high(option<float>)
+	isRequired(bool)
+	kind(str)
+	options(option<list<str>>)
+	// The number of the compiled pattern, or -1.
+	pattern(int)
+
+struct _SynxResolver
+	root(ptr<fields<SynxValue>>)
+	decls(list<_SynxDecl>)
+	// The rules of every declaration that has any, then those put together from several.
+	rules(list<_SynxRules>)
+	// By the number of the declaration: its rules, or -1.
+	own(list<int>)
+	patterns(list<_Pattern>)
+	// What is declared for a name holds for every key of this name in the document.
+	byName(map<str, int>)
+	hints(map<str, str>)
+	grown(int)
+	isStatic(bool)
+
+struct:copy _SynxFound
+	value(ptr<SynxValue>)
+	isSecret(bool)
+
+fn:safe _synx_resolve all(fields<SynxValue>):mut decls(list<_SynxDecl>):own isStatic(bool)
+	root _addr_mut all:mut
+	own _list_new<int> decls.len
+	resolver _SynxResolver root decls [] own [] (_map_new<str, int> 0) (_map_new<str, str> 0) 0 isStatic
+	at 0
+	while at < resolver.decls.len
+		resolver.own._push (-1)
+		at += 1
+	resolver._collect:pass root
+	_synx_drop_private root
+	resolver._hide_all root
+	resolver._record:pass root
+	if resolver.byName.len > 0 or resolver.hints.len > 0
+		resolver._check_all:pass root
+
+fn:inline _synx_value from(ptr<field<SynxValue>>) -> ptr<SynxValue>
+	ret _addr (_ref from).value
+
+// The keys of the root that begin with `_` are the document's own affair.
+fn _synx_drop_private all(ptr<fields<SynxValue>>)
+	isFound false
+	at 0
+	while at < (_ref all).len
+		key _addr (_ref (_at (_ref all).data at)).key
+		isFound = isFound or ((_ref key).len > 0 and ((_ref key)._byte 0) == 95)
+		at += 1
+	if !isFound
+		ret
+	old _load all
+	made _fields_new<SynxValue> 0 0
+	for entry in old:own
+		if entry.key.len == 0 or (entry.key._byte 0) != 95
+			made._push entry
+	_store all (_fields_packed made:own)
+
+impl _SynxResolver
+	fn _decl_of self:ref entry(ptr<field<SynxValue>>) -> int
+		place (_ref entry).place
+		if place < _SYNX_DECLARED
+			ret -1
+		ret _cast<int, u32> (place - _SYNX_DECLARED)
+
+	fn:safe _collect self:mut all(ptr<fields<SynxValue>>)
+		at 0
+		while at < (_ref all).len
+			entry _at (_ref all).data at
+			number self._decl_of entry
+			if number >= 0
+				self._declare:pass (_ref entry).key number
+			at += 1
+		at = 0
+		while at < (_ref all).len
+			match (_ref (_at (_ref all).data at)).value
+				SynxValue.Record inner -> self._collect:pass (_addr inner)
+				SynxValue.List items
+					for item in items
+						match item
+							SynxValue.Record inner -> self._collect:pass (_addr inner)
+							_ -> pass
+				_ -> pass
+			at += 1
+
+	fn:safe _declare self:mut key(str):ref number(int)
+		decl _at self.decls.data number
+		match (_ref decl).hint
+			some hint
+				if !(self.hints has key)
+					self.hints set (_str_of key.data key.len) (hint clone)
+			none -> pass
+		match (_ref decl).rules
+			some text
+				rules self._read_rules text
+				mine self.rules.len
+				self.rules._push rules
+				_store (_at self.own.data number) mine
+				match self.byName get key
+					some other
+						merged _synx_merge (_ref (_at self.rules.data other)) (_ref (_at self.rules.data mine))
+						self.byName set (_str_of key.data key.len) self.rules.len
+						self.rules._push merged
+					none -> self.byName set (_str_of key.data key.len) mine
+			none -> pass
+
+	fn _read_rules self:mut text(str):ref -> _SynxRules
+		made _SynxRules none none false "" none (-1)
+		from 0
+		while from < text.len
+			to from
+			while to < text.len and (text._byte to) != 44
+				to += 1
+			start _synx_trim_start text.data from to
+			end _synx_trim_end text.data start to
+			from = to + 1
+			if _synx_is text.data start end "required"
+				made.isRequired = true
+				next
+			colon start
+			while colon < end and (text._byte colon) != 58
+				colon += 1
+			if colon == end
+				next
+			nameEnd _synx_trim_end text.data start colon
+			start2 _synx_trim_start text.data (colon + 1) end
+			value _view (_at text.data start2) (end - start2)
+			name _view (_at text.data start) (nameEnd - start)
+			if name == "min"
+				made.low = _synx_bound value
+			elif name == "max"
+				made.high = _synx_bound value
+			elif name == "type"
+				made.kind = _str_of value.data value.len
+			elif name == "enum"
+				made.options = some (value split "|")
+			elif name == "pattern" and value.len > 0
+				made.pattern = self.patterns.len
+				if value.len > _SYNX_PATTERN
+					long _pattern ""
+					long.wrong = "it is longer than 256 bytes"
+					self.patterns._push long
+				else
+					self.patterns._push (_pattern value)
+		ret made
+
+	fn _segment_name self:ref number(int) from(int) to(int) -> str
+		match (_ref (_at self.decls.data number)).markers
+			some text -> ret _str_of (_at text.data from) (to - from)
+			none -> ret ""
+
+	fn _is_secret self:ref number(int) -> bool
+		match (_ref (_at self.decls.data number)).markers
+			some text -> ret (_synx_segment text "secret") >= 0
+			none -> ret false
+
+	// Before anything is carried out: whoever names a secret, wherever it stands, sees only the mask.
+	fn _hide_all self:ref all(ptr<fields<SynxValue>>)
+		at 0
+		while at < (_ref all).len
+			entry _at (_ref all).data at
+			number self._decl_of entry
+			if number >= 0 and (self._is_secret number)
+				field_ _ref_mut entry
+				field_.isSecret = true
+			match (_ref entry).value
+				SynxValue.Record inner -> self._hide_all (_addr inner)
+				SynxValue.List items
+					for item in items
+						match item
+							SynxValue.Record inner -> self._hide_all (_addr inner)
+							_ -> pass
+				_ -> pass
+			at += 1
+
+	// In the order of the document: what is inside of a key, then the key itself; then `{name}` in the texts.
+	fn:safe _record self:mut all(ptr<fields<SynxValue>>)
+		at 0
+		while at < (_ref all).len
+			entry _at (_ref all).data at
+			match (_ref entry).value
+				SynxValue.Record inner -> self._record:pass (_addr inner)
+				SynxValue.List items
+					for item in items
+						match item
+							SynxValue.Record inner -> self._record:pass (_addr inner)
+							_ -> pass
+				_ -> pass
+			number self._decl_of entry
+			if number >= 0
+				self._carry_out:pass entry number
+			at += 1
+		at = 0
+		while at < (_ref all).len
+			entry _at (_ref all).data at
+			if !(_ref entry).isSecret
+				match (_ref entry).value
+					SynxValue.Text text
+						if (text has "{{")
+							made self._filled:pass text all (_cast<int, u32> (_ref entry).place)
+							_drop_at (_synx_value entry)
+							_store (_synx_value entry) (SynxValue.Text made)
+					_ -> pass
+			at += 1
+
+	fn:safe _carry_out self:mut entry(ptr<field<SynxValue>>) number(int)
+		decl _at self.decls.data number
+		line (_ref decl).line
+		field_ _ref_mut entry
+		field_.place = _cast<u32, int> line
+		value _synx_value entry
+		isEnv false
+		isSecret false
+		isRequired false
+		// What follows `:default:`, colons included.
+		instead(option<str>) none
+		match (_ref decl).markers
+			some text
+				isDefault false
+				from 0
+				count 0
+				while count < _SYNX_SEGMENTS
+					count += 1
+					to from
+					while to < text.len and (text._byte to) != 58
+						to += 1
+					if _synx_is text.data from to "env"
+						isEnv = true
+					elif _synx_is text.data from to "secret"
+						isSecret = true
+					elif _synx_is text.data from to "required"
+						isRequired = true
+					elif !isDefault and (_synx_is text.data from to "default")
+						isDefault = true
+						if to < text.len
+							instead = some (_str_of (_at text.data (to + 1)) (text.len - to - 1))
+					elif !isDefault or (_synx_is_foreign text.data from to)
+						name _str_of (_at text.data from) (to - from)
+						fail _synx_error line "the marker `:{name}` on the key `{(_ref entry).key}` is not supported"
+					if to == text.len
+						break
+					from = to + 1
+			none -> pass
+		mine _load (_at self.own.data number)
+		if isEnv and self.isStatic
+			_drop_at value
+			_store value (SynxValue.Text "\u{1}")
+			ret
+		if isEnv or instead.is_some
+			isText false
+			match (_ref decl).hint
+				some hint -> isText = hint == "string"
+				none -> pass
+			if mine >= 0 and (_ref (_at self.rules.data mine)).kind == "string"
+				isText = true
+			found(option<str>) none
+			isAbsent false
+			match _ref value
+				SynxValue.Text name
+					if isEnv
+						isAbsent = true
+						match _os_env name
+							some text
+								if text.len > 0
+									found = some text
+							none -> pass
+					else
+						isAbsent = name.len == 0
+				SynxValue.Null -> isAbsent = !isEnv
+				_ -> pass
+			if isAbsent
+				if found.is_none
+					found = instead.take
+				match found.take
+					some text
+						made _synx_outer text isText isSecret
+						_drop_at value
+						_store value made
+					none
+						if isEnv
+							_drop_at value
+							_store value SynxValue.Null
+		if isSecret
+			_synx_hide entry
+		if isRequired and (_synx_is_missing (_ref value))
+			fail _synx_error line "the key `{(_ref entry).key}` needs a value"
+		if mine >= 0
+			self._check:pass entry mine
+
+	fn:safe _check self:mut entry(ptr<field<SynxValue>>) number(int)
+		rules _ref (_at self.rules.data number)
+		key _ref (_addr (_ref entry).key)
+		value _ref (_synx_value entry)
+		isSecret (_ref entry).isSecret
+		line _cast<int, u32> (_ref entry).place
+		if self.isStatic
+			match value
+				SynxValue.Text text
+					if text has "\u{1}"
+						ret
+				_ -> pass
+		if rules.isRequired and (_synx_is_missing value)
+			fail _synx_error line "the key `{key}` needs a value"
+		if value is_null
+			match rules.options
+				some options
+					if options !has ""
+						fail _synx_error line "`{key}` is one of: {options join ", "}, but there is no value"
+				none -> pass
+			ret
+		if !(_synx_fits value rules.kind false)
+			fail _synx_error line "`{key}` is not {rules.kind}, but {_synx_kind value isSecret}"
+		match rules.options
+			some options
+				shown _str_new 16
+				_synx_put_plain shown:mut value
+				if options !has shown
+					fail _synx_error line "`{key}` is one of: {options join ", "}{_synx_but value isSecret}"
+			none -> pass
+		size(option<float>) none
+		what "the value"
+		match value
+			SynxValue.Integer whole -> size = some (_cast<float, int> whole)
+			SynxValue.Float part -> size = some part
+			SynxValue.Text text
+				size = some (_cast<float, int> (text len))
+				what = "the length"
+			_ -> pass
+		match size
+			some found
+				match rules.low
+					some low
+						if found < low
+							border _str_new 16
+							_synx_put_float border:mut low
+							fail _synx_error line "`{key}`: {what} is less than {border}{_synx_but value isSecret}"
+					none -> pass
+				match rules.high
+					some high
+						if found > high
+							border _str_new 16
+							_synx_put_float border:mut high
+							fail _synx_error line "`{key}`: {what} is greater than {border}{_synx_but value isSecret}"
+					none -> pass
+			none -> pass
+		if rules.pattern >= 0
+			match value
+				SynxValue.Text text
+					pattern _ref (_at self.patterns.data rules.pattern)
+					if pattern.wrong.len > 0
+						fail _synx_error line "the pattern of the key `{key}` is invalid: {pattern.wrong}"
+					if !(pattern._is_in text)
+						fail _synx_error line "`{key}` does not match the pattern {pattern.text}"
+				_ -> pass
+
+	// The rules of a name, wherever they were declared, against every key of this name.
+	fn:safe _check_all self:mut all(ptr<fields<SynxValue>>)
+		at 0
+		while at < (_ref all).len
+			entry _at (_ref all).data at
+			key _ref (_addr (_ref entry).key)
+			match self.byName get key
+				some number -> self._check:pass entry number
+				none -> pass
+			at2 self.hints._entry_of key
+			if at2 >= 0
+				hint _ref (_addr (_ref (_at self.hints.entries at2)).value)
+				value _ref (_synx_value entry)
+				if !(_synx_fits value hint true)
+					line _cast<int, u32> (_ref entry).place
+					fail _synx_error line "`{key}` is not {hint}, but {_synx_kind value (_ref entry).isSecret}"
+			match (_ref entry).value
+				SynxValue.Record inner -> self._check_all:pass (_addr inner)
+				SynxValue.List items
+					for item in items
+						match item
+							SynxValue.Record inner -> self._check_all:pass (_addr inner)
+							_ -> pass
+				_ -> pass
+			at += 1
+
+	// Puts values in place of `{name}` and `{a.b}`; a name that is not there stays as it is written.
+	fn:safe _filled self:mut text(str):ref local(ptr<fields<SynxValue>>) line(int) -> str
+		out _str_new text.len
+		at 0
+		while at < text.len
+			byte text._byte at
+			if byte != 123
+				from at
+				while at < text.len and (text._byte at) != 123
+					at += 1
+				out._put (_at text.data from) (at - from)
+				next
+			from at + 1
+			to from
+			while to < text.len and (_synx_is_name (text._byte to))
+				to += 1
+			close -1
+			if to < text.len and (text._byte to) == 125
+				close = to
+			elif to < text.len and (text._byte to) == 58
+				// `{name:file}` looks into an included document, and there are none here.
+				close = to
+				while close < text.len and (text._byte close) != 125
+					close += 1
+				if close == text.len
+					out._put (_at text.data at) (text.len - at)
+					break
+				out._put (_at text.data at) (close + 1 - at)
+				at = close + 1
+				next
+			if close < 0
+				out._put_byte 123
+				at += 1
+				next
+			name _view (_at text.data from) (to - from)
+			match self._find name local
+				some found
+					match _ref found.value
+						SynxValue.Record _ -> pass
+						SynxValue.List _ -> pass
+						_
+							if found.isSecret and !((_ref found.value) is_null)
+								out add "[SECRET]"
+							else
+								_synx_put_plain out:mut (_ref found.value)
+				none -> out._put (_at text.data at) (close + 1 - at)
+			at = close + 1
+			if out.len > _SYNX_FILLED
+				fail _synx_error line "the text after substitution is larger than 4 MiB"
+		self.grown += (out.len - text.len) max 0
+		if self.grown > _SYNX_GROWN
+			fail _synx_error line "substitutions took more than 64 MiB"
+		ret out
+
+	fn _find self:ref name(str):ref local(ptr<fields<SynxValue>>) -> option<_SynxFound>
+		at (_ref self.root)._index_of name
+		if at >= 0
+			entry _at (_ref self.root).data at
+			ret some (_SynxFound (_synx_value entry) (_ref entry).isSecret)
+		here self.root
+		isSecret false
+		from 0
+		loop
+			to from
+			while to < name.len and (name._byte to) != 46
+				to += 1
+			if from == 0 and to == name.len
+				break
+			at = (_ref here)._index_of (_view (_at name.data from) (to - from))
+			if at < 0
+				break
+			entry _at (_ref here).data at
+			isSecret = isSecret or (_ref entry).isSecret
+			if to == name.len
+				ret some (_SynxFound (_synx_value entry) isSecret)
+			isRecord false
+			match (_ref entry).value
+				SynxValue.Record inner
+					here = _addr inner
+					isRecord = true
+				_ -> pass
+			if !isRecord
+				break
+			from = to + 1
+		at = (_ref local)._index_of name
+		if at < 0
+			ret none
+		entry _at (_ref local).data at
+		ret some (_SynxFound (_synx_value entry) (_ref entry).isSecret)
+
+fn _synx_is_name byte(u8) -> bool
+	low _or byte 32
+	ret (byte >= 48 and byte <= 57) or (low >= 97 and low <= 122) or byte == 95 or byte == 46 or byte >= 0x80
+
+fn _synx_is_foreign data(ptr<u8>) from(int) to(int) -> bool
+	if to == from
+		ret false
+	probe _str_new (to - from + 2)
+	probe._put_byte 58
+	probe._put (_at data from) (to - from)
+	probe._put_byte 58
+	ret _SYNX_FOREIGN has probe
+
+fn _synx_bound text(str):ref -> option<float>
+	match _synx_float text.data text.len
+		some value
+			if value - value == 0.0
+				ret some value
+			ret none
+		none -> ret none
+
+fn _synx_merge a(_SynxRules):ref b(_SynxRules):ref -> _SynxRules
+	made _SynxRules a.low a.high (a.isRequired or b.isRequired) (a.kind clone) (a.options clone) a.pattern
+	match b.low
+		some low -> made.low = some ((a.low or low) max low)
+		none -> pass
+	match b.high
+		some high -> made.high = some ((a.high or high) min high)
+		none -> pass
+	if made.kind.len == 0
+		made.kind = b.kind clone
+	if made.options.is_none
+		made.options = b.options clone
+	if made.pattern < 0
+		made.pattern = b.pattern
+	ret made
+
+fn _synx_is_missing value(SynxValue):ref -> bool
+	match value
+		SynxValue.Null -> ret true
+		SynxValue.Text text -> ret text.len == 0
+		SynxValue.Record all -> ret all.len == 0
+		_ -> ret false
+
+fn _synx_fits value(SynxValue):ref kind(str):ref isHint(bool) -> bool
+	if kind == "int"
+		match value
+			SynxValue.Integer _ -> ret true
+			_ -> ret false
+	if kind == "float"
+		match value
+			SynxValue.Integer _ -> ret true
+			SynxValue.Float _ -> ret true
+			_ -> ret false
+	if kind == "bool"
+		match value
+			SynxValue.Bool _ -> ret true
+			_ -> ret false
+	if kind == "string"
+		match value
+			SynxValue.Text _ -> ret true
+			_ -> ret false
+	if isHint and kind == "array"
+		match value
+			SynxValue.List _ -> ret true
+			_ -> ret false
+	if isHint and kind == "object"
+		match value
+			SynxValue.Record _ -> ret true
+			_ -> ret false
+	ret true
+
+fn _synx_kind value(SynxValue):ref isSecret(bool) -> str
+	if isSecret
+		ret "a secret"
+	ret value kind
+
+// What stands there instead; of a text the beginning, of a secret nothing.
+fn _synx_but value(SynxValue):ref isSecret(bool) -> str
+	if isSecret
+		ret ""
+	shown _str_new 16
+	match value
+		SynxValue.Text text
+			size text.len
+			if size > _SYNX_SHOWN
+				size = _utf8_until text.data _SYNX_SHOWN
+			_json_put_text shown:mut (_view text.data size)
+			if size < text.len
+				shown add "…"
+		_ -> _synx_put_plain shown:mut value
+	ret ", but this is {shown}"
+
+// A value from outside of the document. A secret is its text, to the letter.
+fn _synx_outer text(str):ref isText(bool) isSecret(bool) -> SynxValue
+	if isText
+		ret SynxValue.Text (_str_of text.data text.len)
+	size text.len
+	if size >= 2
+		first text._byte 0
+		if (first == 34 or first == 39) and (text._byte (size - 1)) == first
+			ret SynxValue.Text (_str_of (_at text.data 1) (size - 2))
+	if text == "null"
+		ret SynxValue.Null
+	if isSecret
+		ret SynxValue.Text (_str_of text.data size)
+	if text == "true"
+		ret SynxValue.Bool true
+	if text == "false"
+		ret SynxValue.Bool false
+	match _synx_int text.data size
+		some value -> ret SynxValue.Integer value
+		none -> pass
+	match _synx_bound text
+		some value -> ret SynxValue.Float value
+		none -> ret SynxValue.Text (_str_of text.data size)
+
+// Makes the value of the key a secret: every scalar in it becomes its text and shows only as a mask.
+fn _synx_hide entry(ptr<field<SynxValue>>)
+	value _synx_value entry
+	field_ _ref_mut entry
+	field_.isSecret = !((_ref value) is_null)
+	_synx_hide_value value
+
+fn _synx_hide_value value(ptr<SynxValue>)
+	match _ref value
+		SynxValue.Null -> ret
+		SynxValue.Text _ -> ret
+		SynxValue.Record all
+			at 0
+			while at < all.len
+				_synx_hide (_at all.data at)
+				at += 1
+			ret
+		SynxValue.List items
+			at 0
+			while at < items.len
+				_synx_hide_value (_at items.data at)
+				at += 1
+			ret
+		_ -> pass
+	text _str_new 24
+	_synx_put_plain text:mut (_ref value)
+	_store value (SynxValue.Text text)
+
+// The text of a value inside of another text; a list and a record have none.
+fn _synx_put_plain out(str):mut value(SynxValue):ref
+	match value
+		SynxValue.Null -> out add "null"
+		SynxValue.Bool flag -> flag.fmt out:mut
+		SynxValue.Integer number -> number.fmt out:mut
+		SynxValue.Float number -> _synx_put_float out:mut number
+		SynxValue.Text text -> out add text
+		_ -> pass
+
+// All the digits, never an exponent; a whole number without a point.
+fn _synx_put_float out(str):mut value(float)
+	if value - value != 0.0 or value == 0.0
+		if value == 0.0
+			out add "0"
+		else
+			_put_float out:mut value false
+		ret
+	if value < 0.0
+		out._put_byte 45
+	found _decimal_of (_abs value) false
+	digits found.digits
+	exponent found.exponent
+	while digits % 10 == 0
+		digits = digits / 10
+		exponent += 1
+	if exponent >= 0
+		_put_digits out:mut digits
+		_put_zeros out:mut exponent
+		ret
+	point (_digit_count digits) + exponent
+	if point > 0
+		first out.len
+		_put_digits out:mut digits
+		out._insert_byte (first + point) 46
+	else
+		out add "0."
+		_put_zeros out:mut (-point)
+		_put_digits out:mut digits

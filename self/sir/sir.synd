@@ -1,0 +1,259 @@
+// The middle form of a function: blocks of simple statements over numbered variables. Moves, borrows and releases
+// are statements of their own here, so ownership is checked on this form, once for every generic function.
+use std/mem
+use diag
+use table
+use wide
+use parse/ast
+use sema/types as t
+
+enum:pub:json Proj
+	Field variant(int) index(int) type(t.Type)
+	// Follows a reference, or steps inside a `box` or a `shared`.
+	Deref type(t.Type)
+	Item index(shared<Operand>) type(t.Type)
+
+// `type` is the type of what lies there, after all the steps.
+struct:pub:json Place
+	local(int):pub
+	proj(list<Proj>):pub
+	type(t.Type):pub
+
+struct:pub:json Operand
+	type(t.Type):pub
+	kind(OperandKind):pub
+
+enum:pub:json OperandKind
+	Copy place(Place)
+	Move place(Place)
+	// Takes the bits and leaves the place as it was: the statements around it answer for the ownership.
+	Peek place(Place)
+	Const value(t.Scalar)
+	Str text(str)
+	// A reference to a string literal: it lives as long as the program.
+	StrRef text(str)
+	// A reference to a value that was computed at build time.
+	Static data(int)
+	Unit
+
+enum:pub:json Rvalue
+	Use arg(Operand)
+	Ref place(Place) isMut(bool)
+	Negate arg(Operand)
+	Not arg(Operand)
+	Math op(ast.BinaryOp) left(Operand) right(Operand) isProved(bool)
+	Compare op(ast.BinaryOp) left(Operand) right(Operand)
+	Convert arg(Operand)
+	Limit arg(Operand) limit(shared<t.Limit>)
+	Make variant(int) fields(list<Operand>)
+	// The number of the variant that an enumeration holds.
+	Tag place(Place)
+	FnValue callee(int) typeArgs(list<t.Type>)
+	// `env` holds what is captured: a tuple that the closure owns, or a reference to one in the frame of its maker.
+	Closure body(shared<SirFn>) env(Operand)
+	Dyn arg(Operand)
+
+struct:pub:json SirStmt
+	span(diag.Span):pub
+	kind(StmtKind):pub
+
+enum:pub:json StmtKind
+	Assign dest(Place) value(Rvalue)
+	// `isWhole`: cancelling the task waits until the call is over.
+	Call dest(Place) callee(int) typeArgs(list<t.Type>) args(list<Operand>) isWhole(bool)
+	// Calls a value of a function type; `callee` is a reference to it.
+	Invoke dest(Place) callee(Operand) args(list<Operand>) isWhole(bool)
+	// Releases the value; when the variable may be empty, `flag` tells whether it is not.
+	Drop place(Place) flag(option<int>)
+	// The variable has passed its value on in another way than by a move.
+	Forget local(int)
+	// The variable goes out of scope.
+	Dead local(int)
+	// The release of a cancelled task's frame begins or is over: what runs in between may wait as usual.
+	Unwinding isOver(bool)
+
+struct:pub:json:copy Case
+	value(wide.Wide):pub
+	to(int):pub
+
+struct:pub:json Term
+	span(diag.Span):pub
+	kind(TermKind):pub
+
+enum:pub:json TermKind
+	Goto to(int)
+	If cond(Operand) then(int) otherwise(int)
+	Switch value(Operand) cases(list<Case>) otherwise(int)
+	Ret
+	// After a call that may wait: `unwind` is where the function goes when its task has been cancelled meanwhile.
+	Check to(int) unwind(int)
+	// The function gives up without a result, because its task has been cancelled.
+	Unwound
+	Trap reason(str)
+	Unreachable
+
+struct:pub:json Block
+	stmts(list<SirStmt>):pub
+	term(Term):pub
+
+struct:pub:json SirLocal
+	type(t.Type):pub
+	span(diag.Span):pub
+	name(option<str>):pub
+	// The name of the variable whose value is kept here for a while.
+	stands(option<str>):pub
+	// A function changes it here first.
+	isTrial(bool):pub
+	limit(option<shared<t.Limit>>):pub
+
+// Variable 0 receives the result, the parameters follow it.
+struct:pub:json SirFn
+	// Its own number: every function in this form has another one.
+	id(int):pub
+	name(str):pub
+	module(int):pub
+	isStd(bool):pub
+	typeParams(list<int>):pub
+	locals(list<SirLocal>):pub
+	paramCount(int):pub
+	blocks(list<Block>):pub
+	span(diag.Span):pub
+	// The function as it was declared; closures, tests and `main` have none.
+	decl(option<int>):pub
+	// For a closure its first parameter is a reference to what it has captured.
+	isClosure(bool):pub
+
+// Wide enough for the number of any variant.
+fn:pub tag_type -> t.Type
+	ret t.Type.Int 32 true
+
+fn:pub local_place local(int) type(t.Type):own -> Place
+	ret Place local [] type:own
+
+// One step further from a place.
+fn:pub step place(Place) by(Proj):own type(t.Type):own -> Place
+	proj place.proj clone
+	proj add by:own
+	ret Place place.local proj type:own
+
+fn:pub deref_place place(Place) type(t.Type):own -> Place
+	ret step place (Proj.Deref (type clone)) type:own
+
+fn:pub field_place place(Place) variant(int) index(int) type(t.Type):own -> Place
+	ret step place (Proj.Field variant index (type clone)) type:own
+
+fn:pub copy_of place(Place):own -> Operand
+	ret Operand (place.type clone) (OperandKind.Copy place:own)
+
+fn:pub move_of place(Place):own -> Operand
+	ret Operand (place.type clone) (OperandKind.Move place:own)
+
+fn:pub peek_of place(Place):own -> Operand
+	ret Operand (place.type clone) (OperandKind.Peek place:own)
+
+fn:pub const_int value(int) type(t.Type):own -> Operand
+	ret Operand type:own (OperandKind.Const (t.Scalar.Int (wide.of value)))
+
+fn:pub const_bool value(bool) -> Operand
+	ret Operand t.Type.Bool (OperandKind.Const (t.Scalar.Bool value))
+
+// The place that an operand reads, if it reads one.
+fn:pub place_of arg(Operand) -> option<ref Place>:ref<arg>
+	match arg.kind
+		OperandKind.Copy place -> ret some place
+		OperandKind.Move place -> ret some place
+		OperandKind.Peek place -> ret some place
+		_ -> ret none
+
+fn:pub operands_of stmt(SirStmt) -> list<ref Operand>:ref<stmt>
+	match stmt.kind
+		StmtKind.Assign _ value -> ret operands_in value
+		StmtKind.Call _ _ _ args _ -> ret each_of args
+		StmtKind.Invoke _ callee args _
+			all(list<ref Operand>) [callee]
+			for arg:ref in args
+				all add arg:ref
+			ret all
+		_ -> ret []
+
+fn each_of args(list<Operand>) -> list<ref Operand>:ref<args>
+	all(list<ref Operand>) []
+	for arg:ref in args
+		all add arg:ref
+	ret all
+
+fn:pub operands_in value(Rvalue) -> list<ref Operand>:ref<value>
+	match value
+		Rvalue.Math _ left right _ -> ret [left, right]
+		Rvalue.Compare _ left right -> ret [left, right]
+		Rvalue.Make _ fields -> ret each_of fields
+		Rvalue.Closure _ env -> ret [env]
+		Rvalue.Use arg -> ret [arg]
+		Rvalue.Negate arg -> ret [arg]
+		Rvalue.Not arg -> ret [arg]
+		Rvalue.Convert arg -> ret [arg]
+		Rvalue.Limit arg _ -> ret [arg]
+		Rvalue.Dyn arg -> ret [arg]
+		_ -> ret []
+
+fn:pub next_of term(Term) -> list<int>
+	match term.kind
+		TermKind.Goto to -> ret [to]
+		TermKind.Check to unwind -> ret [to, unwind]
+		TermKind.Switch _ cases otherwise
+			all(list<int>) []
+			for one in cases
+				all add one.to
+			all add otherwise
+			ret all
+		TermKind.If _ then otherwise -> ret [then, otherwise]
+		_ -> ret []
+
+// Leaves only the blocks that can be reached, numbered in the order of a walk from the first one.
+fn:pub prune_blocks sir(SirFn):mut
+	order(list<int>) []
+	numbers list_of -1 sir.blocks.len
+	stack [0]
+	loop
+		match stack.pop
+			some at
+				if (table.at numbers at) >= 0
+					next
+				table.put numbers:mut at order.len
+				order add at
+				after next_of (table.at sir.blocks at).term
+				after reverse
+				stack add after:own
+			none -> break
+	left(list<option<Block>>) []
+	for block:own in (mem.take sir.blocks:mut)
+		left add (some block:own)
+	for at in order
+		match (mem.take (table.edit left:mut at):mut)
+			some block
+				made block
+				renumber made.term:mut numbers
+				sir.blocks add made:own
+			none -> pass
+
+fn list_of value(int) count(int) -> list<int>
+	made(list<int>) []
+	made reserve count
+	for _ in 1..count
+		made add value
+	ret made
+
+fn renumber term(Term):mut numbers(list<int>)
+	match term.kind:mut
+		TermKind.Goto to -> to = table.at numbers to
+		TermKind.Check to unwind
+			to = table.at numbers to
+			unwind = table.at numbers unwind
+		TermKind.Switch _ cases otherwise
+			for one:mut in cases
+				one.to = table.at numbers one.to
+			otherwise = table.at numbers otherwise
+		TermKind.If _ then otherwise
+			then = table.at numbers then
+			otherwise = table.at numbers otherwise
+		_ -> pass

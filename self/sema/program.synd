@@ -1,0 +1,363 @@
+// Everything that is known about a program while it is being compiled. One value of it goes through the checker, the
+// middle form, the machine for build time and the writer of the code, always as `s`.
+use diag
+use table
+use interp/machine
+use locales/catalog
+use parse/ast
+use sema/defs as d
+use sema/hir
+use sema/notes
+use sema/reader
+use sema/solve
+use sema/types as t
+use sir/sir as mid
+
+enum:pub:copy FnState
+	New
+	Busy
+	Done
+	Failed
+
+enum:pub ConstState
+	New
+	// Its own value is being computed.
+	Busy
+	Failed
+	Known value(shared<hir.Hir>)
+
+// A value computed at build time that lies in the program: its bytes and the places where addresses go.
+struct:pub:json StaticData
+	bytes(list<u8>):pub
+	align(int):pub
+	links(list<Link>):pub
+
+// `to` is a number in `Program.statics`.
+struct:pub:json:copy Link
+	at(int):pub
+	to(int):pub
+
+struct:pub:json ProfilePlace
+	name(str):pub
+	isFn(bool):pub
+	span(diag.Span):pub
+
+// A name in a scope of a body: a variable by its number, or `-1` for one whose declaration has a mistake.
+struct:pub Scope
+	names(map<str, int>):pub
+
+struct:pub Label
+	type(t.Type):pub
+	isUsed(bool):pub
+
+struct:pub:copy Loop
+	next_(int):pub
+	end(int):pub
+
+struct:pub Handler
+	label(int):pub
+	what(t.Type):pub
+
+struct:pub Asked
+	local(int):pub
+	mode(hir.CaptureMode):pub
+	span(diag.Span):pub
+
+// The body of a task gets handles of its own to channels and the like: the variables for them and their values.
+// What the body gives away travels as an option; the body starts by taking it into `real`.
+struct:pub Handle
+	source(int):pub
+	local(int):pub
+	inner(int):pub
+	value(shared<hir.Hir>):pub
+	real(option<int>):pub
+
+struct:pub Frame
+	parent(option<int>):pub
+	captures(list<hir.Capture>):pub
+	// Modes requested with `capture [x:mut]`.
+	asked(list<Asked>):pub
+	// Only a task has them.
+	handles(option<list<Handle>>):pub
+
+enum:pub:copy Answers
+	None
+	Route
+	Before
+
+// Whose body it is.
+struct:pub Owner
+	// The name for messages and the type of the values after `ret`.
+	name(str):pub
+	okType(t.Type):pub
+	gives(t.Type):pub
+	isSafe(bool):pub
+	isMain(bool):pub
+	// A test: an error that goes up from it makes it fail.
+	isTest(bool):pub
+	// A handler of `server`: what stands after `ret` becomes an answer.
+	answers(Answers):pub
+	// A handler in `ui`: `ret` leaves this and not the function around it.
+	end(option<int>):pub
+	limit(option<shared<t.Limit>>):pub
+
+// Where a type is read: its module, the type parameters in force and what `Self` means.
+struct:pub TypeScope
+	module(int):pub
+	params(map<str, int>):pub
+	self_type(option<t.Type>):pub
+
+// The tasks without a name and the handlers that a block of a function has started.
+struct:pub:copy Children
+	local(option<int>):pub
+	listeners(option<int>):pub
+
+// `fixed_step` or `on key_down`: a part of the loop that does not draw.
+struct:pub LoopPart
+	name(str):pub
+	frame(int):pub
+
+// The state of checking one body: of a function, a test, `main` or a constant.
+struct:pub Cx
+	types(TypeScope):pub
+	owner(Owner):pub
+	fn_id(option<int>):pub
+	// Numbers of variables, labels and frames count in these lists.
+	locals(list<hir.Local>):pub
+	labels(list<Label>):pub
+	frames(list<Frame>):pub
+	frame(int):pub
+	scopes(list<Scope>):pub
+	loops(list<Loop>):pub
+	// The label that `recover` leaves, inside `on_fail`.
+	handler(option<Handler>):pub
+	unsafeDepth(int):pub
+	// Nothing may jump out of `defer`.
+	deferDepth(int):pub
+	// Inside the value of a constant everything is computed at build time, so nothing in it is computed on its own.
+	buildDepth(int):pub
+	// std/net, inside of a `server` block: its makers of answers are known there without `net.`.
+	net(option<int>):pub
+	// The element inside `filter <…>`: its fields are visible without `x.`.
+	element(option<int>):pub
+	// The next call draws a component of `ui`.
+	isDrawn(bool):pub
+	// Names already reported as unknown.
+	unknown(set<str>):pub
+	// Variables that the source declares, to report the ones nobody reads.
+	declared(list<int>):pub
+	children(option<Children>):pub
+	// The frame in which `gpu.time` and the like are known, and the part of a `game` loop that is being read.
+	timedIn(option<int>):pub
+	loopPart(option<LoopPart>):pub
+	// Inside the text of a message for the log.
+	isMessage(bool):pub
+	// The left side of an assignment is being read.
+	isWriting(bool):pub
+	// Within `f x or y`, where the `or` is that of the call and not of its argument.
+	isBeforeOr(bool):pub
+	// In a component: how many elements of a kind, or components of a name, the parent has already.
+	sites(map<int, int>):pub
+	// What to say of a variable that nobody reads: `sort xs` was meant as a call.
+	meant(map<int, str>):pub
+	// Bound by a pattern whose condition is being checked: the arm is not chosen yet, so these are only looked at.
+	looked(list<int>):pub
+
+struct:pub:copy MakerKey
+	adt(int):pub
+	variant(int):pub
+
+// The text of a shader for the card. The card itself fills in the first `own` of its parameters.
+struct:pub CardShader
+	own(int):pub
+	text(str):pub
+
+struct:pub Program
+	defs(shared<d.Defs>):pub
+	facts(solve.Facts):pub
+	files(diag.Files):pub
+	// The syntax of the modules, by their numbers.
+	trees(list<shared<ast.Program>>):pub
+	diags(list<diag.Diag>):pub
+	// How many times something was given up, also silently: its cause has been told before.
+	failures(int):pub 0
+	warnings(list<diag.Diag>):pub
+	// Those in the standard library: they are for its authors only.
+	stdWarnings(list<diag.Diag>):pub
+	// By the numbers of functions.
+	fnStates(list<FnState>):pub
+	bodies(list<option<shared<hir.Body>>>):pub
+	// The bodies of shaders, by the same numbers: they are not for the processor.
+	shaders(map<int, shared<hir.Body>>):pub
+	// Those that the program can start; nothing stands for one with a mistake.
+	cardShaders(map<int, option<shared<CardShader>>>):pub
+	sirs(list<option<shared<mid.SirFn>>>):pub
+	// Mistakes of ownership.
+	sirDiags(list<diag.Diag>):pub
+	sirCount(int):pub
+	// By the numbers of constants.
+	consts(list<ConstState>):pub
+	// Constants that some function reads: in a script they are variables of the main code too.
+	readConsts(set<int>):pub
+	// Where the default values stand that are being checked right now, and those with a mistake, which has been reported.
+	openDefaults(list<diag.Span>):pub
+	badDefaults(list<diag.Span>):pub
+	// Lines `use` that something needs, by the numbers of their definitions.
+	usedImports(set<int>):pub
+	// Constructors as functions of their fields.
+	makers(map<MakerKey, shared<d.Fn>>):pub
+	statics(list<StaticData>):pub
+	// Runs the program while it is being built: what it has prepared and computed so far.
+	machine(machine.Machine):pub
+	profilePlaces(list<ProfilePlace>):pub
+	messages(catalog.Messages):pub
+	cx(Cx):pub
+	late(shared<Late>):pub
+	notes(notes.Notes):pub
+
+// What the lower parts of the compiler ask of the upper ones: a module cannot name one that uses it.
+struct:pub Late
+	expr(func<mut Program, ref ast.Expr, ref option<t.Type>, result<hir.Hir, diag.Wrong>>):pub
+	block(func<mut Program, ref list<ast.Stmt>, diag.Span, hir.Hir>):pub
+	// The statements of a function or a lambda, which has to give a value of the type on every way.
+	body(func<mut Program, ref list<ast.Stmt>, ref t.Type, diag.Span, result<hir.Hir, diag.Wrong>>):pub
+	// Checks a function if that has not happened yet; what is wrong with it goes to `diags`.
+	check_fn(func<mut Program, int, unit>):pub
+	const_value(func<mut Program, int, result<shared<hir.Hir>, diag.Wrong>>):pub
+	sir_of(func<mut Program, int, result<shared<mid.SirFn>, diag.Wrong>>):pub
+	evaluate(func<mut Program, ref hir.Hir, int, result<hir.Hir, diag.Wrong>>):pub
+
+fn:pub expr s(Program):mut it(ast.Expr) want(option<t.Type>) -> result<hir.Hir, diag.Wrong>
+	late s.late clone
+	ret late.expr s:mut it want
+
+fn:pub block s(Program):mut stmts(list<ast.Stmt>) span(diag.Span) -> hir.Hir
+	late s.late clone
+	ret late.block s:mut stmts span
+
+fn:pub body s(Program):mut stmts(list<ast.Stmt>) gives(t.Type) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	late s.late clone
+	ret late.body s:mut stmts gives span
+
+fn:pub check_fn s(Program):mut fn_id(int)
+	late s.late clone
+	late.check_fn s:mut fn_id
+
+fn:pub const_value s(Program):mut id(int) -> result<shared<hir.Hir>, diag.Wrong>
+	late s.late clone
+	ret late.const_value s:mut id
+
+// How types and limits read constants once the collector is done.
+impl reader.Reader for Program
+	fn use_import self:mut id(int)
+		self.usedImports add id
+
+	fn meet self:mut span(diag.Span) what(notes.What):own
+		notes.add self.notes:mut span what:own
+
+	fn const_of self:mut _defs(d.Defs) id(int) -> result<option<t.Scalar>, diag.Wrong>
+		value const_value:pass self:mut id
+		match value.kind
+			hir.HirKind.Int whole -> ret ok (some (t.Scalar.Int whole))
+			hir.HirKind.Float number -> ret ok (some (t.Scalar.Float number))
+			_ -> ret ok none
+
+// Changes the declarations while the program is being opened: nothing else holds them then.
+fn:pub change_defs s(Program):mut -> d.Defs:mut<s>
+	match (s.defs get_mut)
+		some defs -> ret defs
+		none -> exit (busy_defs)
+
+fn busy_defs -> int
+	print "bug in the compiler: the declarations are taken"
+	ret 70
+
+// The middle form of a function, made and checked once.
+fn:pub sir_of s(Program):mut fn_id(int) -> result<shared<mid.SirFn>, diag.Wrong>
+	late s.late clone
+	ret late.sir_of s:mut fn_id
+
+// Computes an expression of the given module while the program is being built.
+fn:pub evaluate s(Program):mut it(hir.Hir) module(int) -> result<hir.Hir, diag.Wrong>
+	late s.late clone
+	ret late.evaluate s:mut it module
+
+// Nobody is above: for tools that need only the lower parts.
+fn:pub no_late -> Late
+	read fn _s(mut Program) it(ref ast.Expr) _want(option<t.Type>) => alone<hir.Hir> it.span
+	small fn _s(mut Program) _stmts(ref list<ast.Stmt>) span(diag.Span) => hir.make hir.HirKind.Unit t.Type.Unit span
+	whole fn _s(mut Program) _stmts(ref list<ast.Stmt>) _gives(ref t.Type) span(diag.Span) => alone<hir.Hir> span
+	check_it fn _s(mut Program) _id(int) => pass_by
+	value fn s(mut Program) id(int) => alone<shared<hir.Hir>> (d.const_at s.defs id).span
+	sir fn s(mut Program) id(int) => made_already s id
+	compute fn _s(mut Program) it(ref hir.Hir) _module(int) => alone<hir.Hir> it.span
+	ret Late read:own small:own whole:own check_it:own value:own sir:own compute:own
+
+fn pass_by
+	pass
+
+fn alone<T> span(diag.Span) -> result<T, diag.Wrong>
+	ret err (diag.wrong "E6001" span "this part of the compiler is built without checking programs")
+
+fn made_already s(Program) id(int) -> result<shared<mid.SirFn>, diag.Wrong>
+	match (table.at s.sirs id)
+		some made -> ret ok (made clone)
+		none -> ret alone<shared<mid.SirFn>> (d.fn_at s.defs id).span
+
+fn:pub no_scope module(int) -> TypeScope
+	params(map<str, int>)
+	ret TypeScope module params none
+
+fn:pub plain_owner name(str) -> Owner
+	ret Owner (name clone) t.Type.Unit t.Type.Unit false false false Answers.None none none
+
+fn:pub new_cx types(TypeScope):own owner(Owner):own fn_id(option<int>) -> Cx
+	unknown(set<str>)
+	names(map<str, int>)
+	sites(map<int, int>)
+	meant(map<int, str>)
+	ret Cx types:own owner:own fn_id [] [] [(new_frame none)] 0 [(Scope names)] [] none 0 0 0 none none false unknown [] none none none false false false sites:own meant:own []
+
+fn:pub new_frame parent(option<int>) -> Frame
+	ret Frame parent [] [] none
+
+// `defs` are complete; nothing has been checked yet.
+fn:pub new_program defs(shared<d.Defs>):own facts(solve.Facts):own files(diag.Files):own trees(list<shared<ast.Program>>):own late(Late):own -> Program
+	states(list<FnState>) []
+	bodies(list<option<shared<hir.Body>>>) []
+	sirs(list<option<shared<mid.SirFn>>>) []
+	for _ in defs.fns
+		states add FnState.New
+		bodies add none
+		sirs add none
+	consts(list<ConstState>) []
+	for _ in defs.consts
+		consts add ConstState.New
+	readConsts(set<int>)
+	used(set<int>)
+	shaders(map<int, shared<hir.Body>>)
+	cardShaders(map<int, option<shared<CardShader>>>)
+	makers(map<MakerKey, shared<d.Fn>>)
+	cx new_cx (no_scope 0) (plain_owner "") none
+	ret Program defs:own facts:own files:own trees:own [] 0 [] [] states bodies shaders cardShaders sirs [] 0 consts readConsts [] [] used makers [] machine.new_machine [] catalog.no_messages cx (shared late:own) (notes.Notes false [])
+
+// Runs what may give up and keeps the mistake for the report.
+fn:pub keep<T> s(Program):mut got(result<T, diag.Wrong>):own -> option<T>
+	match got:own
+		ok value -> ret some value:own
+		err why
+			report s:mut why:own
+			ret none
+
+fn:pub report s(Program):mut why(diag.Wrong):own
+	found diag.taken why:own
+	s.failures += 1
+	if found.code != ""
+		s.diags add found:own
+
+fn:pub warn s(Program):mut isStd(bool) code(str) span(diag.Span) message(str):own
+	made diag.Diag (code clone) span message:own
+	if isStd
+		s.stdWarnings add made:own
+	else
+		s.warnings add made:own

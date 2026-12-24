@@ -1,0 +1,146 @@
+use std/net
+use std/time
+
+fn:safe echo_lines conn(net.Conn):own
+	loop
+		match conn.read_line:pass
+			some text -> conn.write:pass "echo {text}\n"
+			none -> break
+
+fn:safe talk port(int) name(str):ref -> str
+	conn net.connect:pass "127.0.0.1" port
+	conn.write:pass "hello {name}\n"
+	sleep 5
+	conn.write:pass "again {name}\r\n"
+	a conn.read_line:pass or "-"
+	b conn.read_line:pass or "-"
+	ret "{a} / {b}"
+
+fn:safe next_line conn(net.Conn):own -> str
+	ret conn.read_line:pass or "-"
+
+test "a conversation of several connections at once"
+	inbox net.listen:pass 0
+	port inbox.port
+	assert port > 0
+	task
+		loop
+			conn inbox.accept:pass
+			task
+				echo_lines:pass conn:own
+	a task talk port "a"
+	b task talk port "b"
+	assert (await a or "?") == "echo hello a / echo again a"
+	assert (await b or "?") == "echo hello b / echo again b"
+
+test "reading byte by byte, exact reading and the end of a stream"
+	inbox net.listen:pass 0
+	port inbox.port
+	task
+		conn inbox.accept:pass
+		conn.write:pass "abcdef"
+		conn.finish
+	conn net.connect:pass "127.0.0.1" port
+	first conn.read_exact:pass 4
+	assert (first.to_text or "?") == "abcd"
+	rest conn.read:pass 100
+	assert (rest.to_text or "?") == "ef"
+	last conn.read:pass 100
+	assert last.is_empty
+	match conn.read_exact:safe 1
+		ok _ -> assert false
+		err e -> assert e.message has "too early"
+
+test "waiting time and cancellation"
+	inbox net.listen:pass 0
+	conn net.connect:pass "127.0.0.1" (inbox.port)
+	conn.set_timeout 20_ms
+	match conn.read_line:safe
+		ok _ -> assert false
+		err e -> assert e.code == "Timeout"
+	conn.set_timeout 0_ms
+	job task next_line conn:own
+	match await job timeout 20
+		ok _ -> assert false
+		err e -> assert e.code == "Timeout"
+
+test "a taken and a closed port"
+	inbox net.listen:pass 0
+	port inbox.port
+	match net.listen:safe port
+		ok _ -> assert false
+		err e -> assert e.message == "port {port} on 127.0.0.1 is taken"
+	inbox.close
+	match net.connect:safe "127.0.0.1" port
+		ok _ -> assert false
+		err e -> assert e.message starts "127.0.0.1:{port}: "
+	match net.connect:safe "127.0.0.1" 70000
+		ok _ -> assert false
+		err e -> assert e.code == "Range"
+
+test "UDP messages"
+	a net.udp:pass
+	b net.udp:pass
+	text "hello"
+	a.send:pass "127.0.0.1" (b.port) (text to_buf)
+	got b.recv:pass
+	assert (got.data.to_text or "?") == "hello"
+	assert got.port == a.port
+	assert got.host == "127.0.0.1"
+
+test "a message by name goes to an address of the same family as the socket"
+	a net.udp:pass
+	b net.udp:pass
+	a.send:pass "localhost" (b.port) ("hello" to_buf)
+	got b.recv:pass
+	assert (got.data.to_text or "?") == "hello"
+
+fn:safe take_one inbox(net.Listener):ref
+	conn inbox.accept:pass
+	conn.write:pass "yes\n"
+
+test "several tasks wait for connections of one port, and some of them are cancelled"
+	inbox net.listen:pass 0
+	port inbox.port
+	kept(list<task<result<unit, Error>>>) []
+	for i in 1..10
+		job task take_one:safe inbox
+		if i % 2 == 0
+			kept add job:own
+		else
+			sleep 1
+			drop job
+	for _ in 1..5
+		conn net.connect:pass "127.0.0.1" port
+		conn.set_timeout 2_s
+		assert (conn.read_line:pass or "-") == "yes"
+	for job in kept:own
+		assert (await job timeout 2000) is_ok
+
+fn is_left conn(net.Conn):own -> bool
+	conn.set_timeout 700_ms
+	match conn.read:safe 1
+		ok _ -> ret false
+		err e -> ret e.code == "Timeout"
+
+fn spin us(int)
+	watch time.start
+	while watch.elapsed_us < us
+		pass
+
+test "a cancelled connection does not stay open"
+	inbox net.listen:pass 0
+	port inbox.port
+	left(int):atomic 0
+	task
+		loop
+			conn inbox.accept:pass
+			task
+				if is_left conn:own
+					left += 1
+	for i in 1..200
+		job task net.connect:safe "127.0.0.1" port
+		spin (i % 40 * 10)
+		drop job
+	sleep 1200
+	assert left == 0

@@ -1,0 +1,320 @@
+// Sockets of systems with the calls of POSIX for std/net. Nothing here waits in the system itself: what cannot be done at
+// once waits for news about the socket, and other tasks run meanwhile. A socket is kept as a record of `_os_port`.
+extern "c" "libc"
+	fn connect socket(i32) address(ptr<u8>) size(u32) -> i32
+	fn bind socket(i32) address(ptr<u8>) size(u32) -> i32
+	fn listen socket(i32) queue(i32) -> i32
+	fn shutdown socket(i32) how(i32) -> i32
+	fn setsockopt socket(i32) level(i32) name(i32) value(ptr<i32>) size(u32) -> i32
+	fn getsockopt socket(i32) level(i32) name(i32) value(ptr<i32>) size(u32):mut -> i32
+	fn getsockname socket(i32) address(ptr<u8>) size(u32):mut -> i32
+	fn recv socket(i32) data(ptr<u8>) size(int) flags(i32) -> int
+	fn send socket(i32) data(ptr<u8>) size(int) flags(i32) -> int
+	fn recvfrom socket(i32) data(ptr<u8>) size(int) flags(i32) from(ptr<u8>) room(u32):mut -> int
+	fn sendto socket(i32) data(ptr<u8>) size(int) flags(i32) to(ptr<u8>) room(u32) -> int
+	fn poll waits(ptr<int>) count(int) ms(i32) -> i32
+	fn getaddrinfo name(ptr<u8>) service(ptr<u8>) hints(ptr<int>) found(ptr<u8>):mut -> i32
+	fn freeaddrinfo found(ptr<u8>)
+	fn gai_strerror code(i32) -> ptr<u8>
+	fn read file(i32) to(ptr<u8>) size(int) -> int
+
+extern "c" "runtime"
+	fn syn_break_into pipe(i32)
+
+// It can be read; it can be written.
+_POLL_IN:const 4294967296
+_POLL_OUT:const 17179869184
+
+_os_net_V6:const _sys_V6
+
+fn:inline _os_net_family address(_os_net_Address):ref -> int
+	ret _sys_family address._bytes
+
+fn _os_net_start
+	pass
+
+fn:cold _os_net_error what(str):ref code(i32) -> Error
+	ret _os_error what (_cast<u32, i32> code)
+
+// All the addresses of a name. This one blocks its thread. `flags` is 0 or one of _NET_….
+fn:safe _os_net_find host(str):ref port(int) flags(int) isDatagram(bool) -> list<_os_net_Address>
+	if host has "\u{0}"
+		fail Error.IO "there is a zero character in the host name"
+	hints(array<int, 6>)
+	kind 1
+	if isDatagram
+		kind = 2
+	_store hints._first flags
+	_store (_at hints._first 1) kind
+	name _os_path host
+	service _os_path "{port}"
+	first _null<u8>
+	code getaddrinfo name.items.data service.items.data hints._first first:mut
+	if code == _sys_ASK_THE_CODE
+		fail _os_net_error "{host}: address not found" _sys_errno
+	if code != 0
+		why _os_text (gai_strerror code)
+		fail Error.IO "{host}: address not found: {why}"
+	found(list<_os_net_Address>) []
+	each first
+	while !(_is_null each)
+		words _ptr_cast<int, u8> each
+		size _and<int> (_load (_at words 2)) 0xFFFFFFFF
+		if size > 0 and size <= 28
+			address _os_net_nowhere
+			address.size = size
+			from _bit_cast<ptr<u8>, int> (_load (_at words _sys_ADDRESS_WORD))
+			_copy_mem address._bytes from size
+			found._push address
+		each = _bit_cast<ptr<u8>, int> (_load (_at words 5))
+	freeaddrinfo first
+	if found.len == 0
+		fail Error.IO "{host}: address not found"
+	ret found
+
+fn _os_net_option socket(ptr<u8>) level(int) name(int) value(i32)
+	setsockopt (_os_file_number socket) (_cast<i32, int> level) (_cast<i32, int> name) (_addr value) 4
+
+fn:safe _os_net_socket address(_os_net_Address):ref isDatagram(bool) -> ptr<u8>
+	number _sys_socket (_os_net_family address) isDatagram
+	if number < 0
+		fail _os_net_error "socket" _sys_errno
+	ret _os_file_new number
+
+fn:safe _os_net_adopt socket(ptr<u8>)
+	drop _here
+	if !(_os_port_add (_ref _my_worker).port socket)
+		fail _os_net_error "socket" _sys_errno
+
+// From now on this thread hears about the socket too. The one that has heard about it before goes on: news that come
+// twice wake a task for nothing.
+fn _os_net_move socket(ptr<u8>) -> bool
+	drop (_os_port_add (_ref _my_worker).port socket)
+	ret true
+
+// Whoever still waits for the socket learns that it is gone.
+fn _os_net_close socket(ptr<u8>)
+	_os_file_close socket
+
+// Nothing more will be written.
+fn _os_net_finish socket(ptr<u8>)
+	shutdown (_os_file_number socket) 1
+
+fn:safe _os_net_begin address(_os_net_Address):ref -> _os_net_Guard
+	guard _os_net_Guard (_os_net_socket:pass address false)
+	if (connect (_os_file_number guard.socket) address._bytes (_cast<u32, int> address.size)) != 0
+		code _sys_errno
+		if code != _sys_IN_PROGRESS and code != 4
+			fail _os_net_error address._text code
+	ret guard
+
+fn:inline _os_net_ask socket(ptr<u8>) what(int) -> int
+	ret (_and<int> (_cast<int, i32> (_os_file_number socket)) 0xFFFFFFFF) + what
+
+// Waits a little until something becomes of one of them.
+fn _os_net_look tries(list<_os_net_Try>):ref
+	waits(list<int>) []
+	for one in tries
+		waits._push (_os_net_ask one.guard.socket _POLL_OUT)
+	poll waits.data waits.len 50
+
+// Zero for a connection, the code of the system for a failure, -1 while nothing is known.
+fn _os_net_outcome one(_os_net_Try):ref -> int
+	wait _os_net_ask one.guard.socket _POLL_OUT
+	if (poll (_addr wait) 1 0) <= 0
+		ret -1
+	code(i32) 0
+	size(u32) 4
+	getsockopt (_os_file_number one.guard.socket) _sys_SOCKET _sys_ERROR (_addr code) size:mut
+	ret _cast<int, i32> code
+
+fn:cold _os_net_refusal host(str):ref port(int) code(i32) -> Error
+	if code == _sys_IN_USE
+		ret Error.IO "port {port} on {host} is taken"
+	ret _os_net_error "{host}:{port}" code
+
+fn:safe _os_net_listen host(str):ref port(int) -> ptr<u8>
+	found _os_net_find:pass host port _NET_TO_LISTEN false
+	address found.0 or _os_net_nowhere
+	socket _os_net_socket:pass address false
+	_guard _os_net_Guard socket
+	// Connections of a program that has just ended do not keep the port; another one that listens still does.
+	_os_net_option socket (_cast<int, i32> _sys_SOCKET) (_cast<int, i32> _sys_REUSE) 1
+	if address._is_v6
+		// The port of the other family is another one, as on Windows.
+		_os_net_option socket 41 _sys_ONLY_V6 1
+	number _os_file_number socket
+	if (bind number address._bytes (_cast<u32, int> address.size)) != 0 or (listen number 4096) != 0
+		fail _os_net_refusal host port _sys_errno
+	_os_net_adopt:pass socket
+	_guard.socket = _null<u8>
+	ret socket
+
+// The address that the socket itself has.
+fn _os_net_own socket(ptr<u8>) -> _os_net_Address
+	address _os_net_nowhere
+	size(u32) 28
+	getsockname (_os_file_number socket) address._bytes size:mut
+	ret address
+
+// When a reading or writing has to be over: a moment, zero for as long as it takes. The timer goes only to those who
+// really wait.
+struct _os_net_Limit
+	until(int)
+	timer(_Timer)
+	isSet(bool)
+
+fn _os_net_limit until(int) -> _os_net_Limit
+	ret _os_net_Limit until (_Timer until (-1) _here) false
+
+impl _os_net_Limit
+	// After a call that has not worked: waits when it has only come too early.
+	fn:safe:cut _wait self:mut socket(ptr<u8>) isWriting(bool) what(str):ref
+		code _sys_errno
+		if code == 4
+			ret
+		if code != _sys_AGAIN
+			fail _os_net_error what code
+		watched _null<_Timer>
+		if self.until > 0
+			watched = _addr self.timer
+			if !self.isSet
+				self.timer._set
+				self.isSet = true
+		if !(_os_file_wait socket isWriting watched _place)
+			fail Error.IO "{what}: the connection is closed"
+		if _is_out watched
+			fail Error.Timeout "{what}: timed out"
+
+// Whoever never has to wait must not keep the others from running.
+fn:inline:cut _os_net_done
+	worker _ref_mut _my_worker
+	worker.quick += 1
+	if worker.quick % 32 == 0
+		_step_aside
+
+// The next connection and the address it comes from.
+fn:safe:cut _os_net_accept listener(ptr<u8>) isV6(bool) -> tuple<ptr<u8>, _os_net_Address>
+	_cut_here
+	peer _os_net_nowhere
+	limit _os_net_limit 0
+	number(i32) -1
+	loop
+		size(u32) 28
+		number = _sys_accept (_os_file_number listener) peer._bytes size:mut
+		if number >= 0
+			break
+		// The other side has changed its mind while it was waiting.
+		if _sys_errno != _sys_ABORTED
+			limit._wait:pass:safe listener false "accepting connections"
+	socket _os_file_new number
+	_guard _os_net_Guard socket
+	_os_net_option socket 6 1 1
+	_os_net_adopt:pass socket
+	_guard.socket = _null<u8>
+	_os_net_done
+	ret (socket, peer)
+
+// Returns how many bytes have come; zero when the other side has finished.
+fn:safe:cut _os_net_recv socket(ptr<u8>) data(ptr<u8>) size(int) until(int) what(str):ref -> int
+	_cut_here
+	limit _os_net_limit until
+	loop
+		got recv (_os_file_number socket) data (size min 0x40000000) 0
+		if got >= 0
+			_os_net_done
+			ret got
+		limit._wait:pass:safe socket false what
+
+fn:safe:cut _os_net_send socket(ptr<u8>) data(ptr<u8>) size(int) until(int) what(str):ref
+	_cut_here
+	limit _os_net_limit until
+	done 0
+	while done < size
+		put send (_os_file_number socket) (_at data done) ((size - done) min 0x40000000) _sys_NO_SIGNAL
+		if put >= 0
+			done += put
+			next
+		limit._wait:pass:safe socket true what
+	_os_net_done
+
+// Sends what the system takes at once, for the last words before the socket is closed.
+fn _os_net_try_send socket(ptr<u8>) data(ptr<u8>) size(int)
+	while (send (_os_file_number socket) data size _sys_NO_SIGNAL) < 0 and _sys_errno == 4
+		pass
+
+// Whether an idle connection is still good: the other side has neither closed it nor sent anything.
+fn _os_net_is_fresh socket(ptr<u8>) -> bool
+	wait _os_net_ask socket _POLL_IN
+	ret (poll (_addr wait) 1 0) == 0
+
+fn:safe _os_net_datagrams host(str):ref port(int) -> ptr<u8>
+	found _os_net_find:pass host port _NET_TO_LISTEN true
+	address found.0 or _os_net_nowhere
+	socket _os_net_socket:pass address true
+	_guard _os_net_Guard socket
+	if address._is_v6
+		_os_net_option socket 41 _sys_ONLY_V6 1
+	if (bind (_os_file_number socket) address._bytes (_cast<u32, int> address.size)) != 0
+		fail _os_net_refusal host port _sys_errno
+	_os_net_adopt:pass socket
+	_guard.socket = _null<u8>
+	ret socket
+
+fn:safe:cut _os_net_recv_from socket(ptr<u8>) data(ptr<u8>) size(int) until(int) -> tuple<int, _os_net_Address>
+	_cut_here
+	limit _os_net_limit until
+	loop
+		from _os_net_nowhere
+		room(u32) 28
+		got recvfrom (_os_file_number socket) data size 0 from._bytes room:mut
+		if got >= 0
+			_os_net_done
+			from.size = _cast<int, u32> room
+			ret (got, from)
+		limit._wait:pass:safe socket false "accept"
+
+fn:safe:cut _os_net_send_to socket(ptr<u8>) data(ptr<u8>) size(int) to(_os_net_Address):ref
+	_cut_here
+	limit _os_net_limit 0
+	loop
+		put sendto (_os_file_number socket) data size _sys_NO_SIGNAL to._bytes (_cast<u32, int> to.size)
+		if put >= 0
+			_os_net_done
+			ret
+		limit._wait:pass:safe socket true to._text
+
+// Ctrl+C and the wish of the system to end the program call the function kept in the global word instead. What a signal
+// may do is very little, so it only leaves a sign for a thread that waits for that.
+fn _os_on_break isOn(bool)
+	if !isOn
+		_os_on_signals (_null<u8>)
+		if _is_profiled
+			_os_profile_on_break _profile_breaker
+		ret
+	if _atomic_swap (_word _BREAK_READY) 0 1
+		from, to _sys_pipe
+		syn_break_into to
+		watch(func<unit>) (fn => _os_break_watch from)
+		_os_thread_start (_new<func<unit>> watch)
+	_os_on_signals _breaker
+
+// Whoever has started this program may have made it deaf to them, as a shell does for a program in the background.
+fn _os_on_signals handler(ptr<u8>)
+	for signal in [2, 15]
+		if !(_sys_is_ignored (_cast<i32, int> signal))
+			_sys_on_signal (_cast<i32, int> signal) handler
+
+fn _os_break_watch from(i32)
+	signs(array<u8, 64>)
+	loop
+		got read from signs._first 64
+		if got > 0
+			call _ref (_bit_cast<ptr<func<unit>>, int> (_load (_word _ON_BREAK)))
+			call
+			// One wish may come twice at once: to the whole group, and again from whoever has started this program.
+			_os_sleep_ns 250000000
+			if _os_poll from false 0
+				read from signs._first 64
+		elif got == 0 or _sys_errno != 4
+			ret

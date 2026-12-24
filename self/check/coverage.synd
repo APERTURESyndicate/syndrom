@@ -1,0 +1,225 @@
+// Whether the arms of a `match` cover every value, and whether one of them can never be reached (Maranget).
+use table
+use wide
+use sema/defs as d
+use sema/hir
+use sema/types as t
+
+// What a pattern covers. A number is a range of one value.
+enum:pub Shape
+	Any
+	Variant number(int) fields(list<shared<Shape>>)
+	Range min(wide.Wide) max(wide.Wide)
+	Text value(str)
+	Flag value(bool)
+
+struct Case
+	name(str)
+	fields(list<t.Type>)
+
+fn:pub shape_of pattern(hir.Pattern) -> shared<Shape>
+	match pattern.kind
+		hir.PatternKind.Any -> pass
+		hir.PatternKind.Bind _ _ -> pass
+		hir.PatternKind.Text said -> ret shared (Shape.Text (said clone))
+		hir.PatternKind.Range min max -> ret shared (Shape.Range min max)
+		hir.PatternKind.Value value
+			match value
+				t.Scalar.Int number -> ret shared (Shape.Range number number)
+				t.Scalar.Bool flag -> ret shared (Shape.Flag flag)
+				_ -> pass
+		hir.PatternKind.Variant number fields
+			inner(list<shared<Shape>>) []
+			for field:ref in fields
+				inner add (shape_of field)
+			ret shared (Shape.Variant number inner)
+	ret shared Shape.Any
+
+// The variants of a type with the types of their fields; nothing for an endless set such as int.
+fn cases_of defs(d.Defs) type(t.Type) -> option<list<Case>>
+	own t.deref_type type
+	match own
+		t.Type.Tuple items -> ret some [(Case "" (t.list_of items))]
+		_ -> pass
+	if (t.is_str own)
+		ret none
+	match (d.adt_of defs own)
+		some adt
+			cases(list<Case>) []
+			for at, variant:ref in adt.variants
+				name "{adt.name}.{variant.name}"
+				if (t.is_option own) or (t.is_result own)
+					name = variant.name lower
+				elif !adt.isEnum
+					name = variant.name clone
+				cases add (Case name (d.variant_types defs own at))
+			ret some cases
+		none -> ret none
+
+fn head row(list<shared<Shape>>) -> Shape:ref<row>
+	ret table.at row 0
+
+fn tail<T:Clone> items(list<T>) -> list<T>
+	ret part items 1 (items.len - 1)
+
+fn part<T:Clone> items(list<T>) from(int) count(int) -> list<T>
+	ret (items slice from count or [])
+
+fn joined<T> first(list<T>):own rest(list<T>):own -> list<T>
+	first add rest:own
+	ret first
+
+fn any_of count(int) -> list<shared<Shape>>
+	made(list<shared<Shape>>) []
+	for _ in 1..count
+		made add (shared Shape.Any)
+	ret made
+
+// Whether some value fits `row` and none of `rows`.
+fn:pub is_useful defs(d.Defs) rows(list<list<shared<Shape>>>) row(list<shared<Shape>>) types(list<t.Type>) -> bool
+	if row.len == 0 or types.len == 0
+		ret rows.len == 0
+	type(ref t.Type) table.at types 0
+	rest tail row
+	others tail types
+	cases cases_of defs type
+	match (head row)
+		Shape.Variant number fields
+			inner(list<t.Type>) []
+			match cases
+				some all -> inner = (table.at all number).fields clone
+				none -> pass
+			size inner.len
+			ret is_useful defs (specialize rows number size) (joined (fields clone) rest:own) (joined inner:own others:own)
+		Shape.Any -> pass
+		_ -> ret is_useful defs (with_value rows (head row)) rest others
+	match cases
+		some all
+			if (is_whole rows all.len)
+				for at, one:ref in all
+					size one.fields.len
+					if (is_useful defs (specialize rows at size) (joined (any_of size) (rest clone)) (joined (one.fields clone) (others clone)))
+						ret true
+				ret false
+		none -> pass
+	if (t.is_bool (t.deref_type type)) and (has_flag rows true) and (has_flag rows false)
+		ret (is_useful defs (with_value rows (Shape.Flag true)) rest others) or (is_useful defs (with_value rows (Shape.Flag false)) rest others)
+	ret is_useful defs (defaults rows) rest others
+
+// Whether every variant stands at the head of some row.
+fn is_whole rows(list<list<shared<Shape>>>) count(int) -> bool
+	seen heads_of rows
+	ret seen.len == count
+
+fn heads_of rows(list<list<shared<Shape>>>) -> set<int>
+	seen(set<int>)
+	for row:ref in rows
+		match (head row)
+			Shape.Variant number _ -> seen add number
+			_ -> pass
+	ret seen
+
+fn has_flag rows(list<list<shared<Shape>>>) flag(bool) -> bool
+	for row:ref in rows
+		match (head row)
+			Shape.Flag value
+				if value == flag
+					ret true
+			_ -> pass
+	ret false
+
+// An example of values that no row covers.
+fn:pub missing defs(d.Defs) rows(list<list<shared<Shape>>>) types(list<t.Type>) -> option<list<str>>
+	if types.len == 0
+		if rows.len == 0
+			ret some []
+		ret none
+	type(ref t.Type) table.at types 0
+	others tail types
+	isTuple t.is_tuple (t.deref_type type)
+	match (cases_of defs type)
+		some all
+			if (heads_of rows).len == 0
+				match (missing defs (defaults rows) others)
+					some rest -> ret some (joined [(all_names all isTuple)] rest:own)
+					none -> ret none
+			for at, one:ref in all
+				size one.fields.len
+				match (missing defs (specialize rows at size) (joined (one.fields clone) (others clone)))
+					some found
+						inner part found 0 size
+						text ""
+						if isTuple
+							text = "({inner join ", "})"
+						else
+							text = (joined [(one.name clone)] inner:own) join " "
+						ret some (joined [text] (part found size (found.len - size)))
+					none -> pass
+			ret none
+		none -> pass
+	if (t.is_bool (t.deref_type type))
+		for flag in [true, false]
+			match (missing defs (with_value rows (Shape.Flag flag)) others)
+				some found -> ret some (joined ["{flag}"] found:own)
+				none -> pass
+		ret none
+	match (missing defs (defaults rows) others)
+		some rest -> ret some (joined ["_"] rest:own)
+		none -> ret none
+
+fn all_names all(list<Case>) isTuple(bool) -> str
+	if isTuple or all.len == 0
+		ret "_"
+	names(list<str>) []
+	for one:ref in all
+		name one.name clone
+		for _ in 1..one.fields.len
+			name add " _"
+		names add name:own
+	if names.len > 4
+		ret "{(part names 0 4) join ", "} and others"
+	ret names join ", "
+
+// The rows that a value of the variant may fit, with its fields put in front.
+fn specialize rows(list<list<shared<Shape>>>) variant(int) count(int) -> list<list<shared<Shape>>>
+	made(list<list<shared<Shape>>>) []
+	for row:ref in rows
+		match (head row)
+			Shape.Variant number fields
+				if number == variant
+					made add (joined (fields clone) (tail row))
+			Shape.Any -> made add (joined (any_of count) (tail row))
+			_ -> pass
+	ret made
+
+fn with_value rows(list<list<shared<Shape>>>) value(Shape) -> list<list<shared<Shape>>>
+	made(list<list<shared<Shape>>>) []
+	for row:ref in rows
+		if (covers (table.at row 0) value)
+			made add (tail row)
+	ret made
+
+fn covers outer(Shape) inner(Shape) -> bool
+	match outer
+		Shape.Any -> ret true
+		Shape.Range min max
+			match inner
+				Shape.Range from to -> ret !(wide.less from min) and !(wide.less max to)
+				_ -> ret false
+		Shape.Text value
+			match inner
+				Shape.Text other -> ret value == other
+				_ -> ret false
+		Shape.Flag value
+			match inner
+				Shape.Flag other -> ret value == other
+				_ -> ret false
+		_ -> ret false
+
+fn defaults rows(list<list<shared<Shape>>>) -> list<list<shared<Shape>>>
+	made(list<list<shared<Shape>>>) []
+	for row:ref in rows
+		match (head row)
+			Shape.Any -> made add (tail row)
+			_ -> pass
+	ret made

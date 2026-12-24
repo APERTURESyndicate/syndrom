@@ -1,0 +1,293 @@
+use std/net
+use std/crypto
+use std/time
+
+fn:safe wait_for port(int)
+	loop
+		match net.connect:safe "127.0.0.1" port
+			ok _ -> ret
+			err _ -> sleep 10
+
+// A connection that has asked for a WebSocket by hand, to send frames that no good client sends.
+fn:safe by_hand port(int) path(str):ref more(str):ref -> tuple<net.Conn, str>
+	conn net.connect:pass "127.0.0.1" port
+	conn.set_timeout 3_s
+	conn.write:pass "GET {path} HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nupgrade: websocket\r\nconnection: keep-alive, Upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n{more}\r\n"
+	head ""
+	loop
+		line conn.read_line:pass or ""
+		if line.is_empty
+			break
+		head add "{line}|"
+	ret (conn, head)
+
+// A frame of a client; the mask is all zeros.
+fn:safe frame first(int) data(list<u8>):ref -> buf<u8>
+	made(buf<u8>) []
+	made add first.to_u8:pass
+	made add (128 + data.len).to_u8:pass
+	for _ in 1..4
+		made add 0
+	for byte in data
+		made add byte
+	ret made
+
+fn:safe goodbye conn(net.Conn):mut -> str
+	head conn.read_exact:pass 4
+	bytes(list<int>) []
+	for byte in head
+		bytes add byte.to_int:pass
+	size bytes.1 or 0
+	rest conn.read_exact:pass (size - 2)
+	code (bytes.2 or 0) * 256 + (bytes.3 or 0)
+	ret "{bytes.0 or 0} {code} {rest.to_text or "?"}"
+
+test "a conversation: text, binary data, path parameters and a farewell"
+	port 27841
+	task
+		server port
+			route ws "/room/{{name}}" client
+				name client.request.params get_clone "name" or "?"
+				client send:pass "entered {name}"
+				on client.message msg
+					if msg == "enough"
+						client.close 4001 "on request"
+						ret
+					client send:pass "echo {msg}"
+				on client.binary data
+					client send:pass data
+	wait_for:pass port
+	sock net.ws_connect:pass "ws://127.0.0.1:{port}/room/альфа"
+	assert (sock.recv:pass or "-") == "entered альфа"
+	sock send:pass "привет"
+	assert (sock.recv:pass or "-") == "echo привет"
+	long "я" repeat 60000
+	sock send:pass long
+	assert (sock.recv:pass or "-") == "echo {long}"
+	data(buf<u8>) [0, 1, 254, 255]
+	sock send:pass data
+	back sock.recv_bytes:pass or data
+	assert back.len == 4 and (back.3 or 0) == 255
+	assert sock.is_open
+	sock send:pass "enough"
+	assert (sock.recv:pass) is_none
+	assert sock.close_code == 4001
+	assert sock.wait_close == "on request"
+	assert !sock.is_open
+	match sock send:safe "too late"
+		ok _ -> assert false
+		err wrong -> assert wrong.code == "IO"
+
+test "on waits until the close, and close comes last and once"
+	port 27842
+	task
+		server port
+			route ws "/" client
+				for i in 1..5
+					client send:pass "{i}"
+	wait_for:pass port
+	heard listen:pass port
+	assert heard == "1 2 3 4 5 end: the conversation is over"
+
+fn:safe listen port(int) -> str
+	heard (mutex.new "")
+	hear:pass port heard
+	ret (heard.lock) clone
+
+fn:safe hear port(int) heard(mutex<str>)
+	sock net.ws_connect:pass "ws://127.0.0.1:{port}/"
+	on sock.close reason
+		line heard.lock
+		line add "end: {reason}"
+	on sock.message msg
+		sleep 5
+		line heard.lock
+		line add "{msg} "
+
+test "handlers set in every hear everything out until the close"
+	port 27847
+	task
+		server port
+			route ws "/" client
+				for i in 1..5
+					client send:pass "{i}"
+	wait_for:pass port
+	heard (mutex.new "")
+	said chan<int> 1
+	sock net.ws_connect:pass "ws://127.0.0.1:{port}/"
+	every 5
+		on sock.message msg
+			sleep 5
+			line heard.lock
+			line add "{msg} "
+		on sock.close _
+			said send:pass 1
+		break
+	assert (said recv:pass) == 1
+	assert ((heard.lock) clone) == "1 2 3 4 5 "
+
+test "an error in a handler ends the function"
+	port 27843
+	task
+		server port
+			route ws "/" client
+				client send:pass "bad"
+				client.wait_close
+	wait_for:pass port
+	match strict:safe port
+		ok _ -> assert false
+		err wrong -> assert wrong.message == "bad"
+
+fn:safe strict port(int)
+	sock net.ws_connect:pass "ws://127.0.0.1:{port}/"
+	on sock.message msg
+		fail Error.Custom msg
+	on sock.close _
+		assert false
+
+test "a broadcast reaches everyone, stopping the server says goodbye with code 1001"
+	port 27844
+	over chan<int> 1
+	task
+		server port
+			route ws "/" client
+				on client.message msg
+					if msg == "stop"
+						server.stop
+						ret
+					server broadcast:pass "all {msg} {server.clients}"
+		over send:pass 1
+	wait_for:pass port
+	one net.ws_connect:pass "ws://127.0.0.1:{port}/"
+	two net.ws_connect:pass "ws://127.0.0.1:{port}/"
+	one send:pass "раз"
+	assert (one.recv:pass or "-") == "all раз 2"
+	assert (two.recv:pass or "-") == "all раз 2"
+	two send:pass "stop"
+	assert (one.recv:pass) is_none
+	assert (two.recv:pass) is_none
+	assert one.close_code == 1001
+	assert over.recv:pass == 1
+
+test "whoever does not speak WebSocket gets a refusal, and a foreign site gets 403"
+	port 27845
+	task
+		server port origins: ["https://friend.example"]
+			before req
+				if req.path == "/closed"
+					ret 401 "not allowed"
+			route ws "/ws" client
+				client.wait_close
+			route ws "/closed" client
+				client.wait_close
+			route get "/both"
+				ret "text"
+			route ws "/both" client
+				client send:pass "socket"
+	wait_for:pass port
+	base "http://127.0.0.1:{port}"
+	assert (net.get:pass "{base}/ws").status == 426
+	assert (net.get:pass "{base}/both").body == "text"
+	both net.ws_connect:pass "ws://127.0.0.1:{port}/both"
+	assert (both.recv:pass or "-") == "socket"
+	_a, good by_hand:pass port "/ws" ""
+	assert good starts "HTTP/1.1 101 "
+	assert good has "sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+	_b, alien by_hand:pass port "/ws" "origin: https://evil.example\r\n"
+	assert alien starts "HTTP/1.1 403 "
+	_c, friend by_hand:pass port "/ws" "origin: https://friend.example\r\n"
+	assert friend starts "HTTP/1.1 101 "
+	_d, own by_hand:pass port "/ws" "origin: http://127.0.0.1:{port}\r\n"
+	assert own starts "HTTP/1.1 101 "
+	match net.ws_connect:safe "ws://127.0.0.1:{port}/closed"
+		ok _ -> assert false
+		err wrong -> assert wrong.message has "401"
+	match net.ws_connect:safe "http://127.0.0.1:{port}/ws"
+		ok _ -> assert false
+		err wrong -> assert wrong.code == "Decode"
+
+test "frames: parts are assembled, ping gets pong, violations close with a code"
+	port 27846
+	task
+		server port max_body: 100
+			route ws "/" client
+				on client.message msg
+					client send:pass "<{msg}>"
+	wait_for:pass port
+	conn, _ by_hand:pass port "/" ""
+	conn.write:pass (frame:pass 1 [208])
+	conn.write:pass (frame:pass 137 [1, 2])
+	conn.write:pass (frame:pass 0 [175])
+	conn.write:pass (frame:pass 128 [33])
+	assert (conn.read_exact:pass 4).to_hex == "8a020102"
+	assert (conn.read_exact:pass 7).to_hex == "81053cd0af213e"
+	conn.write:pass (frame:pass 136 [3, 232])
+	assert (conn.read_exact:pass 4).to_hex == "880203e8"
+	assert (conn.read:pass 1).is_empty
+	// A frame without a mask, an unknown bit, an unknown kind, a part of nothing, broken UTF-8, a wrong code.
+	bare(buf<u8>) [129, 1, 33]
+	assert (refused:pass port bare) starts "136 1002"
+	assert (refused:pass port (frame:pass 193 [33])) starts "136 1002"
+	assert (refused:pass port (frame:pass 131 [33])) starts "136 1002"
+	assert (refused:pass port (frame:pass 128 [33])) starts "136 1002"
+	assert (refused:pass port (frame:pass 129 [208])) starts "136 1007"
+	assert (refused:pass port (frame:pass 136 [3, 237])) starts "136 1002"
+	assert (refused:pass port (frame:pass 9 [1])) starts "136 1002"
+	big(list<u8>) []
+	for _ in 1..101
+		big add 33
+	assert (refused:pass port (frame:pass 129 big)) == "136 1009 the message is longer than 100 bytes"
+
+fn:safe refused port(int) bad(buf<u8>):ref -> str
+	conn, _ by_hand:pass port "/" ""
+	conn.write:pass bad
+	ret goodbye:pass conn:mut
+
+test "a frame length of eight bytes"
+	port 28121
+	task
+		server port
+			route ws "/" client
+				on client.message msg
+					client send:pass msg
+	wait_for:pass port
+	// The highest bit must be zero; without it the length is honest and too long.
+	for first in [255, 127]
+		conn, _ by_hand:pass port "/" ""
+		bytes(buf<u8>) []
+		for byte in [129, 255, first, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0]
+			bytes add byte.to_u8:pass
+		conn.write:pass bytes
+		said goodbye:pass conn:mut
+		if first == 255
+			assert said starts "136 1002 "
+		else
+			assert said starts "136 1009 "
+	sock net.ws_connect:pass "ws://127.0.0.1:{port}/"
+	sock send:pass "alive"
+	assert (sock.recv:pass or "-") == "alive"
+
+fn:safe agree inbox(net.Listener):own more(str):own
+	conn inbox.accept:pass
+	key ""
+	loop
+		line conn.read_line:pass or ""
+		if line.is_empty
+			break
+		if line starts "sec-websocket-key: "
+			key = line slice 19 24 or ""
+	hash crypto.sha1_bytes "{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	accept crypto.base64 hash
+	conn.write:pass "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\n{more}sec-websocket-accept: {accept}\r\n\r\n"
+	_rest conn.read:pass 100
+
+test "the client does not take what it did not ask for"
+	for more in ["sec-websocket-protocol: chat\r\n", "sec-websocket-extensions: permessage-deflate\r\n"]
+		inbox net.listen:pass 0
+		port inbox.port
+		extra more clone
+		task
+			agree:pass inbox:own extra:own
+		match net.ws_connect:safe "ws://127.0.0.1:{port}/"
+			ok _ -> assert false
+			err e -> assert e.message has "not asked for"

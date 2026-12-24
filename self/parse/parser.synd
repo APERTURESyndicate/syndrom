@@ -1,0 +1,1726 @@
+// Reads lines into statements and declarations.
+use habits
+use diag
+use table
+use lex/token as tok
+use parse/ast
+use parse/lines
+use parse/cursor as cur
+use parse/expr
+use parse/elements
+use parse/openers
+use parse/ui
+use parse/cli
+use sema/closest
+
+struct Parser
+	file(int)
+	code(shared<tok.Code>)
+	diags(list<diag.Diag>)
+	directives(list<str>)
+	bodies(map<int, shared<list<ast.Stmt>>>)
+	// The file has `use std/ui`.
+	hasUi(bool)
+	// The lines stand under `ui`, where `row gap 8` is an element.
+	isTree(bool)
+
+fn wrong span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong "E1101" span message:own
+
+// The mistake goes to the list, and the reader goes on.
+fn keep<T> s(Parser):mut got(result<T, diag.Wrong>):own -> option<T>
+	match got:own
+		ok value -> ret some value
+		err failed
+			note s:mut failed:own
+			ret none
+
+fn note s(Parser):mut failed(diag.Wrong):own
+	if !failed.diag.code.is_empty
+		s.diags add (diag.taken failed:own)
+
+fn report s(Parser):mut span(diag.Span) message(str):own
+	s.diags add (diag.Diag "E1101" span message:own)
+
+fn nth s(Parser) line(ast.Line) at(int) -> tok.Token
+	if line.from + at < line.to
+		ret table.at s.code.tokens (line.from + at)
+	ret tok.Token tok.TokenKind.End tok.Sign.Nothing 0 0 0 line.span true
+
+fn sign s(Parser) line(ast.Line) at(int) -> tok.Sign
+	ret (nth s line at).sign
+
+fn text s(Parser) token(tok.Token) -> str
+	if token.kind == tok.TokenKind.End
+		ret ""
+	ret tok.text_of s.code token
+
+fn is_word s(Parser) token(tok.Token) word(str) -> bool
+	ret cur.is_word s.code token word
+
+fn ident s(Parser) token(tok.Token) -> ast.Ident
+	ret ast.Ident (tok.text_of s.code token) token.span
+
+fn size line(ast.Line) -> int
+	ret line.to - line.from
+
+// Reads the line without its first `skipped` tokens.
+fn reader s(Parser) line(ast.Line) skipped(int) -> cur.Cursor
+	ret cur.begin s.code (line.from + skipped) line.to line.span
+
+// Markers that only a declaration has; `name:const 5` cannot be a call.
+fn:pub decl_markers -> list<str>
+	ret ["pub", "const", "var", "shadow", "input", "words", "map", "set", "atomic", "strict", "clamp", "wrap", "regex", "sql", "secret", "comptime"]
+
+fn:pub is_decl_marker name(str) -> bool
+	ret decl_markers has name
+
+// In `!typed` files the names of the basic types are reserved: `int num 5`.
+fn is_type_name name(str) -> bool
+	ret ["int", "float", "bool", "str", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "list", "map", "set", "array", "buf", "option", "result", "chan"] has name
+
+fn is_item word(tok.Sign) -> bool
+	match word
+		tok.Sign.Use -> ret true
+		tok.Sign.Fn -> ret true
+		tok.Sign.Struct -> ret true
+		tok.Sign.Enum -> ret true
+		tok.Sign.Trait -> ret true
+		tok.Sign.Impl -> ret true
+		tok.Sign.Extern -> ret true
+		tok.Sign.Test -> ret true
+		tok.Sign.Main -> ret true
+		_ -> ret false
+
+fn is_element_word word(str) -> bool
+	ret word == "words" or word == "map" or word == "set"
+
+// The first token of the range on the outer level that has one of these signs, or -1.
+fn find_outer code(tok.Code) from(int) to(int) wanted(list<tok.Sign>) -> int
+	depth 0
+	for at in from..(to - 1)
+		found (cur.token_at code at).sign
+		if depth == 0 and found != tok.Sign.Nothing and (wanted has found)
+			ret at
+		match found
+			tok.Sign.Open -> depth += 1
+			tok.Sign.OpenList -> depth += 1
+			tok.Sign.Close -> depth -= 1
+			tok.Sign.CloseList -> depth -= 1
+			_ -> pass
+	ret -1
+
+fn is_on_fail s(Parser) line(ast.Line) -> bool
+	ret (sign s line 0) == tok.Sign.OnFail
+
+fn is_stage s(Parser) line(ast.Line) -> bool
+	ret (sign s line 0) == tok.Sign.Pipe
+
+// `else if` goes on with the chain, so that this one mistake does not leave the next `else` without its `if`.
+fn is_else_if s(Parser) line(ast.Line) -> bool
+	ret (sign s line 0) == tok.Sign.Else and (sign s line 1) == tok.Sign.If
+
+fn stmt span(diag.Span) kind(ast.StmtKind):own -> option<ast.Stmt>
+	ret some (ast.Stmt span kind:own)
+
+fn reject_children s(Parser):mut children(list<ast.Line>)
+	match children.0
+		some child -> s.diags add (diag.Diag "E1001" child.span "an indented line without a line that opens it")
+		none -> pass
+
+// `ret Game` and `game = Game` with the fields below: only a declaration builds a value of a block.
+fn reject_fields s(Parser):mut children(list<ast.Line>)
+	match children.0
+		some child -> report s:mut child.span "fields and elements on the lines below only come with a declaration: collect the value in a variable (`game Game`, fields below) and write its name here"
+		none -> pass
+
+// Reads the lines of a block whose kind only the checker knows.
+fn read_block s(Parser):mut children(list<ast.Line>) -> list<ast.Stmt>
+	body(list<ast.Stmt>) []
+	at 0
+	while at < children.len
+		at = read_statement s:mut children at body:mut
+	ret body
+
+fn read_as s(Parser):mut isTree(bool) children(list<ast.Line>) -> list<ast.Stmt>
+	before s.isTree
+	s.isTree = isTree
+	body read_block s:mut children
+	s.isTree = before
+	ret body
+
+// Code of a handler: the names of elements mean nothing there.
+fn read_code s(Parser):mut children(list<ast.Line>) -> list<ast.Stmt>
+	ret read_as s:mut false children
+
+fn read_tree s(Parser):mut children(list<ast.Line>) -> list<ast.Stmt>
+	ret read_as s:mut true children
+
+// The body is read even under a broken header, so that its own errors are reported in the same run.
+fn read_body s(Parser):mut line(ast.Line) isHeadFine(bool) -> list<ast.Stmt>
+	if isHeadFine and line.children.is_empty
+		report s:mut line.span "a block without a body: an empty body is written `pass`"
+	ret read_block s:mut line.children
+
+fn read_value s(Parser) from(int) to(int) after(tok.Token) -> result<ast.Expr, diag.Wrong>
+	if from >= to
+		ret err (wrong after.span "a value is expected after `{text s after}`")
+	ret expr.parse_expr s.code from to after.span
+
+// Returns the index of the line after the statement: `if` takes its `elif`/`else` lines with it.
+fn read_statement s(Parser):mut children(list<ast.Line>) at(int) into(list<ast.Stmt>):mut -> int
+	line table.at children at
+	first nth s line 0
+	if first.kind == tok.TokenKind.End
+		place line.span
+		match line.children.0
+			some child -> place = child.span
+			none -> pass
+		s.diags add (diag.Diag "E1001" place "an indented line without a line that opens it")
+		ret at + 1
+	if first.sign == tok.Sign.If
+		ret read_if s:mut children at into:mut
+	isElement s.isTree and (ui.is_tree_line s.code line)
+	if s.isTree and !isElement
+		if (keep s:mut (ui.expect_element s.code line)).is_none
+			ret at + 1
+	made(option<ast.Stmt>) none
+	if isElement
+		made = read_tree_line s:mut line
+	elif first.kind == tok.TokenKind.Kw
+		made = read_word_stmt s:mut line first
+	else
+		made = read_id_stmt s:mut line first
+	match made:own
+		some one -> into add one:own
+		none -> pass
+	ret at + 1
+
+fn read_id_stmt s(Parser):mut line(ast.Line) first(tok.Token) -> option<ast.Stmt>
+	if cli.is_cli s.code line
+		ret read_cli s:mut line
+	if s.hasUi and (is_word s first "draw_ui") and (size line) > 1 and (nth s line 1).hasSpace
+		reject_children s:mut line.children
+		match keep s:mut (ui.read_draw_ui s.code line)
+			some kind -> ret stmt line.span kind:own
+			none -> ret none
+	match read_block_call s:mut line first
+		some made -> ret some made
+		none -> pass
+	match read_server s:mut line first
+		some made -> ret some made
+		none -> pass
+	ret read_name_stmt s:mut line first
+
+fn read_if s(Parser):mut children(list<ast.Line>) start(int) into(list<ast.Stmt>):mut -> int
+	arms(list<ast.IfArm>) []
+	otherwise(option<list<ast.Stmt>>) none
+	at start
+	loop
+		line table.at children at
+		word nth s line 0
+		if word.kind == tok.TokenKind.End
+			break
+		if is_else_if s line
+			report s:mut word.span "`else if` is written as one word: `elif`"
+			drop (read_body s:mut line false)
+		else
+			cond keep s:mut (read_value s (line.from + 1) line.to word)
+			body read_body s:mut line cond.is_some
+			match cond:own
+				some value -> arms add (ast.IfArm (shared value:own) body:own)
+				none -> pass
+		at += 1
+		if at >= children.len
+			break
+		following table.at children at
+		if (sign s following 0) != tok.Sign.Elif and !(is_else_if s following)
+			break
+	if at < children.len
+		last table.at children at
+		if (sign s last 0) == tok.Sign.Else
+			isFine (keep s:mut (cur.expect_end (reader s last 1))).is_some
+			otherwise = some (read_body s:mut last isFine)
+			at += 1
+	into add (ast.Stmt (table.at children start).span (ast.StmtKind.If arms:own otherwise:own))
+	ret at
+
+// `every 1000`, `profile "shadows"` and `fs.watch "src" event` with a block below; without one they are names like any
+// other.
+fn read_block_call s(Parser):mut line(ast.Line) first(tok.Token) -> option<ast.Stmt>
+	if (size line) < 2 or line.children.is_empty
+		ret none
+	under table.at line.children 0
+	isHandled is_on_fail s under
+	hasOnlyHandlers true
+	for child:ref in line.children
+		if !(is_on_fail s child)
+			hasOnlyHandlers = false
+	if (is_stage s under) or hasOnlyHandlers
+		ret none
+	word nth s line 1
+	if (is_word s first "every") and !isHandled
+		time keep s:mut (read_value s (line.from + 1) line.to first)
+		body read_body s:mut line time.is_some
+		match time:own
+			some value -> ret stmt line.span (ast.StmtKind.Every (shared value:own) body:own)
+			none -> ret none
+	if (is_word s first "profile") and word.kind == tok.TokenKind.Str
+		ret read_profile s:mut line
+	if is_word s first "fixed_step"
+		ret read_fixed_step s:mut line
+	if (is_word s first "frame") and (is_frame s line)
+		p reader s line 1
+		name keep s:mut (cur.read_ident p:mut "a frame is written `frame dt`")
+		body read_body s:mut line name.is_some
+		match name:own
+			some known -> ret stmt line.span (ast.StmtKind.Frame known:own body:own)
+			none -> ret none
+	if word.sign == tok.Sign.Dot and (is_word s (nth s line 2) "watch")
+		ret read_watch s:mut line
+	ret none
+
+// `frame dt`, but not a collection or a structure with this name: `frame words`, `frame Rect`.
+fn is_frame s(Parser) line(ast.Line) -> bool
+	name nth s line 1
+	if (size line) != 2 or name.kind != tok.TokenKind.Id
+		ret false
+	word text s name
+	ret !(ui.is_capital word) and !(is_element_word word)
+
+fn read_fixed_step s(Parser):mut line(ast.Line) -> option<ast.Stmt>
+	name nth s line ((size line) - 1)
+	rate(option<ast.Expr>) none
+	if (size line) < 3 or name.kind != tok.TokenKind.Id
+		report s:mut line.span "a step is written `fixed_step 60 dt`"
+	else
+		rate = keep s:mut (expr.parse_expr s.code (line.from + 1) (line.to - 1) line.span)
+	body read_body s:mut line rate.is_some
+	match rate:own
+		some value -> ret stmt line.span (ast.StmtKind.FixedStep (shared value:own) (ident s name) body:own)
+		none -> ret none
+
+fn read_profile s(Parser):mut line(ast.Line) -> option<ast.Stmt>
+	title keep s:mut (profile_title s line)
+	body read_body s:mut line title.is_some
+	match title:own
+		some name -> ret stmt line.span (ast.StmtKind.Profile name:own body:own)
+		none -> ret none
+
+fn profile_title s(Parser) line(ast.Line) -> result<str, diag.Wrong>
+	name expr.parse_expr:pass s.code (line.from + 1) line.to line.span
+	match plain_text name
+		some word
+			if !word.is_empty
+				ret ok word
+		none -> pass
+	ret err (wrong name.span "the name of a `profile` is a non-empty string without interpolation: it is needed at build time")
+
+// The text of a string without code in it.
+fn plain_text value(ast.Expr) -> option<str>
+	match value.kind
+		ast.ExprKind.Str parts _
+			if parts.is_empty
+				ret some ""
+			if parts.len == 1
+				match table.at parts 0
+					ast.StrPart.Text word _ _ -> ret some (word clone)
+					_ -> pass
+		_ -> pass
+	ret none
+
+fn lines_where s(Parser) children(list<ast.Line>) wanted(tok.Sign) isWanted(bool) -> list<ast.Line>
+	found(list<ast.Line>) []
+	for child:ref in children
+		if ((nth s child 0).sign == wanted) == isWanted
+			found add (child clone)
+	ret found
+
+fn read_watch s(Parser):mut line(ast.Line) -> option<ast.Stmt>
+	handlers lines_where s line.children tok.Sign.OnFail true
+	if handlers.len > 1
+		report s:mut (table.at handlers 1).span "`fs.watch` has one `on_fail` handler"
+	event nth s line ((size line) - 1)
+	head(option<tuple<ast.Expr, ast.Expr>>) none
+	if (size line) < 5 or event.kind != tok.TokenKind.Id
+		report s:mut line.span "watching is written `fs.watch \"folder\" event`"
+	else
+		head = keep s:mut (watch_head s line)
+	body read_block s:mut (lines_where s line.children tok.Sign.OnFail false)
+	onFail(option<ast.OnFail>) none
+	if !handlers.is_empty
+		onFail = read_on_fail s:mut (table.at handlers 0)
+	match head:own
+		some pair
+			module, path pair
+			ret stmt line.span (ast.StmtKind.Watch (shared module:own) (shared path:own) (ident s event) body:own onFail:own)
+		none -> ret none
+
+fn watch_head s(Parser) line(ast.Line) -> result<tuple<ast.Expr, ast.Expr>, diag.Wrong>
+	module expr.parse_expr:pass s.code line.from (line.from + 1) line.span
+	path expr.parse_expr:pass s.code (line.from + 3) (line.to - 1) line.span
+	ret ok (module, path)
+
+fn is_part s(Parser) line(ast.Line) -> bool
+	first nth s line 0
+	ret (is_word s first "route") or (is_word s first "before")
+
+// `server 8080` with routes below; without them it is a name like any other.
+fn read_server s(Parser):mut line(ast.Line) first(tok.Token) -> option<ast.Stmt>
+	if !(is_word s first "server")
+		ret none
+	hasParts false
+	for child:ref in line.children
+		if is_part s child
+			hasParts = true
+	if !hasParts
+		ret none
+	below read_tail s:mut line.children
+	parts(list<ast.ServerPart>) []
+	for child:ref in below.block
+		match read_server_part s:mut child
+			some part -> parts add part:own
+			none -> pass
+	match keep s:mut (expr.parse_expr s.code line.from line.to line.span)
+		some call
+			given(list<ast.Arg>) []
+			markers(list<ast.Marker>) []
+			match call.kind
+				ast.ExprKind.Seq head args
+					given = args clone
+					markers = markers_of head
+				_ -> markers = markers_of call
+			ret stmt line.span (ast.StmtKind.Server markers:own given:own parts:own (handler_of below:own))
+		none -> ret none
+
+fn markers_of value(ast.Expr) -> list<ast.Marker>
+	match value.kind
+		ast.ExprKind.Marked _ markers -> ret markers clone
+		_ -> ret []
+
+fn read_server_part s(Parser):mut line(ast.Line) -> option<ast.ServerPart>
+	head keep s:mut (server_head s line)
+	body read_body s:mut line head.is_some
+	match head:own
+		some known
+			route, name known
+			ret some (ast.ServerPart route:own name:own body:own line.span)
+		none -> ret none
+
+fn server_head s(Parser) line(ast.Line) -> result<tuple<option<ast.Route>, option<ast.Ident>>, diag.Wrong>
+	if !(is_part s line)
+		ret err (wrong line.span "only `route`, `before` and `on_fail` go in `server`")
+	word nth s line 0
+	p cur.begin s.code (line.from + 1) line.to word.span
+	route(option<ast.Route>) none
+	if is_word s word "route"
+		shape "a route is written `route get \"/path\" req`"
+		method cur.read_ident:pass p:mut shape
+		if cur.at_end p
+			ret err (wrong method.span shape:own)
+		path expr.read_atom_slot:pass p:mut
+		route = some (ast.Route method:own (shared path:own))
+	name(option<ast.Ident>) none
+	if !(cur.at_end p)
+		name = some (cur.read_ident:pass p:mut "a name for the request is expected after {text s word}: `req`")
+	cur.expect_end:pass p
+	ret ok (route, name)
+
+struct Below
+	stages(list<shared<ast.Expr>>)
+	block(list<ast.Line>)
+	onFail(option<ast.OnFail>)
+
+fn handler_of below(Below):own -> option<ast.OnFail>
+	match below:own
+		Below _ _ onFail -> ret onFail
+
+fn tail_of below(Below):own -> ast.Tail
+	match below:own
+		Below _ block onFail -> ret ast.Tail block:own onFail:own
+
+fn no_tail -> ast.Tail
+	ret ast.Tail [] none
+
+// Splits the block of a line into stages, entries and the handler.
+fn read_tail s(Parser):mut children(list<ast.Line>) -> Below
+	made Below [] [] none
+	if children.is_empty
+		ret made
+	handlers lines_where s children tok.Sign.OnFail true
+	if handlers.len > 1
+		report s:mut (table.at handlers 1).span "a call has one `on_fail` handler"
+	for child:ref in children
+		if is_stage s child
+			match read_stages s:mut child
+				some stages -> made.stages add stages:own
+				none -> pass
+		elif !(is_on_fail s child)
+			made.block add (child clone)
+	if !made.stages.is_empty and !made.block.is_empty
+		report s:mut (table.at made.block 0).span "another line stands between the stages of the pipeline"
+	if !handlers.is_empty
+		made.onFail = read_on_fail s:mut (table.at handlers 0)
+	ret made
+
+fn read_on_fail s(Parser):mut line(ast.Line) -> option<ast.OnFail>
+	name keep s:mut (only_name s line "a handler is written `on_fail err`")
+	body read_body s:mut line name.is_some
+	match name:own
+		some error -> ret some (ast.OnFail error:own body:own line.span)
+		none -> ret none
+
+fn only_name s(Parser) line(ast.Line) shape(str) -> result<ast.Ident, diag.Wrong>
+	p reader s line 1
+	name cur.read_ident:pass p:mut shape
+	cur.expect_end:pass p
+	ret ok name
+
+// Only the handler may stand under the line.
+fn read_handler s(Parser):mut line(ast.Line) -> option<ast.OnFail>
+	if line.children.is_empty
+		ret none
+	below read_tail s:mut (lines_where s line.children tok.Sign.Pipe false)
+	reject_children s:mut (lines_where s line.children tok.Sign.Pipe true)
+	reject_fields s:mut below.block
+	ret handler_of below:own
+
+fn read_stages s(Parser):mut line(ast.Line) -> option<list<shared<ast.Expr>>>
+	p reader s line 0
+	match keep s:mut (stages_of p:mut)
+		some stages
+			end_lambda s:mut p line
+			ret some stages
+		none -> ret none
+
+fn stages_of p(cur.Cursor):mut -> result<list<shared<ast.Expr>>, diag.Wrong>
+	stages(list<shared<ast.Expr>>) []
+	while cur.take p:mut tok.Sign.Pipe
+		stages add (shared (expr.read_stage:pass p:mut))
+	cur.expect_end:pass p
+	ret ok stages
+
+// A lambda at the end of the line may have its body below, nothing else may stand there.
+fn end_lambda s(Parser):mut p(cur.Cursor) line(ast.Line)
+	match p.openLambda
+		some number -> fill_lambda s:mut number line
+		none -> reject_children s:mut line.children
+
+fn fill_lambda s(Parser):mut number(int) line(ast.Line)
+	if line.children.is_empty
+		word cur.token_at s.code number
+		last cur.token_at s.code (line.to - 1)
+		report s:mut (cur.join word.span last.span) "the lambda has no body: `=> expression` or a block on the line below"
+	body read_code s:mut line.children
+	s.bodies set number (shared body:own)
+
+fn read_word_stmt s(Parser):mut line(ast.Line) first(tok.Token) -> option<ast.Stmt>
+	span line.span
+	from line.from + 1
+	match first.sign
+		tok.Sign.Elif -> ret lost_branch s:mut line first
+		tok.Sign.Else -> ret lost_branch s:mut line first
+		tok.Sign.While
+			cond keep s:mut (read_value s from line.to first)
+			body read_body s:mut line cond.is_some
+			match cond:own
+				some value -> ret stmt span (ast.StmtKind.While (shared value:own) body:own)
+				none -> ret none
+		tok.Sign.Loop
+			isFine (keep s:mut (cur.expect_end (reader s line 1))).is_some
+			ret stmt span (ast.StmtKind.Loop (read_body s:mut line isFine))
+		tok.Sign.Unsafe
+			isFine (keep s:mut (cur.expect_end (reader s line 1))).is_some
+			ret stmt span (ast.StmtKind.Unsafe (read_body s:mut line isFine))
+		tok.Sign.For
+			head keep s:mut (for_head s line first)
+			body read_body s:mut line head.is_some
+			match head:own
+				some known
+					bindings, iter known
+					ret stmt span (ast.StmtKind.For bindings:own (shared iter:own) body:own)
+				none -> ret none
+		tok.Sign.Match -> ret read_match s:mut line first
+		tok.Sign.Select -> ret read_select s:mut line first
+		tok.Sign.Ret
+			if from >= line.to
+				reject_fields s:mut line.children
+				ret stmt span (ast.StmtKind.Ret [])
+			p cur.begin s.code from line.to first.span
+			match keep s:mut (ret_values p:mut)
+				some values
+					match p.openLambda
+						some number -> fill_lambda s:mut number line
+						none -> reject_fields s:mut line.children
+					ret stmt span (ast.StmtKind.Ret values:own)
+				none
+					reject_fields s:mut line.children
+					ret none
+		tok.Sign.Fail
+			value keep s:mut (read_value s from line.to first)
+			reject_children s:mut line.children
+			match value:own
+				some known -> ret stmt span (ast.StmtKind.Fail (shared known:own))
+				none -> ret none
+		tok.Sign.Recover
+			value keep s:mut (read_value s from line.to first)
+			reject_children s:mut line.children
+			match value:own
+				some known -> ret stmt span (ast.StmtKind.Recover (shared known:own))
+				none -> ret none
+		tok.Sign.Assert
+			value keep s:mut (read_value s from line.to first)
+			reject_children s:mut line.children
+			match value:own
+				some known -> ret stmt span (ast.StmtKind.Assert (shared known:own))
+				none -> ret none
+		tok.Sign.Break -> ret read_bare s:mut line ast.StmtKind.Break
+		tok.Sign.Next -> ret read_bare s:mut line ast.StmtKind.Next
+		tok.Sign.Pass -> ret read_bare s:mut line ast.StmtKind.Pass
+		tok.Sign.Defer
+			if from >= line.to
+				ret stmt span (ast.StmtKind.Defer (read_body s:mut line true))
+			value keep s:mut (expr.parse_expr s.code from line.to first.span)
+			reject_children s:mut line.children
+			match value:own
+				some call
+					place call.span
+					ret stmt span (ast.StmtKind.Defer [(ast.Stmt place (ast.StmtKind.Expr (shared call:own) (no_tail)))])
+				none -> ret none
+		tok.Sign.Task
+			markers keep s:mut (task_head s line)
+			body read_body s:mut line markers.is_some
+			match markers:own
+				some known -> ret stmt span (ast.StmtKind.Task known:own body:own)
+				none -> ret none
+		tok.Sign.On
+			head keep s:mut (read_event s line "an event is expected after `on`: on socket.message text")
+			body read_body s:mut line head.is_some
+			match head:own
+				some known
+					event, name known
+					ret stmt span (ast.StmtKind.On event:own name:own body:own)
+				none -> ret none
+		tok.Sign.Await
+			match keep s:mut (expr.parse_expr s.code line.from line.to span)
+				some call -> ret stmt span (ast.StmtKind.Expr (shared call:own) (ast.Tail [] (read_handler s:mut line)))
+				none -> ret none
+		tok.Sign.OnFail
+			report s:mut span "`on_fail` goes below the line with the call, one Tab deeper"
+			drop (read_body s:mut line false)
+			ret none
+		_ -> pass
+	if is_item first.sign
+		report s:mut span "`{text s first}` only goes at the top level, without indentation"
+		ret none
+	report s:mut first.span "a line cannot start with `{text s first}`"
+	reject_children s:mut line.children
+	ret none
+
+fn lost_branch s(Parser):mut line(ast.Line) first(tok.Token) -> option<ast.Stmt>
+	report s:mut line.span "`{text s first}` without an `if`"
+	drop (read_body s:mut line false)
+	ret none
+
+fn read_bare s(Parser):mut line(ast.Line) kind(ast.StmtKind):own -> option<ast.Stmt>
+	isFine (keep s:mut (cur.expect_end (reader s line 1))).is_some
+	reject_children s:mut line.children
+	if isFine
+		ret stmt line.span kind:own
+	ret none
+
+fn ret_values p(cur.Cursor):mut -> result<list<shared<ast.Expr>>, diag.Wrong>
+	values(list<shared<ast.Expr>>) [(shared (expr.read_result:pass p:mut))]
+	while cur.take p:mut tok.Sign.Comma
+		values add (shared (expr.read_whole:pass p:mut))
+	cur.expect_end:pass p
+	ret ok values
+
+fn task_head s(Parser) line(ast.Line) -> result<list<ast.Marker>, diag.Wrong>
+	p reader s line 1
+	markers cur.read_markers:pass p:mut
+	if expr.is_task_name p markers
+		ret err (expr.task_name (table.at s.code.tokens line.from).span)
+	cur.expect_nothing:pass p "`task` with a call goes in a declaration, `job task load_data`; on its own line it takes a block"
+	ret ok markers
+
+fn for_head s(Parser) line(ast.Line) word(tok.Token) -> result<tuple<list<ast.Binding>, ast.Expr>, diag.Wrong>
+	shape "a loop is written `for i in 0..10` or `for item in items`"
+	p cur.begin s.code (line.from + 1) line.to word.span
+	bindings(list<ast.Binding>) []
+	loop
+		name cur.read_ident:pass p:mut shape
+		markers cur.read_markers:pass p:mut
+		if markers.len > 1
+			ret err (wrong (table.at markers 1).span "a loop variable has one marker")
+		bindings add (ast.Binding name:own (markers pop))
+		if bindings.len == 2 or !(cur.take p:mut tok.Sign.Comma)
+			break
+	if (cur.sign p 0) != tok.Sign.In
+		ret err (wrong (cur.here p) shape:own)
+	link cur.skip p:mut
+	if cur.at_end p
+		ret err (wrong link.span shape:own)
+	iter expr.read_whole:pass p:mut
+	cur.expect_end:pass p
+	ret ok (bindings, iter)
+
+// The lines of a body where every line is read on its own.
+fn members s(Parser):mut line(ast.Line) empty(str) -> list<ast.Line>
+	if line.children.is_empty
+		report s:mut line.span (empty clone)
+	all(list<ast.Line>) []
+	for child:ref in line.children
+		if line.children.len == 1 and (size child) == 1 and (sign s child 0) == tok.Sign.Pass
+			next
+		all add (child clone)
+	ret all
+
+fn read_match s(Parser):mut line(ast.Line) word(tok.Token) -> option<ast.Stmt>
+	subject keep s:mut (read_value s (line.from + 1) line.to word)
+	arms(list<ast.MatchArm>) []
+	for child:ref in (members s:mut line "`match` has no branches")
+		read(result<ast.MatchArm, diag.Wrong>) read_arm s:mut child
+		match keep s:mut read:own
+			some arm -> arms add arm:own
+			none -> pass
+	match subject:own
+		some value -> ret stmt line.span (ast.StmtKind.Match (shared value:own) arms:own)
+		none -> ret none
+
+fn read_arm s(Parser):mut line(ast.Line) -> result<ast.MatchArm, diag.Wrong>
+	arrow find_outer s.code line.from line.to [tok.Sign.Arrow]
+	headEnd line.to
+	if arrow >= 0
+		headEnd = arrow
+	guardAt find_outer s.code line.from headEnd [tok.Sign.If]
+	shapeEnd headEnd
+	if guardAt >= 0
+		shapeEnd = guardAt
+	if shapeEnd == line.from
+		ret err (wrong line.span "a branch is written `pattern -> action`")
+	or_ find_outer s.code line.from shapeEnd [tok.Sign.Comma, tok.Sign.Pipe, tok.Sign.Or]
+	if or_ >= 0
+		ret err (wrong (cur.token_at s.code or_).span "a branch has one pattern: give each its own branch, or use one with a condition, `_ if x == 1 or x == 2 -> …`")
+	first cur.token_at s.code line.from
+	last cur.token_at s.code (shapeEnd - 1)
+	span first.span
+	pattern(option<shared<ast.Expr>>) none
+	if !((is_word s first "_") and shapeEnd - line.from == 1)
+		span.len = last.span.col + last.span.len - span.col
+		pattern = some (shared (expr.parse_expr:pass s.code line.from shapeEnd first.span))
+	guard(option<shared<ast.Expr>>) none
+	if guardAt >= 0
+		guard = some (shared (read_value:pass s (guardAt + 1) headEnd (cur.token_at s.code guardAt)))
+	if arrow < 0
+		if line.children.is_empty
+			ret err (wrong line.span "the branch has no body: `-> action` or a block on the line below")
+		ret ok (ast.MatchArm (ast.Pattern pattern:own span) guard:own (read_block s:mut line.children) line.span)
+	if arrow + 1 >= line.to
+		ret err (wrong (cur.token_at s.code arrow).span "an action is expected after `->`")
+	place (cur.token_at s.code (arrow + 1)).span
+	end (cur.token_at s.code (line.to - 1)).span
+	place.len = end.col + end.len - place.col
+	body(list<ast.Stmt>) []
+	drop (read_statement s:mut [(ast.Line (arrow + 1) line.to place (line.children clone))] 0 body:mut)
+	ret ok (ast.MatchArm (ast.Pattern pattern:own span) guard:own body:own line.span)
+
+fn read_select s(Parser):mut line(ast.Line) word(tok.Token) -> option<ast.Stmt>
+	drop (keep s:mut (cur.expect_end (cur.begin s.code (line.from + 1) line.to word.span)))
+	arms(list<ast.SelectArm>) []
+	for child:ref in (members s:mut line "`select` has no branches")
+		if (sign s child 0) != tok.Sign.On
+			report s:mut child.span "a `select` branch is written `on channel.recv name`"
+			next
+		match keep s:mut (read_event s child "a channel is expected after `on`: on channel.recv name")
+			some head
+				event, name head
+				arms add (ast.SelectArm event:own name:own (read_body s:mut child true) child.span)
+			none -> pass
+	ret stmt line.span (ast.StmtKind.Select arms:own)
+
+// What stands after `on`: the event and the name for what comes with it.
+fn read_event s(Parser) line(ast.Line) shape(str) -> result<tuple<shared<ast.Expr>, option<ast.Ident>>, diag.Wrong>
+	word nth s line 0
+	p cur.begin s.code (line.from + 1) line.to word.span
+	if cur.at_end p
+		ret err (wrong word.span (shape clone))
+	event expr.read_stage:pass p:mut
+	cur.expect_end:pass p
+	match event.kind
+		ast.ExprKind.Seq head args
+			isTimeout false
+			match head.kind
+				ast.ExprKind.Name name -> isTimeout = name == "timeout"
+				_ -> pass
+			if !isTimeout and args.len == 1
+				value (table.at args 0).value clone
+				match value.kind
+					ast.ExprKind.Name name -> ret ok ((head clone), some (ast.Ident (name clone) value.span))
+					_ -> pass
+		_ -> pass
+	ret ok ((shared event:own), none)
+
+// A line that starts with a name or a value.
+fn read_name_stmt s(Parser):mut line(ast.Line) first(tok.Token) -> option<ast.Stmt>
+	assignAt find_outer s.code line.from line.to [tok.Sign.Assign, tok.Sign.SetPlus, tok.Sign.SetMinus, tok.Sign.SetTimes, tok.Sign.SetOver]
+	if assignAt >= 0
+		ret read_assign s:mut line assignAt
+	if first.kind != tok.TokenKind.Id
+		if first.kind == tok.TokenKind.Str or first.sign == tok.Sign.Open or first.sign == tok.Sign.OpenList
+			ret read_expr_stmt s:mut line
+		why "a line cannot start with `{text s first}`"
+		second sign s line 1
+		if (first.sign == tok.Sign.Over and second == tok.Sign.Times) or (first.sign == tok.Sign.Minus and second == tok.Sign.Minus)
+			why = "a comment starts with `//`"
+		if first.sign == tok.Sign.Not
+			why = "directives go at the start of the file, before the first line of code"
+		report s:mut first.span why:own
+		drop (read_tail s:mut line.children)
+		ret none
+	match (openers.strange_opener s.code line)
+		some why
+			report s:mut first.span (why clone)
+			ret none
+		none -> pass
+	if (sign s line 1) == tok.Sign.Comma
+		ret read_unpack s:mut line
+	if (s.directives has "typed") and (is_type_name (text s first))
+		ret read_typed_decl s:mut line
+	ret read_decl_or_call s:mut line first
+
+fn assign_op word(tok.Sign) -> ast.AssignOp
+	match word
+		tok.Sign.SetPlus -> ret ast.AssignOp.Add
+		tok.Sign.SetMinus -> ret ast.AssignOp.Sub
+		tok.Sign.SetTimes -> ret ast.AssignOp.Mul
+		tok.Sign.SetOver -> ret ast.AssignOp.Div
+		_ -> ret ast.AssignOp.Set
+
+fn read_assign s(Parser):mut line(ast.Line) at(int) -> option<ast.Stmt>
+	op cur.token_at s.code at
+	target keep s:mut (assign_target s line at)
+	if target.is_none
+		ret none
+	p cur.begin s.code (at + 1) line.to op.span
+	value keep s:mut (whole p:mut)
+	match value:own
+		some given
+			onFail(option<ast.OnFail>) none
+			match p.openLambda
+				some number -> fill_lambda s:mut number line
+				none -> onFail = read_handler s:mut line
+			match target:own
+				some place -> ret stmt line.span (ast.StmtKind.Assign (shared place:own) (assign_op op.sign) (shared given:own) onFail:own)
+				none -> ret none
+		none -> ret none
+
+fn whole p(cur.Cursor):mut -> result<ast.Expr, diag.Wrong>
+	value expr.read_whole:pass p:mut
+	cur.expect_end:pass p
+	ret ok value
+
+fn is_place value(ast.Expr) -> bool
+	match value.kind
+		ast.ExprKind.Name _ -> ret true
+		ast.ExprKind.Field base _ -> ret is_place base
+		ast.ExprKind.Index base _ -> ret is_place base
+		ast.ExprKind.At base _ -> ret is_place base
+		_ -> ret false
+
+fn name_of value(ast.Expr) -> str
+	match value.kind
+		ast.ExprKind.Name name -> ret name clone
+		_ -> ret ""
+
+fn assign_target s(Parser) line(ast.Line) at(int) -> result<ast.Expr, diag.Wrong>
+	op cur.token_at s.code at
+	word text s op
+	if at == line.from
+		ret err (wrong op.span "a name is needed to the left of `{word}`")
+	if (sign s line 1) == tok.Sign.Comma
+		ret err (wrong op.span "several names at once can only be declared, as in `w, h get_size`; change them one at a time, and swap them with `mem.swap a:mut b:mut`")
+	value cur.source s.code (at + 1) line.to
+	width at - line.from
+	if width > 1 and (nth s line 0).kind == tok.TokenKind.Id and (nth s line 1).sign == tok.Sign.Colon
+		name text s (nth s line 0)
+		type nth s line 2
+		if width == 2
+			ret err (wrong (nth s line 1).span "a declaration has no `:=`: `{name} {value}`")
+		if width == 3 and type.hasSpace
+			ret err (wrong (nth s line 1).span "a declaration has no `=`: `{name}({text s type}) {value}`")
+	typed cur.begin s.code line.from at op.span
+	if (cur.is_typed_name typed 0) and (cur.peek typed 2).kind == tok.TokenKind.Id
+		typed.pos += 1
+		drop (expr.read_paren_type:pass typed:mut)
+		ret err (wrong op.span "a declaration has no `=`: `{cur.source s.code line.from at} {value}`")
+	target expr.parse_expr:pass s.code line.from at op.span
+	if !(is_place target)
+		match target.kind
+			ast.ExprKind.Seq head args
+				name name_of head
+				if !name.is_empty
+					first ""
+					second ""
+					if args.len > 0
+						first = name_of (table.at args 0).value
+					if args.len > 1
+						second = name_of (table.at args 1).value
+					shape "name value"
+					if !first.is_empty and second.is_empty
+						if (["let", "var", "const", "auto"] has name) or (is_type_name name)
+							shape = "{first} {value}"
+						elif is_type_name first
+							shape = "{name}({first}) {value}"
+					ret err (wrong op.span "a declaration has no `=`: `{shape}`")
+			_ -> pass
+		ret err (wrong op.span "a name, a field or an element is needed to the left of `{word}`")
+	if at == line.to - 1
+		ret err (wrong op.span "a value is expected after `{word}`")
+	ret ok target
+
+// `w, h get_size`
+fn read_unpack s(Parser):mut line(ast.Line) -> option<ast.Stmt>
+	match keep s:mut (unpack_parts s line)
+		some parts
+			names, value parts
+			ret stmt line.span (ast.StmtKind.Unpack names:own (shared value:own) (read_handler s:mut line))
+		none -> ret none
+
+fn unpack_parts s(Parser) line(ast.Line) -> result<tuple<list<ast.Ident>, ast.Expr>, diag.Wrong>
+	p reader s line 0
+	names(list<ast.Ident>) []
+	loop
+		names add (cur.read_ident:pass p:mut "unpacking is written `w, h get_size`")
+		if !(cur.take p:mut tok.Sign.Comma)
+			break
+	value whole:pass p:mut
+	ret ok (names, value)
+
+// `int<0..100> hp 90`
+fn read_typed_decl s(Parser):mut line(ast.Line) -> option<ast.Stmt>
+	below read_tail s:mut line.children
+	match keep s:mut (typed_decl s line below:own)
+		some decl -> ret stmt line.span (ast.StmtKind.Decl (shared decl:own))
+		none -> ret none
+
+fn typed_decl s(Parser) line(ast.Line) below(Below):own -> result<ast.Decl, diag.Wrong>
+	p reader s line 0
+	type cur.read_type:pass p:mut
+	constraint(option<ast.Constraint>) none
+	if (cur.sign p 0) == tok.Sign.Less
+		constraint = some (expr.read_constraint:pass p:mut)
+	name cur.read_ident:pass p:mut "in `!typed` a declaration is written `int num 5`"
+	markers cur.read_markers:pass p:mut
+	init(option<shared<ast.Expr>>) none
+	if !(cur.at_end p)
+		init = some (shared (add_stages (whole:pass p:mut) below.stages))
+	ret ok (ast.Decl name:own (some type:own) constraint:own markers:own init:own (tail_of below:own))
+
+fn add_stages first(ast.Expr):own stages(list<shared<ast.Expr>>) -> ast.Expr
+	if stages.is_empty
+		ret first
+	span first.span
+	match first.kind
+		ast.ExprKind.Pipe source before
+			all before clone
+			all add (stages clone)
+			ret ast.Expr span (ast.ExprKind.Pipe (source clone) all:own) false
+		_ -> pass
+	ret ast.Expr span (ast.ExprKind.Pipe (shared first:own) (stages clone)) false
+
+fn read_decl_or_call s(Parser):mut line(ast.Line) first(tok.Token) -> option<ast.Stmt>
+	p reader s line 0
+	name ident s first
+	if cur.is_typed_name p 0
+		p.pos += 1
+		match expr.read_paren_type p:mut
+			ok typed
+				type, constraint typed
+				ret read_decl s:mut line name:own p:own (some type:own) constraint:own
+			err failed
+				note s:mut (foreign_call s line failed:own)
+				drop (read_tail s:mut line.children)
+				ret none
+	second nth s line 1
+	if second.sign == tok.Sign.Colon and !second.hasSpace and (is_decl_marker (text s (nth s line 2)))
+		p.pos += 1
+		ret read_decl s:mut line name:own p:own none none
+	// `a.b`, `f<int>`, `f:safe`: only a call begins like this.
+	if second.kind == tok.TokenKind.Op and !second.hasSpace
+		ret read_expr_stmt s:mut line
+	ret read_ambiguous s:mut line name:own
+
+// `add(1, 2)` is a call from another language, and that is the mistake to report.
+fn foreign_call s(Parser) line(ast.Line) failed(diag.Wrong):own -> diag.Wrong
+	inner nth s line 2
+	comma find_outer s.code (line.from + 2) line.to [tok.Sign.Comma, tok.Sign.Close]
+	isCall inner.kind != tok.TokenKind.Id and inner.sign != tok.Sign.Unit and inner.sign != tok.Sign.Task
+	if comma >= 0 and (cur.token_at s.code comma).sign == tok.Sign.Comma
+		isCall = true
+	if isCall
+		match expr.parse_expr s.code line.from line.to line.span
+			ok _ -> pass
+			err real -> ret real
+	ret failed
+
+fn decl_parts p(cur.Cursor):mut -> result<tuple<list<ast.Marker>, option<ast.Expr>>, diag.Wrong>
+	markers cur.read_markers:pass p:mut
+	if cur.at_end p
+		ret ok (markers, none)
+	init whole:pass p:mut
+	ret ok (markers, some init)
+
+fn read_decl s(Parser):mut line(ast.Line) name(ast.Ident):own p(cur.Cursor):own type(option<ast.TypeExpr>):own constraint(option<ast.Constraint>):own -> option<ast.Stmt>
+	read keep s:mut (decl_parts p:mut)
+	if read.is_some
+		match p.openLambda
+			some number
+				fill_lambda s:mut number line
+				match read:own
+					some parts
+						markers, init parts
+						ret stmt line.span (ast.StmtKind.Decl (shared (ast.Decl name:own type:own constraint:own markers:own (share init:own) (no_tail))))
+					none -> ret none
+			none -> pass
+	below read_tail s:mut line.children
+	match read:own
+		some parts
+			markers, init parts
+			value(option<shared<ast.Expr>>) none
+			match init:own
+				some first -> value = some (shared (add_stages first:own below.stages))
+				none
+					if !below.stages.is_empty
+						report s:mut line.span "the pipeline has no source"
+			ret stmt line.span (ast.StmtKind.Decl (shared (ast.Decl name:own type:own constraint:own markers:own value:own (tail_of below:own))))
+		none -> ret none
+
+fn share value(option<ast.Expr>):own -> option<shared<ast.Expr>>
+	match value:own
+		some known -> ret some (shared known:own)
+		none -> ret none
+
+fn read_expr_stmt s(Parser):mut line(ast.Line) -> option<ast.Stmt>
+	p reader s line 0
+	read keep s:mut (whole p:mut)
+	if read.is_some
+		match p.openLambda
+			some number
+				fill_lambda s:mut number line
+				match read:own
+					some value -> ret stmt line.span (ast.StmtKind.Expr (shared value:own) (no_tail))
+					none -> ret none
+			none -> pass
+	below read_tail s:mut line.children
+	match read:own
+		some value
+			made add_stages value:own below.stages
+			ret stmt line.span (ast.StmtKind.Expr (shared made:own) (tail_of below:own))
+		none -> ret none
+
+fn reading value(result<ast.Expr, diag.Wrong>):own stages(list<shared<ast.Expr>>) -> ast.Reading
+	match value:own
+		ok known -> ret ast.Reading.Fine (shared (add_stages known:own stages))
+		err failed -> ret ast.Reading.Wrong (shared (diag.taken failed:own))
+
+fn read_ambiguous s(Parser):mut line(ast.Line) name(ast.Ident):own -> option<ast.Stmt>
+	asCall cur.begin s.code line.from line.to name.span
+	call(result<ast.Expr, diag.Wrong>) whole asCall:mut
+	lambda asCall.openLambda
+	if call.is_err
+		lambda = none
+	asInit cur.begin s.code (line.from + 1) line.to name.span
+	init(option<result<ast.Expr, diag.Wrong>>) none
+	if (size line) > 1
+		read(result<ast.Expr, diag.Wrong>) whole asInit:mut
+		if read.is_ok and asInit.openLambda.is_some
+			lambda = asInit.openLambda
+		init = some read:own
+	below Below [] [] none
+	match lambda
+		some number -> fill_lambda s:mut number line
+		none -> below = read_tail s:mut line.children
+	first(option<ast.Reading>) none
+	match init:own
+		some read -> first = some (reading read:own below.stages)
+		none -> pass
+	last reading call:own below.stages
+	ret stmt line.span (ast.StmtKind.Line name:own first:own last:own (tail_of below:own))
+
+// What stands under `ui`.
+fn read_tree_line s(Parser):mut line(ast.Line) -> option<ast.Stmt>
+	word nth s line 0
+	if !(ui.is_shape_line s.code line)
+		match line.children.0
+			some child -> s.diags add (diag.Diag "E7001" child.span "the component has no nested elements: everything it needs is passed as parameters")
+			none -> pass
+		match keep s:mut (ui.read_component s.code line)
+			some kind -> ret stmt line.span kind:own
+			none -> ret none
+	match elements.element (text s word)
+		some shape
+			read keep s:mut (ui.read_element s.code line shape)
+			body(list<ast.Stmt>) []
+			tip(option<list<ast.Stmt>>) none
+			below(list<ast.UiEvent>) read_below s:mut shape line body:mut tip:mut
+			match read:own
+				some head
+					match head:own
+						ui.Head values tags events items
+							all events:own
+							all add below:own
+							check_events s:mut shape all
+							made ast.Element (ident s word) values:own tags:own all:own items:own body:own tip:own
+							ret stmt line.span (ast.StmtKind.Element (shared made:own))
+				none -> ret none
+		none -> ret none
+
+fn check_events s(Parser):mut shape(elements.Shape) events(list<ast.UiEvent>)
+	seen(list<str>) []
+	for one:ref in events
+		if seen has one.event.name
+			s.diags add (diag.Diag "E7001" one.span "the handler `{one.event.name}` of `{shape.name}` is repeated")
+			ret
+		seen add (one.event.name clone)
+
+// The lines under an element: its children, or the code of its handlers.
+fn read_below s(Parser):mut shape(elements.Shape) line(ast.Line) body(list<ast.Stmt>):mut tip(option<list<ast.Stmt>>):mut -> list<ast.UiEvent>
+	if shape.hasChildren
+		ret read_own s:mut shape line.children body:mut
+	tips(list<ast.Line>) []
+	rest(list<ast.Line>) []
+	for child:ref in line.children
+		if ui.is_tip s.code child
+			tips add (child clone)
+		else
+			rest add (child clone)
+	events read_own s:mut shape rest body:mut
+	if !tips.is_empty
+		tip = some (read_tree s:mut tips)
+	ret events
+
+fn read_own s(Parser):mut shape(elements.Shape) children(list<ast.Line>) body(list<ast.Stmt>):mut -> list<ast.UiEvent>
+	events(list<ast.UiEvent>) []
+	rest(list<ast.Line>) []
+	hasNamed false
+	for child:ref in children
+		if ui.is_handler s.code child
+			hasNamed = true
+			read(result<ast.UiEvent, diag.Wrong>) read_ui_event s:mut shape child
+			match keep s:mut read:own
+				some event -> events add event:own
+				none -> pass
+		else
+			rest add (child clone)
+	if rest.is_empty
+		ret events
+	first (table.at rest 0).span
+	if shape.name == "canvas"
+		body = read_code s:mut rest
+		ret events
+	if shape.hasChildren
+		body = read_tree s:mut rest
+		ret events
+	if shape.events.is_empty
+		s.diags add (diag.Diag "E7001" first "`{shape.name}` has no nested lines")
+		ret events
+	known table.at shape.events 0
+	if hasNamed
+		s.diags add (diag.Diag "E7001" first "`{shape.name}` has both handlers and plain code below it: move the code under `{known}`")
+		ret events
+	ret [(ast.UiEvent (ast.Ident (known clone) first) none (some (read_code s:mut rest)) first)]
+
+fn read_ui_event s(Parser):mut shape(elements.Shape) line(ast.Line) -> result<ast.UiEvent, diag.Wrong>
+	word nth s line 0
+	event ident s word
+	if !(shape.events has event.name)
+		hint "it has no handlers"
+		match closest.closest_name event.name shape.events
+			some near -> hint = "did you mean `{near}`?"
+			none
+				if !shape.events.is_empty
+					hint = "there are: {shape.events join ", "}"
+		drop (read_code s:mut line.children)
+		ret err (diag.wrong "E7001" word.span "`{shape.name}` has no event `{event.name}`; {hint}")
+	if line.children.is_empty
+		act expr.parse_expr:pass s.code (line.from + 1) line.to word.span
+		ret ok (ast.UiEvent event:own (some (shared act:own)) none line.span)
+	body read_code s:mut line.children
+	cur.expect_nothing:pass (cur.begin s.code (line.from + 1) line.to word.span) "`{event.name}` is followed by a function or by a block on the line below"
+	ret ok (ast.UiEvent event:own none (some body:own) line.span)
+
+fn read_cli s(Parser):mut line(ast.Line) -> option<ast.Stmt>
+	head keep s:mut (cli.read_head s.code line)
+	commands(list<ast.CliCommand>) []
+	block read_cli_block s:mut line commands:mut true
+	match head:own
+		some known
+			match known:own
+				cli.Head name version about
+					ret stmt line.span (ast.StmtKind.Cli (shared (ast.Cli name:own version:own about:own commands:own block:own)))
+		none -> ret none
+
+fn read_cli_block s(Parser):mut line(ast.Line) commands(list<ast.CliCommand>):mut isTop(bool) -> ast.CliBlock
+	block ast.CliBlock [] [] none
+	for child:ref in line.children
+		match text s (nth s child 0)
+			"arg" -> read_cli_item s:mut child block:mut false
+			"flag" -> read_cli_item s:mut child block:mut true
+			"exclusive"
+				names keep s:mut (cli.read_exclusive s.code child)
+				reject_children s:mut child.children
+				match names:own
+					some known -> block.exclusive add (ast.Exclusive known:own child.span)
+					none -> pass
+			"run"
+				isFine (keep s:mut (cli.check_run s.code child block)).is_some
+				body read_body s:mut child isFine
+				if isFine
+					block.run = some (ast.CliRun body:own child.span)
+			"command"
+				if isTop
+					read_command s:mut child commands:mut
+				else
+					s.diags add (diag.Diag "E7001" child.span "there are no commands inside a command")
+			_ -> s.diags add (diag.Diag "E7001" child.span "a `cli` block takes `arg`, `flag`, `exclusive`, `command` and `run` lines")
+	ret block
+
+fn read_cli_item s(Parser):mut line(ast.Line) block(ast.CliBlock):mut isFlag(bool)
+	item keep s:mut (cli.read_item s.code line isFlag)
+	reject_children s:mut line.children
+	match item:own
+		some known -> block.items add known:own
+		none -> pass
+
+fn read_command s(Parser):mut line(ast.Line) commands(list<ast.CliCommand>):mut
+	head keep s:mut (cli.read_command s.code line)
+	inner(list<ast.CliCommand>) []
+	block read_cli_block s:mut line inner:mut false
+	match head:own
+		some known
+			match known:own
+				cli.Command name about -> commands add (ast.CliCommand name:own about:own line.span block:own)
+		none -> pass
+
+// Declarations at the top level.
+fn read_item s(Parser):mut line(ast.Line) -> option<ast.Item>
+	match sign s line 0
+		tok.Sign.Use
+			match keep s:mut (read_use s line)
+				some decl
+					reject_children s:mut line.children
+					ret some (ast.Item.Use (shared decl:own))
+				none -> ret none
+		tok.Sign.Fn
+			match read_fn s:mut line
+				some decl -> ret some (ast.Item.Fn decl:own)
+				none -> ret none
+		tok.Sign.Struct -> ret read_struct s:mut line
+		tok.Sign.Enum -> ret read_enum s:mut line
+		tok.Sign.Trait -> ret read_trait s:mut line
+		tok.Sign.Impl -> ret read_impl s:mut line
+		tok.Sign.Extern -> ret read_extern s:mut line
+		tok.Sign.Test
+			head keep s:mut (test_head s line)
+			body read_body s:mut line head.is_some
+			match head:own
+				some known
+					title, isIsolated known
+					ret some (ast.Item.Test (shared (ast.TestDecl title:own isIsolated body:own line.span)))
+				none -> ret none
+		_ -> ret none
+
+fn test_head s(Parser) line(ast.Line) -> result<tuple<str, bool>, diag.Wrong>
+	p reader s line 1
+	markers cur.read_markers:pass p:mut
+	for marker:ref in markers
+		if marker.name != "isolated" or !marker.args.is_empty
+			ret err (wrong marker.span "a test only has the `:isolated` marker, for a separate empty folder, but this is `:{marker.name}`")
+	shape "a test is written `test \"name\"`"
+	if cur.at_end p
+		ret err (wrong line.span shape:own)
+	token cur.skip p:mut
+	if token.kind != tok.TokenKind.Str
+		ret err (wrong token.span shape:own)
+	title ""
+	string table.at s.code.strings token.value
+	if string.parts.len > 1
+		ret err (wrong token.span shape:own)
+	for part:ref in string.parts
+		match part
+			tok.StrPart.Text word _ _ -> title = word clone
+			_ -> ret err (wrong token.span shape:own)
+	cur.expect_end:pass p
+	ret ok (title, !markers.is_empty)
+
+fn read_use s(Parser) line(ast.Line) -> result<ast.UseDecl, diag.Wrong>
+	from line.from + 1
+	end line.to
+	for at in from..(line.to - 1)
+		if (cur.token_at s.code at).sign == tok.Sign.As
+			end = at
+			break
+	if end == from
+		ret err (wrong line.span "a module path is expected after `use`")
+	for at in (from + 1)..(end - 1)
+		if (cur.token_at s.code at).hasSpace
+			ret err (wrong (cur.token_at s.code at).span "a module path has no spaces; `as` gives another name")
+	path cur.source s.code from end
+	if end == line.to
+		ret ok (ast.UseDecl path:own none line.span)
+	p cur.begin s.code (end + 1) line.to (cur.token_at s.code end).span
+	alias cur.read_ident:pass p:mut "a name is expected after `as`"
+	cur.expect_end:pass p
+	ret ok (ast.UseDecl path:own (some alias:own) line.span)
+
+fn read_generics p(cur.Cursor):mut -> result<list<ast.GenericParam>, diag.Wrong>
+	params(list<ast.GenericParam>) []
+	if (cur.sign p 0) != tok.Sign.Less or !(cur.is_glued p 0)
+		ret ok params
+	open cur.skip p:mut
+	loop
+		name cur.read_ident:pass p:mut "a type parameter name is expected in `<…>`"
+		bounds(list<ast.TypeExpr>) []
+		if cur.take p:mut tok.Sign.Colon
+			loop
+				bounds add (cur.read_type:pass p:mut)
+				if !(cur.take p:mut tok.Sign.Plus)
+					break
+		params add (ast.GenericParam name:own bounds:own)
+		if !(cur.take p:mut tok.Sign.Comma)
+			break
+	cur.close_angle:pass p:mut open.span ""
+	ret ok params
+
+fn read_fn_head s(Parser) line(ast.Line) -> result<ast.FnDecl, diag.Wrong>
+	p reader s line 1
+	markers cur.read_markers:pass p:mut
+	// Others call a public function through its module, `audio.loop`, and there a reserved word is a name like any other.
+	isPub false
+	for marker:ref in markers
+		if marker.name == "pub"
+			isPub = true
+	name cur.read_name:pass p:mut "a function name is expected after `fn`" isPub
+	generics read_generics:pass p:mut
+	params(list<ast.Param>) []
+	hasDefault false
+	while !(cur.at_end p) and (cur.sign p 0) != tok.Sign.Arrow
+		if params.is_empty and generics.is_empty and (cur.sign p 0) == tok.Sign.Open and (cur.is_glued p 0)
+			ret err (wrong (cur.last_span p) "parameters are separated by spaces, without parentheses around them all: `fn {name.name} a(int) b(int)`")
+		if (cur.is_word p.code (cur.peek p 0) "self") and !(cur.is_typed_name p 0)
+			param read_self:pass p:mut
+			if !params.is_empty
+				ret err (wrong param.span "`self` is always the first parameter")
+			params add param:own
+			next
+		param expr.read_param:pass p:mut
+		if param.default.is_some
+			hasDefault = true
+		elif hasDefault
+			ret err (wrong param.span "after a parameter with a default, `{param.name.name}` needs a default too")
+		params add param:own
+	gives(option<ast.RetType>) none
+	if cur.take p:mut tok.Sign.Arrow
+		nothing cur.peek p 0
+		if !(cur.at_end p) and (["void", "none", "None"] has (cur.text p nothing))
+			ret err (wrong nothing.span "a function that returns nothing is written without `->`")
+		gives = some (expr.read_ret_type:pass p:mut)
+	if (cur.sign p 0) == tok.Sign.Assign or (cur.sign p 0) == tok.Sign.Gives
+		ret err (wrong (cur.peek p 0).span "the body of a function goes on the lines below, indented with a Tab")
+	cur.expect_end:pass p
+	ret ok (ast.FnDecl name:own markers:own generics:own params:own gives:own [] false line.span)
+
+fn read_self p(cur.Cursor):mut -> result<ast.Param, diag.Wrong>
+	name cur.read_ident:pass p:mut "self"
+	markers cur.read_markers:pass p:mut
+	span name.span
+	type ast.TypeExpr span (ast.TypeKind.Name [(ast.Ident "Self" span)] [])
+	ret ok (ast.Param name:own type:own none markers:own none span)
+
+fn read_fn s(Parser):mut line(ast.Line) -> option<shared<ast.FnDecl>>
+	head keep s:mut (read_fn_head s line)
+	body read_body s:mut line head.is_some
+	match head:own
+		some decl
+			decl.body = body:own
+			ret some (shared decl:own)
+		none -> ret none
+
+fn read_ui s(Parser):mut line(ast.Line) -> option<ast.Item>
+	head keep s:mut (ui_head s line)
+	body read_tree s:mut line.children
+	match head:own
+		some decl
+			decl.body = body:own
+			decl.isUi = true
+			ret some (ast.Item.Fn (shared decl:own))
+		none -> ret none
+
+fn ui_head s(Parser) line(ast.Line) -> result<ast.FnDecl, diag.Wrong>
+	read read_fn_head:pass s line
+	match read.gives
+		some gives -> ret err (diag.wrong "E7001" gives.type.span "a component returns nothing: it draws elements")
+		none -> pass
+	name read.name.name clone
+	if !(ui.is_capital name)
+		first(str) name.0 or ""
+		ret err (diag.wrong "E7001" read.name.span "a component name starts with an upper-case letter: `ui {first upper}{name slice 1 (name.len - 1) or ""}`")
+	if line.children.is_empty
+		ret err (wrong line.span "a block without a body: an empty body is written `pass`")
+	ret ok read
+
+struct TypeHead
+	markers(list<ast.Marker>)
+	name(ast.Ident)
+	generics(list<ast.GenericParam>)
+
+fn type_head s(Parser) line(ast.Line) -> result<TypeHead, diag.Wrong>
+	p reader s line 1
+	markers cur.read_markers:pass p:mut
+	name cur.read_ident:pass p:mut "a name is expected after `{text s (nth s line 0)}`"
+	generics read_generics:pass p:mut
+	extra cur.peek p 0
+	if extra.sign == tok.Sign.Colon or (cur.is_word p.code extra "extends") or (cur.is_word p.code extra "implements")
+		ret err (wrong extra.span "there is no inheritance: a `trait` describes shared behaviour, and `impl Contract for Type` provides it")
+	cur.expect_end:pass p
+	ret ok (TypeHead markers:own name:own generics:own)
+
+fn read_struct s(Parser):mut line(ast.Line) -> option<ast.Item>
+	head keep s:mut (type_head s line)
+	fields(list<ast.Field>) []
+	for child:ref in (members s:mut line "the struct has no fields: a field is written `name(type)`")
+		reject_children s:mut child.children
+		match keep s:mut (read_field s child)
+			some field -> fields add field:own
+			none -> pass
+	match head:own
+		some known
+			match known:own
+				TypeHead markers name generics
+					ret some (ast.Item.Struct (shared (ast.StructDecl name:own markers:own generics:own fields:own line.span)))
+		none -> ret none
+
+fn read_field s(Parser) line(ast.Line) -> result<ast.Field, diag.Wrong>
+	p reader s line 0
+	if (cur.sign p 0) == tok.Sign.Fn
+		ret err (wrong line.span "functions are not written inside a struct but next to it, `fn show it(Type)`; those shared by several types go in `trait` and `impl`")
+	name cur.read_ident:pass p:mut "a field is written `name(type)`"
+	if (cur.sign p 0) != tok.Sign.Open or !(cur.is_glued p 0)
+		ret err (wrong name.span "field `{name.name}` needs a type right against it: `{name.name}(int)`")
+	type, constraint expr.read_paren_type:pass p:mut
+	markers cur.read_markers:pass p:mut
+	cur.reject_equals:pass p "{name.name}{cur.source s.code (line.from + 1) p.pos}"
+	default(option<shared<ast.Expr>>) none
+	if !(cur.at_end p)
+		default = some (shared (expr.read_whole:pass p:mut))
+	cur.expect_end:pass p
+	ret ok (ast.Field name:own type:own constraint:own markers:own default:own line.span)
+
+fn read_enum s(Parser):mut line(ast.Line) -> option<ast.Item>
+	head keep s:mut (type_head s line)
+	variants(list<ast.Variant>) []
+	for child:ref in (members s:mut line "the enum has no variants")
+		reject_children s:mut child.children
+		match keep s:mut (read_variant s child)
+			some variant -> variants add variant:own
+			none -> pass
+	match head:own
+		some known
+			match known:own
+				TypeHead markers name generics
+					ret some (ast.Item.Enum (shared (ast.EnumDecl name:own markers:own generics:own variants:own line.span)))
+		none -> ret none
+
+fn read_variant s(Parser) line(ast.Line) -> result<ast.Variant, diag.Wrong>
+	p reader s line 0
+	name cur.read_ident:pass p:mut "a variant is written `Name field(type)`"
+	place (cur.peek p 0).span
+	match cur.sign p 0
+		tok.Sign.Comma -> ret err (wrong place "variants go one per line, without commas")
+		tok.Sign.Assign -> ret err (wrong place "a variant has no number: a function with `match` turns it into one")
+		tok.Sign.Open
+			if cur.is_glued p 0
+				ret err (wrong place "the value of a variant has a name: `{name.name} value(int)`")
+		_ -> pass
+	params(list<ast.Param>) []
+	while !(cur.at_end p)
+		params add (expr.read_param:pass p:mut)
+	ret ok (ast.Variant name:own params:own line.span)
+
+// The heads of functions without bodies, in a contract and in `extern`.
+fn read_heads s(Parser):mut line(ast.Line) empty(str) odd(str) isContract(bool) -> list<shared<ast.FnDecl>>
+	heads(list<shared<ast.FnDecl>>) []
+	for child:ref in (members s:mut line empty)
+		match child.children.0
+			some body
+				if isContract
+					report s:mut body.span "a function of a contract has no body: the body goes in `impl`, and shared code in an ordinary function with a bound, `fn show<T:Name> x(T)`"
+				else
+					report s:mut body.span "only the signature of the function goes here, without a body"
+			none -> pass
+		if (sign s child 0) != tok.Sign.Fn
+			report s:mut child.span (odd clone)
+			next
+		match keep s:mut (read_fn_head s child)
+			some decl -> heads add (shared decl:own)
+			none -> pass
+	ret heads
+
+fn read_trait s(Parser):mut line(ast.Line) -> option<ast.Item>
+	head keep s:mut (type_head s line)
+	methods read_heads s:mut line "the contract has no functions" "a contract holds only signatures: fn name self:ref" true
+	match head:own
+		some known
+			match known:own
+				TypeHead markers name generics
+					ret some (ast.Item.Trait (shared (ast.TraitDecl name:own markers:own generics:own methods:own line.span)))
+		none -> ret none
+
+struct ImplHead
+	generics(list<ast.GenericParam>)
+	contract(option<ast.TypeExpr>)
+	type(ast.TypeExpr)
+
+fn impl_head s(Parser) line(ast.Line) -> result<ImplHead, diag.Wrong>
+	p reader s line 1
+	generics read_generics:pass p:mut
+	first cur.read_type:pass p:mut
+	if (cur.sign p 0) != tok.Sign.For
+		cur.expect_end:pass p
+		ret ok (ImplHead generics:own none first:own)
+	p.pos += 1
+	target cur.read_type:pass p:mut
+	cur.expect_end:pass p
+	ret ok (ImplHead generics:own (some first:own) target:own)
+
+fn read_impl s(Parser):mut line(ast.Line) -> option<ast.Item>
+	head keep s:mut (impl_head s line)
+	methods(list<shared<ast.FnDecl>>) []
+	for child:ref in line.children
+		if (size child) == 1 and (sign s child 0) == tok.Sign.Pass
+			next
+		if (sign s child 0) != tok.Sign.Fn
+			report s:mut child.span "only functions go in `impl`"
+			next
+		match read_fn s:mut child
+			some method -> methods add method:own
+			none -> pass
+	match head:own
+		some known
+			match known:own
+				ImplHead generics contract type
+					ret some (ast.Item.Impl (shared (ast.ImplDecl generics:own contract:own type:own methods:own line.span)))
+		none -> ret none
+
+fn read_extern s(Parser):mut line(ast.Line) -> option<ast.Item>
+	head keep s:mut (extern_head s line)
+	fns read_heads s:mut line "`extern` has no functions" "`extern` holds only signatures: fn name a(i32) -> i32" false
+	match head:own
+		some known
+			abi, library known
+			ret some (ast.Item.Extern (shared (ast.ExternDecl abi:own library:own fns:own line.span)))
+		none -> ret none
+
+fn extern_head s(Parser) line(ast.Line) -> result<tuple<str, option<str>>, diag.Wrong>
+	abi nth s line 1
+	place line.span
+	if (size line) > 1
+		place = abi.span
+	match token_text s abi
+		some name
+			if (size line) > 3
+				extra nth s line 3
+				ret err (wrong extra.span "unexpected `{text s extra}` in the line")
+			if (size line) == 2
+				ret ok (name, none)
+			library(str) token_text s (nth s line 2) or ""
+			ret ok (name, some library)
+		none -> ret err (wrong place "external functions are written `extern \"c\" \"user32.dll\"`")
+
+fn token_text s(Parser) token(tok.Token) -> option<str>
+	if token.kind != tok.TokenKind.Str
+		ret none
+	string table.at s.code.strings token.value
+	if string.parts.len != 1
+		ret none
+	match table.at string.parts 0
+		tok.StrPart.Text word _ _ -> ret some (word clone)
+		_ -> ret none
+
+fn read_top_line s(Parser):mut all(list<ast.Line>) at(int) program(ast.Program):mut -> int
+	line table.at all at
+	first nth s line 0
+	if first.sign == tok.Sign.Main
+		read_main s:mut line program:mut
+		ret at + 1
+	if is_item first.sign
+		match read_item s:mut line
+			some item -> program.items add item:own
+			none -> pass
+		ret at + 1
+	if ui.is_ui s.code line s.hasUi
+		match read_ui s:mut line
+			some item -> program.items add item:own
+			none -> pass
+		ret at + 1
+	if program.isScript or first.kind == tok.TokenKind.End
+		ret read_statement s:mut all at program.start:mut
+	// `def f(a)`, `class Hero` with lines below, `import os`: a constant would have a value and nothing else.
+	if first.kind == tok.TokenKind.Id and (size line) > 1
+		word text s first
+		advice habits.statement_advice word
+		isImport ["import", "include", "require"] has word
+		isNamed (is_item (nth s line 1).sign) or ((nth s line 1).kind == tok.TokenKind.Id and ((size line) > 2 or line.children.len > 0))
+		if advice != "" and (isImport or isNamed)
+			report s:mut first.span advice:own
+			ret at + 1
+	from s.diags.len
+	body(list<ast.Stmt>) []
+	after read_statement s:mut all at body:mut
+	match body.0
+		some one
+			isConst false
+			match one.kind
+				ast.StmtKind.Decl _ -> isConst = true
+				ast.StmtKind.Line _ init _ tail -> isConst = init.is_some or !tail.block.is_empty
+				_ -> pass
+			if isConst
+				program.consts add body:own
+			elif s.diags.len == from
+				report s:mut line.span (outside s line one)
+		none -> pass
+	ret after
+
+fn outside s(Parser) line(ast.Line) one(ast.Stmt) -> str
+	match one.kind
+		ast.StmtKind.Assign target op _ _
+			match target.kind
+				ast.ExprKind.Name name
+					if op == ast.AssignOp.Set
+						ret "a module constant is written without `=`: `{name} {cur.source s.code (line.from + 2) line.to}`"
+				_ -> pass
+		_ -> pass
+	ret "statements outside of `fn` and `main`: move them into `main` or add `!script`"
+
+fn read_main s(Parser):mut line(ast.Line) program(ast.Program):mut
+	isFine false
+	if program.isScript
+		report s:mut line.span "a `!script` needs no `main` block: write the statements without it"
+	elif program.startSpan.is_some
+		report s:mut line.span "a second `main` block"
+	elif (sign s line 1) == tok.Sign.Open
+		report s:mut (nth s line 1).span "`main` is written without parentheses, and the program arguments are in `args`"
+	else
+		isFine = (keep s:mut (cur.expect_end (reader s line 1))).is_some
+	body read_body s:mut line isFine
+	program.startSpan = some line.span
+	if isFine
+		program.start = body:own
+
+fn uses_ui code(tok.Code) all(list<ast.Line>) -> bool
+	for line:ref in all
+		if line.to - line.from > 1 and (cur.token_at code line.from).sign == tok.Sign.Use
+			path cur.source code (line.from + 1) line.to
+			if path == "std/ui" or (path starts "std/ui ")
+				ret true
+	ret false
+
+fn begin file(int) code(shared<tok.Code>) hasUi(bool) -> Parser
+	known(map<int, shared<list<ast.Stmt>>>)
+	ret Parser file (code clone) [] [] known:own hasUi false
+
+fn:pub parse_program file(int) code(shared<tok.Code>) -> result<ast.Program, list<diag.Diag>>
+	all lines.build_lines code
+	s begin file code (uses_ui code all)
+	at 0
+	while at < all.len
+		line table.at all at
+		if (nth s line 0).kind != tok.TokenKind.Directive
+			break
+		for one in line.from..(line.to - 1)
+			token cur.token_at s.code one
+			if token.kind != tok.TokenKind.Directive
+				report s:mut token.span "unexpected `{text s token}` in the directive line"
+				break
+			word text s token
+			s.directives add (word slice 1 (word.len - 1) or "")
+		reject_children s:mut line.children
+		at += 1
+	program ast.Program
+		file file
+		code s.code clone
+		directives s.directives clone
+		isScript s.directives has "script"
+		items []
+	while at < all.len
+		at = read_top_line s:mut all at program:mut
+	if !s.diags.is_empty
+		ret err (diag.sort_diags (s.diags clone))
+	program.bodies.known = s.bodies clone
+	ret ok program
+
+struct:pub Block
+	body(list<ast.Stmt>):pub
+	bodies(ast.Bodies):pub
+
+// The statements of a block that the checker has recognised as code.
+fn:pub parse_block file(int) code(shared<tok.Code>) children(list<ast.Line>) -> result<Block, list<diag.Diag>>
+	s begin file code false
+	body read_block s:mut children
+	if !s.diags.is_empty
+		ret err (diag.sort_diags (s.diags clone))
+	ret ok (Block body:own (ast.Bodies (s.bodies clone)))
+
+struct:pub Entry
+	span(diag.Span):pub
+	kind(EntryKind):pub
+
+enum:pub EntryKind
+	Item value(shared<ast.Expr>)
+	Pair key(shared<ast.Expr>) value(shared<ast.Expr>)
+	Field name(ast.Ident) value(shared<ast.Expr>)
+
+// The entries under a declaration: `- value`, `key -> value` or `name value`.
+fn:pub parse_entries file(int) code(shared<tok.Code>) children(list<ast.Line>) -> result<list<Entry>, list<diag.Diag>>
+	s begin file code false
+	entries(list<Entry>) []
+	for line:ref in children
+		if !line.children.is_empty
+			reject_children s:mut line.children
+			next
+		match keep s:mut (read_entry s line)
+			some entry -> entries add entry:own
+			none -> pass
+	if !s.diags.is_empty
+		ret err (diag.sort_diags (s.diags clone))
+	ret ok entries
+
+fn read_entry s(Parser) line(ast.Line) -> result<Entry, diag.Wrong>
+	first nth s line 0
+	span line.span
+	if first.kind == tok.TokenKind.End
+		ret err (diag.wrong "E1001" span "an indented line without a line that opens it")
+	arrow find_outer s.code line.from line.to [tok.Sign.Arrow]
+	if arrow >= 0
+		place (cur.token_at s.code arrow).span
+		if arrow == line.from
+			ret err (wrong place "a key is needed before `->`")
+		if arrow + 1 == line.to
+			ret err (wrong place "a value is needed after `->`")
+		key expr.parse_expr:pass s.code line.from arrow span
+		value expr.parse_expr:pass s.code (arrow + 1) line.to place
+		ret ok (Entry span (EntryKind.Pair (shared key:own) (shared value:own)))
+	second nth s line 1
+	if first.sign == tok.Sign.Minus and (size line) > 1 and second.hasSpace
+		value expr.parse_expr:pass s.code (line.from + 1) line.to span
+		ret ok (Entry span (EntryKind.Item (shared value:own)))
+	if first.kind != tok.TokenKind.Id
+		ret err (wrong first.span "a block of values holds `- item`, `key -> value` or `field value`")
+	name ident s first
+	if (size line) == 1
+		ret err (wrong first.span "field `{name.name}` has no value")
+	if second.sign == tok.Sign.Assign or second.sign == tok.Sign.Colon
+		ret err (wrong second.span "a space separates a field from its value: `{name.name} …`")
+	value expr.parse_expr:pass s.code (line.from + 1) line.to first.span
+	ret ok (Entry span (EntryKind.Field name:own (shared value:own)))

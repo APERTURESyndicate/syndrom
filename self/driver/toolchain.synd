@@ -1,0 +1,108 @@
+// The programs of LLVM: where they are and how they are started.
+use std/fs
+use std/proc
+use std/text
+use driver/trouble
+use system as sys
+
+struct:pub Toolchain
+	clang(str):pub
+	linker(str):pub
+	// The linker is `ld` of GNU, which does not know everything that the one of LLVM does.
+	isGnu(bool):pub
+
+fn linker_of family(sys.Family) -> str
+	match family
+		sys.Family.Windows -> ret "lld-link"
+		sys.Family.Linux -> ret "ld.lld"
+		sys.Family.Macos -> ret "ld64.lld"
+		sys.Family.Wasm -> ret "wasm-ld"
+
+fn usual_folders -> list<str>
+	if proc.system starts "windows-"
+		ret ["C:\\Program Files\\LLVM\\bin"]
+	// Homebrew keeps the linker apart from the rest of LLVM.
+	if proc.system starts "macos-"
+		ret ["/opt/homebrew/opt/llvm/bin", "/opt/homebrew/opt/lld/bin", "/opt/homebrew/bin"]
+	ret ["/usr/lib/llvm-22/bin", "/usr/local/bin", "/usr/bin"]
+
+fn file_of name(str) -> str
+	if proc.system starts "windows-"
+		ret "{name}.exe"
+	ret name clone
+
+fn look folders(list<str>) name(str) -> option<str>
+	for folder:ref in folders
+		path fs.join [folder clone, file_of name]
+		if fs.exists:safe path or false
+			ret some path
+	ret none
+
+fn find_tool folders(list<str>) name(str) -> result<str, trouble.Trouble>
+	match look folders name
+		some path -> ret ok path:own
+		none -> pass
+	missed fs.tidy (fs.join [folders get_clone 0 or "", file_of name])
+	ret err (trouble.refused "{missed} not found: LLVM is needed, the SYNDROM_LLVM variable names the folder with its programs")
+
+// `llvm` beside the compiler: a release may bring its own.
+fn:safe own_folder -> str
+	ret fs.join [fs.parent (fs.real:pass proc.own_path:pass), "llvm"]
+
+fn:pub find family(sys.Family) -> result<Toolchain, trouble.Trouble>
+	folders usual_folders
+	own own_folder:safe or ""
+	if !own.is_empty and (fs.exists:safe own or false)
+		folders = [own]
+	chosen env "SYNDROM_LLVM" or ""
+	if !chosen.is_empty
+		folders = [chosen]
+	clang find_tool:pass folders "clang"
+	linker linker_of family
+	// Linux often has clang without the linker of LLVM, and nearly always `ld`.
+	if family == sys.Family.Linux and proc.system starts "linux-" and (look folders linker).is_none
+		match look ["/usr/local/bin", "/usr/bin"] "ld"
+			some path -> ret ok (Toolchain clang path:own true)
+			none -> pass
+	ret ok (Toolchain clang (find_tool:pass folders linker) false)
+
+// The first number of the version, or 0.
+fn:pub version_of clang(str) -> result<int, trouble.Trouble>
+	child start:pass clang ["--version"]
+	output trouble.kept:pass child.result:safe
+	words output.out split " "
+	for at, word:ref in words
+		if word == "version"
+			numbers (words get_clone (at + 1) or "") split "."
+			ret ok ((numbers get_clone 0 or "").to_int or 0)
+	ret ok 0
+
+fn settings -> proc.ProcessOptions
+	made proc.options
+	// lld-link adds the contents of LINK and _LINK_ to its command line; SDKROOT may lead clang to the headers of another
+	// system, and it needs none here.
+	made.unset = ["LINK", "_LINK_", "SDKROOT"]
+	made.timeout = 0_ms
+	ret made
+
+fn:pub start exe(str) args(list<str>) -> result<proc.Child, trouble.Trouble>
+	trouble.go_on:pass
+	match proc.start:safe exe args settings
+		ok child -> ret ok child
+		err why -> ret err (trouble.failed why)
+
+// Waits until the tool has done its work.
+fn:pub finish exe(str) child(proc.Child):mut -> result<unit, trouble.Trouble>
+	match child.result:safe
+		ok output
+			if output.code == 0
+				ret ok unit
+			if (proc.is_break output.code) or proc.had_break
+				ret err trouble.Trouble.Interrupted
+			said ((output.err.trim_end) replace "\r\n" "\n") replace "\n" "\n  "
+			ret err (trouble.refused "{fs.file_name exe} exited with code {output.code}:\n  {said}")
+		err why -> ret err (trouble.failed why)
+
+fn:pub run exe(str) args(list<str>) -> result<unit, trouble.Trouble>
+	child start:pass exe args
+	ret finish exe child:mut

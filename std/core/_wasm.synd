@@ -1,0 +1,1523 @@
+// WebAssembly inside of a program: a module as it is run by _wasm_run.synd, and how it is read, checked and made ready.
+//
+// A module may come from anybody. So first every function is checked as the standard demands, and in the same pass its
+// stack code becomes code for registers: values lie in slots of a frame, and a line of code names the slots it takes and
+// the slot it gives. The variables of the function are the first slots, the values of its stack follow, its constants
+// lie below, at negative numbers. What the standard promises after such a check (types, the height of the stack, where a
+// jump may go) is not looked at again; addresses, indices, the depth of calls and the steps are, at every use.
+//
+// One line is a word: the operation in the lowest 16 bits, then three slots of 16 bits, or one slot and a number of 32.
+
+// Types of values, as they are written in the file.
+_WASM_I32(u8):const 0x7F
+_WASM_I64(u8):const 0x7E
+_WASM_F32(u8):const 0x7D
+_WASM_F64(u8):const 0x7C
+// No result; in the check of dead code: any type.
+_WASM_NONE(u8):const 0
+
+_WASM_PAGE:const 65536
+// How much of everything one module may have.
+_WASM_SLOTS:const 30000
+_WASM_TYPES:const 10000
+_WASM_FNS:const 200000
+_WASM_TABLE:const 1000000
+_WASM_LABELS:const 65520
+// Variables of all functions together: a few bytes declare thousands of them.
+_WASM_VARIABLES:const 100000000
+// So many values may lie in variables before they all move at once: looking through them has to stay cheap.
+_WASM_LAZY:const 64
+
+struct _WasmType
+	params(list<u8>)
+	// 0 when it gives nothing.
+	result(u8)
+
+struct:copy _WasmFn
+	// Equal types have one number.
+	type(int)
+	// The line its code begins with; for a function of the host its number, and `isHost`.
+	code(int)
+	isHost(bool)
+	params(int)
+	// Variables besides the parameters.
+	more(int)
+	consts(int)
+	constsAt(int)
+	// All slots from the first parameter on.
+	size(int)
+	steps(int)
+
+struct _WasmImport
+	module(str)
+	name(str)
+	type(int)
+
+struct:copy _WasmExport
+	// 0 - a function, 1 - the table, 2 - the memory, 3 - a global.
+	kind(int)
+	index(int)
+
+struct:copy _WasmPart
+	from(int)
+	size(int)
+
+struct:copy _WasmGlobal
+	type(u8)
+	isMut(bool)
+
+struct _Wasm
+	types(list<_WasmType>)
+	fns(list<_WasmFn>)
+	imports(list<_WasmImport>)
+	exports(list<_WasmExport>)
+	// Which of the exports has this name.
+	names(map<str, int>)
+	// Bytes of all names and of the parameters of all types.
+	spelled(int)
+	code(list<u64>)
+	consts(list<u64>)
+	globals(list<u64>)
+	globalTypes(list<_WasmGlobal>)
+	// The functions that can be called through the table; -1 - nothing there.
+	table(list<int>)
+	hasTable(bool)
+	memory(ptr<u8>)
+	hasMemory(bool)
+	// Bytes: now, and the most it may grow to.
+	size(int)
+	most(int)
+	// Addresses that are set aside for it, so that it grows where it is: a copy would take as much memory again. The last
+	// page of them is never opened: whoever runs past the end is stopped there.
+	reserved(int)
+	// Pieces of the file for `memory.init`.
+	parts(list<_WasmPart>)
+	file(list<u8>)
+	start(int)
+	// The values of the functions that run, and where each of them goes back to.
+	stack(ptr<u64>)
+	frames(ptr<_WasmFrame>)
+	// Steps that the host has given and the last function has not taken.
+	spare(int)
+	// Why it has stopped; empty while it is well.
+	trap(str)
+
+struct:copy _WasmFrame
+	code(ptr<u64>)
+	slots(ptr<u64>)
+	// Where the caller wants the result.
+	to(ptr<u64>)
+
+_WASM_STACK:const 262144
+_WASM_DEPTH:const 32768
+
+impl Drop for _Wasm
+	fn drop self:mut
+		if self.reserved > 0
+			_os_pages_free self.memory self.reserved
+		_free self.stack _WASM_STACK
+		_free self.frames _WASM_DEPTH
+
+fn _wasm_none -> _Wasm
+	ret _Wasm [] [] [] [] (_map_new<str, int> 0) 0 [] [] [] [] [] false (_null<u8>) false 0 0 0 [] [] (-1) (_alloc<u64> _WASM_STACK) (_alloc<_WasmFrame> _WASM_DEPTH) 0 ""
+
+impl _Wasm
+	// The number of an exported function, -1 when there is none.
+	fn _find self:ref name(str):ref -> int
+		match self.names get name
+			some at
+				one _load (_at self.exports.data at)
+				if one.kind == 0
+					ret one.index
+			none -> pass
+		ret -1
+
+	// Bytes of everything that has been made out of the file so far, the memory left out.
+	fn _weight self:ref -> int
+		words self.code.len + self.consts.len + self.globals.len + self.table.len
+		names self.imports.len * (_size_of<_WasmImport>) + self.exports.len * (_size_of<_WasmExport>)
+		rest self.types.len * (_size_of<_WasmType>) + self.fns.len * (_size_of<_WasmFn>) + self.parts.len * (_size_of<_WasmPart>)
+		ret words * 8 + self.globalTypes.len * (_size_of<_WasmGlobal>) + names + self.spelled + rest
+
+	// False when the system has no more; what is new comes from it as zeros.
+	fn _resize self:mut fresh(int) -> bool
+		if self.reserved == 0
+			reserved self.most + _WASM_PAGE
+			made _os_pages_new reserved
+			if _is_null made
+				ret false
+			self.memory = made
+			self.reserved = reserved
+		if !(_os_pages_open (_at self.memory self.size) (fresh - self.size))
+			ret false
+		self.size = fresh
+		ret true
+
+	fn:inline _type_of self:ref fn_at(int) -> _WasmType:ref<self>
+		ret _ref (_at self.types.data (_ref (_at self.fns.data fn_at)).type)
+
+// ---- The lines of code ----
+// Numbers of WebAssembly itself stand for what they are there: loads, stores, arithmetic. The others are below 0x28.
+_WASM_COPY(u64):const 0x01
+_WASM_GO(u64):const 0x02
+_WASM_GO_IF(u64):const 0x03
+_WASM_GO_UNLESS(u64):const 0x04
+_WASM_GO_TABLE(u64):const 0x05
+_WASM_RET(u64):const 0x06
+_WASM_RET_VALUE(u64):const 0x07
+_WASM_LOOP(u64):const 0x08
+_WASM_CALL(u64):const 0x09
+// Looks into the table; the call that follows takes what it has found instead of a number of its own.
+_WASM_TARGET(u64):const 0x0A
+_WASM_UNREACHABLE(u64):const 0x0B
+_WASM_SELECT(u64):const 0x0C
+_WASM_GLOBAL(u64):const 0x0D
+_WASM_SET_GLOBAL(u64):const 0x0E
+_WASM_SIZE(u64):const 0x0F
+_WASM_GROW(u64):const 0x10
+_WASM_MOVE(u64):const 0x11
+_WASM_FILL(u64):const 0x12
+_WASM_INIT(u64):const 0x13
+_WASM_DROP(u64):const 0x14
+_WASM_ADDRESS(u64):const 0x15
+// Added to a comparison: jump if it holds.
+_WASM_AND_GO(u64):const 0x100
+_WASM_SAT(u64):const 0x200
+
+fn:inline _wasm_line op(u64) x(int) y(int) z(int) -> u64
+	low _or op (_shl (_and (_cast<u64, int> x) 0xFFFF) 16)
+	ret _or low (_or (_shl (_and (_cast<u64, int> y) 0xFFFF) 32) (_shl (_cast<u64, int> z) 48))
+
+fn:inline _wasm_wide op(u64) x(int) number(int) -> u64
+	ret _or (_or op (_shl (_and (_cast<u64, int> x) 0xFFFF) 16)) (_shl (_cast<u64, int> number) 32)
+
+// ---- Reading ----
+
+struct _WasmReader
+	data(ptr<u8>)
+	at(int)
+	end(int)
+	size(int)
+	// The first thing that is wrong. Everything after it reads as zeros, so that nobody else has to look at it.
+	wrong(str)
+	wrongAt(int)
+	// How many bytes may be made out of the file, and how many variables may still be declared.
+	room(int)
+	variables(int)
+
+impl _WasmReader
+	fn:cold _fail self:mut why(str):ref
+		if self.wrong.len == 0
+			self.wrong = why clone
+			self.wrongAt = self.at
+		self.at = self.end
+
+	fn:inline _is_bad self:ref -> bool
+		ret self.wrong.len > 0
+
+	// A small file may describe a huge module, so its size is looked at while it is being made.
+	fn _expect_room self:mut wasm(_Wasm):ref
+		if wasm._weight > self.room
+			self._fail "the module does not fit in the memory given to it"
+
+	fn:inline _byte self:mut -> int
+		if self.at >= self.end
+			self._fail "the file breaks off"
+			ret 0
+		made _cast<int, u8> (_load (_at self.data self.at))
+		self.at += 1
+		ret made
+
+	fn _number self:mut -> int
+		made 0
+		shift 0
+		loop
+			byte self._byte
+			made = _or made (_shl (_and byte 0x7F) shift)
+			if byte < 0x80
+				if shift == 28 and byte > 15
+					self._fail "a number is longer than 32 bits"
+					ret 0
+				ret made
+			shift += 7
+			if shift > 28
+				self._fail "a number is longer than 32 bits"
+				ret 0
+
+	// With a sign; `bits` is 32, 33 or 64.
+	fn _signed self:mut bits(int) -> int
+		made 0
+		shift 0
+		loop
+			byte self._byte
+			made = _or made (_shl (_and byte 0x7F) shift)
+			shift += 7
+			if byte < 0x80
+				if shift < 64
+					made = _shr (_shl made (64 - shift)) (64 - shift)
+				if shift > bits
+					// The bits that do not fit have to repeat the sign.
+					left bits - (shift - 7)
+					rest _shr (_shl byte 57) (57 + left - 1)
+					if rest != 0 and rest != -1
+						self._fail "a number does not fit in {bits} bits"
+						ret 0
+				ret made
+			if shift >= bits
+				self._fail "a number does not fit in {bits} bits"
+				ret 0
+
+	// How many things follow; each takes at least a byte.
+	fn _count self:mut -> int
+		made self._number
+		if made > self.end - self.at
+			self._fail "the file breaks off"
+			ret 0
+		ret made
+
+	fn _name self:mut -> str
+		size self._count
+		if (_utf8_until (_at self.data self.at) size) != size
+			self._fail "a name is not UTF-8"
+			ret ""
+		made _str_of (_at self.data self.at) size
+		self.at += size
+		ret made
+
+	fn _value_type self:mut -> u8
+		byte self._byte
+		if byte < 0x7C or byte > 0x7F
+			self._fail "this value type is not supported"
+			ret _WASM_I32
+		ret _cast<u8, int> byte
+
+	// The least and the most, -1 when it is not said.
+	fn _limits self:mut greatest(int) -> int, int
+		flags self._byte
+		if flags > 1
+			self._fail "such a memory or table is not supported"
+			ret 0, 0
+		least self._number
+		most(int) -1
+		if flags == 1
+			most = self._number
+			if most < least or most > greatest
+				self._fail "invalid size limits"
+		if least > greatest
+			self._fail "invalid size limits"
+		ret least, most
+
+// Reads a module. Neither its memory nor what is made out of the file may ever take more than `most` bytes.
+fn:safe _wasm_read file(list<u8>):take most(int) -> _Wasm
+	// The number of a line has to fit into 31 bits.
+	reader _WasmReader file.data 0 file.len file.len "" 0 (most min 4294967296) _WASM_VARIABLES
+	made _wasm_none
+	made.file = file
+	_wasm_sections reader:mut made:mut most
+	if reader._is_bad
+		fail Error.Decode "byte {reader.wrongAt}: {reader.wrong}"
+	ret made
+
+fn _wasm_sections r(_WasmReader):mut w(_Wasm):mut most(int)
+	if r.size < 8 or (_load64 r.data) != 0x000000016D736100
+		r._fail "this is not a WebAssembly module of version 1"
+		ret
+	r.at = 8
+	// Where a type is found again when the file has it twice.
+	same(list<int>) []
+	bodies(list<int>) []
+	declared 0
+	parts(int) -1
+	last 0
+	while r.at < r.size and !r._is_bad
+		r.end = r.size
+		id r._byte
+		size r._count
+		if r._is_bad
+			ret
+		r.end = r.at + size
+		if id == 0
+			r._name
+			r.at = r.end
+			next
+		// The number of data segments is written before the code.
+		order id * 2
+		if id == 12
+			order = 19
+		if id > 12 or order <= last
+			r._fail "an unknown section or one in the wrong place"
+			ret
+		last = order
+		match id
+			1 -> _wasm_types r:mut w:mut same:mut
+			2 -> _wasm_imports r:mut w:mut same
+			3
+				declared = r._count
+				if declared + w.fns.len > _WASM_FNS
+					r._fail "more than {_WASM_FNS} functions"
+				at 0
+				while at < declared and !r._is_bad
+					type _wasm_type_at r:mut same
+					w.fns._push (_WasmFn type 0 false 0 0 0 0 0 0)
+					at += 1
+			4 -> _wasm_table r:mut w:mut
+			5 -> _wasm_memory r:mut w:mut most
+			6 -> _wasm_globals r:mut w:mut
+			7 -> _wasm_exports r:mut w:mut
+			8
+				w.start = r._number
+				if w.start >= w.fns.len
+					r._fail "there is no such function"
+				elif (w._type_of w.start).params.len > 0 or (w._type_of w.start).result != _WASM_NONE
+					r._fail "the start function takes no arguments and gives no result"
+			9 -> _wasm_elements r:mut w:mut
+			10
+				if (r._count) != declared
+					r._fail "the numbers of functions and of their bodies differ"
+				at 0
+				while at < declared and !r._is_bad
+					body r._count
+					end r.end
+					r.end = r.at + body
+					_wasm_function r:mut w:mut (w.fns.len - declared + at) parts same
+					if !r._is_bad and r.at != r.end
+						r._fail "a function body ended early"
+					r._expect_room w
+					r.end = end
+					at += 1
+				bodies._push declared
+			11 -> _wasm_data r:mut w:mut parts
+			_ -> parts = r._number
+		if !r._is_bad and r.at != r.end
+			r._fail "a section ended early"
+		r._expect_room w
+	if r._is_bad
+		ret
+	if declared > 0 and bodies.len == 0
+		r._fail "the functions have no bodies"
+	if parts > 0 and w.parts.len != parts
+		r._fail "there is less data than promised"
+
+fn _wasm_types r(_WasmReader):mut w(_Wasm):mut same(list<int>):mut
+	count r._count
+	if count > _WASM_TYPES
+		r._fail "more than {_WASM_TYPES} types"
+		ret
+	// Equal types are one type: a call through the table compares their numbers.
+	known _map_new<str, int> count
+	at 0
+	while at < count and !r._is_bad
+		if r._byte != 0x60
+			r._fail "a function type is expected"
+			ret
+		params(list<u8>) []
+		left r._count
+		if left > 1000
+			r._fail "more than 1000 parameters"
+			ret
+		while left > 0
+			params._push r._value_type
+			left -= 1
+		result(u8) _WASM_NONE
+		results r._count
+		if results > 1
+			r._fail "a function with several results is not supported"
+			ret
+		if results == 1
+			result = r._value_type
+		spelled params clone
+		spelled._push result
+		key _str_of spelled.data spelled.len
+		number (known get key) or -1
+		if number < 0
+			number = w.types.len
+			known set key:own number
+			w.spelled += params.len
+			w.types._push (_WasmType params result)
+			r._expect_room w
+		same._push number
+		at += 1
+
+fn _wasm_type_at r(_WasmReader):mut same(list<int>):ref -> int
+	number r._number
+	if number >= same.len
+		r._fail "there is no such type"
+		ret 0
+	ret _load (_at same.data number)
+
+fn _wasm_imports r(_WasmReader):mut w(_Wasm):mut same(list<int>):ref
+	count r._count
+	if count > _WASM_FNS
+		r._fail "more than {_WASM_FNS} functions"
+		ret
+	at 0
+	while at < count and !r._is_bad
+		module r._name
+		name r._name
+		if r._byte != 0
+			r._fail "the module asks the host for something that is not a function: {module}.{name}"
+			ret
+		type _wasm_type_at r:mut same
+		if r._is_bad
+			ret
+		params (_ref (_at w.types.data type)).params.len
+		w.fns._push (_WasmFn type at true params 0 0 0 0 0)
+		w.spelled += module.len + name.len
+		w.imports._push (_WasmImport module name type)
+		r._expect_room w
+		at += 1
+
+fn _wasm_table r(_WasmReader):mut w(_Wasm):mut
+	count r._count
+	if count == 0
+		ret
+	if count > 1 or r._byte != 0x70
+		r._fail "there is one table, and it holds functions"
+		ret
+	least, _ r._limits 0xFFFFFFFF
+	if least > _WASM_TABLE
+		r._fail "the table is larger than {_WASM_TABLE}"
+		ret
+	w.hasTable = true
+	at 0
+	while at < least
+		w.table._push (-1)
+		at += 1
+
+fn _wasm_memory r(_WasmReader):mut w(_Wasm):mut most(int)
+	count r._count
+	if count == 0
+		ret
+	if count > 1
+		r._fail "there is one memory"
+		ret
+	least, greatest r._limits 65536
+	if r._is_bad
+		ret
+	w.hasMemory = true
+	w.most = _and most -65536
+	if greatest >= 0
+		w.most = w.most min (greatest * _WASM_PAGE)
+	w.most = w.most min 4294967296
+	size least * _WASM_PAGE
+	if size > w.most
+		r._fail "the plugin needs {size / 1048576} MB of memory, but {most / 1048576} is allowed"
+		ret
+	if size > 0 and !(w._resize size)
+		r._fail "the system is out of memory"
+
+// A value known before anything runs, with `end` behind it.
+fn _wasm_const r(_WasmReader):mut type(u8) -> u64
+	op r._byte
+	given(u8) _WASM_NONE
+	value(u64) 0
+	match op
+		0x41
+			value = _and (_cast<u64, int> (r._signed 32)) 0xFFFFFFFF
+			given = _WASM_I32
+		0x42
+			value = _cast<u64, int> (r._signed 64)
+			given = _WASM_I64
+		0x43
+			value = _cast<u64, int> (_wasm_bytes r:mut 4)
+			given = _WASM_F32
+		0x44
+			value = _cast<u64, int> (_wasm_bytes r:mut 8)
+			given = _WASM_F64
+		_ -> r._fail "such an initial value is not supported"
+	if given != type or r._byte != 0x0B
+		r._fail "the initial value has a different type"
+	ret value
+
+fn _wasm_bytes r(_WasmReader):mut count(int) -> int
+	made 0
+	at 0
+	while at < count
+		made = _or made (_shl r._byte (at * 8))
+		at += 1
+	ret made
+
+fn _wasm_globals r(_WasmReader):mut w(_Wasm):mut
+	count r._count
+	at 0
+	while at < count and !r._is_bad
+		type r._value_type
+		change r._byte
+		if change > 1
+			r._fail "invalid global variable"
+			ret
+		value _wasm_const r:mut type
+		w.globals._push value
+		w.globalTypes._push (_WasmGlobal type (change == 1))
+		r._expect_room w
+		at += 1
+
+fn _wasm_exports r(_WasmReader):mut w(_Wasm):mut
+	count r._count
+	if count > 10000
+		r._fail "more than 10000 exports"
+		ret
+	at 0
+	while at < count and !r._is_bad
+		name r._name
+		kind r._byte
+		index r._number
+		if r._is_bad
+			ret
+		known w.fns.len
+		if kind == 1
+			known = 0
+			if w.hasTable
+				known = 1
+		elif kind == 2
+			known = 0
+			if w.hasMemory
+				known = 1
+		elif kind == 3
+			known = w.globals.len
+		elif kind > 3
+			known = 0
+		if index >= known
+			r._fail "something that does not exist is exported: {name}"
+			ret
+		if w.names has name
+			r._fail "the name {name} is exported twice"
+			ret
+		w.spelled += name.len
+		w.names set name:own w.exports.len
+		w.exports._push (_WasmExport kind index)
+		at += 1
+
+fn _wasm_elements r(_WasmReader):mut w(_Wasm):mut
+	count r._count
+	at 0
+	while at < count and !r._is_bad
+		if r._number != 0
+			r._fail "such a table initialization is not supported"
+			ret
+		if !w.hasTable
+			r._fail "the module has no table"
+			ret
+		from _cast<int, u64> (_wasm_const r:mut _WASM_I32)
+		left r._count
+		if from + left > w.table.len
+			r._fail "there is not that much room in the table"
+			ret
+		while left > 0 and !r._is_bad
+			index r._number
+			if index >= w.fns.len
+				r._fail "there is no such function"
+				ret
+			_store (_at w.table.data from) index
+			from += 1
+			left -= 1
+		at += 1
+
+fn _wasm_data r(_WasmReader):mut w(_Wasm):mut promised(int)
+	count r._count
+	if promised >= 0 and count != promised
+		r._fail "the number of data segments differs from the promised one"
+		ret
+	at 0
+	while at < count and !r._is_bad
+		kind r._number
+		if kind > 2
+			r._fail "such data is not supported"
+			ret
+		if kind == 2 and r._number != 0
+			r._fail "there is one memory"
+			ret
+		to 0
+		if kind != 1
+			if !w.hasMemory
+				r._fail "the module has no memory"
+				ret
+			to = _cast<int, u64> (_wasm_const r:mut _WASM_I32)
+		size r._count
+		if kind == 1
+			w.parts._push (_WasmPart r.at size)
+		else
+			if to + size > w.size
+				r._fail "the data does not fit in memory"
+				ret
+			_copy_mem (_at w.memory to) (_at r.data r.at) size
+			// Once they are where they belong, nothing is left of them.
+			w.parts._push (_WasmPart 0 0)
+		r.at += size
+		r._expect_room w
+		at += 1
+
+// ---- Functions ----
+
+struct:copy _WasmBlock
+	// 0 - a block, 1 - a loop, 2 - `if`, 3 - `else`.
+	kind(int)
+	result(u8)
+	// How many values lay on the stack before it.
+	height(int)
+	// A loop: the line it begins with. Others: the last of the jumps to the end that are not finished yet; every one
+	// keeps the place of the one before it, the first keeps 0.
+	jumps(int)
+	// The jump that leaves an `if` without `else`.
+	over(int)
+	// The code here is never reached, so the stack has whatever one asks for.
+	isDead(bool)
+	// The steps of the code around it so far.
+	steps(int)
+
+struct _WasmBuild
+	// The variables of the function, then the values on its stack: type and slot.
+	locals(list<u8>)
+	kinds(list<u8>)
+	places(list<int>)
+	blocks(list<_WasmBlock>)
+	// How many values on the stack still lie in a variable, for each of them.
+	uses(list<int>)
+	// Below this height every value lies in its own slot.
+	settled(int)
+	consts(list<u64>)
+	numbers(map<u64, int>)
+	height(int)
+	// The last line when it gives the value on top of the stack and nothing jumps behind it; otherwise -1.
+	last(int)
+	steps(int)
+
+fn _wasm_function r(_WasmReader):mut w(_Wasm):mut number(int) parts(int) same(list<int>):ref
+	fn_at _at w.fns.data number
+	type (_load fn_at).type
+	signature _ref (_at w.types.data type)
+	locals(list<u8>) signature.params clone
+	result signature.result
+	params locals.len
+	groups r._count
+	while groups > 0 and !r._is_bad
+		count r._number
+		kind r._value_type
+		r.variables -= count
+		if locals.len + count > _WASM_SLOTS or r.variables < 0
+			r._fail "a function has too many variables"
+			ret
+		while count > 0
+			locals._push kind
+			count -= 1
+		groups -= 1
+	start w.code.len
+	uses _zeros<int> locals.len
+	// Every call clears the variables: that is work too.
+	b _WasmBuild locals [] [] [] uses 0 [] (_map_new<u64, int> 8) 0 (-1) (locals.len / 32)
+	b.blocks._push (_WasmBlock 0 result 0 0 0 false 0)
+	// What this function may still add, in words.
+	most w.code.len + ((r.room - w._weight) max 0) / 8
+	while b.blocks.len > 0 and !r._is_bad
+		b.steps += 1
+		_wasm_step r:mut w:mut b:mut parts same
+		if w.code.len + b.blocks.len * ((_size_of<_WasmBlock>) / 8) > most
+			r._fail "the module does not fit in the memory given to it"
+	if r._is_bad
+		ret
+	size b.locals.len + b.height + 1
+	if size + b.consts.len > _WASM_SLOTS
+		r._fail "a function is too large"
+		ret
+	constsAt w.consts.len
+	left b.consts.len
+	while left > 0
+		left -= 1
+		w.consts._push (_load (_at b.consts.data left))
+	_store fn_at (_WasmFn type start false params (b.locals.len - params) b.consts.len constsAt size (b.steps + b.consts.len / 32))
+
+impl _WasmBuild
+	fn:inline _top self:ref -> ptr<_WasmBlock>
+		ret _at self.blocks.data (self.blocks.len - 1)
+
+	fn _push_value self:mut r(_WasmReader):mut type(u8) place(int)
+		self.kinds._push type
+		self.places._push place
+		self.height = self.height max self.kinds.len
+		if self.locals.len + self.kinds.len > _WASM_SLOTS
+			r._fail "a function is too large"
+
+	// The slot that the next value on the stack has for itself.
+	fn:inline _free_slot self:ref -> int
+		ret self.locals.len + self.kinds.len
+
+	fn _push_own self:mut r(_WasmReader):mut type(u8)
+		slot self._free_slot
+		self._push_value r:mut type slot
+
+	// Takes a value of the type and gives its slot. `_WASM_NONE` takes any.
+	fn _pop self:mut r(_WasmReader):mut type(u8) -> int
+		block _load self._top
+		if self.kinds.len == block.height
+			if !block.isDead
+				r._fail "there is not enough on the stack"
+			ret 0
+		at self.kinds.len - 1
+		kind _load (_at self.kinds.data at)
+		place _load (_at self.places.data at)
+		self.kinds.len = at
+		self.places.len = at
+		self.settled = self.settled min at
+		if place >= 0 and place < self.locals.len
+			count _at self.uses.data place
+			_store count ((_load count) - 1)
+		if type != _WASM_NONE and kind != type and kind != _WASM_NONE
+			r._fail "the value has a different type"
+		ret place
+
+	// Like `_pop`, and says what it was; `_WASM_NONE` in dead code.
+	fn _top_type self:ref -> u8
+		block _load self._top
+		if self.kinds.len == block.height
+			ret _WASM_NONE
+		ret _load (_at self.kinds.data (self.kinds.len - 1))
+
+	fn _const self:mut r(_WasmReader):mut type(u8) value(u64)
+		number(int) -1
+		match self.numbers.(value)
+			some known -> number = known
+			none
+				number = self.consts.len
+				if number >= _WASM_SLOTS
+					r._fail "a function is too large"
+					ret
+				self.consts._push value
+				self.numbers set value number
+		self._push_value r:mut type (-1 - number)
+
+	// Everything on the stack that lies in a variable moves to a slot of its own: from here on there is more than one
+	// way, and on one of them the variable may change.
+	fn _settle self:mut w(_Wasm):mut
+		at self.settled
+		while at < self.kinds.len
+			self._settle_one w:mut at
+			at += 1
+		self.settled = self.kinds.len
+		self.last = -1
+
+	fn _settle_one self:mut w(_Wasm):mut at(int)
+		place _load (_at self.places.data at)
+		if place < 0 or place >= self.locals.len
+			ret
+		slot self.locals.len + at
+		w.code._push (_wasm_line _WASM_COPY slot place 0)
+		_store (_at self.places.data at) slot
+		count _at self.uses.data place
+		_store count ((_load count) - 1)
+
+	// The values that lie in this variable move away before it changes.
+	fn _leave_local self:mut w(_Wasm):mut number(int)
+		if (_load (_at self.uses.data number)) == 0
+			ret
+		if self.kinds.len - self.settled > _WASM_LAZY
+			self._settle w:mut
+			ret
+		at self.settled
+		while at < self.kinds.len
+			if (_load (_at self.places.data at)) == number
+				self._settle_one w:mut at
+			at += 1
+		self.last = -1
+
+	fn _is_dead self:ref -> bool
+		ret (_load self._top).isDead
+
+	// A line that gives a value; the value goes onto the stack.
+	fn _give self:mut r(_WasmReader):mut w(_Wasm):mut op(u64) type(u8) y(int) z(int)
+		slot self._free_slot
+		self.last = w.code.len
+		w.code._push (_wasm_line op slot y z)
+		self._push_value r:mut type slot
+
+	// Nothing after it is reached until the block ends.
+	fn _die self:mut
+		block _load self._top
+		height block.height
+		block.isDead = true
+		_store self._top block
+		while self.kinds.len > height
+			at self.kinds.len - 1
+			place _load (_at self.places.data at)
+			if place >= 0 and place < self.locals.len
+				count _at self.uses.data place
+				_store count ((_load count) - 1)
+			self.kinds.len = at
+			self.places.len = at
+		self.settled = self.settled min height
+		self.last = -1
+
+// What a jump out of so many blocks takes along; a loop begins anew without anything.
+fn _wasm_label r(_WasmReader):mut b(_WasmBuild):mut depth(int) -> int
+	if depth >= b.blocks.len
+		r._fail "a jump out of a block that does not exist"
+		ret 0
+	ret b.blocks.len - 1 - depth
+
+fn:inline _wasm_label_type block(_WasmBlock) -> u8
+	if block.kind == 1
+		ret _WASM_NONE
+	ret block.result
+
+// Writes the target of a jump: the line itself or, while the end of the block is not known, a link of its chain.
+fn _wasm_target w(_Wasm):mut b(_WasmBuild):mut label(int) at(int) isWide(bool)
+	block _load (_at b.blocks.data label)
+	number block.jumps
+	if block.kind != 1
+		// Links to words that are a target and nothing else are told apart by their lowest bit.
+		block.jumps = at * 2
+		if !isWide
+			block.jumps += 1
+		_store (_at b.blocks.data label) block
+	word _at w.code.data at
+	if isWide
+		_store word (_cast<u64, int> number)
+	else
+		_store word (_or (_and (_load word) 0xFFFFFFFF) (_shl (_cast<u64, int> number) 32))
+
+// All jumps to the end of the block go to the next line.
+fn _wasm_land w(_Wasm):mut jumps(int)
+	here _cast<u64, int> w.code.len
+	link jumps
+	while link != 0
+		word _at w.code.data (link / 2)
+		old _load word
+		if (_and link 1) == 0
+			link = _cast<int, u64> old
+			_store word here
+		else
+			link = _cast<int, u64> (_shr old 32)
+			_store word (_or (_and old 0xFFFFFFFF) (_shl here 32))
+
+// Goes to a label with the value it wants, which lies on top of the stack.
+fn _wasm_go w(_Wasm):mut b(_WasmBuild):mut label(int)
+	block _load (_at b.blocks.data label)
+	type _wasm_label_type block
+	place 0
+	if type != _WASM_NONE and b.kinds.len > 0
+		place = _load (_at b.places.data (b.kinds.len - 1))
+	if label == 0
+		if type == _WASM_NONE
+			w.code._push _WASM_RET
+		else
+			w.code._push (_wasm_line _WASM_RET_VALUE place 0 0)
+		ret
+	slot b.locals.len + block.height
+	if type != _WASM_NONE and place != slot
+		w.code._push (_wasm_line _WASM_COPY slot place 0)
+	at w.code.len
+	w.code._push _WASM_GO
+	_wasm_target w:mut b:mut label at false
+
+// Whether going there needs more than a jump.
+fn _wasm_is_far b(_WasmBuild):ref label(int) -> bool
+	if label == 0
+		ret true
+	block _load (_at b.blocks.data label)
+	if (_wasm_label_type block) == _WASM_NONE or b.kinds.len == 0
+		ret false
+	ret (_load (_at b.places.data (b.kinds.len - 1))) != b.locals.len + block.height
+
+// Jumps if the condition holds, or if it does not. The comparison that has just made it becomes a part of the jump. The
+// answer is the place of the target.
+fn _wasm_jump w(_Wasm):mut b(_WasmBuild):mut place(int) wants(bool) settles(bool) -> int, bool
+	op(u64) 0
+	line(u64) 0
+	if b.last >= 0 and b.last == w.code.len - 1
+		line = _load (_at w.code.data b.last)
+		op = _and line 0xFFFF
+		if op < 0x45 or op > 0x5A or place != (_cast<int, u64> (_and (_shr line 16) 0xFFFF))
+			op = 0
+	if op != 0
+		w.code.len -= 1
+	if settles
+		b._settle w:mut
+	b.last = -1
+	at w.code.len
+	if op == 0
+		if wants
+			w.code._push (_wasm_wide _WASM_GO_IF place 0)
+		else
+			w.code._push (_wasm_wide _WASM_GO_UNLESS place 0)
+		ret at, false
+	y _shr (_cast<int, u64> (_shl line 16)) 48
+	if op == 0x45 or op == 0x50
+		// Whether a number is zero.
+		if wants
+			w.code._push (_wasm_wide _WASM_GO_UNLESS y 0)
+		else
+			w.code._push (_wasm_wide _WASM_GO_IF y 0)
+		ret at, false
+	if !wants
+		op = _wasm_opposite op
+	w.code._push (_wasm_line (op + _WASM_AND_GO) y (_shr (_cast<int, u64> line) 48) 0)
+	w.code._push 0
+	ret at + 1, true
+
+fn _wasm_opposite op(u64) -> u64
+	base(u64) 0x46
+	if op > 0x50
+		base = 0x51
+	// eq, ne, lt_s, lt_u, gt_s, gt_u, le_s, le_u, ge_s, ge_u
+	at _cast<int, u64> (op - base)
+	if at < 2
+		ret base + (_cast<u64, int> (1 - at))
+	ret base + (_cast<u64, int> (11 - (_xor at 1)))
+
+fn _wasm_block_type r(_WasmReader):mut w(_Wasm):ref same(list<int>):ref -> u8
+	byte r._byte
+	if byte == 0x40
+		ret _WASM_NONE
+	if byte >= 0x7C and byte <= 0x7F
+		ret _cast<u8, int> byte
+	// The number of a type of a function.
+	r.at -= 1
+	number r._signed 33
+	if number < 0 or number >= same.len
+		r._fail "invalid block type"
+		ret _WASM_NONE
+	type _ref (_at w.types.data (_load (_at same.data number)))
+	if type.params.len > 0
+		r._fail "a block with parameters is not supported"
+	ret type.result
+
+fn _wasm_open b(_WasmBuild):mut kind(int) result(u8) jumps(int) over(int)
+	isDead b._is_dead
+	b.blocks._push (_WasmBlock kind result b.kinds.len jumps over isDead b.steps)
+	b.settled = b.kinds.len
+	b.last = -1
+
+// The value of the block goes to its slot, and nothing else may be left.
+fn _wasm_finish r(_WasmReader):mut w(_Wasm):mut b(_WasmBuild):mut
+	block _load b._top
+	if block.result != _WASM_NONE
+		slot b.locals.len + block.height
+		place b._pop r:mut block.result
+		if !block.isDead and place != slot
+			w.code._push (_wasm_line _WASM_COPY slot place 0)
+	if b.kinds.len != block.height
+		r._fail "extra values are left on the stack at the end of a block"
+
+fn _wasm_end r(_WasmReader):mut w(_Wasm):mut b(_WasmBuild):mut
+	block _load b._top
+	if block.kind == 2 and block.result != _WASM_NONE
+		r._fail "an `if` with a result has no `else`"
+		ret
+	if b.blocks.len == 1
+		// The end of the function. Every other way out has a line of its own.
+		if !block.isDead and block.result == _WASM_NONE
+			w.code._push _WASM_RET
+		if block.result != _WASM_NONE
+			place b._pop r:mut block.result
+			if !block.isDead
+				w.code._push (_wasm_line _WASM_RET_VALUE place 0 0)
+		if b.kinds.len != 0
+			r._fail "extra values are left on the stack at the end of a function"
+		b.blocks.len = 0
+		ret
+	_wasm_finish r:mut w:mut b:mut
+	b.blocks.len -= 1
+	b.last = -1
+	if block.kind == 1
+		_store (_at w.code.data block.jumps) (_wasm_wide _WASM_LOOP 0 b.steps)
+		b.steps = block.steps
+	else
+		_wasm_land w:mut block.jumps
+		_wasm_land w:mut block.over
+	if block.result != _WASM_NONE
+		b._push_own r:mut block.result
+
+fn _wasm_else r(_WasmReader):mut w(_Wasm):mut b(_WasmBuild):mut
+	block _load b._top
+	if block.kind != 2
+		r._fail "`else` without `if`"
+		ret
+	_wasm_finish r:mut w:mut b:mut
+	if r._is_bad
+		ret
+	top _load b._top
+	wasDead top.isDead
+	top.kind = 3
+	top.over = 0
+	// The code before the block was dead already?
+	top.isDead = b.blocks.len > 1 and (_load (_at b.blocks.data (b.blocks.len - 2))).isDead
+	_store b._top top
+	b.last = -1
+	if !wasDead
+		at w.code.len
+		w.code._push _WASM_GO
+		_wasm_target w:mut b:mut (b.blocks.len - 1) at false
+	_wasm_land w:mut block.over
+	b.settled = b.kinds.len
+
+fn _wasm_need_memory r(_WasmReader):mut w(_Wasm):ref
+	if !w.hasMemory
+		r._fail "the module has no memory"
+
+// The place in memory: an address from the stack and a number written beside it.
+fn _wasm_offset r(_WasmReader):mut w(_Wasm):mut log(int) -> int
+	_wasm_need_memory r:mut w
+	align r._number
+	if align > log
+		r._fail "invalid alignment"
+	ret r._number
+
+// Offsets that do not fit into the line are added before it.
+fn _wasm_address w(_Wasm):mut b(_WasmBuild):mut place(int) offset(int) slot(int) -> int, int
+	if offset < 65536
+		ret place, offset
+	w.code._push (_wasm_line _WASM_ADDRESS slot place 0)
+	w.code._push (_cast<u64, int> offset)
+	ret slot, 0
+
+// The type and the size of what a load gives, by its number.
+fn _wasm_load r(_WasmReader):mut w(_Wasm):mut b(_WasmBuild):mut op(int)
+	// Four bits of the type and four of the logarithm of the size: 28 … 35.
+	shape _cast<int, u8> (_load (_at _WASM_LOADS.data (op - 0x28)))
+	type _cast<u8, int> (0x70 + shape / 16)
+	offset _wasm_offset r:mut w:mut (_and shape 15)
+	place b._pop r:mut _WASM_I32
+	if b._is_dead
+		b._push_own r:mut type
+		ret
+	from, by _wasm_address w:mut b:mut place offset b._free_slot
+	// The slots do not know of types: what puts the same bits there is one line.
+	line op
+	match op
+		0x28 -> line = 0x35
+		0x2A -> line = 0x35
+		0x2B -> line = 0x29
+		0x2D -> line = 0x31
+		0x2F -> line = 0x33
+		_ -> pass
+	b._give r:mut w:mut (_cast<u64, int> line) type from by
+
+fn _wasm_store r(_WasmReader):mut w(_Wasm):mut b(_WasmBuild):mut op(int)
+	shape _cast<int, u8> (_load (_at _WASM_STORES.data (op - 0x36)))
+	offset _wasm_offset r:mut w:mut (_and shape 15)
+	value b._pop r:mut (_cast<u8, int> (0x70 + shape / 16))
+	place b._pop r:mut _WASM_I32
+	if b._is_dead
+		ret
+	// A slot of its own above the value.
+	to, by _wasm_address w:mut b:mut place offset (b._free_slot + 2)
+	b.height = b.height max (b.kinds.len + 3)
+	line op
+	match op
+		0x36 -> line = 0x3E
+		0x38 -> line = 0x3E
+		0x39 -> line = 0x37
+		0x3A -> line = 0x3C
+		0x3B -> line = 0x3D
+		_ -> pass
+	w.code._push (_wasm_line (_cast<u64, int> line) to value by)
+	b.last = -1
+
+_WASM_LOADS(list<u8>):const [
+	0xF2, 0xE3, 0xD2, 0xC3, 0xF0, 0xF0, 0xF1, 0xF1, 0xE0, 0xE0, 0xE1, 0xE1, 0xE2, 0xE2
+]
+_WASM_STORES(list<u8>):const [
+	0xF2, 0xE3, 0xD2, 0xC3, 0xF0, 0xF1, 0xE0, 0xE1, 0xE2
+]
+
+// For every number from 0x45 on: the type it takes (bits 0-1: 0 - i32, 1 - i64, 2 - f32, 3 - f64), whether it takes two
+// (bit 2), the type it gives (bits 4-5).
+_WASM_SHAPES(list<u8>):const [
+	0x00, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x01, 0x05, 0x05, 0x05, 0x05,
+	0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x07, 0x07, 0x07, 0x07,
+	0x07, 0x07, 0x00, 0x00, 0x00, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,
+	0x04, 0x04, 0x04, 0x04, 0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x15, 0x15, 0x15, 0x15, 0x15, 0x15,
+	0x15, 0x15, 0x15, 0x15, 0x15, 0x15, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x26, 0x26, 0x26,
+	0x26, 0x26, 0x26, 0x26, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x37, 0x37, 0x37, 0x37, 0x37,
+	0x37, 0x37, 0x01, 0x02, 0x02, 0x03, 0x03, 0x10, 0x10, 0x12, 0x12, 0x13, 0x13, 0x20, 0x20, 0x21,
+	0x21, 0x23, 0x30, 0x30, 0x31, 0x31, 0x32, 0x02, 0x13, 0x20, 0x31, 0x00, 0x00, 0x11, 0x11, 0x11
+]
+
+fn:inline _wasm_type_of bits(int) -> u8
+	ret _cast<u8, int> (0x7F - (_and bits 3))
+
+fn _wasm_math r(_WasmReader):mut w(_Wasm):mut b(_WasmBuild):mut op(int) shape(int)
+	takes _wasm_type_of shape
+	gives _wasm_type_of (_shr shape 4)
+	z 0
+	if (_and shape 4) != 0
+		z = b._pop r:mut takes
+	y b._pop r:mut takes
+	if b._is_dead
+		b._push_own r:mut gives
+		ret
+	if op == 0xAD or (op >= 0xBC and op <= 0xBF)
+		// The bits stay as they are, and a number of 32 bits already has zeros above it.
+		if y >= 0 and y < b.locals.len
+			count _at b.uses.data y
+			_store count ((_load count) + 1)
+		last b.last
+		b._push_value r:mut gives y
+		b.last = last
+		ret
+	b._give r:mut w:mut (_cast<u64, int> op) gives y z
+
+// A call: its line, the function (-1 - through the table), then the slots of the arguments, four in a word.
+fn _wasm_call r(_WasmReader):mut w(_Wasm):mut b(_WasmBuild):mut target(int) type(int) place(int)
+	count (_ref (_at w.types.data type)).params.len
+	top _load b._top
+	slots(list<int>) []
+	if !top.isDead
+		slots = _zeros<int> count
+	at count
+	// Dead code has whatever is asked for as soon as its own values are gone.
+	while at > 0 and !(top.isDead and b.kinds.len == top.height)
+		at -= 1
+		kind _load (_at (_ref (_at w.types.data type)).params.data at)
+		taken b._pop r:mut kind
+		if !top.isDead
+			_store (_at slots.data at) taken
+	result (_ref (_at w.types.data type)).result
+	if b._is_dead
+		if result != _WASM_NONE
+			b._push_own r:mut result
+		ret
+	slot b._free_slot
+	// The frame of the function that is called begins above everything that is still needed, the arguments too.
+	if target < 0
+		w.code._push (_wasm_wide _WASM_TARGET place type)
+	line w.code.len
+	w.code._push (_wasm_line _WASM_CALL slot 0 (slot + count))
+	w.code._push (_cast<u64, int> target)
+	at = 0
+	while at < count
+		word(u64) 0
+		part 0
+		while part < 4 and at < count
+			word = _or word (_shl (_and (_cast<u64, int> (_load (_at slots.data at))) 0xFFFF) (_cast<u64, int> (part * 16)))
+			part += 1
+			at += 1
+		w.code._push word
+	b.last = -1
+	if result != _WASM_NONE
+		b.last = line
+		b._push_value r:mut result slot
+
+fn _wasm_table_jump r(_WasmReader):mut w(_Wasm):mut b(_WasmBuild):mut
+	count r._count
+	if count > _WASM_LABELS
+		r._fail "more than {_WASM_LABELS} targets in a jump table"
+		ret
+	place b._pop r:mut _WASM_I32
+	labels(list<int>) []
+	at 0
+	while at <= count and !r._is_bad
+		labels._push (_wasm_label r:mut b:mut r._number)
+		at += 1
+	if r._is_bad
+		ret
+	type _wasm_label_type (_load (_at b.blocks.data (_load (_at labels.data count))))
+	if type != _WASM_NONE
+		// It stays where it is, only its type is looked at.
+		found b._top_type
+		if found == _WASM_NONE
+			if !b._is_dead
+				r._fail "there is not enough on the stack"
+		elif found != type
+			r._fail "the value has a different type"
+	for label in labels
+		if (_wasm_label_type (_load (_at b.blocks.data label))) != type
+			r._fail "the targets of a jump table have different types"
+			ret
+	if b._is_dead
+		b._die
+		ret
+	w.code._push (_wasm_wide _WASM_GO_TABLE place count)
+	from w.code.len
+	at = 0
+	while at <= count
+		w.code._push 0
+		at += 1
+	at = 0
+	while at <= count
+		label _load (_at labels.data at)
+		if _wasm_is_far b label
+			_store (_at w.code.data (from + at)) (_cast<u64, int> w.code.len)
+			_wasm_go w:mut b:mut label
+		else
+			_wasm_target w:mut b:mut label (from + at) true
+		at += 1
+	b._die
+
+fn _wasm_local r(_WasmReader):mut b(_WasmBuild):ref -> int
+	number r._number
+	if number >= b.locals.len
+		r._fail "there is no such variable"
+		ret 0
+	ret number
+
+// Puts the value into the variable. The line that has just made it may put it there itself.
+fn _wasm_set_local w(_Wasm):mut b(_WasmBuild):mut number(int) place(int)
+	if place == number
+		ret
+	if b.last >= 0 and (_load (_at b.uses.data number)) == 0
+		word _at w.code.data b.last
+		line _load word
+		if place == (_cast<int, u64> (_and (_shr line 16) 0xFFFF))
+			_store word (_or (_and line 0xFFFFFFFF0000FFFF) (_shl (_cast<u64, int> number) 16))
+			b.last = -1
+			ret
+	b._leave_local w:mut number
+	w.code._push (_wasm_line _WASM_COPY number place 0)
+	b.last = -1
+
+fn _wasm_step r(_WasmReader):mut w(_Wasm):mut b(_WasmBuild):mut parts(int) same(list<int>):ref
+	op r._byte
+	if r._is_bad
+		ret
+	if op >= 0x45 and op <= 0xC4
+		_wasm_math r:mut w:mut b:mut op (_cast<int, u8> (_load (_at _WASM_SHAPES.data (op - 0x45))))
+		ret
+	if op >= 0x28 and op <= 0x35
+		_wasm_load r:mut w:mut b:mut op
+		ret
+	if op >= 0x36 and op <= 0x3E
+		_wasm_store r:mut w:mut b:mut op
+		ret
+	match op
+		0x20
+			number _wasm_local r:mut b
+			if r._is_bad
+				ret
+			kind _load (_at b.locals.data number)
+			if b._is_dead
+				b._push_own r:mut kind
+				ret
+			count _at b.uses.data number
+			_store count ((_load count) + 1)
+			b._push_value r:mut kind number
+			b.last = -1
+		0x21
+			number _wasm_local r:mut b
+			if r._is_bad
+				ret
+			place b._pop r:mut (_load (_at b.locals.data number))
+			if !b._is_dead
+				_wasm_set_local w:mut b:mut number place
+		0x22
+			number _wasm_local r:mut b
+			if r._is_bad
+				ret
+			kind _load (_at b.locals.data number)
+			place b._pop r:mut kind
+			if b._is_dead
+				b._push_own r:mut kind
+				ret
+			_wasm_set_local w:mut b:mut number place
+			count _at b.uses.data number
+			_store count ((_load count) + 1)
+			b._push_value r:mut kind number
+		0x41 -> b._const r:mut _WASM_I32 (_and (_cast<u64, int> (r._signed 32)) 0xFFFFFFFF)
+		0x42 -> b._const r:mut _WASM_I64 (_cast<u64, int> (r._signed 64))
+		0x43 -> b._const r:mut _WASM_F32 (_cast<u64, int> (_wasm_bytes r:mut 4))
+		0x44 -> b._const r:mut _WASM_F64 (_cast<u64, int> (_wasm_bytes r:mut 8))
+		0x00
+			if !b._is_dead
+				w.code._push _WASM_UNREACHABLE
+			b._die
+		0x01 -> pass
+		0x02
+			result _wasm_block_type r:mut w same
+			b._settle w:mut
+			_wasm_open b:mut 0 result 0 0
+		0x03
+			result _wasm_block_type r:mut w same
+			b._settle w:mut
+			_wasm_open b:mut 1 result w.code.len 0
+			w.code._push _WASM_LOOP
+			b.steps = 1
+		0x04
+			result _wasm_block_type r:mut w same
+			place b._pop r:mut _WASM_I32
+			if b._is_dead
+				_wasm_open b:mut 2 result 0 0
+				ret
+			target, isWide _wasm_jump w:mut b:mut place false true
+			_wasm_open b:mut 2 result 0 0
+			// The way past it: a chain of one.
+			_wasm_target w:mut b:mut (b.blocks.len - 1) target isWide
+			top _load b._top
+			top.over = top.jumps
+			top.jumps = 0
+			_store b._top top
+		0x05 -> _wasm_else r:mut w:mut b:mut
+		0x0B -> _wasm_end r:mut w:mut b:mut
+		0x0C
+			label _wasm_label r:mut b:mut r._number
+			if r._is_bad
+				ret
+			type _wasm_label_type (_load (_at b.blocks.data label))
+			_wasm_expect r:mut b:mut type
+			if !b._is_dead and !r._is_bad
+				_wasm_go w:mut b:mut label
+			b._die
+		0x0D
+			label _wasm_label r:mut b:mut r._number
+			if r._is_bad
+				ret
+			place b._pop r:mut _WASM_I32
+			type _wasm_label_type (_load (_at b.blocks.data label))
+			_wasm_expect r:mut b:mut type
+			if b._is_dead or r._is_bad
+				ret
+			if _wasm_is_far b label
+				over, isWide _wasm_jump w:mut b:mut place false false
+				_wasm_go w:mut b:mut label
+				here _cast<u64, int> w.code.len
+				word _at w.code.data over
+				if isWide
+					_store word here
+				else
+					_store word (_or (_and (_load word) 0xFFFFFFFF) (_shl here 32))
+			else
+				target, isWide _wasm_jump w:mut b:mut place true false
+				_wasm_target w:mut b:mut label target isWide
+		0x0E -> _wasm_table_jump r:mut w:mut b:mut
+		0x0F
+			type (_load b.blocks.data).result
+			_wasm_expect r:mut b:mut type
+			if !b._is_dead and !r._is_bad
+				_wasm_go w:mut b:mut 0
+			b._die
+		0x10
+			number r._number
+			if number >= w.fns.len
+				r._fail "there is no such function"
+				ret
+			type (_load (_at w.fns.data number)).type
+			_wasm_call r:mut w:mut b:mut number type 0
+		0x11
+			type _wasm_type_at r:mut same
+			if r._number != 0 or !w.hasTable
+				r._fail "the module has no such table"
+			if r._is_bad
+				ret
+			place b._pop r:mut _WASM_I32
+			_wasm_call r:mut w:mut b:mut (-1) type place
+		0x1A -> b._pop r:mut _WASM_NONE
+		0x1B
+			place b._pop r:mut _WASM_I32
+			_wasm_select r:mut w:mut b:mut place b._top_type
+		0x1C
+			if r._number != 1
+				r._fail "`select` has one type"
+			type r._value_type
+			place b._pop r:mut _WASM_I32
+			_wasm_select r:mut w:mut b:mut place type
+		0x23
+			number r._number
+			if number >= w.globals.len
+				r._fail "there is no such global variable"
+				ret
+			type (_load (_at w.globalTypes.data number)).type
+			if b._is_dead
+				b._push_own r:mut type
+				ret
+			slot b._free_slot
+			b.last = w.code.len
+			w.code._push (_wasm_wide _WASM_GLOBAL slot number)
+			b._push_value r:mut type slot
+		0x24
+			number r._number
+			if number >= w.globals.len
+				r._fail "there is no such global variable"
+				ret
+			one _load (_at w.globalTypes.data number)
+			if !one.isMut
+				r._fail "a global variable is constant"
+			place b._pop r:mut one.type
+			if !b._is_dead
+				w.code._push (_wasm_wide _WASM_SET_GLOBAL place number)
+				b.last = -1
+		0x3F
+			_wasm_need_memory r:mut w
+			if r._byte != 0
+				r._fail "there is one memory"
+			if b._is_dead
+				b._push_own r:mut _WASM_I32
+			else
+				b._give r:mut w:mut _WASM_SIZE _WASM_I32 0 0
+		0x40
+			_wasm_need_memory r:mut w
+			if r._byte != 0
+				r._fail "there is one memory"
+			place b._pop r:mut _WASM_I32
+			if b._is_dead
+				b._push_own r:mut _WASM_I32
+			else
+				b._give r:mut w:mut _WASM_GROW _WASM_I32 place 0
+		0xFC -> _wasm_more r:mut w:mut b:mut parts
+		_ -> r._fail "instruction {op} is not supported"
+
+// The value that a jump takes along has to be there; it stays where it is.
+fn _wasm_expect r(_WasmReader):mut b(_WasmBuild):mut type(u8)
+	if type == _WASM_NONE
+		ret
+	found b._top_type
+	if found == _WASM_NONE
+		if !b._is_dead
+			r._fail "there is not enough on the stack"
+			ret
+		// In dead code whatever is asked for is there.
+		block _load b._top
+		if b.kinds.len == block.height
+			b._push_own r:mut type
+	elif found != type
+		r._fail "the value has a different type"
+
+fn _wasm_select r(_WasmReader):mut w(_Wasm):mut b(_WasmBuild):mut place(int) type(u8)
+	z b._pop r:mut type
+	kind type
+	if kind == _WASM_NONE
+		kind = b._top_type
+	y b._pop r:mut kind
+	if b._is_dead
+		b.kinds._push kind
+		b.places._push (b.locals.len + b.kinds.len - 1)
+		ret
+	b._give r:mut w:mut _WASM_SELECT kind y z
+	w.code._push (_cast<u64, int> place)
+
+fn _wasm_more r(_WasmReader):mut w(_Wasm):mut b(_WasmBuild):mut parts(int)
+	op r._number
+	if op < 8
+		// f32 or f64 to i32 or i64, whatever does not fit goes to the nearest border.
+		shape _or (2 + (_and (_shr op 1) 1)) (_shl (_shr op 2) 4)
+		_wasm_math r:mut w:mut b:mut (_cast<int, u64> (_WASM_SAT + (_cast<u64, int> op))) shape
+		ret
+	if op == 9
+		number r._number
+		if number >= parts
+			r._fail "there is no such data"
+		if !b._is_dead
+			w.code._push (_wasm_wide _WASM_DROP 0 number)
+		ret
+	if op != 8 and op != 10 and op != 11
+		r._fail "instruction 0xFC {op} is not supported"
+		ret
+	_wasm_need_memory r:mut w
+	number 0
+	if op == 8
+		number = r._number
+		if number >= parts
+			r._fail "there is no such data"
+	if r._byte != 0 or (op == 10 and r._byte != 0)
+		r._fail "there is one memory"
+	z b._pop r:mut _WASM_I32
+	y b._pop r:mut _WASM_I32
+	x b._pop r:mut _WASM_I32
+	if b._is_dead
+		ret
+	line _WASM_INIT
+	if op == 10
+		line = _WASM_MOVE
+	elif op == 11
+		line = _WASM_FILL
+	w.code._push (_wasm_line line x y z)
+	if op == 8
+		w.code._push (_cast<u64, int> number)
+	b.last = -1

@@ -1,0 +1,132 @@
+// Letters for std/gpu: GDI draws them one by one, std/gpu puts them into lines.
+extern "c" "gdi32.dll"
+	fn CreateCompatibleDC like(ptr<u8>) -> ptr<u8>
+	fn DeleteDC place(ptr<u8>) -> i32
+	fn CreateFontW height(i32) width(i32) turn(i32) tilt(i32) weight(i32) italic(u32) under(u32) through(u32) set(u32) precision(u32) clip(u32) quality(u32) family(u32) name(ptr<u16>) -> ptr<u8>
+	fn SelectObject place(ptr<u8>) what(ptr<u8>) -> ptr<u8>
+	fn DeleteObject what(ptr<u8>) -> i32
+	fn GetGlyphIndicesW place(ptr<u8>) text(ptr<u16>) count(i32) to(ptr<u16>) flags(u32) -> u32
+	fn GetGlyphOutlineW place(ptr<u8>) glyph(u32) format(u32) about(ptr<i32>) size(u32) to(ptr<u8>) turn(ptr<i32>) -> u32
+	fn GetCharWidthI place(ptr<u8>) first(u32) count(u32) glyphs(ptr<u16>) to(ptr<i32>) -> i32
+	fn GetTextMetricsW place(ptr<u8>) to(ptr<i32>) -> i32
+	fn GetTextFaceW place(ptr<u8>) size(i32) to(ptr<u16>) -> i32
+
+// Sizes are counted in parts of the font: so many of them make its full height.
+_OS_FACE_UNITS:const 2048
+
+// A font of one name, straight or bold. The large letters say how wide everything is, the small ones are drawn.
+struct:racy _OsFace
+	name(str)
+	isBold(bool)
+	place(ptr<u8>)
+	large(ptr<u8>)
+	small(ptr<u8>)
+	smallSize(int)
+	// Up from the line, down from it, and what is left empty between two lines.
+	ascent(int)
+	descent(int)
+	gap(int)
+
+struct _OsGlyph
+	width(int)
+	height(int)
+	// From the point where the letter begins on the line to the upper left corner of the picture.
+	left(int)
+	top(int)
+	// One byte of opacity for every pixel.
+	pixels(buf<u8>)
+
+impl Drop for _OsFace
+	fn drop self:mut
+		DeleteDC self.place
+		DeleteObject self.large
+		if !(_is_null self.small)
+			DeleteObject self.small
+
+fn _os_font_new name(str):ref isBold(bool) size(int) -> ptr<u8>
+	wide _os_wide name
+	weight(i32) 400
+	if isBold
+		weight = 700
+	made CreateFontW (_cast<i32, int> (-size)) 0 0 0 weight 0 0 0 1 0 0 4 0 wide.items.data
+	if _is_null made
+		_trap "out of memory"
+	ret made
+
+fn _os_face_new name(str):ref isBold(bool) -> _OsFace
+	place CreateCompatibleDC (_null<u8>)
+	large _os_font_new name isBold _OS_FACE_UNITS
+	SelectObject place large
+	about(array<i32, 16>)
+	GetTextMetricsW place about._first
+	ascent _cast<int, i32> (_load (_at about._first 1))
+	descent _cast<int, i32> (_load (_at about._first 2))
+	gap _cast<int, i32> (_load (_at about._first 4))
+	ret _OsFace (name clone) isBold place large (_null<u8>) 0 ascent descent gap
+
+// Whether there is a font of this name: for any other the system finds a substitute.
+fn _os_face_exists name(str):ref -> bool
+	face _os_face_new name false
+	found(array<u16, 64>)
+	size GetTextFaceW face.place 64 found._first
+	count (_cast<int, i32> size) - 1
+	real _os_narrow found._first (count max 0)
+	ret (real lower) == (name lower)
+
+impl _OsFace
+	// The number of the letter in the font; below zero when it has none.
+	fn _find self:ref code(int) -> int
+		if code > 0xFFFF
+			ret -1
+		letter(array<u16, 1>)
+		_store letter._first (_cast<u16, int> code)
+		found(array<u16, 1>)
+		SelectObject self.place self.large
+		GetGlyphIndicesW self.place letter._first 1 found._first 1
+		glyph _cast<int, u16> (_load found._first)
+		if glyph == 0xFFFF
+			ret -1
+		ret glyph
+
+	fn _width self:ref glyph(int) -> int
+		one(array<u16, 1>)
+		_store one._first (_cast<u16, int> glyph)
+		width(array<i32, 1>)
+		SelectObject self.place self.large
+		GetCharWidthI self.place 0 1 one._first width._first
+		ret _cast<int, i32> (_load width._first)
+
+	fn _draw self:mut glyph(int) size(int) -> _OsGlyph
+		if self.smallSize != size
+			fresh _os_font_new self.name self.isBold size
+			SelectObject self.place fresh
+			if !(_is_null self.small)
+				DeleteObject self.small
+			self.small = fresh
+			self.smallSize = size
+		SelectObject self.place self.small
+		about(array<i32, 5>)
+		straight(array<i32, 4>)
+		_store straight._first 0x10000
+		_store (_at straight._first 3) 0x10000
+		// By its number, without hinting, 65 steps of gray.
+		number _cast<u32, int> glyph
+		need _cast<int, u32> (GetGlyphOutlineW self.place number 0x186 about._first 0 (_null<u8>) straight._first)
+		if need == 0 or need == 0xFFFFFFFF
+			ret _OsGlyph 0 0 0 0 (_buf_new<u8> 0)
+		raw_ _buf_new<u8> need
+		GetGlyphOutlineW self.place number 0x186 about._first (_to_u32 need) raw_.items.data straight._first
+		width _cast<int, i32> (_load about._first)
+		height _cast<int, i32> (_load (_at about._first 1))
+		left _cast<int, i32> (_load (_at about._first 2))
+		top _cast<int, i32> (_load (_at about._first 3))
+		row (width + 3) / 4 * 4
+		pixels _buf_new<u8> (width * height)
+		at 0
+		while at < width * height and at / width * row + at % width < need
+			gray _cast<int, u8> (_load (_at raw_.items.data (at / width * row + at % width)))
+			dark gray * 255 / 64
+			_store (_at pixels.items.data at) (_cast<u8, int> (dark min 255))
+			at += 1
+		pixels.items.len = width * height
+		ret _OsGlyph width height left top pixels

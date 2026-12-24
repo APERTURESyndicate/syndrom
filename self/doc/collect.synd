@@ -1,0 +1,319 @@
+// What `synd doc` tells about a module: everything `:pub`, each with the comment that stands right above it.
+use std/text as letters
+use diag
+use table
+use parse/ast
+
+struct:pub Member
+	head(str):pub
+	note(str):pub
+
+enum:pub:copy ItemKind
+	Fn
+	Type
+	Trait
+	Const
+
+struct:pub DocItem
+	name(str):pub
+	kind(ItemKind):pub
+	heads(list<Member>):pub
+	members(list<Member>):pub
+	does(list<str>):pub
+
+struct:pub ModuleDoc
+	path(str):pub
+	about(str):pub
+	items(list<DocItem>):pub
+
+// Markers that speak to the compiler and not to who calls.
+INNER:const "pub track inline cold cut racy packed"
+
+struct Reader
+	lines(list<str>)
+	// The first comment of the file is about the module, unless a declaration follows it at once: then it is about that
+	// one. In the library it always is about the module.
+	aboutLines(int)
+	items(list<DocItem>)
+	places(map<str, int>)
+
+fn is_pub markers(list<ast.Marker>) -> bool
+	for marker:ref in markers
+		if marker.name == "pub" or marker.name == "export"
+			ret true
+	ret false
+
+fn line_at s(Reader) at(int) -> str
+	ret s.lines get_clone at or ""
+
+// Questions to the inspector and orders to the linter are for tools.
+fn is_comment line(str) -> bool
+	text line trim_start
+	ret text starts "//" and !(text starts "//?") and !(text starts "// lint:")
+
+fn is_listed part(str) -> bool
+	text part trim_start
+	ret text starts "- " or text starts "* " or text starts "• "
+
+// A line that is laid out by hand, a table or code: it is shown as it is.
+fn:pub is_laid_out line(str) -> bool
+	ret line starts "    "
+
+// Four spaces for every tab that the line begins with.
+fn spaced line(str) -> str
+	tabs 0
+	for sign in line
+		if sign != "\t"
+			break
+		tabs += 1
+	ret "{"    " repeat tabs}{line cut tabs line.bytes or ""}"
+
+// Lines of a comment go on as one text; an empty one and a list begin a new one, and so does a line with an indent.
+fn joined lines(list<str>) -> str
+	text ""
+	wasLaidOut false
+	for line in lines
+		rest line trim_start
+		rest = rest.cut 2 rest.bytes or ""
+		if rest starts " "
+			rest = rest.cut 1 rest.bytes or ""
+		part rest trim_end
+		if part starts "\t"
+			part = spaced part
+		isLaidOut is_laid_out part
+		isApart isLaidOut or wasLaidOut
+		wasLaidOut = isLaidOut
+		if part == ""
+			text add "\n\n"
+			next
+		if text != "" and !(text ends "\n")
+			if isApart or (is_listed part)
+				text add "\n"
+			else
+				text add " "
+		text add part
+	ret text
+
+fn part_of lines(list<str>) from(int) to(int) -> list<str>
+	made(list<str>) []
+	for at in from..(to - 1)
+		made add (lines get_clone at or "")
+	ret made
+
+// Where in the line a comment after the code begins, with the space before it; -1 without one.
+fn comment_at line(str) sign(str) -> int
+	at 0
+	while at < line.bytes
+		rest(str) line.cut at line.bytes or ""
+		if (rest starts " " or rest starts "\t") and (rest.cut 1 rest.bytes or "") starts sign
+			ret at
+		at += 1
+	ret -1
+
+fn without_markers text(str) -> str
+	parts text split ":"
+	out(str) parts get_clone 0 or ""
+	for at in 1..(parts.len - 1)
+		part(str) parts get_clone at or ""
+		size 0
+		while (letters.is_name_part (part.byte size or 0))
+			size += 1
+		if (INNER split " ") has (part.cut 0 size or "")
+			out add (part.cut size part.bytes or "")
+		else
+			out add ":"
+			out add part
+	ret out
+
+fn head_of s(Reader) span(diag.Span) -> str
+	text (line_at s (span.line - 1)) trim
+	// A comment at the end of the line is a note and not a part of the head.
+	from comment_at text "//"
+	if from >= 0
+		text = ((text.cut 0 from) or "") trim_end
+	ret without_markers text
+
+fn note_of s(Reader) span(diag.Span) -> str
+	line line_at s (span.line - 1)
+	from span.line - 1
+	while from > s.aboutLines and (is_comment (line_at s (from - 1)))
+		from -= 1
+	above joined (part_of s.lines from (span.line - 1))
+	at comment_at line "// "
+	beside ""
+	if at >= 0
+		beside = line.cut (at + 4) line.bytes or ""
+	if above == ""
+		ret beside
+	if beside == ""
+		ret above
+	ret "{above}\n{beside}"
+
+fn member_of s(Reader) span(diag.Span) -> Member
+	ret Member (head_of s span) (note_of s span)
+
+fn key_of kind(ItemKind) name(str) -> str
+	if kind == ItemKind.Fn
+		ret "fn {name}"
+	ret "type {name}"
+
+fn put s(Reader):mut kind(ItemKind) name(str) head(option<Member>):own members(list<Member>):own
+	key key_of kind name
+	at s.places get_clone key or s.items.len
+	if at == s.items.len
+		s.places set key:own at
+		s.items add (DocItem (name clone) kind [] [] [])
+	item table.edit s.items:mut at
+	match head:own
+		some one -> item.heads add one:own
+		none -> pass
+	for one:own in members:own
+		item.members add one:own
+
+fn type_name it(ast.TypeExpr) -> str
+	match it.kind
+		ast.TypeKind.Name path _ -> ret (table.at path (path.len - 1)).name clone
+		ast.TypeKind.Ref _ _ -> ret "ref"
+		ast.TypeKind.Tuple _ -> ret "tuple"
+
+// A type as it stands in the source: `Into<str>`.
+fn written it(ast.TypeExpr) -> str
+	match it.kind
+		ast.TypeKind.Name path args
+			names(list<str>) []
+			for part:ref in path
+				names add (part.name clone)
+			name names join "."
+			if args.is_empty
+				ret name
+			shown(list<str>) []
+			for arg:ref in args
+				match arg
+					ast.TypeArg.Type type -> shown add (written type)
+					ast.TypeArg.Value value _ -> shown add "{value}"
+			ret "{name}<{shown join ", "}>"
+		ast.TypeKind.Ref to isMut
+			if isMut
+				ret "mut {written to}"
+			ret "ref {written to}"
+		ast.TypeKind.Tuple items
+			shown(list<str>) []
+			for item:ref in items
+				shown add (written item)
+			ret "tuple<{shown join ", "}>"
+
+fn put_item s(Reader):mut item(ast.Item)
+	match item
+		ast.Item.Fn it
+			if is_pub it.markers
+				put s:mut ItemKind.Fn it.name.name (some (member_of s it.name.span)) []
+		ast.Item.Struct it
+			if is_pub it.markers
+				members(list<Member>) []
+				for field:ref in it.fields
+					if is_pub field.markers
+						members add (member_of s field.name.span)
+				put s:mut ItemKind.Type it.name.name (some (member_of s it.name.span)) members:own
+		ast.Item.Enum it
+			if is_pub it.markers
+				members(list<Member>) []
+				for variant:ref in it.variants
+					members add (member_of s variant.name.span)
+				put s:mut ItemKind.Type it.name.name (some (member_of s it.name.span)) members:own
+		ast.Item.Trait it
+			if is_pub it.markers
+				members(list<Member>) []
+				for method:ref in it.methods
+					members add (member_of s method.name.span)
+				put s:mut ItemKind.Trait it.name.name (some (member_of s it.name.span)) members:own
+		_ -> pass
+
+fn put_impl s(Reader):mut it(ast.ImplDecl)
+	name type_name it.type
+	match it.contract
+		some contract
+			trait_ type_name contract
+			if !(trait_ starts "_")
+				match s.places get_clone (key_of ItemKind.Type name)
+					some at -> (table.edit s.items:mut at).does add (written contract)
+					none -> pass
+			ret
+		none -> pass
+	members(list<Member>) []
+	for method:ref in it.methods
+		if (is_pub method.markers) and !(method.name.name starts "_")
+			members add (member_of s method.name.span)
+	if members.len > 0 and !(name starts "_")
+		put s:mut ItemKind.Type name none members:own
+
+fn line_of item(ast.Item) -> int
+	match item
+		ast.Item.Fn it -> ret it.span.line
+		ast.Item.Struct it -> ret it.span.line
+		ast.Item.Enum it -> ret it.span.line
+		ast.Item.Trait it -> ret it.span.line
+		ast.Item.Impl it -> ret it.span.line
+		ast.Item.Extern it -> ret it.span.line
+		ast.Item.Use _ -> ret 0
+		ast.Item.Test it -> ret it.span.line
+
+fn lines_of source(str) -> list<str>
+	lines(list<str>) []
+	// Columns count from the first letter, not from the mark of the byte order.
+	if source starts "\u{FEFF}"
+		ret lines_of (source.cut 3 source.bytes or "")
+	for line in (source split "\n")
+		if line ends "\r"
+			lines add (line.cut 0 (line.bytes - 1) or "")
+		else
+			lines add (line clone)
+	ret lines
+
+// How many lines at the top are about the whole module.
+fn about_lines lines(list<str>) program(ast.Program) isLibrary(bool) -> int
+	to 0
+	while (is_comment (lines get_clone to or ""))
+		to += 1
+	if !isLibrary
+		for item:ref in program.items
+			if (line_of item) == to + 1
+				ret 0
+	ret to
+
+fn reader_of source(str) program(ast.Program) isLibrary(bool) -> Reader
+	lines lines_of source
+	to about_lines lines program isLibrary
+	s Reader
+		lines lines:own
+		aboutLines to
+	ret s
+
+// The heads of declarations and the comments about them, by the places of their names.
+fn:pub members_at source(str) program(ast.Program) isLibrary(bool) spans(list<diag.Span>) -> list<Member>
+	s reader_of source program isLibrary
+	made(list<Member>) []
+	for span in spans
+		made add (member_of s span)
+	ret made
+
+fn:pub about_module source(str) program(ast.Program) isLibrary(bool) -> str
+	s reader_of source program isLibrary
+	ret joined (part_of s.lines 0 s.aboutLines)
+
+fn:pub of_module path(str) source(str) program(ast.Program) isLibrary(bool) -> ModuleDoc
+	s reader_of source program isLibrary
+	about joined (part_of s.lines 0 s.aboutLines)
+	for item:ref in program.items
+		put_item s:mut item
+	for item:ref in program.items
+		match item
+			ast.Item.Impl it -> put_impl s:mut it
+			_ -> pass
+	for stmt:ref in program.consts
+		match stmt.kind
+			ast.StmtKind.Decl it
+				if is_pub it.markers
+					put s:mut ItemKind.Const it.name.name (some (member_of s it.name.span)) []
+			_ -> pass
+	match s:own
+		Reader _ _ items _ -> ret ModuleDoc (path clone) about:own items

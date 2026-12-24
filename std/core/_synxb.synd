@@ -1,0 +1,443 @@
+// SYNXB, version 1: a value of SYNX in few bytes. A head of eleven bytes, then packed by deflate a table of all
+// the texts, the tree of the values and, for a document whose markers are still to be carried out, what it declares.
+_SYNXB_NAME:const "SYNXB"
+_SYNXB_HEAD:const 11
+_SYNXB_ACTIVE:const 1
+_SYNXB_DECLARED:const 4
+_SYNXB_RESOLVED:const 8
+_SYNXB_SIZE:const 268435456
+_SYNXB_DEPTH:const 256
+// How much memory the values of one file may take: a few bytes of it can ask for gigabytes.
+_SYNXB_ROOM:const 201326592
+
+struct _SynxbWriter
+	out(list<u8>)
+	// The number of a text in the order it was met, how often it is needed, and its number in the table.
+	numbers(map<str, int>)
+	uses(list<int>)
+	places(list<int>)
+
+fn:cold _synxb_error what(str):ref -> Error
+	ret Error.Decode "SYNXB: {what}"
+
+fn:cold _synxb_cut -> Error
+	ret Error.Truncated "SYNXB: the data breaks off"
+
+fn:safe _synxb_encode value(SynxValue):ref -> list<u8>
+	match value
+		SynxValue.Record _ -> pass
+		_ -> fail Error.Encode "SYNXB: a document is a record, but this is {value kind}"
+	writer _SynxbWriter [] (_map_new<str, int> 0) [] []
+	if !(writer._collect value 0)
+		fail Error.Encode "SYNXB: nesting is deeper than 256 levels"
+	order _list_new<int> writer.uses.len
+	at 0
+	for count in writer.uses
+		// The most needed first; those needed equally often stay in the order they were met.
+		order._push (at - count * 4294967296)
+		at += 1
+	_sort order.data order.len
+	writer.places = _zeros<int> order.len
+	at = 0
+	for word in order
+		_store (_at writer.places.data (_and word 4294967295)) at
+		at += 1
+	writer._varint (_cast<u64, int> order.len)
+	for word in order
+		key _ref (_addr (_ref (_at writer.numbers.entries (_and word 4294967295))).key)
+		writer._varint (_cast<u64, int> key.len)
+		writer._bytes key.data key.len
+	writer._value value false
+	size writer.out.len
+	if size > _SYNXB_SIZE
+		fail Error.Encode "SYNXB: more than 256 MiB of data"
+	packed _deflate writer.out.data size
+	made _list_new<u8> (packed.len + _SYNXB_HEAD)
+	_copy_mem made.data _SYNXB_NAME.data 5
+	_store (_at made.data 5) 1
+	_store (_at made.data 6) 0
+	at = 0
+	while at < 4
+		_store (_at made.data (7 + at)) (_cast<u8, int> (_and (_shr size (at * 8)) 255))
+		at += 1
+	_copy_mem (_at made.data _SYNXB_HEAD) packed.data packed.len
+	made.len = packed.len + _SYNXB_HEAD
+	ret made
+
+impl _SynxbWriter
+	fn _need self:mut text(str):ref
+		match self.numbers get text
+			some number
+				place _at self.uses.data number
+				_store place ((_load place) + 1)
+			none
+				number self.uses.len
+				drop (self.numbers._insert (_view text.data text.len) number)
+				self.uses._push 1
+
+	fn _collect self:mut value(SynxValue):ref depth(int) -> bool
+		if depth > _SYNXB_DEPTH
+			ret false
+		match value
+			SynxValue.Text text -> self._need text
+			SynxValue.List items
+				for item:ref in items
+					if !(self._collect item (depth + 1))
+						ret false
+			SynxValue.Record all
+				for entry in all
+					self._need entry.key
+					if !(self._collect entry.value (depth + 1))
+						ret false
+			_ -> pass
+		ret true
+
+	fn _varint self:mut value(u64)
+		left value
+		while left > 127
+			self.out._push (_or (_cast<u8, u64> (_and left 127)) 128)
+			left = _shr left 7
+		self.out._push (_cast<u8, u64> left)
+
+	fn _bytes self:mut data(ptr<u8>) size(int)
+		self.out._reserve size
+		_copy_mem (_at self.out.data self.out.len) data size
+		self.out.len += size
+
+	fn _text self:mut text(str):ref
+		place 0
+		match self.numbers get text
+			some number -> place = _load (_at self.places.data number)
+			none -> pass
+		self._varint (_cast<u64, int> place)
+
+	fn _value self:mut value(SynxValue):ref isSecret(bool)
+		match value
+			SynxValue.Null -> self.out._push 0
+			SynxValue.Bool flag
+				if flag
+					self.out._push 2
+				else
+					self.out._push 1
+			SynxValue.Integer number
+				self.out._push 3
+				self._varint (_xor (_shl (_cast<u64, int> number) 1) (_cast<u64, int> (_shr number 63)))
+			SynxValue.Float number
+				self.out._push 4
+				word _bit_cast<u64, float> number
+				at 0
+				while at < 8
+					self.out._push (_cast<u8, u64> (_and word 255))
+					word = _shr word 8
+					at += 1
+			SynxValue.Text text
+				if isSecret
+					self.out._push 8
+				else
+					self.out._push 5
+				self._text text
+			SynxValue.List items
+				self.out._push 6
+				self._varint (_cast<u64, int> items.len)
+				for item:ref in items
+					self._value item isSecret
+			SynxValue.Record all
+				self.out._push 7
+				self._varint (_cast<u64, int> all.len)
+				for key in _synx_sorted all
+					entry _ref (_at all.data key.at)
+					self._text entry.key
+					self._value entry.value (isSecret or entry.isSecret)
+
+struct _SynxbReader
+	data(ptr<u8>)
+	size(int)
+	at(int)
+	// Texts look into the unpacked data.
+	texts(list<str>)
+	room(int)
+	// Whether the value read last holds a secret of its own, not under a key.
+	isSecret(bool)
+
+fn:safe _synxb_decode data(ptr<u8>) size(int) -> SynxValue
+	if size < _SYNXB_HEAD
+		fail _synxb_cut
+	if (_compare_mem data _SYNXB_NAME.data 5) != 0
+		fail _synxb_error "this is not SYNXB: there is no signature at the start"
+	version _load (_at data 5)
+	if version != 1
+		fail Error.Version "SYNXB: version {version}, but only 1 is known"
+	flags _cast<int, u8> (_load (_at data 6))
+	length 0
+	at 3
+	while at >= 0
+		length = length * 256 + (_cast<int, u8> (_load (_at data (7 + at))))
+		at -= 1
+	if length > _SYNXB_SIZE
+		fail Error.Truncated "SYNXB: more than 256 MiB of data"
+	match _inflate (_at data _SYNXB_HEAD) (size - _SYNXB_HEAD) length
+		none -> fail _synxb_error "the compressed data is corrupt"
+		some whole
+			if whole.len != length
+				fail _synxb_error "wrong unpacked length: expected {length}, found {whole.len}"
+			reader _SynxbReader whole.data length 0 [] _SYNXB_ROOM false
+			reader._table:pass
+			root reader._value:pass 0
+			isActive (_and flags _SYNXB_ACTIVE) != 0 and (_and flags _SYNXB_RESOLVED) == 0
+			decls(list<_SynxDecl>) []
+			match root:mut
+				SynxValue.Record all
+					if (_and flags _SYNXB_DECLARED) != 0
+						decls = reader._declarations:pass all:mut
+					if isActive
+						_synx_resolve:pass all:mut decls:own false
+				_ -> fail _synxb_error "the root is not a record, but {root kind}"
+			ret root
+
+impl _SynxbReader
+	fn:safe _byte self:mut -> u8
+		if self.at >= self.size
+			fail _synxb_cut
+		self.at += 1
+		ret _load (_at self.data (self.at - 1))
+
+	fn:safe _varint self:mut -> u64
+		value(u64) 0
+		by(u64) 0
+		loop
+			if self.at >= self.size
+				fail _synxb_cut
+			byte _load (_at self.data self.at)
+			self.at += 1
+			value = _or value (_shl (_cast<u64, u8> (_and byte 127)) by)
+			if byte < 128
+				ret value
+			by += 7
+			if by >= 64
+				fail _synxb_error "a number is longer than ten bytes"
+
+	fn:safe _spend self:mut bytes(int)
+		self.room -= bytes
+		if self.room < 0
+			fail Error.Truncated "SYNXB: the values would take more than 192 MiB"
+
+	// A count out of the file: so many things of at least `least` bytes must still be there.
+	fn:safe _count self:mut least(int) cost(int) -> int
+		count self._varint:pass
+		if count > (_cast<u64, int> ((self.size - self.at) / least))
+			fail _synxb_cut
+		self._spend:pass ((_cast<int, u64> count) * cost)
+		ret _cast<int, u64> count
+
+	fn:safe _table self:mut
+		count self._count:pass 1 16
+		self.texts._reserve count
+		at 0
+		while at < count
+			size self._varint:pass
+			if size > (_cast<u64, int> (self.size - self.at))
+				fail _synxb_cut
+			length _cast<int, u64> size
+			from _at self.data self.at
+			if (_utf8_until from length) < length
+				fail _synxb_error "the text is not UTF-8"
+			self.texts._push (_view from length)
+			self.at += length
+			at += 1
+
+	fn:safe _text self:mut -> str
+		number self._varint:pass
+		if number >= (_cast<u64, int> self.texts.len)
+			fail _synxb_error "text {number} is not in the table"
+		text _ref (_at self.texts.data (_cast<int, u64> number))
+		found _view text.data text.len
+		self._spend:pass found.len
+		ret found
+
+	fn:safe _value self:mut depth(int) -> SynxValue
+		if depth > _SYNXB_DEPTH
+			fail _synxb_error "nesting is deeper than 256 levels"
+		tag self._byte:pass
+		self.isSecret = false
+		match tag
+			0 -> ret SynxValue.Null
+			1 -> ret SynxValue.Bool false
+			2 -> ret SynxValue.Bool true
+			3
+				word self._varint:pass
+				ret SynxValue.Integer (_cast<int, u64> (_xor (_shr word 1) (_wrap_sub 0 (_and word 1))))
+			4
+				if self.size - self.at < 8
+					fail _synxb_cut
+				self.at += 8
+				ret SynxValue.Float (_bit_cast<float, u64> (_load64 (_at self.data (self.at - 8))))
+			5
+				text self._text:pass
+				ret SynxValue.Text (_str_of text.data text.len)
+			8
+				text self._text:pass
+				self.isSecret = true
+				ret SynxValue.Text (_str_of text.data text.len)
+			6
+				count self._count:pass 1 64
+				items _list_new<SynxValue> count
+				isSecret false
+				while items.len < count
+					item self._value:pass (depth + 1)
+					items._push item
+					isSecret = isSecret or self.isSecret
+				self.isSecret = isSecret
+				ret SynxValue.List items
+			7
+				count self._count:pass 2 112
+				all _fields_new<SynxValue> count 0
+				at 0
+				while at < count
+					key self._text:pass
+					value self._value:pass (depth + 1)
+					all._put key value 0 self.isSecret
+					at += 1
+				self.isSecret = false
+				ret SynxValue.Record (_fields_packed all:own)
+			_ -> fail _synxb_error "unknown value kind {tag}"
+
+	// What the keys declare, filed by the path of the record they stand in; tied to the keys on the way.
+	fn:safe _declarations self:mut root(fields<SynxValue>):mut -> list<_SynxDecl>
+		decls(list<_SynxDecl>) []
+		byPath _map_new<str, fields<int>> 0
+		count self._count:pass 2 112
+		while count > 0
+			path self._text:pass
+			left self._count:pass 5 232
+			all _fields_new<int> 0 0
+			while left > 0
+				key self._text:pass
+				decl self._declaration:pass
+				all._put (_str_of key.data key.len) decls.len 0 false
+				decls._push decl
+				left -= 1
+			byPath set (_str_of path.data path.len) all:own
+			count -= 1
+		if (self._count:pass 2 48) > 0
+			fail _synx_error 0 "`!include` is not supported"
+		_synxb_tie root:mut "" byPath decls
+		ret decls
+
+	// As `key(hint)[rules]:markers` has it in the text.
+	fn:safe _declaration self:mut -> _SynxDecl
+		markers _str_new 0
+		count self._count:pass 1 24
+		hasMarkers count > 0
+		while count > 0
+			text self._text:pass
+			if markers.len > 0
+				markers._put_byte 58
+			markers add text
+			count -= 1
+		// Only markers that are not carried out here have arguments of their own.
+		count = self._count:pass 1 24
+		while count > 0
+			drop self._text:pass
+			count -= 1
+		made _SynxDecl 0 none none none
+		if hasMarkers
+			made.markers = some markers
+		if self._byte:pass != 0
+			hint self._text:pass
+			made.hint = some (_str_of hint.data hint.len)
+		if self._byte:pass != 0
+			made.rules = some self._rules:pass
+		ret made
+
+	fn:safe _rules self:mut -> str
+		bits _cast<int, u8> self._byte:pass
+		out _str_new 32
+		at 0
+		while at < 2
+			if (_and (_shr bits at) 1) == 1
+				if self.size - self.at < 8
+					fail _synxb_cut
+				bound _bit_cast<float, u64> (_load64 (_at self.data self.at))
+				self.at += 8
+				if at == 0
+					out add "min:"
+				else
+					out add "max:"
+				_synx_put_float out:mut bound
+				out._put_byte 44
+			at += 1
+		if (_and bits 4) != 0
+			kind self._text:pass
+			out add "type:"
+			out add kind
+			out._put_byte 44
+		if (_and bits 8) != 0
+			out add "required,"
+		if (_and bits 32) != 0
+			pattern self._text:pass
+			out add "pattern:"
+			out add pattern
+			out._put_byte 44
+		if (_and bits 64) != 0
+			count self._count:pass 1 24
+			out add "enum:"
+			at = 0
+			while at < count
+				option self._text:pass
+				if at > 0
+					out._put_byte 124
+				out add option
+				at += 1
+		ret out
+
+// The path of a record: keys between dots, `.` and `\` in them behind a `\`; `#` and a number for an item.
+fn _synxb_path path(str):ref key(str):ref -> str
+	out _str_new (path.len + key.len + 1)
+	out add path
+	if path.len > 0
+		out._put_byte 46
+	at 0
+	while at < key.len
+		byte key._byte at
+		if byte == 46 or byte == 92
+			out._put_byte 92
+		out._put_byte byte
+		at += 1
+	ret out
+
+fn _synxb_to_float value(SynxValue):mut
+	match value
+		SynxValue.Integer number -> value = SynxValue.Float (_cast<float, int> number)
+		_ -> pass
+
+fn _synxb_tie all(fields<SynxValue>):mut path(str):ref byPath(map<str, fields<int>>):ref decls(list<_SynxDecl>):ref
+	match byPath get path
+		some mine
+			for declared in mine
+				at all._index_of declared.key
+				if at >= 0
+					entry _ref_mut (_at all.data at)
+					entry.place = _or (_cast<u32, int> declared.value) _SYNX_DECLARED
+					// The writer in TypeScript knows no difference between 5.0 and 5, but the hint says it.
+					decl _ref (_at decls.data declared.value)
+					match decl.hint
+						some hint
+							if hint == "float"
+								_synxb_to_float entry.value:mut
+						none -> pass
+		none -> pass
+	at 0
+	while at < all.len
+		entry _ref_mut (_at all.data at)
+		at += 1
+		match entry.value:mut
+			SynxValue.Record inner -> _synxb_tie inner:mut (_synxb_path path entry.key) byPath decls
+			SynxValue.List items
+				number 0
+				while number < items.len
+					item _ref_mut (_at items.data number)
+					match item:mut
+						SynxValue.Record inner -> _synxb_tie inner:mut "{_synxb_path path entry.key}.#{number}" byPath decls
+						_ -> pass
+					number += 1
+			_ -> pass

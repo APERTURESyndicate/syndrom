@@ -1,0 +1,1012 @@
+// std/ui: how large every element is and where it stands. Four walks over the elements, which lie in the order of the
+// tree: wanted widths from the leaves up, given widths from the window down, then the same for heights, because how high a
+// text is depends on its width.
+use std/gpu
+use std/text as words
+
+_UI_FACE:const "Segoe UI"
+_UI_BOLD_FACE:const "Segoe UI Semibold"
+// More than any window has.
+_UI_ENDLESS(f32):const 1000000.0
+// What a list or a scroll keeps free on the right for its bar, in units.
+_UI_BAR(f32):const 12.0
+_UI_POPUP_HEIGHT(f32):const 320.0
+
+fn _ui_face_of card(gpu._Gpu):mut isBold(bool) -> int
+	if isBold
+		ret card._face _UI_BOLD_FACE false
+	ret card._face _UI_FACE false
+
+fn:inline _ui_far value(f32) -> float
+	ret _cast<float, f32> value
+
+fn:inline _ui_near value(float) -> f32
+	ret _cast<f32, float> value
+
+fn:inline _ui_whole value(f32) -> f32
+	ret _floor (value + 0.5)
+
+// Chinese, Japanese and Korean texts may be broken between any two characters.
+fn _ui_breaks_anywhere code(int) -> bool
+	ret (code >= 0x2E80 and code < 0xD800) or (code >= 0xF900 and code < 0xFB00) or (code >= 0xFF00 and code < 0xFF61) or (code >= 0x20000 and code < 0x40000)
+
+// Whether a person sees a new character begin here: accents, flags and families of emoji are never cut.
+fn _ui_is_border text(str):ref at(int) -> bool
+	if at <= 0 or at >= text.len
+		ret true
+	ahead text._byte at
+	before text._byte (at - 1)
+	if ahead < 128 and before < 128
+		ret !(ahead == 10 and before == 13)
+	if (_and<u8> ahead 0xC0) == 128
+		ret false
+	from at - 1
+	while from > 0 and (text._byte from) != 10
+		from -= 1
+	state words._Cluster words._CONTROL 0 0 false
+	isBorder true
+	while from <= at
+		place _at text.data from
+		code _code_at place
+		isBorder = state._take (words._grapheme_class code) (code == 0x200C)
+		from += _width (_load place)
+	ret isBorder
+
+fn _ui_before text(str):ref from(int) -> int
+	at from - 1
+	while at > 0 and !(_ui_is_border text at)
+		at -= 1
+	ret at max 0
+
+fn _ui_after text(str):ref from(int) -> int
+	at from + 1
+	while at < text.len and !(_ui_is_border text at)
+		at += 1
+	ret at min text.len
+
+// How far the pen moves after this character, as `_write` of std/gpu moves it.
+fn _ui_advance card(gpu._Gpu):mut face(int) code(int) size(f32) -> f32
+	if code == 9
+		ret (card._sign face 32).advance * size * 4.0
+	if code < 32
+		ret 0.0
+	ret (card._sign face code).advance * size
+
+// Which part of the whole is taken when so much is missing.
+fn _ui_part missing(f32) whole(f32) -> f32
+	if missing <= 0.0 or whole <= 0.0
+		ret 0.0
+	ret (missing / whole) min 1.0
+
+impl _Ui
+	fn _font_size self:ref at(int) -> f32
+		node _ref (self._node at)
+		base self._look.fontSize
+		units node.size
+		if units <= 0.0 or node.kind == _UI_SPACE
+			units = base
+			if node.kind == _UI_HEADING
+				if node.level == 1
+					units = base * 1.7
+				elif node.level == 3
+					units = base * 1.08
+				else
+					units = base * 1.35
+		ret (_ui_whole (self._px units)) max 1.0
+
+	fn _is_bold self:ref at(int) -> bool
+		node _ref (self._node at)
+		ret node.isBold or node.kind == _UI_HEADING
+
+	fn _measure self:ref text(str):ref size(f32) isBold(bool) -> f32
+		card _ref_mut gpu._gpu_root
+		face _ui_face_of card:mut isBold
+		wide(f32) 0.0
+		pen(f32) 0.0
+		at 0
+		while at < text.len
+			code _code_at (_at text.data at)
+			at += _width (text._byte at)
+			if code == 10
+				wide = wide max pen
+				pen = 0.0
+				next
+			pen += _ui_advance card:mut face code size
+		ret wide max pen
+
+	fn _line_height self:ref size(f32) -> f32
+		card _ref_mut gpu._gpu_root
+		ret _ui_whole (card._write "x" (vec2 0.0 0.0) (color 0 0 0 0) size _UI_FACE false false).y
+
+	// The height of a button, of a field and of everything that stands in a line with them.
+	fn _control_height self:ref -> f32
+		ret _ui_whole ((self._line_height (_ui_whole (self._px self._look.fontSize))) + (self._px 13.0))
+
+	fn _side self:ref -> f32
+		ret _ui_whole (self._px 12.0)
+
+	// Between the edge of a field and its text.
+	fn _field_side self:ref -> f32
+		ret _ui_whole (self._px 10.0)
+
+	fn _field_top self:ref -> f32
+		ret _ui_whole (self._px 7.0)
+
+	fn _padding self:ref at(int) -> f32
+		node _ref (self._node at)
+		if node.padding >= 0.0
+			ret _ui_whole (self._px node.padding)
+		look self._look
+		if node.kind == _UI_PANEL
+			ret _ui_whole (self._px look.padding)
+		if node.kind == _UI_MODAL
+			ret _ui_whole (self._px (look.padding * 1.25))
+		if node.kind == _UI_POPUP
+			ret _ui_whole (self._px 4.0)
+		if node.kind == _UI_TABS
+			ret _ui_whole (self._px 3.0)
+		if node.kind == _UI_TOOLTIP
+			ret _ui_whole (self._px 8.0)
+		ret 0.0
+
+	fn _gap self:ref at(int) -> f32
+		node _ref (self._node at)
+		if node.gap >= 0.0
+			ret _ui_whole (self._px node.gap)
+		if node.kind == _UI_POPUP or node.kind == _UI_LINE or node.kind == _UI_LIST or node.kind == _UI_ROOT
+			ret 0.0
+		if node.kind == _UI_TABS
+			ret _ui_whole (self._px 2.0)
+		if node.kind == _UI_MODAL
+			ret _ui_whole (self._px (self._look.gap * 1.5))
+		ret _ui_whole (self._px self._look.gap)
+
+	// Everything between the sides of a container and its children, left and right together.
+	fn _frame_width self:ref at(int) -> f32
+		kind (_ref (self._node at)).kind
+		both (self._padding at) * 2.0
+		if kind == _UI_SCROLL or kind == _UI_LIST
+			ret both + (_ui_whole (self._px _UI_BAR))
+		ret both
+
+	// Lines.
+
+	// Breaks a text into lines not wider than `most`, and returns how many there are; they are put at the end of `lines`.
+	fn _break self:mut text(str):ref size(f32) isBold(bool) most(f32) -> int
+		card _ref_mut gpu._gpu_root
+		face _ui_face_of card:mut isBold
+		count self.lines.len
+		line _UiLine 0 0 0 0.0
+		// Where the line may end, if the next word does not fit.
+		rest _UiLine 0 0 0 0.0
+		pen(f32) 0.0
+		at 0
+		while at < text.len
+			code _code_at (_at text.data at)
+			ahead at + (_width (text._byte at))
+			if code == 10
+				line.to = ahead
+				self.lines._push line
+				line = _UiLine ahead ahead ahead 0.0
+				rest = line
+				pen = 0.0
+				at = ahead
+				next
+			wide _ui_advance card:mut face code size
+			isSpace code == 32 or code == 9
+			if !isSpace and at > line.from and pen + wide > most + 0.5
+				if rest.to > line.from
+					self.lines._push rest
+					at = rest.to
+				else
+					// One long word: it is cut where a character ends.
+					while at > line.from and !(_ui_is_border text at)
+						at = _ui_before text at
+					if at == line.from
+						at = _ui_after text at
+					line.to = at
+					line.seen = at
+					line.width = self._measure (_view (_at text.data line.from) (at - line.from)) size isBold
+					self.lines._push line
+				line = _UiLine at at at 0.0
+				rest = line
+				pen = 0.0
+				next
+			if _ui_breaks_anywhere code
+				rest = _UiLine line.from line.seen at line.width
+			pen += wide
+			at = ahead
+			if !isSpace
+				line.seen = at
+				line.width = pen
+			if isSpace or code == 45 or (_ui_breaks_anywhere code)
+				rest = _UiLine line.from line.seen at line.width
+		line.to = text.len
+		self.lines._push line
+		ret self.lines.len - count
+
+	// The widest piece that cannot be broken.
+	fn _longest_word self:ref text(str):ref size(f32) isBold(bool) -> f32
+		card _ref_mut gpu._gpu_root
+		face _ui_face_of card:mut isBold
+		wide(f32) 0.0
+		pen(f32) 0.0
+		at 0
+		while at < text.len
+			code _code_at (_at text.data at)
+			at += _width (text._byte at)
+			if code == 32 or code == 10 or code == 9 or (_ui_breaks_anywhere code)
+				pen = 0.0
+			if code != 32
+				pen += _ui_advance card:mut face code size
+			wide = wide max pen
+		ret wide
+
+	// Kinds.
+
+	fn _is_row self:ref at(int) -> bool
+		kind (_ref (self._node at)).kind
+		ret kind == _UI_ROW or kind == _UI_TABS
+
+	fn _scrolls self:ref at(int) -> bool
+		kind (_ref (self._node at)).kind
+		ret kind == _UI_SCROLL or kind == _UI_LIST or kind == _UI_POPUP
+
+	fn:inline _first_seen self:ref at(int) -> int
+		ret self._seen_from (_ref (self._node at)).first
+
+	fn:inline _next_seen self:ref at(int) -> int
+		ret self._seen_from (_ref (self._node at)).after
+
+	// The next child that takes room in its parent.
+	fn _seen_from self:ref from(int) -> int
+		at from
+		while at >= 0
+			node _ref (self._node at)
+			if !node.isHidden and !node.isLayer
+				ret at
+			at = node.after
+		ret -1
+
+	// Whether children make its size. Popups and tooltips do not: they lie above everything.
+	fn _is_box self:ref at(int) -> bool
+		kind (_ref (self._node at)).kind
+		ret kind == _UI_LIST or kind == _UI_SCROLL or (self._first_seen at) >= 0
+
+	fn _limit self:ref value(f32) least(f32) most(f32) -> f32
+		limited value
+		if most >= 0.0
+			limited = limited min (_ui_whole (self._px most))
+		if least >= 0.0
+			limited = limited max (_ui_whole (self._px least))
+		ret limited
+
+	// Widths from the leaves up.
+
+	fn _want_width self:mut at(int)
+		node _ref_mut (self._node at)
+		if node.isHidden
+			ret
+		wide vec2 0.0 0.0
+		if self._is_box at
+			wide = self._want_width_of_box at
+		else
+			wide = self._want_width_of_leaf at
+		if node.width >= 0.0
+			wide = vec2 (_ui_whole (self._px node.width)) (_ui_whole (self._px node.width))
+		node.wantW = self._limit (_ceil wide.x) node.minWidth node.maxWidth
+		node.leastW = (self._limit (_ceil (wide.y min wide.x)) node.minWidth node.maxWidth) min node.wantW
+
+	// Wanted and least.
+	fn _want_width_of_box self:ref at(int) -> vec2
+		node _ref (self._node at)
+		sides self._frame_width at
+		want(f32) 0.0
+		least(f32) 0.0
+		count 0
+		isRow self._is_row at
+		child self._first_seen at
+		while child >= 0
+			one _ref (self._node child)
+			if isRow
+				want += one.wantW
+				least += one.leastW
+			else
+				want = want max one.wantW
+				least = least max one.leastW
+			count += 1
+			child = self._next_seen child
+		gaps (self._gap at) * (_to_f32 ((count - 1) max 0))
+		if node.kind == _UI_GRID
+			columns _to_f32 node.columns
+			between (self._gap at) * (columns - 1.0)
+			ret vec2 (want * columns + between + sides) (least * columns + between + sides)
+		if isRow
+			ret vec2 (want + gaps + sides) (least + gaps + sides)
+		if self._scrolls at
+			ret vec2 (want + sides) (least min (want + sides))
+		ret vec2 (want + sides) (least + sides)
+
+	fn _want_width_of_leaf self:ref at(int) -> vec2
+		node _ref (self._node at)
+		kind node.kind
+		size self._font_size at
+		text self._text node.text
+		side self._side
+		if kind == _UI_LABEL or kind == _UI_HEADING
+			both (self._padding at) * 2.0
+			wide self._measure text size (self._is_bold at)
+			if node.isWrapped
+				ret vec2 (wide + both) (((self._longest_word text size (self._is_bold at)) min (self._px 120.0)) + both)
+			ret vec2 (wide + both) (size * 2.0 + both)
+		if kind == _UI_BUTTON or kind == _UI_OPTION or kind == _UI_MENU
+			wide (self._measure text size false) + side * 2.0
+			if kind == _UI_MENU
+				wide += _ui_whole (self._px 18.0)
+			ret vec2 wide (size * 2.0 + side * 2.0)
+		if kind == _UI_CHECKBOX or kind == _UI_SWITCH
+			box self._mark_width at
+			if text.len > 0
+				box += self._px 8.0
+			ret vec2 (box + (self._measure text size false)) (box + ((size * 2.0) min (self._measure text size false)))
+		if kind == _UI_INPUT or kind == _UI_SELECT
+			ret vec2 (self._px 200.0) (self._px 64.0)
+		if kind == _UI_TEXT_AREA
+			ret vec2 (self._px 240.0) (self._px 80.0)
+		if kind == _UI_SLIDER or kind == _UI_PROGRESS
+			ret vec2 (self._px 160.0) (self._px 48.0)
+		if kind == _UI_CLOSE
+			square self._px 26.0
+			ret vec2 square square
+		ret self._want_width_of_rest at
+
+	fn _want_width_of_rest self:ref at(int) -> vec2
+		node _ref (self._node at)
+		if node.kind == _UI_SPACE
+			if node.size > 0.0 and node.parent >= 0 and (self._is_row node.parent)
+				ret vec2 (self._px node.size) (self._px node.size)
+			ret vec2 0.0 0.0
+		if node.kind == _UI_DIVIDER
+			ret vec2 self._thin self._thin
+		if node.kind == _UI_IMAGE
+			size self._picture_size at
+			ret vec2 size.x (size.x min (self._px 16.0))
+		if node.kind == _UI_CANVAS
+			ret vec2 (self._px 160.0) (self._px 16.0)
+		sides self._frame_width at
+		ret vec2 sides sides
+
+	fn _thin self:ref -> f32
+		ret (_ui_whole self.scale) max 1.0
+
+	fn _mark_width self:ref at(int) -> f32
+		if (_ref (self._node at)).kind == _UI_SWITCH
+			ret _ui_whole (self._px 34.0)
+		ret _ui_whole (self._px 18.0)
+
+	// A picture keeps its proportions when only one of its sides is given.
+	fn _picture_size self:ref at(int) -> vec2
+		node _ref (self._node at)
+		if node.pictureW <= 0.0 or node.pictureH <= 0.0
+			ret vec2 0.0 0.0
+		if node.width >= 0.0
+			ret vec2 (self._px node.width) ((self._px node.width) * node.pictureH / node.pictureW)
+		if node.height >= 0.0
+			ret vec2 ((self._px node.height) * node.pictureW / node.pictureH) (self._px node.height)
+		ret vec2 (self._px node.pictureW) (self._px node.pictureH)
+
+	// Room from the window down.
+
+	// How the child stands across its parent.
+	fn _across_of self:ref at(int) child(int) -> int
+		one _ref (self._node child)
+		if one.own >= 0
+			ret one.own
+		node _ref (self._node at)
+		if node.across >= 0
+			ret node.across
+		kind one.kind
+		isBox kind == _UI_LINE or kind == _UI_PANEL or kind == _UI_COLUMN or kind == _UI_SCROLL or kind == _UI_LIST or kind == _UI_DIVIDER or kind == _UI_TEXT_AREA or kind == _UI_GRID
+		if isBox or node.kind == _UI_POPUP or node.kind == _UI_LINE
+			ret _UI_STRETCH
+		if self._is_row at
+			ret _UI_CENTER
+		isWide kind == _UI_ROW or kind == _UI_LABEL or kind == _UI_HEADING or kind == _UI_INPUT or kind == _UI_SELECT or kind == _UI_SLIDER or kind == _UI_PROGRESS or kind == _UI_SPACE
+		if isWide
+			ret _UI_STRETCH
+		ret _UI_START
+
+	fn _wanted self:ref child(int) isWide(bool) -> f32
+		one _ref (self._node child)
+		if isWide
+			ret one.wantW
+		ret one.wantH
+
+	fn _least self:ref child(int) isWide(bool) -> f32
+		one _ref (self._node child)
+		if isWide
+			ret one.leastW
+		ret one.leastH
+
+	fn _give self:mut child(int) isWide(bool) size(f32)
+		one _ref_mut (self._node child)
+		if isWide
+			one.w = size
+		else
+			one.h = size
+
+	fn _grow_of self:ref child(int) -> f32
+		one _ref (self._node child)
+		if one.grow >= 0.0
+			ret one.grow
+		if (one.kind == _UI_SPACE and one.size <= 0.0) or one.kind == _UI_OPTION
+			ret 1.0
+		ret 0.0
+
+	fn _most self:ref child(int) isWide(bool) -> f32
+		one _ref (self._node child)
+		most one.maxHeight
+		if isWide
+			most = one.maxWidth
+		if most < 0.0
+			ret _UI_ENDLESS
+		ret _ui_whole (self._px most)
+
+	// What people press keeps its words the longest: texts and panels next to it give their room away first.
+	fn _is_firm self:ref child(int) -> bool
+		kind (_ref (self._node child)).kind
+		ret kind == _UI_BUTTON or kind == _UI_CHECKBOX or kind == _UI_SWITCH or kind == _UI_TABS or kind == _UI_MENU
+
+	// Along the container: what is left goes to those that grow, and what is missing is taken from those that can shrink.
+	fn _share self:mut at(int) isWide(bool) room(f32)
+		want(f32) 0.0
+		loose(f32) 0.0
+		firm(f32) 0.0
+		count 0
+		child self._first_seen at
+		while child >= 0
+			size self._wanted child isWide
+			want += size
+			if self._is_firm child
+				firm += size - (self._least child isWide)
+			else
+				loose += size - (self._least child isWide)
+			count += 1
+			child = self._next_seen child
+		spare room - want - (self._gap at) * (_to_f32 ((count - 1) max 0))
+		part(f32) 0.0
+		firmPart(f32) 0.0
+		if spare > 0.0
+			part = self._growth at isWide spare
+		else
+			part = _ui_part (-spare) loose
+			firmPart = _ui_part (-spare - loose) firm
+		child = self._first_seen at
+		while child >= 0
+			size self._wanted child isWide
+			if spare > 0.0
+				size = (size + part * (self._grow_of child)) min ((self._most child isWide) max size)
+			elif self._is_firm child
+				size -= (size - (self._least child isWide)) * firmPart
+			else
+				size -= (size - (self._least child isWide)) * part
+			self._give child isWide size
+			child = self._next_seen child
+
+	// How much one part of `grow` is worth when some of the children have come to their largest size.
+	fn _growth self:ref at(int) isWide(bool) spare(f32) -> f32
+		part(f32) 0.0
+		tries 0
+		while tries < 8
+			left spare
+			weight(f32) 0.0
+			child self._first_seen at
+			while child >= 0
+				grow self._grow_of child
+				size self._wanted child isWide
+				most (self._most child isWide) max size
+				if grow > 0.0
+					if size + grow * part >= most and part > 0.0
+						left -= most - size
+					else
+						weight += grow
+				child = self._next_seen child
+			if weight <= 0.0
+				ret part
+			found left / weight
+			if found == part
+				ret part
+			part = found
+			tries += 1
+		ret part
+
+	// Across it.
+	fn _spread self:mut at(int) isWide(bool) room(f32)
+		child self._first_seen at
+		while child >= 0
+			one _load (self._node child)
+			size self._wanted child isWide
+			isFixed one.width >= 0.0
+			if !isWide
+				isFixed = one.height >= 0.0
+			if (self._across_of at child) == _UI_STRETCH and !isFixed
+				least one.minHeight
+				if isWide
+					least = one.minWidth
+				size = (room min (self._most child isWide)) max (self._px least)
+			else
+				size = (size min room) max (self._least child isWide)
+			self._give child isWide size
+			child = self._next_seen child
+
+	fn _give_widths self:mut at(int)
+		node _load (self._node at)
+		if node.isHidden
+			ret
+		if node.isLayer
+			self._layer_width at
+			node = _load (self._node at)
+		room (node.w - (self._frame_width at)) max 0.0
+		if self._is_row at
+			self._share at true room
+		elif node.kind == _UI_GRID
+			columns _to_f32 node.columns
+			self._spread at true ((room - (self._gap at) * (columns - 1.0)) / columns)
+		else
+			self._spread at true room
+
+	fn _layer_width self:mut at(int)
+		node _ref_mut (self._node at)
+		most self.width - (self._px 16.0)
+		wide node.wantW
+		if node.kind == _UI_MODAL
+			most = self.width - (self._px 32.0)
+			if node.width < 0.0
+				wide = self._limit (wide max (self._px 400.0)) node.minWidth node.maxWidth
+				if node.maxWidth < 0.0
+					wide = wide min (self._px 560.0)
+		elif node.kind == _UI_TOOLTIP
+			if node.width < 0.0 and node.maxWidth < 0.0
+				wide = wide min (self._px 320.0)
+		elif (_ref (self._node node.parent)).kind == _UI_SELECT
+			wide = wide max (_ref (self._node node.parent)).w
+		else
+			wide = wide max (self._px 160.0)
+		node.w = (_ceil wide) min most
+
+	// Heights from the leaves up.
+
+	fn _want_height self:mut at(int)
+		node _ref_mut (self._node at)
+		if node.isHidden
+			ret
+		high vec2 0.0 0.0
+		if self._is_box at
+			high = self._want_height_of_box at
+		else
+			high = self._want_height_of_leaf at
+		if node.height >= 0.0
+			high = vec2 (_ui_whole (self._px node.height)) (_ui_whole (self._px node.height))
+		node.wantH = self._limit (_ceil high.x) node.minHeight node.maxHeight
+		node.leastH = (self._limit (_ceil (high.y min high.x)) node.minHeight node.maxHeight) min node.wantH
+
+	fn _want_height_of_box self:mut at(int) -> vec2
+		node _load (self._node at)
+		both (self._padding at) * 2.0
+		if node.kind == _UI_LIST
+			// More would only spoil the sums: there is no such window.
+			whole ((_to_f32 node.count) * (self._row_height at)) min _UI_ENDLESS
+			it _ref_mut (self._state_at at)
+			it.whole = (_cast<float, int> node.count) * (_ui_far (self._row_height at))
+			ret vec2 (whole + both) (((self._row_height at) * 2.0) min (whole + both))
+		if node.kind == _UI_GRID
+			high self._grid_height at
+			ret vec2 (high + both) (high + both)
+		want(f32) 0.0
+		least(f32) 0.0
+		count 0
+		isRow self._is_row at
+		child self._first_seen at
+		while child >= 0
+			one _ref (self._node child)
+			if isRow
+				want = want max one.wantH
+				least = least max one.leastH
+			else
+				want += one.wantH
+				least += one.leastH
+			count += 1
+			child = self._next_seen child
+		if !isRow
+			gaps (self._gap at) * (_to_f32 ((count - 1) max 0))
+			want += gaps
+			least += gaps
+		if node.kind == _UI_LINE
+			high self._row_height node.parent
+			ret vec2 high high
+		if node.kind == _UI_TABS
+			ret vec2 self._control_height self._control_height
+		if self._scrolls at
+			that _ref_mut (self._state_at at)
+			that.whole = _ui_far want
+			ret vec2 (want + both) ((self._px 48.0) min (want + both))
+		ret vec2 (want + both) (least + both)
+
+	fn _row_height self:ref at(int) -> f32
+		ret (_ui_whole (self._px (_ref (self._node at)).row)) max 1.0
+
+	// Rows of a grid are as high as the highest element in them.
+	fn _grid_height self:ref at(int) -> f32
+		columns (_ref (self._node at)).columns
+		gap self._gap at
+		sum(f32) 0.0
+		row(f32) 0.0
+		count 0
+		child self._first_seen at
+		while child >= 0
+			if count % columns == 0
+				if count > 0
+					sum += row + gap
+				row = 0.0
+			row = row max (_ref (self._node child)).wantH
+			count += 1
+			child = self._next_seen child
+		ret sum + row
+
+	fn _want_height_of_leaf self:mut at(int) -> vec2
+		node _load (self._node at)
+		kind node.kind
+		both (self._padding at) * 2.0
+		if kind == _UI_LABEL or kind == _UI_HEADING
+			high (self._lines_of at (node.w - both)) + both
+			ret vec2 high high
+		if kind == _UI_TEXT_AREA
+			lines node.rows
+			if lines == 0
+				lines = 4
+			line self._line_height (self._font_size at)
+			that _ref_mut (self._state_at at)
+			that.whole = _ui_far (self._lines_of at (node.w - self._field_side * 2.0))
+			high line * (_to_f32 lines) + self._field_top * 2.0
+			ret vec2 high (line + self._field_top * 2.0)
+		if kind == _UI_PROGRESS
+			ret vec2 (self._px 6.0) (self._px 6.0)
+		if kind == _UI_SLIDER
+			ret vec2 (self._px 22.0) (self._px 22.0)
+		if kind == _UI_CHECKBOX or kind == _UI_SWITCH
+			line (self._line_height (self._font_size at)) max (self._px 22.0)
+			ret vec2 line line
+		if kind == _UI_SPACE
+			if node.size > 0.0 and node.parent >= 0 and !(self._is_row node.parent)
+				ret vec2 (self._px node.size) (self._px node.size)
+			ret vec2 0.0 0.0
+		if kind == _UI_DIVIDER
+			ret vec2 self._thin self._thin
+		if kind == _UI_IMAGE
+			size self._picture_size at
+			high size.y
+			if node.w < size.x and size.x > 0.0
+				high = size.y * node.w / size.x
+			ret vec2 high high
+		if kind == _UI_CANVAS
+			ret vec2 (self._px 120.0) (self._px 120.0)
+		if kind == _UI_CLOSE
+			ret vec2 (self._px 26.0) (self._px 26.0)
+		if kind == _UI_LINE
+			high self._row_height node.parent
+			ret vec2 high high
+		if kind == _UI_OPTION and (_ref (self._node node.parent)).kind == _UI_TABS
+			high self._control_height - (self._padding node.parent) * 2.0
+			ret vec2 high high
+		if kind == _UI_BUTTON or kind == _UI_OPTION or kind == _UI_MENU or kind == _UI_SELECT or kind == _UI_INPUT
+			ret vec2 self._control_height self._control_height
+		ret vec2 both both
+
+	// Breaks the text for this width; returns how high it has become.
+	fn _lines_of self:mut at(int) room(f32) -> f32
+		node _load (self._node at)
+		size self._font_size at
+		line self._line_height size
+		text self._text node.text
+		most room
+		if !node.isWrapped
+			most = _UI_ENDLESS
+		from self.lines.len
+		count self._break text size (self._is_bold at) most
+		one _ref_mut (self._node at)
+		one.lineFrom = from
+		one.lineCount = count
+		ret line * (_to_f32 count)
+
+	fn _give_heights self:mut at(int)
+		node _load (self._node at)
+		if node.isHidden
+			ret
+		if node.isLayer
+			self._layer_height at
+			node = _load (self._node at)
+		room (node.h - (self._padding at) * 2.0) max 0.0
+		if self._is_row at
+			self._spread at false room
+		elif node.kind == _UI_GRID
+			self._grid_rows at
+		elif self._scrolls at
+			// Everything inside has the room that it wants.
+			child self._first_seen at
+			while child >= 0
+				self._give child false (self._wanted child false)
+				child = self._next_seen child
+		elif node.kind == _UI_LINE
+			self._fill_line at room
+		else
+			self._share at false room
+
+	// A row of a list belongs to the only element in it.
+	fn _fill_line self:mut at(int) room(f32)
+		child self._first_seen at
+		if child >= 0 and (self._next_seen child) < 0
+			one _ref (self._node child)
+			if one.kind == _UI_ROW or one.kind == _UI_COLUMN or one.kind == _UI_PANEL
+				self._give child false room
+				ret
+		self._share at false room
+
+	fn _grid_rows self:mut at(int)
+		columns (_ref (self._node at)).columns
+		from self._first_seen at
+		while from >= 0
+			high(f32) 0.0
+			child from
+			count 0
+			while child >= 0 and count < columns
+				high = high max (_ref (self._node child)).wantH
+				child = self._next_seen child
+				count += 1
+			after child
+			child = from
+			while child != after
+				size (_ref (self._node child)).wantH
+				if (self._across_of at child) == _UI_STRETCH and (_ref (self._node child)).height < 0.0
+					size = high
+				self._give child false size
+				child = self._next_seen child
+			from = after
+
+	fn _layer_height self:mut at(int)
+		node _ref_mut (self._node at)
+		most self.height - (self._px 16.0)
+		if node.kind == _UI_POPUP and node.height < 0.0
+			most = most min (self._px _UI_POPUP_HEIGHT)
+		node.h = node.wantH min most
+
+	// Places.
+
+	fn _put self:mut at(int) x(f32) y(f32)
+		node _ref_mut (self._node at)
+		node.x = x
+		node.y = y
+
+	fn _give_places self:mut at(int)
+		node _load (self._node at)
+		if node.isHidden
+			ret
+		if node.isLayer
+			self._layer_place at
+			node = _load (self._node at)
+		self._settle at
+		if node.kind == _UI_INPUT or node.kind == _UI_TEXT_AREA
+			self._follow_caret at
+			ret
+		x node.x + (self._padding at)
+		y node.y + (self._padding at)
+		if node.kind == _UI_LIST
+			self._place_rows at x y
+			ret
+		if self._scrolls at
+			y -= _ui_near (self._scrolled at)
+		if self._is_row at
+			self._line_up at true x y
+		elif node.kind == _UI_GRID
+			self._place_grid at x y
+		else
+			self._line_up at false x y
+
+	fn _place_rows self:mut at(int) x(f32) y(f32)
+		up self._scrolled at
+		row _ui_far (self._row_height at)
+		child self._first_seen at
+		while child >= 0
+			number _cast<float, int> (_ref (self._node child)).count
+			self._put child x (y + (_ui_near (number * row - up)))
+			child = self._next_seen child
+
+	// The rectangle in whole pixels, and what of it is seen.
+	fn _settle self:mut at(int)
+		node _ref_mut (self._node at)
+		area _UiArea (_ui_whole node.x) (_ui_whole node.y) (_ui_whole (node.x + node.w)) (_ui_whole (node.y + node.h))
+		node.area = area
+		clip _UiArea 0.0 0.0 self.width self.height
+		node.layer = at
+		if node.parent >= 0 and !node.isLayer
+			node.layer = (_ref (self._node node.parent)).layer
+			parent _ref (self._node node.parent)
+			clip = parent.clip
+			if self._scrolls node.parent
+				clip = clip._cut parent.area
+		node.clip = clip
+		if !(_is_null node.state)
+			it _ref_mut node.state
+			it.area = area
+
+	// How far the contents have gone up.
+	fn _scrolled self:mut at(int) -> float
+		node _load (self._node at)
+		state _ref_mut (self._state_at at)
+		state.view = node.h - (self._padding at) * 2.0
+		if node.kind != _UI_LIST
+			self._ease_scroll state:mut
+		self._limit_scroll state:mut
+		ret _floor (state.scroll + 0.5)
+
+	// At the end there is never an empty place.
+	fn _limit_scroll self:ref state(_UiState):mut
+		most (state.whole - (_ui_far state.view)) max 0.0
+		state.target = (state.target min most) max 0.0
+		state.scroll = (state.scroll min most) max 0.0
+
+	fn _ease_scroll self:ref state(_UiState):mut
+		self._limit_scroll state:mut
+		left state.target - state.scroll
+		if (left abs) < 0.5
+			state.scroll = state.target
+		else
+			state.scroll += left * (_ui_far (self._easing 18.0))
+
+	// The part of the way that something goes in this frame; as fast at any number of frames a second.
+	fn _easing self:ref speed(f32) -> f32
+		ret (self.delta * speed) min 1.0
+
+	// One after another along the container.
+	fn _line_up self:mut at(int) isWide(bool) x(f32) y(f32)
+		node _load (self._node at)
+		gap self._gap at
+		roomX node.w - (self._frame_width at)
+		roomY node.h - (self._padding at) * 2.0
+		used(f32) 0.0
+		count 0
+		child self._first_seen at
+		while child >= 0
+			one _ref (self._node child)
+			if isWide
+				used += one.w
+			else
+				used += one.h
+			count += 1
+			child = self._next_seen child
+		spare roomY - used - gap * (_to_f32 ((count - 1) max 0))
+		if isWide
+			spare = roomX - used - gap * (_to_f32 ((count - 1) max 0))
+		spare = spare max 0.0
+		pen(f32) 0.0
+		if node.along == _UI_CENTER or node.kind == _UI_LINE
+			pen = _ui_whole (spare * 0.5)
+		elif node.along == _UI_END
+			pen = spare
+		elif node.along == _UI_BETWEEN and count > 1
+			gap += spare / (_to_f32 (count - 1))
+		child = self._first_seen at
+		while child >= 0
+			one _load (self._node child)
+			across self._across_of at child
+			if isWide
+				self._put child (x + pen) (y + (_ui_shift across (roomY - one.h)))
+				pen += one.w + gap
+			else
+				self._put child (x + (_ui_shift across (roomX - one.w))) (y + pen)
+				pen += one.h + gap
+			child = self._next_seen child
+
+	fn _place_grid self:mut at(int) x(f32) y(f32)
+		node _load (self._node at)
+		gap self._gap at
+		cell (node.w - (self._frame_width at) - gap * (_to_f32 (node.columns - 1))) / (_to_f32 node.columns)
+		top y
+		from self._first_seen at
+		while from >= 0
+			high(f32) 0.0
+			child from
+			count 0
+			while child >= 0 and count < node.columns
+				high = high max (_ref (self._node child)).h
+				child = self._next_seen child
+				count += 1
+			after child
+			child = from
+			count = 0
+			while child != after
+				one _load (self._node child)
+				across self._across_of at child
+				self._put child (x + (cell + gap) * (_to_f32 count) + (_ui_shift across (cell - one.w))) (top + (_ui_shift across (high - one.h)))
+				child = self._next_seen child
+				count += 1
+			top += high + gap
+			from = after
+
+	// What opens stands next to its owner, on the side where there is room.
+	fn _layer_place self:mut at(int)
+		node _load (self._node at)
+		if node.kind == _UI_MODAL
+			self._put at (_ui_whole ((self.width - node.w) * 0.5)) (_ui_whole ((self.height - node.h) * 0.45))
+			ret
+		edge self._px 8.0
+		owner _load (self._node node.parent)
+		if node.owner >= 0
+			owner = _load (self._node node.owner)
+		x owner.x
+		if node.kind == _UI_TOOLTIP and owner.w > (self._px 240.0)
+			x = self.mouse.x
+		y owner.y + owner.h + (self._px 4.0)
+		above owner.y - node.h - (self._px 4.0)
+		if owner.kind == _UI_MENU and (_ref (self._node owner.parent)).kind == _UI_POPUP
+			x = owner.x + owner.w + (self._px 2.0)
+			if x + node.w > self.width - edge
+				x = owner.x - node.w - (self._px 2.0)
+			y = owner.y - (self._padding at)
+			above = y
+		if y + node.h > self.height - edge and above >= edge
+			y = above
+		x = (x min (self.width - node.w - edge)) max edge
+		y = (y min (self.height - node.h - edge)) max edge
+		self._put at (_ui_whole x) (_ui_whole y)
+
+	fn _lay_out self:mut root(int)
+		top _ref_mut (self._node root)
+		top.w = self.width
+		top.h = self.height
+		at self.nodes.len - 1
+		while at >= root
+			self._want_width at
+			self._close_node at
+			at -= 1
+		at = root
+		while at < self.nodes.len
+			self._give_widths at
+			at += 1
+		at = self.nodes.len - 1
+		while at >= root
+			self._want_height at
+			at -= 1
+		at = root
+		while at < self.nodes.len
+			self._give_heights at
+			at += 1
+		at = root
+		while at < self.nodes.len
+			self._give_places at
+			at += 1
+		self._sort_layers root
+
+	// Tooltips lie above everything else.
+	fn _sort_layers self:mut root(int)
+		self.layers._push root
+		for isTip in [false, true]
+			at root + 1
+			while at < self.nodes.len
+				node _ref (self._node at)
+				if node.isLayer and !node.isHidden and (node.kind == _UI_TOOLTIP) == isTip
+					self.layers._push at
+				at += 1
+
+	// Whatever is inside has been seen already: the parent ends after it.
+	fn _close_node self:mut at(int)
+		node _ref (self._node at)
+		if node.parent >= 0
+			parent _ref_mut (self._node node.parent)
+			parent.end = parent.end max node.end
+
+fn _ui_shift across(int) spare(f32) -> f32
+	if across == _UI_CENTER
+		ret _ui_whole (spare * 0.5)
+	if across == _UI_END
+		ret spare
+	ret 0.0

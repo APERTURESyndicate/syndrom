@@ -1,0 +1,278 @@
+// A whole program for the card: one `fn:shader`, everything it calls, its parameters and the entry `main`. Structures and
+// names that begin with `syn_` and the type `Point` come from `_GPU_HEAD` in std/gpu.synd.
+use diag
+use table
+use sema/defs as d
+use sema/program as p
+use sema/types as t
+use shader/emit
+use shader/types
+
+MOST_NUMBERS:const 63
+MOST_VIEWS:const 8
+
+SAMPLING:const raw """
+SamplerState syn_sharp : register(s2);
+static float2 syn_dx = float2(0.0, 0.0);
+static float2 syn_dy = float2(0.0, 0.0);
+float4 syn_sample(Texture2D from, bool isSmooth, float2 uv)
+{
+	float4 c;
+	if (isSmooth) c = from.SampleGrad(syn_smooth, uv, syn_dx, syn_dy);
+	else c = from.SampleGrad(syn_sharp, uv, syn_dx, syn_dy);
+	return c.a > 0.0 ? float4(c.rgb / c.a, c.a) : float4(0.0, 0.0, 0.0, 0.0);
+}
+float2 syn_normalize(float2 v) { float n = length(v); return n == 0.0 ? v : v / n; }
+float3 syn_normalize(float3 v) { float n = length(v); return n == 0.0 ? v : v / n; }
+float4 syn_normalize(float4 v) { float n = length(v); return n == 0.0 ? v : v / n; }
+"""
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+fn is_named defs(d.Defs) type(t.Type) name(str) -> bool
+	match (d.adt_of defs type)
+		some adt -> ret adt.name == name and (d.module_at defs adt.module).path == "std/math"
+		none -> ret false
+
+// Every shader is looked through, whether or not anything uses it. What a shader calls may be to blame for the same
+// mistake more than once.
+fn:pub inspect s(p.Program):mut fn_id(int)
+	got(result<unit, diag.Wrong>) look_through s:mut fn_id
+	match got:own
+		ok _ -> pass
+		err why
+			found diag.taken why:own
+			if found.code != "" and !(is_known s found)
+				s.diags add found:own
+
+fn is_known s(p.Program) found(diag.Diag) -> bool
+	for one:ref in s.diags
+		if one.message == found.message and one.span.line == found.span.line and one.span.file == found.span.file
+			ret true
+	ret false
+
+fn look_through s(p.Program):mut fn_id(int) -> result<unit, diag.Wrong>
+	it d.fn_of s.defs fn_id
+	if (d.has_marker it "compute")
+		drop (shader_of:pass s:mut fn_id it.span)
+	names types.no_names
+	drop (functions:pass s:mut fn_id names:mut)
+	ret ok
+
+// `span` is the place that needs the shader.
+fn:pub shader_of s(p.Program):mut fn_id(int) span(diag.Span) -> result<shared<p.CardShader>, diag.Wrong>
+	match (s.cardShaders get fn_id)
+		some known
+			match known
+				some made -> ret ok (made clone)
+				none -> ret err (diag.quiet span)
+		none -> pass
+	it d.fn_of s.defs fn_id
+	own own_params:pass s it span
+	s.cardShaders set fn_id none
+	names types.no_names
+	texts functions:pass s:mut fn_id names:mut
+	outside params_of:pass s it own names:mut
+	parts(list<str>) []
+	if (d.has_marker it "compute")
+		parts add "SamplerState syn_smooth : register(s1);\n{SAMPLING}"
+	else
+		parts add SAMPLING
+	parts add (names.texts clone)
+	parts add (outside.texts clone)
+	parts add texts:own
+	if (d.has_marker it "compute")
+		parts add (compute_main (types.fn_name names:mut fn_id) outside.args)
+	else
+		parts add (pixel_main (types.fn_name names:mut fn_id) (own > 1) outside.args)
+	made(shared<p.CardShader>) shared (p.CardShader own (parts join "\n"))
+	s.cardShaders set fn_id (some (made clone))
+	ret ok made:own
+
+// How many of the first parameters come from the card itself.
+fn own_params s(p.Program) it(d.Fn) span(diag.Span) -> result<int, diag.Wrong>
+	first(option<ref d.ParamDef>) it.params get 0
+	if (d.has_marker it "compute")
+		isIndex false
+		match first
+			some param -> isIndex = param.type == t.int_type
+			none -> pass
+		if !isIndex or !(t.is_unit it.gives)
+			ret err (wrong "E6001" span "`:shader:compute` starts with a number and returns nothing: `fn:shader:compute {it.name} i(int) …`")
+		ret ok 1
+	isPlace false
+	match first
+		some param -> isPlace = is_named s.defs param.type "vec2"
+		none -> pass
+	if !isPlace or !(is_named s.defs it.gives "color_linear")
+		ret err (wrong "E6001" span "`{it.name}` is a helper of other shaders; to draw you need one that starts with a position and returns a colour: `fn:shader {it.name} uv(vec2) … -> color_linear`")
+	match (it.params get 1)
+		some param
+			if (types.is_texture s.defs param.type)
+				ret ok 2
+		none -> pass
+	ret ok 1
+
+// The function and all that it calls, the called ones first.
+fn functions s(p.Program):mut root(int) names(types.Names):mut -> result<list<str>, diag.Wrong>
+	texts(list<str>) []
+	isDone(map<int, bool>)
+	visit:pass s:mut (emit.Called root (d.fn_at s.defs root).span) names:mut isDone:mut texts:mut
+	ret ok texts:own
+
+fn visit s(p.Program):mut call(emit.Called) names(types.Names):mut isDone(map<int, bool>):mut texts(list<str>):mut -> result<unit, diag.Wrong>
+	it d.fn_of s.defs call.fn_id
+	match (isDone get it.id)
+		some isOver
+			if isOver
+				ret ok
+			ret err (wrong "E6001" call.span "`{it.name}` calls itself: there is no recursion on the GPU")
+		none -> pass
+	isDone set it.id false
+	p.check_fn s:mut it.id
+	if (table.at s.fnStates it.id) == p.FnState.Failed
+		ret err (diag.quiet call.span)
+	match (s.shaders get_clone it.id)
+		some body
+			made emit.write:pass s.defs names:mut it body
+			for called in made.calls
+				visit:pass s:mut called names:mut isDone:mut texts:mut
+			texts add (made.text clone)
+		none -> ret err (diag.quiet call.span)
+	isDone set it.id true
+	ret ok
+
+struct Outside
+	texts(list<str>)
+	args(list<str>)
+
+// Numbers lie in registers of 16 bytes, one for every number or vector; the first of them belongs to the library.
+fn params_of s(p.Program) it(d.Fn) own(int) names(types.Names):mut -> result<Outside, diag.Wrong>
+	registers(list<str>) []
+	texts(list<str>) []
+	args(list<str>) []
+	views 0
+	accesses 0
+	isCompute d.has_marker it "compute"
+	for at in own..(it.params.len - 1)
+		param table.at it.params at
+		what "the parameter `{param.name}`"
+		isMut param.passing == d.Passing.Mut
+		if !(types.is_resource s.defs param.type)
+			if isMut
+				ret err (wrong "E6001" param.span "{what}: a number cannot be returned from a shader, use a Buffer for that")
+			args add (uniform:pass s.defs param what registers:mut names:mut)
+			next
+		isTexture types.is_texture s.defs param.type
+		if isMut and (!isCompute or isTexture)
+			ret err (wrong "E6001" param.span "{what}: only a Buffer can be written to, and only from `:shader:compute`")
+		number views
+		name "syn_in{views}"
+		place "t{views}"
+		if isMut
+			number = accesses
+			name = "syn_out{accesses}"
+			place = "u{accesses}"
+			accesses += 1
+		else
+			if !isCompute
+				place = "t{views + 2}"
+			views += 1
+		if number >= MOST_VIEWS
+			ret err (wrong "E6001" param.span "{what}: a shader has at most {MOST_VIEWS} textures and buffers")
+		if isTexture
+			texts add "Texture2D {name} : register({place});"
+			args add "{name}, (syn_about.x & {bit (number + 1)}) != 0"
+		else
+			item types.name_of:pass s.defs names:mut (types.item_of param.type) what param.span
+			texts add "{emit.if_mut isMut "RW"}StructuredBuffer<{item}> {name} : register({place});"
+			args add name:own
+	if registers.len > MOST_NUMBERS
+		ret err (wrong "E6001" it.span "`{it.name}`: the number parameters take {registers.len} slots, but there are {MOST_NUMBERS}")
+	all(list<str>) ["cbuffer Params : register(b0) {{ uint4 syn_about; {registers join " "} }};"]
+	all add texts:own
+	ret ok (Outside all:own args:own)
+
+fn bit power(int) -> int
+	number 1
+	for _ in 1..power
+		number *= 2
+	ret number
+
+fn is_plain defs(d.Defs) type(t.Type) -> bool
+	ret (types.scalar_of type).is_some or (types.vector_of defs type).is_some
+
+fn register_of kind(str) -> str
+	match kind
+		"int" -> ret "int4"
+		"uint" -> ret "uint4"
+		"bool" -> ret "uint4"
+		_ -> ret "float4"
+
+fn uniform defs(d.Defs) param(d.ParamDef) what(str) registers(list<str>):mut names(types.Names):mut -> result<str, diag.Wrong>
+	drop (types.name_of:pass defs names:mut param.type what param.span)
+	values(list<str>) []
+	for leaf:ref in (types.leaves_of defs param.type)
+		match leaf.type
+			t.Type.Int bits _
+				if bits == 64
+					ret err (wrong "E2101" param.span "{what}: `{d.show defs leaf.type}` cannot be passed to the GPU, use i32 or u32")
+			_ -> pass
+		kind types.scalar_of leaf.type or ""
+		name "syn_p{registers.len}"
+		registers add "{register_of kind} {name};"
+		match (types.vector_of defs leaf.type)
+			some vector -> values add "{name}.{"xyzw" slice 0 vector.parts.len or ""}"
+			none
+				if kind == "bool"
+					values add "({name}.x != 0)"
+				else
+					values add "{name}.x"
+	if (is_plain defs (t.deref_type param.type))
+		ret ok (values get_clone 0 or "0")
+	taken 0
+	ret build defs param.type values taken:mut names:mut what param.span
+
+// A structure out of the numbers that it consists of; `taken` of them are in use already.
+fn build defs(d.Defs) type(t.Type) values(list<str>) taken(int):mut names(types.Names):mut what(str) span(diag.Span) -> result<str, diag.Wrong>
+	name types.name_of:pass defs names:mut type what span
+	parts(list<str>) []
+	match (d.adt_of defs (t.deref_type type))
+		some adt
+			for field:ref in (table.at adt.variants 0).fields
+				if (is_plain defs field.type)
+					parts add (values get_clone taken or "0")
+					taken += 1
+				else
+					parts add (build:pass defs field.type values taken:mut names:mut what span)
+		none -> pass
+	ret ok "new_{name}({parts join ", "})"
+
+fn pixel_main name(str) hasPicture(bool) given(list<str>) -> str
+	args(list<str>) ["uv"]
+	if hasPicture
+		args add "syn_picture, (syn_about.x & 1) != 0"
+	args add (given clone)
+	ret """float4 main(Point p) : SV_Target
+{{
+	float2 uv = p.kind == 1 ? p.uv / (2.0 * p.shape.xy) + 0.5 : p.uv;
+	syn_dx = ddx(uv);
+	syn_dy = ddy(uv);
+	float cover = p.kind == 1 ? syn_cover(p) : 1.0;
+	float4 c = {name}({args join ", "});
+	float a = saturate(c.a) * p.tint.a * cover;
+	return float4(c.rgb * p.tint.rgb * a, a);
+}}
+"""
+
+fn compute_main name(str) given(list<str>) -> str
+	args(list<str>) ["(int)at"]
+	args add (given clone)
+	ret """[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{{
+	uint at = id.y * 4194240u + id.x;
+	if (at < syn_about.y) {name}({args join ", "});
+}}
+"""

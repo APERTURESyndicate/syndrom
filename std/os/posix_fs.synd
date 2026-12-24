@@ -1,0 +1,530 @@
+// Files and folders for std/fs on systems with the calls of POSIX.
+extern "c" "libc"
+	fn mkdir path(ptr<u8>) mode(u32) -> i32
+	fn rmdir path(ptr<u8>) -> i32
+	fn unlink path(ptr<u8>) -> i32
+	fn unlinkat folder(i32) path(ptr<u8>) flags(i32) -> i32
+	fn rename from(ptr<u8>) to(ptr<u8>) -> i32
+	fn symlink target(ptr<u8>) path(ptr<u8>) -> i32
+	fn readlink path(ptr<u8>) to(ptr<u8>) size(int) -> int
+	fn realpath path(ptr<u8>) to(ptr<u8>) -> ptr<u8>
+	fn getcwd to(ptr<u8>) size(int) -> ptr<u8>
+	fn fdopendir file(i32) -> ptr<u8>
+	fn readdir folder(ptr<u8>) -> ptr<u8>
+	fn closedir folder(ptr<u8>) -> i32
+	fn dirfd folder(ptr<u8>) -> i32
+	fn fchmod file(i32) mode(u32) -> i32
+	fn fchown file(i32) owner(u32) group(u32) -> i32
+	fn ftruncate file(i32) size(int) -> i32
+	fn futimens file(i32) times(ptr<int>) -> i32
+	fn close file(i32) -> i32
+	fn strlen text(ptr<u8>) -> int
+
+_os_fs_SEPARATOR:const "/"
+
+// Codes of errors that are the same everywhere.
+_os_fs_NOTHING(u32):const 2
+_os_fs_TAKEN(u32):const 17
+_os_fs_OTHER_DISK(u32):const 18
+_os_fs_NO_FOLDER(u32):const 20
+_os_fs_IS_FOLDER(u32):const 21
+
+// Kinds of files among the bits of the mode.
+_os_fs_KINDS:const 0xF000
+_os_fs_FOLDER:const 0x4000
+_os_fs_FILE:const 0x8000
+_os_fs_LINK:const 0xA000
+
+_os_fs_ROOM:const 4096
+
+fn:inline _os_fs_is_sep byte(u8) -> bool
+	ret byte == 47
+
+fn _os_fs_root_len path(str):ref -> int
+	if path.len > 0 and (path._byte 0) == 47
+		ret 1
+	ret 0
+
+fn:inline _os_fs_is mode(int) kind(int) -> bool
+	ret (_and mode _os_fs_KINDS) == kind
+
+// The path for the system. It goes there as it is written: a `..` after a link means what is above the target.
+fn:safe _os_fs_named path(str):ref -> buf<u8>
+	if path.len == 0
+		fail Error.IO "empty path"
+	if path has "\u{0}"
+		fail Error.IO "there is a zero character in the path"
+	ret _os_path path
+
+// A path that the system has given. One that is no text is refused: with other signs in it, it would lead elsewhere.
+fn:safe _os_fs_text from(ptr<u8>) what(str):ref -> str
+	size strlen from
+	if (_utf8_until from size) < size
+		fail Error.IO "{what}: the path is not UTF-8: {_os_text from}"
+	ret _str_of from size
+
+// The path from the root, with `.` and `..` resolved as text.
+fn:safe _os_fs_full path(str):ref -> str
+	drop (_os_fs_named:pass path)
+	out ""
+	if (path._byte 0) != 47
+		out = _os_fs_current_dir:pass
+		if out.len == 1
+			out = ""
+	at 0
+	while at < path.len
+		from at
+		while at < path.len and (path._byte at) != 47
+			at += 1
+		size at - from
+		at += 1
+		if size == 0 or (size == 1 and (path._byte from) == 46)
+			next
+		if size == 2 and (path._byte from) == 46 and (path._byte (from + 1)) == 46
+			while out.len > 0 and (out._byte (out.len - 1)) != 47
+				out.len -= 1
+			if out.len > 0
+				out.len -= 1
+			next
+		out._put_byte 47
+		out._put (_at path.data from) size
+	if out.len == 0
+		out._put_byte 47
+	ret out
+
+// The path from the root to what the system itself finds by this one: folders above the last name may be links.
+fn:safe _os_fs_real path(str):ref -> str
+	size path.len
+	while size > 1 and (path._byte (size - 1)) == 47
+		size -= 1
+	from size
+	while from > 0 and (path._byte (from - 1)) != 47
+		from -= 1
+	name _str_of (_at path.data from) (size - from)
+	if name.len == 0 or name == "." or name == ".."
+		ret _os_fs_follow:pass path path
+	above "."
+	if from > 0
+		above = _str_of path.data from
+	real _os_fs_follow:pass above path
+	if real == "/"
+		ret "/{name}"
+	ret "{real}/{name}"
+
+fn:safe _os_fs_follow path(str):ref what(str):ref -> str
+	named _os_fs_named:pass path
+	room _buf_new<u8> _os_fs_ROOM
+	if _is_null (realpath named.items.data room.items.data)
+		fail _os_error what _os_code
+	ret _os_fs_text:pass room.items.data what
+
+// These two together tell a file from every other one.
+struct:copy _os_fs_Identity
+	device(int)
+	number(int)
+
+fn:safe _os_fs_identity path(str):ref -> _os_fs_Identity
+	named _os_fs_named:pass path
+	found _sys_stat _sys_HERE named.items.data true
+	if found.mode == 0
+		fail _os_error path _os_code
+	ret _os_fs_Identity found.device found.number
+
+fn:safe _os_fs_is_link path(str):ref -> bool
+	found _os_fs_attributes:pass path
+	ret found >= 0 and (_and found 0x400) != 0
+
+// Whether two full paths name one file.
+fn _os_fs_is_one a(str):ref b(str):ref -> bool
+	ret a == b
+
+// Whether the program stands in this folder or below it.
+fn:safe _os_fs_is_around path(str):ref -> bool
+	named _os_path path
+	target _sys_stat _sys_HERE named.items.data false
+	room _buf_new<u8> _os_fs_ROOM
+	here room.items.data
+	if _is_null (getcwd here _os_fs_ROOM)
+		code _os_code
+		// A folder that has been deleted has no name and is in nobody's way.
+		if code == _os_fs_NOTHING
+			ret false
+		fail _os_error "the working folder" code
+	size strlen here
+	at 0
+	while at < size and target.mode != 0
+		at += 1
+		if at == 1 or at == size or (_load (_at here at)) == 47
+			above _os_path (_view here at)
+			found _sys_stat _sys_HERE above.items.data true
+			if found.number == target.number and found.device == target.device
+				ret true
+	ret false
+
+fn _os_fs_bits found(_sys_Stat) -> int
+	bits 0
+	if _os_fs_is found.mode _os_fs_FOLDER
+		bits = 0x10
+	if (_and found.mode 0x80) == 0
+		bits += 1
+	ret bits
+
+// The attributes of what the path names, or -1 when there is nothing. The numbers are those of Windows: 1 - only for
+// reading, 0x10 - a folder, 0x400 - a link, with 0x10 when it leads to a folder. A link that leads nowhere is there too.
+fn:safe _os_fs_attributes path(str):ref -> int
+	named _os_fs_named:pass path
+	found _sys_stat _sys_HERE named.items.data false
+	if found.mode == 0
+		code _os_code
+		if code == _os_fs_NOTHING or code == _os_fs_NO_FOLDER
+			ret -1
+		fail _os_error path code
+	if !(_os_fs_is found.mode _os_fs_LINK)
+		ret _os_fs_bits found
+	target _sys_stat _sys_HERE named.items.data true
+	if target.mode == 0
+		ret 0x400
+	ret 0x400 + (_os_fs_bits target)
+
+struct _os_fs_Stat
+	attributes(int)
+	size(int)
+	// Nanoseconds since 1970.
+	modified(int)
+
+fn:safe _os_fs_stat path(str):ref -> _os_fs_Stat
+	named _os_fs_named:pass path
+	found _sys_stat _sys_HERE named.items.data true
+	if found.mode == 0
+		fail _os_error path _os_code
+	ret _os_fs_Stat (_os_fs_bits found) found.size found.modified
+
+struct _os_fs_Entry
+	name(str)
+	isDir(bool)
+	// A symbolic link; it is no folder, wherever it leads.
+	isLink(bool)
+
+impl Ord for _os_fs_Entry
+	fn cmp self:ref other(_os_fs_Entry):ref -> int
+		ret self.name.cmp other.name
+
+// An open folder that is being read.
+struct _os_fs_Folder
+	dir(ptr<u8>)
+
+impl Drop for _os_fs_Folder
+	fn drop self:mut
+		closedir self.dir
+
+impl _os_fs_Folder
+	fn:inline _number self:ref -> i32
+		ret dirfd self.dir
+
+	// About what has this name in it; a link is not followed.
+	fn _look self:ref name(str):ref -> _sys_Stat
+		named _os_path name
+		ret _sys_stat self._number named.items.data false
+
+fn:safe _os_fs_enter path(str):ref -> _os_fs_Folder
+	named _os_fs_named:pass path
+	ret _os_fs_folder:pass (_os_fs_open_folder _sys_HERE named.items.data 0) path
+
+// A folder inside of an open one, and nothing else: a link that has taken its place is refused.
+fn:safe _os_fs_enter_inner folder(_os_fs_Folder):ref name(str):ref path(str):ref -> _os_fs_Folder
+	named _os_path name
+	ret _os_fs_folder:pass (_os_fs_open_folder (dirfd folder.dir) named.items.data _sys_NO_FOLLOW) path
+
+// On a disk of the network even this may be cut short by a signal.
+fn _os_fs_open_folder above(i32) name(ptr<u8>) flags(int) -> i32
+	loop
+		number _sys_open_at above name (_cast<i32, int> (_sys_FOLDER + _sys_CLOSE_ON_EXEC + flags))
+		if number >= 0 or _sys_errno != 4 or (_has_tasks and _must_leave)
+			ret number
+
+// What has been opened, or the failure of that.
+fn:safe _os_fs_folder number(i32) path(str):ref -> _os_fs_Folder
+	if number < 0
+		fail _os_error path _os_code
+	dir fdopendir number
+	if _is_null dir
+		code _os_code
+		close number
+		fail _os_error path code
+	ret _os_fs_Folder dir
+
+// Everything in the folder but `.` and `..`. The names are the bytes that the disk has, which need not be text.
+fn:safe _os_fs_read_folder folder(_os_fs_Folder):ref path(str):ref -> list<_os_fs_Entry>
+	found(list<_os_fs_Entry>) []
+	loop
+		_go_on:pass
+		// The end of the folder and a failure differ by the code alone.
+		_sys_set_errno 0
+		entry readdir folder.dir
+		if _is_null entry
+			code _os_code
+			if code != 0
+				fail _os_error path code
+			ret found
+		from _at entry _sys_ENTRY_NAME
+		size strlen from
+		if (_load from) == 46 and (size == 1 or (size == 2 and (_load (_at from 1)) == 46))
+			next
+		kind _load (_at entry _sys_ENTRY_KIND)
+		isDir kind == 4
+		isLink kind == 10
+		// Not every disk says it at once.
+		if kind == 0
+			one _sys_stat (dirfd folder.dir) from false
+			isDir = _os_fs_is one.mode _os_fs_FOLDER
+			isLink = _os_fs_is one.mode _os_fs_LINK
+		found add (_os_fs_Entry (_str_of from size) isDir isLink)
+
+fn:safe _os_fs_entries path(str):ref -> list<_os_fs_Entry>
+	folder _os_fs_enter:pass path
+	ret _os_fs_entries_of:pass folder path
+
+// The same in the order of the names. All of them are text: whoever asks goes on with these names, and one with other
+// signs in it could be that of another file.
+fn:safe _os_fs_entries_of folder(_os_fs_Folder):ref path(str):ref -> list<_os_fs_Entry>
+	found _os_fs_read_folder:pass folder path
+	for entry:ref in found
+		if !(_os_fs_is_text entry.name)
+			fail Error.IO "{path}: the name is not UTF-8: {_clean_text entry.name.data entry.name.len}"
+	found sort
+	ret found
+
+fn:inline _os_fs_is_text name(str):ref -> bool
+	ret (_utf8_until name.data name.len) == name.len
+
+// A folder that is there already is no mistake; false when its parent is missing.
+fn:safe _os_fs_make_dir path(str):ref -> bool
+	named _os_fs_named:pass path
+	if (mkdir named.items.data 0x1FF) == 0
+		ret true
+	code _os_code
+	if code == _os_fs_NOTHING
+		ret false
+	found _os_fs_attributes:safe path or 0
+	if found >= 0 and (_and found 0x10) != 0
+		ret true
+	fail _os_error path code
+
+// A folder that only this user can look into; false when the name is taken.
+fn:safe _os_fs_make_new path(str):ref -> bool
+	named _os_fs_named:pass path
+	if (mkdir named.items.data 0x1C0) == 0
+		ret true
+	code _os_code
+	if code == _os_fs_TAKEN
+		ret false
+	fail _os_error path code
+
+// Closed whatever happens.
+struct _os_fs_Open
+	file(ptr<u8>)
+
+impl Drop for _os_fs_Open
+	fn drop self:mut
+		if !(_is_null self.file)
+			_os_close self.file
+
+fn:safe _os_fs_copy from(str):ref to(str):ref overwrite(bool)
+	_os_fs_copy_to:pass from to overwrite false
+
+// As `cp` does, the new file gets the permissions of the old one and a time of its own; with `isSame` also its time.
+fn:safe _os_fs_copy_to from(str):ref to(str):ref overwrite(bool) isSame(bool)
+	what "{from} -> {to}"
+	source_name _os_fs_named:pass from
+	target_name _os_fs_named:pass to
+	source _os_fs_Open (_os_fs_file:pass source_name 0 0 what)
+	old _sys_stat_file (_os_number source.file)
+	if _os_fs_is old.mode _os_fs_FOLDER
+		fail _os_error what _os_fs_IS_FOLDER
+	flags _sys_CREATE + 1
+	if !overwrite
+		flags += _sys_EXCLUSIVE
+	target _os_fs_Open (_os_fs_file:pass target_name flags (_and old.mode 0x1FF) what)
+	number _os_number target.file
+	made _sys_stat_file number
+	if made.number == old.number and made.device == old.device
+		fail Error.IO "{what}: these are one and the same file"
+	match _os_fs_fill:safe source.file target.file old what isSame
+		ok _ -> pass
+		err wrong
+			_os_fs_take_back target_name made
+			fail wrong
+	target.file = _null<u8>
+	// Some disks say only now that there was no room.
+	if (close number) != 0 and _os_code != 4
+		code _os_code
+		_os_fs_take_back target_name made
+		fail _os_error what code
+
+// Half a file helps nobody. What is no file, a device for one, stays.
+fn _os_fs_take_back name(buf<u8>):ref made(_sys_Stat)
+	now _sys_stat _sys_HERE name.items.data true
+	if (_os_fs_is made.mode _os_fs_FILE) and now.number == made.number and now.device == made.device
+		unlink name.items.data
+
+fn:safe _os_fs_file name(buf<u8>):ref flags(int) mode(int) what(str):ref -> ptr<u8>
+	loop
+		number _sys_open name.items.data (_cast<i32, int> (flags + _sys_CLOSE_ON_EXEC)) (_cast<u32, int> mode)
+		if number >= 0
+			ret _os_file number
+		code _os_code
+		_go_on:pass
+		if code != 4
+			fail _os_error what code
+
+fn:safe _os_fs_fill from(ptr<u8>) to(ptr<u8>) old(_sys_Stat) what(str):ref isSame(bool)
+	source _os_number from
+	number _os_number to
+	ftruncate number 0
+	loop
+		_go_on:pass
+		if (_sys_copy_part source number 8388608) <= 0
+			break
+	// The rest of it, or all when the system cannot copy these two by itself.
+	block _buf_new<u8> 262144
+	loop
+		_go_on:pass
+		got _os_read:pass from what block.items.data 262144
+		if got == 0
+			break
+		_os_write:pass to what block.items.data got
+	if isSame
+		// A file that works with the rights of its owner does so only while it still belongs to them.
+		made _sys_stat_file number
+		bits 0x1FF
+		if (made.owner == old.owner and made.group == old.group) or (fchown number old.owner old.group) == 0
+			bits = 0xFFF
+		fchmod number (_cast<u32, int> (_and old.mode bits))
+		_os_fs_stamp number old.modified
+
+// Sets when an open file was written last; a time that the system refuses is left alone.
+fn _os_fs_stamp file(i32) unixNs(int)
+	seconds unixNs / 1000000000
+	nanos unixNs % 1000000000
+	if nanos < 0
+		seconds -= 1
+		nanos += 1000000000
+	times(array<int, 4>)
+	_store (_at times._first 1) _sys_OMIT
+	_store (_at times._first 2) seconds
+	_store (_at times._first 3) nanos
+	futimens file times._first
+
+fn:safe _os_fs_move from(str):ref to(str):ref overwrite(bool)
+	source _os_fs_named:pass from
+	target _os_fs_named:pass to
+	if _os_fs_rename source target overwrite
+		ret
+	code _os_code
+	if code != _os_fs_OTHER_DISK
+		fail _os_error "{from} -> {to}" code
+	_os_fs_carry:pass from to source target overwrite
+
+fn _os_fs_rename source(buf<u8>):ref target(buf<u8>):ref overwrite(bool) -> bool
+	if overwrite
+		ret (rename source.items.data target.items.data) == 0
+	if (_sys_rename_new source.items.data target.items.data) == 0
+		ret true
+	if _sys_errno != _sys_UNKNOWN
+		ret false
+	// This disk cannot refuse a name by itself, so there is a moment in which somebody may take it.
+	if (_sys_stat _sys_HERE target.items.data false).mode != 0
+		_sys_set_errno (_cast<i32, u32> _os_fs_TAKEN)
+		ret false
+	ret (rename source.items.data target.items.data) == 0
+
+// To another disk a file goes as a copy under a name of its own, which then takes the place of the target at once.
+fn:safe _os_fs_carry from(str):ref to(str):ref source(buf<u8>):ref target(buf<u8>):ref overwrite(bool)
+	what "{from} -> {to}"
+	mode (_sys_stat _sys_HERE source.items.data false).mode
+	if !(_os_fs_is mode _os_fs_FILE) and !(_os_fs_is mode _os_fs_LINK)
+		fail _os_error what _os_fs_OTHER_DISK
+	if !overwrite and (_sys_stat _sys_HERE target.items.data false).mode != 0
+		fail _os_error what _os_fs_TAKEN
+	part "{to}.{_os_entropy}.part"
+	made _os_path part
+	if _os_fs_is mode _os_fs_LINK
+		_os_fs_copy_link:pass source made what
+	else
+		_os_fs_copy_to:pass from part false true
+	if !(_os_fs_rename made target overwrite)
+		code _os_code
+		unlink made.items.data
+		fail _os_error what code
+	if (unlink source.items.data) != 0
+		fail _os_error from _os_code
+
+fn:safe _os_fs_copy_link source(buf<u8>):ref made(buf<u8>):ref what(str):ref
+	room _buf_new<u8> _os_fs_ROOM
+	size readlink source.items.data room.items.data (_os_fs_ROOM - 1)
+	if size < 0
+		fail _os_error what _os_code
+	_store (_at room.items.data size) 0
+	if (symlink room.items.data made.items.data) != 0
+		fail _os_error what _os_code
+
+fn:safe _os_fs_delete path(str):ref isDir(bool)
+	named _os_fs_named:pass path
+	done(i32) -1
+	if isDir
+		done = rmdir named.items.data
+	// A link to a folder goes like any other file.
+	if !isDir or (done != 0 and _os_code == _os_fs_NO_FOLDER)
+		done = unlink named.items.data
+	if done != 0
+		fail _os_error path _os_code
+
+// Nothing is needed here: a file is deleted whatever it permits, and folders are opened up by `_os_fs_empty`.
+fn:safe _os_fs_make_writable _path(str):ref
+	pass
+
+// Deletes what lies in the folder. Every folder is held open and never entered through a link, so whoever renames
+// something here meanwhile cannot lead the deletion elsewhere.
+fn:safe _os_fs_empty path(str):ref
+	named _os_fs_named:pass path
+	folder _os_fs_enter_firmly:pass _sys_HERE named.items.data path
+	_os_fs_clear:pass folder path
+
+fn:safe _os_fs_clear folder(_os_fs_Folder):ref path(str):ref
+	number dirfd folder.dir
+	mode (_sys_stat_file number).mode
+	if (_and mode 0xC0) != 0xC0
+		fchmod number (_cast<u32, int> (_or (_and mode 0xFFF) 0x1C0))
+	entries _os_fs_read_folder:pass folder path
+	for entry:ref in entries
+		_go_on:pass
+		name _os_path entry.name
+		flags(i32) 0
+		if entry.isDir
+			inner "{path}/{entry.name}"
+			below _os_fs_enter_firmly:pass number name.items.data inner
+			_os_fs_clear:pass below inner
+			flags = _sys_AS_FOLDER
+		if (unlinkat number name.items.data flags) != 0 and _os_code != _os_fs_NOTHING
+			fail _os_error "{path}/{entry.name}" _os_code
+
+// A folder that may not be read is made one that may.
+fn:safe _os_fs_enter_firmly above(i32) name(ptr<u8>) path(str):ref -> _os_fs_Folder
+	number _os_fs_open_folder above name _sys_NO_FOLLOW
+	if number < 0 and _sys_errno == _sys_FORBIDDEN
+		number = _sys_open_up above name
+		while number < 0 and _sys_errno == 4 and !(_has_tasks and _must_leave)
+			number = _sys_open_up above name
+	ret _os_fs_folder:pass number path
+
+fn:safe _os_fs_current_dir -> str
+	room _buf_new<u8> _os_fs_ROOM
+	if _is_null (getcwd room.items.data _os_fs_ROOM)
+		fail _os_error "the working folder" _os_code
+	ret _os_fs_text:pass room.items.data "the working folder"
+
+fn:safe _os_fs_temp_dir -> str
+	given _os_env_raw "TMPDIR"
+	if (_is_null given) or (_load given) == 0
+		ret "/tmp"
+	ret _os_fs_text:pass given "TMPDIR"

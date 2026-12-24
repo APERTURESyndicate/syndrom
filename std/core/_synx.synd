@@ -1,0 +1,853 @@
+// SYNX 3.7: the reader of the text. It goes over the bytes line by line and copies only keys and values.
+_SYNX_BYTES:const 16777216
+_SYNX_LINES:const 2000000
+_SYNX_DEPTH:const 128
+_SYNX_BLOCK:const 1048576
+_SYNX_ITEMS:const 1048576
+_SYNX_SEGMENTS:const 512
+// In `field.place`: the rest is the number of a declaration, not a line.
+_SYNX_DECLARED(u32):const 0x80000000
+
+// A record or a list that is still being read. Where it belongs stands a list of the length -(number + 1);
+// should the key be given another value meanwhile, nobody waits for the node any more and it is dropped.
+struct _SynxNode
+	isList(bool)
+	all(fields<SynxValue>)
+	items(list<SynxValue>)
+	home(int)
+	at(int)
+
+struct _SynxFrame
+	indent(int)
+	node(int)
+	isItem(bool)
+
+// A list that takes items: the indent and the place of its key; the node is -1 once the key holds something else.
+struct _SynxOpen
+	indent(int)
+	home(int)
+	at(int)
+	node(int)
+
+// What stands beside a key: `key(hint)[rules]:markers`.
+struct _SynxDecl
+	line(int)
+	hint(option<str>)
+	rules(option<str>)
+	markers(option<str>)
+
+struct:copy _SynxPart
+	from(int)
+	to(int)
+
+// What the lines beginning with `!` have said.
+struct:copy _SynxFlags
+	isActive(bool)
+	isLocked(bool)
+	isLlm(bool)
+	isTool(bool)
+	isSchema(bool)
+	// The compiler reads the file: nothing is asked of the environment.
+	isStatic(bool)
+
+struct _SynxReader
+	data(ptr<u8>)
+	size(int)
+	at(int)
+	line(int)
+	// Off for the blocks of SYNXL: their lines are data and give no orders.
+	hasDirectives(bool)
+	flags(_SynxFlags)
+	// The line of the first `!include`.
+	include(int)
+	nodes(list<_SynxNode>)
+	frames(list<_SynxFrame>)
+	open(list<_SynxOpen>)
+	decls(list<_SynxDecl>)
+	// The parts of the key line read last; `from` is -1 where there is none.
+	key(_SynxPart)
+	hint(_SynxPart)
+	rules(_SynxPart)
+	markers(_SynxPart)
+	value(_SynxPart)
+	// Of the line found by `_peek`.
+	nextIndent(int)
+	isNextItem(bool)
+	problem(option<Error>)
+
+// A value out of a binary file has no line: 0.
+fn:cold _synx_error line(int) what(str):ref -> Error
+	if line == 0
+		ret Error.Decode "SYNX: {what}"
+	ret Error.Decode "SYNX, line {line}: {what}"
+
+fn _synx_reader text(str):ref -> _SynxReader
+	none_ _SynxPart (-1) (-1)
+	flags _SynxFlags false false false false false false
+	reader _SynxReader text.data text.len 0 0 true flags 0 [] [] [] [] none_ none_ none_ none_ none_ 0 false none
+	// A mark of the byte order in front is no part of the text.
+	if text.len >= 3 and (text._byte 0) == 0xEF and (text._byte 1) == 0xBB and (text._byte 2) == 0xBF
+		reader.data = _at text.data 3
+		reader.size -= 3
+	ret reader
+
+// How many bytes the white space at this place takes; 0 when there is none.
+fn:inline _synx_space data(ptr<u8>) at(int) -> int
+	byte _load (_at data at)
+	if byte <= 32
+		if byte == 32 or (byte >= 9 and byte <= 13)
+			ret 1
+		ret 0
+	if byte < 0x80
+		ret 0
+	if _is_space (_code_at (_at data at))
+		ret _width byte
+	ret 0
+
+fn _synx_trim_start data(ptr<u8>) from(int) to(int) -> int
+	at from
+	while at < to
+		width _synx_space data at
+		if width == 0
+			break
+		at += width
+	ret at
+
+fn _synx_trim_end data(ptr<u8>) from(int) to(int) -> int
+	at to
+	while at > from
+		before at - 1
+		while before > from and (_bit_cast<i8, u8> (_load (_at data before))) < -64
+			before -= 1
+		if (_synx_space data before) == 0
+			break
+		at = before
+	ret at
+
+fn _synx_trim text(str):ref -> str
+	from _synx_trim_start text.data 0 text.len
+	to _synx_trim_end text.data from text.len
+	ret _str_of (_at text.data from) (to - from)
+
+fn _synx_is data(ptr<u8>) from(int) to(int) word(str):ref -> bool
+	ret to - from == word.len and (_compare_mem (_at data from) word.data word.len) == 0
+
+fn _synx_starts data(ptr<u8>) from(int) to(int) word(str):ref -> bool
+	ret to - from >= word.len and (_compare_mem (_at data from) word.data word.len) == 0
+
+// The next line break, or `size`.
+fn:inline _synx_line_end data(ptr<u8>) from(int) size(int) -> int
+	at from
+	while size - at >= 8
+		word _xor (_load64 (_at data at)) 0x0A0A0A0A0A0A0A0A
+		found _and (_and (_wrap_sub word 0x0101010101010101) (_xor word 0xFFFFFFFFFFFFFFFF)) 0x8080808080808080
+		if found != 0
+			ret at + (_shr (_trailing_zeros found) 3)
+		at += 8
+	while at < size and (_load (_at data at)) != 10
+		at += 1
+	ret at
+
+// Where a value ends: at the first ` #` or ` //`, without the white space before it.
+fn _synx_value_end data(ptr<u8>) from(int) to(int) -> int
+	cut to
+	at from
+	while at < to - 1
+		if (_load (_at data at)) == 32
+			next_ _load (_at data (at + 1))
+			if next_ == 35 or (next_ == 47 and at + 2 < to and (_load (_at data (at + 2))) == 47)
+				cut = at
+				break
+		at += 1
+	ret _synx_trim_end data from cut
+
+fn _synx_is_reserved data(ptr<u8>) from(int) to(int) -> bool
+	size to - from
+	if size != 9 and size != 11
+		ret false
+	ret (_synx_is data from to "__proto__") or (_synx_is data from to "constructor") or (_synx_is data from to "prototype")
+
+// The number of the segment `name` between the colons, -1 when it is not there.
+fn _synx_segment text(str):ref name(str):ref -> int
+	from 0
+	number 0
+	while number < _SYNX_SEGMENTS
+		to from
+		while to < text.len and (text._byte to) != 58
+			to += 1
+		if _synx_is text.data from to name
+			ret number
+		if to == text.len
+			break
+		from = to + 1
+		number += 1
+	ret -1
+
+fn _synx_whole_node home(int) at(int) isList(bool) -> _SynxNode
+	ret _SynxNode isList (_fields_new<SynxValue> 0 0) [] home at
+
+fn:inline _synx_waiting node(int) -> SynxValue
+	ret SynxValue.List (list<SynxValue> (_alloc<SynxValue> 0) (-1 - node) 0)
+
+impl _SynxReader
+	fn:cold _bad self:mut what(str):ref -> bool
+		self.problem = some (_synx_error self.line what)
+		ret false
+
+	fn:cold _too_much self:mut what(str):take -> bool
+		self.problem = some (Error.Truncated "SYNX, line {self.line}: {what}")
+		ret false
+
+	fn:inline _part self:ref part(_SynxPart) -> str
+		ret _view (_at self.data part.from) (part.to - part.from)
+
+	fn _option self:ref part(_SynxPart) -> option<str>
+		if part.from < 0
+			ret none
+		ret some (_view (_at self.data part.from) (part.to - part.from))
+
+	// Reads the text to its end; false after a mistake.
+	fn _read self:mut -> bool
+		if self.size > _SYNX_BYTES
+			ret self._too_much "the text is larger than 16 MiB"
+		self.nodes._push (_synx_whole_node (-1) 0 false)
+		self.frames._push (_SynxFrame (-1) 0 false)
+		data self.data
+		size self.size
+		isComment false
+		// The lines under a refused key go with it.
+		dropped -1
+		// The open block of `|`: the indent of its key, -1 when there is none.
+		block -1
+		blockNode 0
+		blockAt 0
+		blockText _str_new 0
+		hasBlockLine false
+		keepsIndent false
+		base -1
+		while self.at <= size
+			start self.at
+			self.line += 1
+			if self.line > _SYNX_LINES
+				ret self._too_much "more than 2,000,000 lines"
+			a start
+			first(u8) 10
+			while a < size
+				first = _load (_at data a)
+				if first == 10
+					break
+				width _synx_space data a
+				if width == 0
+					break
+				a += width
+			if a >= size or first == 10
+				self.at = a + 1
+				next
+			indent a - start
+			end _synx_line_end data a size
+			self.at = end + 1
+			to _synx_trim_end data a end
+			if dropped >= 0
+				if indent > dropped
+					next
+				dropped = -1
+			if block >= 0
+				// Everything deeper than the key is text, comments and directives included.
+				if indent > block
+					from a
+					if keepsIndent
+						if base < 0
+							base = indent
+						strip indent min base
+						from = start
+						while from - start < strip and from < a
+							from += _width (_load (_at data from))
+					if hasBlockLine
+						blockText._put_byte 10
+					hasBlockLine = true
+					if blockText.len + (to - from) > _SYNX_BLOCK
+						ret self._too_much "a text block is larger than 1 MiB"
+					blockText._put (_at data from) (to - from)
+					next
+				self._close_block blockNode blockAt blockText
+				block = -1
+			if first == 35
+				if _synx_is data a to "###"
+					isComment = !isComment
+				elif !isComment and self.hasDirectives and (_synx_starts data a to "#!mode:")
+					self.flags.isActive = _synx_is data (_synx_trim_start data (a + 7) to) to "active"
+				next
+			if isComment
+				next
+			if first == 33
+				if !self.hasDirectives
+					next
+				if self._directive a to
+					next
+			if first == 47 and a + 1 < end and (_load (_at data (a + 1))) == 47
+				next
+			if first == 45 and to - a > 1 and (_load (_at data (a + 1))) == 32
+				if !(self._item indent (a + 2) to)
+					ret false
+				next
+			// A line that is no item closes the lists at or right of it, and the items above.
+			if self.open.len > 0 and indent <= (_load (_at self.open.data (self.open.len - 1))).indent
+				while self.open.len > 0 and indent <= (_load (_at self.open.data (self.open.len - 1))).indent
+					self.open.len -= 1
+				while self.frames.len > 1
+					top _load (_at self.frames.data (self.frames.len - 1))
+					if !top.isItem or top.indent < indent
+						break
+					self.frames.len -= 1
+			if !(self._scan a to)
+				next
+			if _synx_is_reserved data self.key.from self.key.to
+				dropped = indent
+				next
+			self._pop indent
+			parent (_load (_at self.frames.data (self.frames.len - 1))).node
+			if self.value.from == self.value.to
+				if !(self._container parent indent)
+					ret false
+				next
+			sign _load (_at data self.value.from)
+			length self.value.to - self.value.from
+			if sign == 124 and (length == 1 or (length == 2 and (_load (_at data (self.value.from + 1))) == 43))
+				blockNode = parent
+				blockAt = self._put parent (SynxValue.Text "")
+				block = indent
+				blockText.len = 0
+				hasBlockLine = false
+				keepsIndent = length == 2
+				base = -1
+				next
+			value self._cast self.value
+			drop (self._put parent value)
+		if block >= 0
+			self._close_block blockNode blockAt blockText
+		ret true
+
+	fn _close_block self:mut node(int) at(int) text(str):ref
+		place self._slot node at
+		_drop_at place
+		_store place (SynxValue.Text (_str_of text.data text.len))
+
+	fn _directive self:mut from(int) to(int) -> bool
+		data self.data
+		if _synx_is data from to "!active"
+			self.flags.isActive = true
+		elif _synx_is data from to "!lock"
+			self.flags.isLocked = true
+		elif _synx_is data from to "!llm"
+			self.flags.isLlm = true
+		elif _synx_is data from to "!tool"
+			self.flags.isTool = true
+		elif _synx_is data from to "!schema"
+			self.flags.isSchema = true
+		elif _synx_starts data from to "!include "
+			if self.include == 0
+				self.include = self.line
+		else
+			ret _synx_starts data from to "!use "
+		ret true
+
+	// Where the value of an entry lies: only until the next one is put into the same node.
+	fn _slot self:mut node(int) at(int) -> ptr<SynxValue>
+		home _ref_mut (_at self.nodes.data node)
+		if home.isList
+			ret _at home.items.data at
+		entry _ref_mut (_at home.all.data at)
+		ret _addr_mut entry.value:mut
+
+	fn _pop self:mut indent(int)
+		while self.frames.len > 1 and (_load (_at self.frames.data (self.frames.len - 1))).indent >= indent
+			self.frames.len -= 1
+
+	// Puts the value under the key read last and gives the number of the entry. A repeated key keeps its place
+	// and, unless the line declares something, what was declared for it before.
+	fn _put self:mut node(int) value(SynxValue):take -> int
+		key self._part self.key
+		place _cast<u32, int> self.line
+		if self.flags.isActive and (self.hint.from >= 0 or self.rules.from >= 0 or self.markers.from >= 0)
+			place = _or (_cast<u32, int> self.decls.len) _SYNX_DECLARED
+			made _SynxDecl self.line (self._option self.hint) (self._option self.rules) (self._option self.markers)
+			self.decls._push made
+		home _ref_mut (_at self.nodes.data node)
+		at home.all._index_of key
+		if at < 0
+			at = home.all.len
+			home.all._push (field<SynxValue> key value place false)
+			ret at
+		// What the last of the lines wins at run time is a slip in a file that is built into the program.
+		if self.flags.isStatic and self.problem.is_none
+			self.problem = some (_synx_error self.line "`{key}` is already above: a key is written once")
+		entry _ref_mut (_at home.all.data at)
+		entry.value = value
+		// Under a record of SYNXL a key belongs to the line that named it first.
+		if place >= _SYNX_DECLARED or (entry.place < _SYNX_DECLARED and self.hasDirectives)
+			entry.place = place
+		// The lists this key held are open no more.
+		number 0
+		while number < self.open.len
+			list _ref_mut (_at self.open.data number)
+			if list.home == node and list.at == at
+				list.node = -1
+			number += 1
+		ret at
+
+	fn _add_node self:mut home(int) at(int) isList(bool) -> int
+		made self.nodes.len
+		self.nodes._push (_synx_whole_node home at isList)
+		ret made
+
+	// A key without a value opens a record, or a list when its markers or the next line say so.
+	fn _container self:mut parent(int) indent(int) -> bool
+		isList false
+		if self.markers.from >= 0
+			markers self._part self.markers
+			isList = (_synx_segment markers "random") >= 0 or (_synx_segment markers "unique") >= 0 or (_synx_segment markers "geo") >= 0 or (_synx_segment markers "join") >= 0
+		if !isList
+			isList = self._peek and self.isNextItem
+		made self.nodes.len
+		at self._put parent (_synx_waiting made)
+		drop (self._add_node parent at isList)
+		if isList
+			// A list of this very key that is still open takes its items into the new one.
+			number 0
+			while number < self.open.len
+				list _ref_mut (_at self.open.data number)
+				if list.home == parent and list.at == at
+					list.node = made
+				number += 1
+			self.open._push (_SynxOpen indent parent at made)
+			ret true
+		if self.frames.len >= _SYNX_DEPTH
+			ret self._bad "nesting is deeper than 128 levels"
+		self.frames._push (_SynxFrame indent made false)
+		ret true
+
+	fn _item self:mut indent(int) from(int) to(int) -> bool
+		data self.data
+		accepting self.open.len
+		while accepting > 0 and indent < (_load (_at self.open.data (accepting - 1))).indent
+			accepting -= 1
+		if accepting > 0 and indent > (_load (_at self.open.data (accepting - 1))).indent
+			self.open.len = accepting
+		if self.open.len == 0
+			ret true
+		list _load (_at self.open.data (self.open.len - 1))
+		if indent <= list.indent
+			ret true
+		self._pop indent
+		if list.node < 0
+			ret true
+		count (_ref (_at self.nodes.data list.node)).items.len
+		if count >= _SYNX_ITEMS
+			ret self._too_much "a list has more than 1,048,576 elements"
+		start _synx_trim_start data from to
+		end _synx_value_end data start to
+		// An item is a record when the next line of content is deeper and no item itself.
+		if !self._peek or self.nextIndent <= indent or self.isNextItem
+			value self._cast (_SynxPart start end)
+			items _ref_mut (_at self.nodes.data list.node)
+			items.items._push value
+			ret true
+		made self.nodes.len
+		items _ref_mut (_at self.nodes.data list.node)
+		items.items._push (_synx_waiting made)
+		drop (self._add_node list.node count false)
+		if self.frames.len >= _SYNX_DEPTH
+			ret self._bad "nesting is deeper than 128 levels"
+		self.frames._push (_SynxFrame indent made false)
+		top _ref_mut (_at self.frames.data (self.frames.len - 1))
+		top.isItem = true
+		if !(self._scan start end)
+			value self._cast (_SynxPart start end)
+			item _ref_mut (_at self.nodes.data made)
+			item.all._push (field<SynxValue> "_value" value (_cast<u32, int> self.line) false)
+			ret true
+		if _synx_is_reserved data self.key.from self.key.to
+			ret true
+		if self.value.from < self.value.to or self.hint.from >= 0
+			value self._cast self.value
+			drop (self._put made value)
+		else
+			drop (self._put made (SynxValue.Record (_fields_new<SynxValue> 0 0)))
+		ret true
+
+	// Reads `key(hint)[rules]:markers value` into the parts; false when the line cannot begin a key.
+	fn _scan self:mut from(int) to(int) -> bool
+		data self.data
+		if from >= to
+			ret false
+		first _load (_at data from)
+		if first == 91 or first == 58 or first == 45 or first == 35 or first == 47 or first == 40
+			ret false
+		at from
+		byte first
+		while at < to
+			byte = _load (_at data at)
+			if byte == 32 or byte == 9 or byte == 91 or byte == 58 or byte == 40
+				break
+			at += 1
+		if at == from
+			ret false
+		none_ _SynxPart (-1) (-1)
+		self.key = _SynxPart from at
+		self.hint = none_
+		self.rules = none_
+		self.markers = none_
+		if at < to and byte != 32 and byte != 9
+			at = self._scan_parts at to
+		while at < to and ((_load (_at data at)) == 32 or (_load (_at data at)) == 9)
+			at += 1
+		stop at
+		if at < to
+			stop = _synx_value_end data at to
+		if self.markers.from >= 0 and at < stop
+			markers self._part self.markers
+			// The weights of `:random` and the parents of `:inherit` are no value.
+			if (_synx_segment markers "random") >= 0 and (_synx_has_weight data at stop)
+				stop = at
+			elif (_synx_segment markers "inherit") >= 0
+				stop = at
+		self.value = _SynxPart at stop
+		ret true
+
+	fn _scan_parts self:mut from(int) to(int) -> int
+		data self.data
+		at from
+		if (_load (_at data at)) == 40
+			close at + 1
+			while close < to and (_load (_at data close)) != 41
+				close += 1
+			if close < to
+				self.hint = _SynxPart (at + 1) close
+				at = close + 1
+			else
+				at += 1
+		if at < to and (_load (_at data at)) == 91
+			at += 1
+			start at
+			depth 1
+			while at < to
+				byte _load (_at data at)
+				if byte == 91
+					depth += 1
+				elif byte == 93
+					depth -= 1
+					if depth == 0
+						break
+				at += 1
+			if depth > 0
+				// Brackets that do not match: up to the first closing one, if there is any.
+				at = start
+				while at < to and (_load (_at data at)) != 93
+					at += 1
+			self.rules = _SynxPart start at
+			at = (at + 1) min to
+		if at < to and (_load (_at data at)) == 58
+			start at + 1
+			at = start
+			while at < to and (_load (_at data at)) != 32 and (_load (_at data at)) != 9
+				at += 1
+			if at > start
+				self.markers = _SynxPart start at
+		ret at
+
+	// Finds the next line of content after this one: neither blank nor a comment.
+	fn _peek self:mut -> bool
+		data self.data
+		size self.size
+		start self.at
+		isComment false
+		while start <= size
+			a start
+			first(u8) 10
+			while a < size
+				first = _load (_at data a)
+				if first == 10
+					break
+				width _synx_space data a
+				if width == 0
+					break
+				a += width
+			if a >= size
+				ret false
+			if first == 10
+				start = a + 1
+				next
+			end _synx_line_end data a size
+			second(u8) 0
+			if a + 1 < end
+				second = _load (_at data (a + 1))
+			if first == 35 or isComment or (first == 47 and second == 47)
+				if first == 35 and (_synx_is data a (_synx_trim_end data a end) "###")
+					isComment = !isComment
+				start = end + 1
+				next
+			self.nextIndent = a - start
+			self.isNextItem = first == 45 and second == 32 and (_synx_trim_end data a end) - a > 2
+			ret true
+		ret false
+
+	fn _cast self:ref part(_SynxPart) -> SynxValue
+		from _at self.data part.from
+		size part.to - part.from
+		if self.hint.from >= 0 and part.from == self.value.from
+			ret _synx_cast_as from size (self._part self.hint) self.hasDirectives
+		ret _synx_cast from size
+
+	// Puts every node where it belongs and gives the whole.
+	fn _whole self:mut -> SynxValue
+		number self.nodes.len - 1
+		while number > 0
+			node _load (_at self.nodes.data number)
+			self.nodes.len = number
+			match node:own
+				_SynxNode isList all items home at
+					place self._slot home at
+					isWaiting false
+					match _ref place
+						SynxValue.List found -> isWaiting = found.len == -1 - number
+						_ -> pass
+					if isWaiting
+						if isList
+							_store place (SynxValue.List items:own)
+						else
+							_store place (SynxValue.Record (_fields_packed all:own))
+			number -= 1
+		root _ref_mut self.nodes.data
+		all _fields_new<SynxValue> 0 0
+		_swap all:mut root.all:mut
+		ret SynxValue.Record (_fields_packed all:own)
+
+fn _synx_has_weight data(ptr<u8>) from(int) to(int) -> bool
+	at from
+	while at < to
+		at = _synx_trim_start data at to
+		start at
+		dots 0
+		isNumber at < to
+		last(u8) 46
+		while at < to and (_synx_space data at) == 0
+			byte _load (_at data at)
+			if byte == 46 and last != 46
+				dots += 1
+			elif (_wrap_sub byte 48) > 9
+				isNumber = false
+			last = byte
+			at += 1
+		if at > start and isNumber and dots <= 1 and last != 46
+			ret true
+	ret false
+
+// A value as it stands in the text: `"…"` is a text, then come `true`, `false`, `null`, whole numbers, `1.5`.
+fn _synx_cast from(ptr<u8>) size(int) -> SynxValue
+	if size == 0
+		ret SynxValue.Text ""
+	first _load from
+	if size >= 2 and (first == 34 or first == 39) and (_load (_at from (size - 1))) == first
+		ret SynxValue.Text (_str_of (_at from 1) (size - 2))
+	if size == 4 and (_synx_is from 0 size "true")
+		ret SynxValue.Bool true
+	if size == 5 and (_synx_is from 0 size "false")
+		ret SynxValue.Bool false
+	if size == 4 and (_synx_is from 0 size "null")
+		ret SynxValue.Null
+	at 0
+	if first == 45
+		at = 1
+	digits(u64) 0
+	start at
+	while at < size
+		digit _wrap_sub (_load (_at from at)) 48
+		if digit > 9
+			break
+		digits = _wrap_add (_wrap_mul digits 10) (_cast<u64, u8> digit)
+		at += 1
+	if at == start
+		ret SynxValue.Text (_str_of from size)
+	if at == size
+		match _synx_int from size
+			some number -> ret SynxValue.Integer number
+			none -> ret SynxValue.Text (_str_of from size)
+	if (_load (_at from at)) != 46
+		ret SynxValue.Text (_str_of from size)
+	point at
+	at += 1
+	while at < size
+		digit _wrap_sub (_load (_at from at)) 48
+		if digit > 9
+			ret SynxValue.Text (_str_of from size)
+		digits = _wrap_add (_wrap_mul digits 10) (_cast<u64, u8> digit)
+		at += 1
+	if point == size - 1
+		ret SynxValue.Text (_str_of from size)
+	if size - start <= 19 and digits > 0
+		near, isSure _nearest digits (point + 1 - size)
+		if isSure
+			ret SynxValue.Float (_signed near (start == 1))
+	ret SynxValue.Float (_parse_float:safe (_view from size) or 0.0)
+
+// A sign and decimal digits, when they fit.
+fn _synx_int from(ptr<u8>) size(int) -> option<int>
+	at 0
+	isNegative false
+	if size > 0
+		first _load from
+		if first == 45 or first == 43
+			isNegative = first == 45
+			at = 1
+	if at == size
+		ret none
+	total(u64) 0
+	while at < size
+		digit _wrap_sub (_load (_at from at)) 48
+		if digit > 9
+			ret none
+		if total > 922337203685477580
+			ret none
+		total = total * 10 + (_cast<u64, u8> digit)
+		at += 1
+	if isNegative
+		if total > 9223372036854775808
+			ret none
+		ret some (_cast<int, u64> (_wrap_sub 0 total))
+	if total > 9223372036854775807
+		ret none
+	ret some (_cast<int, u64> total)
+
+fn _synx_word from(ptr<u8>) size(int) word(str):ref -> bool
+	if size != word.len
+		ret false
+	at 0
+	while at < size
+		byte _load (_at from at)
+		if byte >= 65 and byte <= 90
+			byte = _or byte 32
+		if byte != (word._byte at)
+			ret false
+		at += 1
+	ret true
+
+// Everything that is a number elsewhere: `5`, `5.`, `.5`, `1e5`, `inf`, `nan` in any case.
+fn _synx_float from(ptr<u8>) size(int) -> option<float>
+	at 0
+	isNegative false
+	if size > 0
+		first _load from
+		if first == 45 or first == 43
+			isNegative = first == 45
+			at = 1
+	if (_synx_word (_at from at) (size - at) "inf") or (_synx_word (_at from at) (size - at) "infinity")
+		ret some (_signed (_bit_cast<float, u64> 0x7FF0000000000000) isNegative)
+	if _synx_word (_at from at) (size - at) "nan"
+		ret some (_bit_cast<float, u64> 0x7FF8000000000000)
+	// Put into the form with digits on both sides of the point.
+	text _str_new (size + 2)
+	if isNegative
+		text._put_byte 45
+	text._put_byte 48
+	count 0
+	while at < size and (_wrap_sub (_load (_at from at)) 48) <= 9
+		text._put_byte (_load (_at from at))
+		count += 1
+		at += 1
+	if at < size and (_load (_at from at)) == 46
+		text._put_byte 46
+		at += 1
+		before count
+		while at < size and (_wrap_sub (_load (_at from at)) 48) <= 9
+			text._put_byte (_load (_at from at))
+			count += 1
+			at += 1
+		if count == before
+			text._put_byte 48
+	if count == 0
+		ret none
+	if at < size
+		if (_or (_load (_at from at)) 32) != 101 or (_load (_at from (size - 1))) > 57
+			ret none
+		text._put (_at from at) (size - at)
+	match _parse_float:safe text
+		ok value -> ret some value
+		err _ -> ret none
+
+// A value under `key(hint)`.
+fn _synx_cast_as from(ptr<u8>) size(int) hint(str):ref canRandom(bool) -> SynxValue
+	if hint == "int"
+		ret SynxValue.Integer ((_synx_int from size) or 0)
+	if hint == "float"
+		ret SynxValue.Float ((_synx_float from size) or 0.0)
+	if hint == "string"
+		ret SynxValue.Text (_str_of from size)
+	if hint == "bool"
+		start _synx_trim_start from 0 size
+		ret SynxValue.Bool (_synx_is from start (_synx_trim_end from start size) "true")
+	if canRandom and (hint starts "random")
+		if hint == "random" or hint == "random:int"
+			ret SynxValue.Integer (_cast<int, u64> _rand_next)
+		if hint == "random:float"
+			ret SynxValue.Float ((_cast<float, u64> (_shr _rand_next 11)) / 9007199254740992.0)
+		if hint == "random:bool"
+			ret SynxValue.Bool ((_shr _rand_next 63) == 1)
+	ret _synx_cast from size
+
+// Reads a whole document and carries out what it declares when it is `!active`.
+fn:safe _synx_parse text(str):ref -> SynxValue
+	reader _synx_reader text
+	if !reader._read
+		fail _synx_wrong reader:mut
+	ret _synx_finish:pass reader:mut
+
+fn _synx_wrong reader(_SynxReader):mut -> Error
+	match reader.problem.take
+		some wrong -> ret wrong
+		none -> ret Error.Decode "SYNX: parsing failed"
+
+fn:safe _synx_finish reader(_SynxReader):mut -> SynxValue
+	root reader._whole
+	if !reader.flags.isActive
+		ret root
+	if reader.include > 0
+		fail _synx_error reader.include "`!include` is not supported"
+	decls(list<_SynxDecl>) []
+	_swap decls:mut reader.decls:mut
+	match root:mut
+		SynxValue.Record all -> _synx_resolve:pass all:mut decls:own reader.flags.isStatic
+		_ -> pass
+	ret root
+
+// `!tool`: the first key by name is the tool, what is under it its parameters. With `!schema` every key is one.
+fn:safe _synx_parse_tool text(str):ref -> SynxValue
+	reader _synx_reader text
+	if !reader._read
+		fail _synx_wrong reader:mut
+	isSchema reader.flags.isSchema
+	root _synx_finish:pass reader:mut
+	tools(list<SynxValue>) []
+	match root:mut
+		SynxValue.Record all
+			for key in _synx_sorted all
+				entry _ref_mut (_at all.data key.at)
+				under SynxValue.Record (_fields_new<SynxValue> 0 0)
+				if entry.value.as_record.is_some
+					_swap under:mut entry.value:mut
+				one _fields_new<SynxValue> 2 16
+				name SynxValue.Text (key.text clone)
+				if !isSchema
+					one set "tool" name:own
+					one set "params" under:own
+					ret SynxValue.Record one
+				one set "name" name:own
+				one set "params" under:own
+				tools._push (SynxValue.Record one)
+		_ -> pass
+	whole _fields_new<SynxValue> 2 16
+	if isSchema
+		whole set "tools" (SynxValue.List tools)
+	else
+		whole set "tool" SynxValue.Null
+		whole set "params" (SynxValue.Record (_fields_new<SynxValue> 0 0))
+	ret SynxValue.Record whole

@@ -1,0 +1,225 @@
+// INI files: sections in brackets, `key = value` under them, comments after `;` or `#`.
+use std/text as strings
+
+// The sections by name, in the order of the file. What stands before the first one is under the empty name.
+struct:pub Ini
+	sections(map<str, map<str, str>>):pub
+
+fn:pub new -> Ini
+	ret Ini
+
+struct Line
+	// `[name]`, a key with its value, or neither.
+	section(option<str>)
+	key(str)
+	value(str)
+
+fn is_comment text(str) -> bool
+	ret (text starts ";") or (text starts "#")
+
+// A value in quotes is taken as it stands, without them. Otherwise a comment may follow after a space.
+fn value_of text(str) -> str
+	if text.bytes >= 2 and (text starts "\"")
+		inside text cut 1 text.bytes or ""
+		parts inside split "\""
+		rest ((parts skip 1) join "\"").trim
+		if parts.len > 1 and (rest.is_empty or (is_comment rest))
+			ret parts get_clone 0 or ""
+	out text clone
+	for sign in [" ;", " #", "\t;", "\t#"]
+		out = (out split sign) get_clone 0 or ""
+	ret out.trim
+
+fn:safe read_line text(str) number(int) -> Line
+	body text.trim
+	if body.is_empty or (is_comment body)
+		ret Line none "" ""
+	if body starts "["
+		parts (body cut 1 body.bytes or "") split "]"
+		rest ((parts skip 1) join "]").trim
+		if parts.len < 2 or (!rest.is_empty and !(is_comment rest))
+			fail Error.Decode "ini: line {number}: a section is written [name]"
+		ret Line (some (parts get_clone 0 or "").trim) "" ""
+	parts body split "="
+	key (parts get_clone 0 or "").trim
+	if parts.len < 2 or key.is_empty
+		fail Error.Decode "ini: line {number}: write key = value"
+	ret Line none key (value_of ((parts skip 1) join "=").trim)
+
+fn lines_of source(str) -> list<str>
+	text source clone
+	if text starts "\u{FEFF}"
+		text = text cut 3 text.bytes or ""
+	ret text split "\n"
+
+// Reads a file. A section that comes twice goes on where it stopped, and of two equal keys the last one stays.
+fn:pub:safe parse source(str) -> Ini
+	made Ini
+	name ""
+	for at, text:ref in lines_of source
+		line read_line:pass text (at + 1)
+		match line.section
+			some found
+				name = found clone
+				drop (made.sections get_or_add (name clone) (map_of_none))
+			none
+				if !line.key.is_empty
+					(made.sections get_or_add (name clone) (map_of_none)) set (line.key clone) (line.value clone)
+	ret made
+
+fn map_of_none -> map<str, str>
+	made(map<str, str>)
+	ret made
+
+// The value of a key; none when there is no such key or section.
+fn:pub get from(Ini) section(str) key(str) -> option<str>
+	match from.sections get section
+		some keys -> ret keys get_clone key
+		none -> ret none
+
+// Puts a value, and the section too when there is none yet.
+fn:pub set to(Ini):mut section(str) key(str) value(str)
+	(to.sections get_or_add (section clone) (map_of_none)) set (key clone) (value clone)
+
+fn:safe expect_plain section(str) key(str) value(str)
+	if (section has "]") or (section has "\n") or (section has "\r") or section != section.trim
+		fail Error.Convert "ini: the name of a section cannot hold ] or the end of a line: {section}"
+	if key.is_empty or key != key.trim or (key has "=") or (key has "\n") or (key has "\r") or (key starts "[") or (is_comment key)
+		fail Error.Convert "ini: this cannot be a key: {key}"
+	if (value has "\n") or (value has "\r")
+		fail Error.Convert "ini: a value stands in one line, and {key} has several"
+	if (needs_quotes value) and (value has "\"")
+		fail Error.Convert "ini: the value of {key} cannot be written: it has a quote and needs quotes itself"
+
+fn needs_quotes value(str) -> bool
+	ret value != (value_of value)
+
+fn shown value(str) -> str
+	if needs_quotes value
+		ret "\"{value}\""
+	ret value clone
+
+// The whole file as a text. Comments are not kept in `Ini`: to change a file that people edit, take `replace`.
+fn:pub:safe write from(Ini) -> str
+	out ""
+	for name, keys:ref in from.sections
+		if !name.is_empty
+			expect_plain:pass name "key" ""
+			if !out.is_empty
+				out add "\n"
+			out add "[{name}]\n"
+		elif !out.is_empty
+			// Keys without a section can stand only before the first one.
+			fail Error.Convert "ini: the keys without a section have to come first"
+		for key, value:ref in keys
+			expect_plain:pass name key value
+			out add "{key} = {shown value}\n"
+	ret out
+
+// Changes one value in the text of a file. Every other line stays as it is, with its comments and spaces; a key that is
+// not there goes to the end of its section, and a missing section to the end of the file.
+fn:pub:safe replace source(str) section(str) key(str) value(str) -> str
+	expect_plain:pass section key value
+	end ""
+	if source has "\r\n"
+		end = "\r"
+	lines source split "\n"
+	name ""
+	// The last line with something in it in our section, and the line with the key.
+	last -1
+	found -1
+	for at, text:ref in lines
+		line read_line:pass text (at + 1)
+		match line.section
+			some next_one -> name = next_one clone
+			none -> pass
+		if name == section
+			if !text.trim.is_empty
+				last = at
+			if line.key == key and line.section.is_none
+				found = at
+	added "{key} = {shown value}"
+	if found >= 0
+		old lines get_clone found or ""
+		lines set_at:safe found (with_value old value) or unit
+		ret lines join "\n"
+	if last >= 0 or section.is_empty
+		head lines take (last + 1)
+		head add "{added}{end}"
+		head add (lines skip (last + 1))
+		ret head join "\n"
+	out source clone
+	if !out.is_empty and !(out ends "\n")
+		out add "{end}\n"
+	if !out.is_empty
+		out add "{end}\n"
+	ret "{out}[{section}]{end}\n{added}{end}\n"
+
+// The line with another value: what stands before it and a comment after it stay.
+fn with_value line(str) value(str) -> str
+	parts line split "="
+	head "{parts get_clone 0 or ""}="
+	rest (parts skip 1) join "="
+	gap rest cut 0 (rest.bytes - rest.trim_start.bytes) or ""
+	old rest.trim
+	left ""
+	if (old starts "\"") and old == rest.trim and ((value_of old) != old)
+		// The closing quote and what follows it.
+		left = (((old cut 1 old.bytes or "") split "\"") skip 1) join "\""
+	else
+		left = old cut (value_of old).bytes old.bytes or ""
+	if rest ends "\r"
+		left add "\r"
+	ret "{head}{gap}{shown value}{left}"
+
+SAMPLE:const "; the window\ntitle = Demo\n\n[video]\nwidth = 1280 ; pixels\nname=\"a ; b\"\n\n[audio]\nvolume = 0.5\n"
+
+fn why_not text(str) -> str
+	match parse:safe text
+		ok _ -> ret ""
+		err why -> ret "{why}"
+
+test "reading"
+	file parse:safe SAMPLE or (new)
+	assert (get file "" "title" or "") == "Demo"
+	assert (get file "video" "width" or "") == "1280"
+	assert (get file "video" "name" or "") == "a ; b"
+	assert (get file "audio" "volume" or "") == "0.5"
+	assert (get file "audio" "width").is_none
+	assert (get file "nothing" "width").is_none
+	assert file.sections.keys == ["", "video", "audio"]
+
+test "values as they are"
+	file parse:safe "\u{FEFF}a = b=c\r\nempty =\r\nurl = http://x/#top\r\n[ s ] # note\r\nq = \"\"\r\nr = \"a\" b\r\n" or (new)
+	assert (get file "" "a" or "") == "b=c"
+	assert (get file "" "empty" or "-") == ""
+	assert (get file "" "url" or "") == "http://x/#top"
+	assert (get file "s" "q" or "-") == ""
+	assert (get file "s" "r" or "") == "\"a\" b"
+
+test "mistakes name the line"
+	assert (why_not "a = 1\nplain") == "ini: line 2: write key = value"
+	assert ((why_not "[a") has "line 1: a section")
+	assert ((why_not "[a] b = 1") has "line 1: a section")
+	assert ((why_not "= 1") has "line 1")
+
+test "writing and reading back"
+	file new
+	set file:mut "" "title" " two spaces "
+	set file:mut "video" "width" "1920"
+	set file:mut "video" "path" "C:\\games ; mods"
+	text write:safe file or ""
+	assert text == "title = \" two spaces \"\n\n[video]\nwidth = 1920\npath = \"C:\\games ; mods\"\n"
+	assert (parse:safe text or (new)).sections == file.sections
+	set file:mut "video" "bad" "two\nlines"
+	assert (write:safe file).is_err
+
+test "one value is changed and the rest stays"
+	assert (replace:safe SAMPLE "video" "width" "1920" or "") == (SAMPLE replace "1280" "1920")
+	assert (replace:safe SAMPLE "video" "name" "plain" or "") == (SAMPLE replace "\"a ; b\"" "plain")
+	assert (replace:safe SAMPLE "video" "height" "720" or "") == (SAMPLE replace "\"a ; b\"\n" "\"a ; b\"\nheight = 720\n")
+	assert (replace:safe SAMPLE "net" "port" "80" or "") == "{SAMPLE}\n[net]\nport = 80\n"
+	assert (replace:safe "" "net" "port" "80" or "") == "[net]\nport = 80\n"
+	assert (replace:safe "" "" "port" "80" or "") == "port = 80\n"
+	assert (replace:safe "[a]\r\nx = 1 ; one\r\n" "a" "x" "2" or "") == "[a]\r\nx = 2 ; one\r\n"
+	assert (replace:safe SAMPLE "a]b" "x" "2").is_err

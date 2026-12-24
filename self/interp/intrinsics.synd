@@ -1,0 +1,372 @@
+// The operations that the compiler does itself, laid out for the machine.
+use table
+use interp/calls
+use interp/code as vm
+use interp/memory as ram
+use interp/outside
+use interp/places as pl
+use sema/defs as d
+use sema/program as p
+use sema/solve
+use sema/types as t
+use sir/sir as mid
+
+// Where the arguments and the result are, and what the operation is about.
+struct Work
+	name(str)
+	args(list<mid.Operand>)
+	to(pl.Spot)
+	gives(t.Type)
+	type(t.Type)
+	size(int)
+	align(int)
+
+fn:pub lay_out s(p.Program):mut c(pl.Maker):mut name(str) typeArgs(list<t.Type>) args(list<mid.Operand>) dest(mid.Place)
+	why outside.outside_of name
+	if !why.is_empty
+		pl.stop s:mut c "not available at build time: {why}"
+		ret
+	type(t.Type) typeArgs get_clone 0 or t.Type.Unit
+	sized t.copy type
+	match type
+		t.Type.Count _ -> sized = t.Type.Unit
+		_ -> pass
+	layout pl.layout_of s:mut sized
+	w Work (name clone) (args clone) (pl.place_at s:mut c:mut dest) (pl.mono c dest.type) type layout.size layout.align
+	if (with_numbers s:mut c:mut w) or (with_memory s:mut c:mut w) or (with_types s:mut c:mut w)
+		ret
+	pl.stop s:mut c "`{name}` is not available at build time"
+
+fn slot s(p.Program):mut c(pl.Maker):mut w(Work) at(int) -> int
+	ret pl.slot_of s:mut c:mut (table.at w.args at)
+
+fn give_const s(p.Program):mut c(pl.Maker):mut w(Work) value(int)
+	from pl.const_slot s:mut c:mut value
+	size pl.size_of s:mut w.gives
+	pl.move s:mut c:mut w.to (pl.Spot.Frame from) size
+
+fn give_bool s(p.Program):mut c(pl.Maker):mut w(Work) value(bool)
+	if value
+		give_const s:mut c:mut w 1
+	else
+		give_const s:mut c:mut w 0
+
+// Operations on numbers.
+
+fn with_numbers s(p.Program):mut c(pl.Maker):mut w(Work) -> bool
+	match w.type
+		t.Type.Int bits _
+			if (with_ints s:mut c:mut w bits)
+				ret true
+		t.Type.Float _
+			if (with_floats s:mut c:mut w)
+				ret true
+		_ -> pass
+	match w.name
+		"_mul_high"
+			a slot s:mut c:mut w 0
+			b slot s:mut c:mut w 1
+			to pl.open c:mut w.to pl.Kind.U8
+			pl.emit s:mut c (vm.Op.MulHigh to a b)
+			pl.close s:mut c:mut w.to pl.Kind.U8 to
+		"_leading_zeros"
+			from slot s:mut c:mut w 0
+			to pl.open c:mut w.to pl.Kind.I8
+			pl.emit s:mut c (vm.Op.LeadingZeros to from)
+			pl.close s:mut c:mut w.to pl.Kind.I8 to
+		"_trailing_zeros"
+			from slot s:mut c:mut w 0
+			to pl.open c:mut w.to pl.Kind.I8
+			pl.emit s:mut c (vm.Op.TrailingZeros to from)
+			pl.close s:mut c:mut w.to pl.Kind.I8 to
+		"_count_ones"
+			from slot s:mut c:mut w 0
+			to pl.open c:mut w.to pl.Kind.I8
+			pl.emit s:mut c (vm.Op.CountOnes to from)
+			pl.close s:mut c:mut w.to pl.Kind.I8 to
+		"_cast"
+			arg table.at w.args 0
+			from pl.slot_of s:mut c:mut arg
+			convert s:mut c:mut w.to from (pl.number_kind s:mut (pl.mono c arg.type)) (pl.number_kind s:mut w.type)
+		// The bytes stay what they are.
+		"_bit_cast" -> pl.put s:mut c:mut (table.at w.args 0) w.to
+		_ -> ret false
+	ret true
+
+fn with_ints s(p.Program):mut c(pl.Maker):mut w(Work) bits(int) -> bool
+	kind pl.number_kind s:mut w.type
+	isSigned pl.is_signed kind
+	// First only whether there is such an operation.
+	if (plain_op w.name 0 0 0 bits isSigned).is_some
+		a slot s:mut c:mut w 0
+		b slot s:mut c:mut w 1
+		to pl.open c:mut w.to kind
+		match (plain_op w.name to a b bits isSigned)
+			some op -> pl.emit s:mut c op
+			none -> pass
+		pl.close s:mut c:mut w.to kind to
+		ret true
+	how(vm.Exact) vm.Exact.AddI
+	match w.name
+		"_over_add" -> how = exact_of vm.Exact.AddI vm.Exact.AddU kind
+		"_over_sub" -> how = exact_of vm.Exact.SubI vm.Exact.SubU kind
+		"_over_mul" -> how = exact_of vm.Exact.MulI vm.Exact.MulU kind
+		"_sat_add" -> how = exact_of vm.Exact.AddI vm.Exact.AddU kind
+		"_sat_sub" -> how = exact_of vm.Exact.SubI vm.Exact.SubU kind
+		_ -> ret false
+	a slot s:mut c:mut w 0
+	b slot s:mut c:mut w 1
+	min, max pl.range_in kind
+	if w.name starts "_over"
+		to pl.open_byte c:mut w.to
+		if bits == 64
+			pl.emit s:mut c (vm.Op.Over how to a b)
+		else
+			whole pl.scratch c:mut 8
+			pl.emit s:mut c (wrapped_op how whole a b)
+			pl.emit s:mut c (vm.Op.Outside to whole min max)
+		pl.close_byte s:mut c:mut w.to to
+		ret true
+	to pl.open c:mut w.to kind
+	if bits == 64
+		pl.emit s:mut c (vm.Op.Full how to a b)
+	else
+		pl.emit s:mut c (wrapped_op how to a b)
+		pl.emit s:mut c (vm.Op.Near to to min max)
+	pl.close s:mut c:mut w.to kind to
+	ret true
+
+fn exact_of signed(vm.Exact) unsigned(vm.Exact) kind(pl.Kind) -> vm.Exact
+	if kind == pl.Kind.U8
+		ret unsigned
+	ret signed
+
+// Shorter numbers cannot overflow 64 bits, except for a product of 32 bits without a sign, which turns negative.
+fn wrapped_op how(vm.Exact) to(int) a(int) b(int) -> vm.Op
+	match how
+		vm.Exact.AddI -> ret vm.Op.AddW to a b
+		vm.Exact.SubI -> ret vm.Op.SubW to a b
+		_ -> ret vm.Op.MulW to a b
+
+fn plain_op name(str) to(int) a(int) b(int) bits(int) isSigned(bool) -> option<vm.Op>
+	match name
+		"_wrap_add" -> ret some (vm.Op.AddW to a b)
+		"_wrap_sub" -> ret some (vm.Op.SubW to a b)
+		"_wrap_mul" -> ret some (vm.Op.MulW to a b)
+		"_and" -> ret some (vm.Op.And to a b)
+		"_or" -> ret some (vm.Op.Or to a b)
+		"_xor" -> ret some (vm.Op.Xor to a b)
+		"_shl" -> ret some (vm.Op.ShiftLeft to a b bits)
+		"_shr"
+			if isSigned
+				ret some (vm.Op.ShiftRightI to a b bits)
+			ret some (vm.Op.ShiftRightU to a b bits)
+		_ -> ret none
+
+fn with_floats s(p.Program):mut c(pl.Maker):mut w(Work) -> bool
+	kind pl.number_kind s:mut w.type
+	how(vm.FloatOp) vm.FloatOp.Abs
+	match w.name
+		"_sqrt" -> how = vm.FloatOp.Sqrt
+		"_floor" -> how = vm.FloatOp.Floor
+		"_ceil" -> how = vm.FloatOp.Ceil
+		"_round" -> how = vm.FloatOp.Round
+		"_trunc" -> how = vm.FloatOp.Trunc
+		"_abs" -> how = vm.FloatOp.Abs
+		"_copysign" -> how = vm.FloatOp.CopySign
+		"_fma"
+			a slot s:mut c:mut w 0
+			b slot s:mut c:mut w 1
+			more slot s:mut c:mut w 2
+			to pl.open c:mut w.to kind
+			pl.emit s:mut c (vm.Op.MulAdd to a b more (kind == pl.Kind.F4))
+			pl.close s:mut c:mut w.to kind to
+			ret true
+		_ -> ret false
+	x slot s:mut c:mut w 0
+	y x
+	if w.args.len > 1
+		y = slot s:mut c:mut w 1
+	to pl.open c:mut w.to kind
+	pl.emit s:mut c (vm.Op.Float how to x y)
+	pl.close s:mut c:mut w.to kind to
+	ret true
+
+// A number of one type as the nearest one of another.
+fn:pub convert s(p.Program):mut c(pl.Maker):mut to(pl.Spot) from(int) old(pl.Kind) new(pl.Kind)
+	if old == new
+		pl.close s:mut c:mut to new from
+		ret
+	if (pl.is_fraction old)
+		if (pl.is_fraction new)
+			pl.close s:mut c:mut to new from
+			ret
+		at pl.open c:mut to new
+		if new == pl.Kind.U8
+			pl.emit s:mut c (vm.Op.U64Of at from)
+		else
+			min, max pl.range_in new
+			pl.emit s:mut c (vm.Op.IntOf at from min max)
+		pl.close s:mut c:mut to new at
+		ret
+	// The lowest bytes of a whole number are the same in every type.
+	if !(pl.is_fraction new)
+		pl.move s:mut c:mut to (pl.Spot.Frame from) (pl.size_in new)
+		ret
+	at pl.open c:mut to new
+	isBig old == pl.Kind.U8
+	if new == pl.Kind.F8
+		if isBig
+			pl.emit s:mut c (vm.Op.FloatOfU at from)
+		else
+			pl.emit s:mut c (vm.Op.FloatOfI at from)
+	elif isBig
+		pl.emit s:mut c (vm.Op.ShortOfU at from)
+	else
+		pl.emit s:mut c (vm.Op.ShortOfI at from)
+	pl.close s:mut c:mut to new at
+
+// Operations on the memory.
+
+// How many bytes so many items take.
+fn bytes_in s(p.Program):mut c(pl.Maker):mut w(Work) at(int) -> int
+	count slot s:mut c:mut w at
+	if w.size == 1
+		ret count
+	bytes pl.scratch c:mut 8
+	pl.emit s:mut c (vm.Op.Bytes bytes count w.size)
+	ret bytes
+
+fn give_address s(p.Program):mut c(pl.Maker):mut w(Work) from(int)
+	pl.move s:mut c:mut w.to (pl.Spot.Frame from) 8
+
+fn with_memory s(p.Program):mut c(pl.Maker):mut w(Work) -> bool
+	match w.name
+		"_alloc"
+			bytes bytes_in s:mut c:mut w 0
+			to pl.open c:mut w.to pl.Kind.U8
+			pl.emit s:mut c (vm.Op.AllocMany to bytes w.align)
+			give_address s:mut c:mut w to
+		"_realloc"
+			data slot s:mut c:mut w 0
+			old bytes_in s:mut c:mut w 1
+			bytes bytes_in s:mut c:mut w 2
+			to pl.open c:mut w.to pl.Kind.U8
+			pl.emit s:mut c (vm.Op.Realloc to data old bytes w.align)
+			give_address s:mut c:mut w to
+		"_free"
+			data slot s:mut c:mut w 0
+			bytes bytes_in s:mut c:mut w 1
+			pl.emit s:mut c (vm.Op.Free data bytes w.align)
+		"_null" -> give_const s:mut c:mut w 0
+		"_at"
+			data slot s:mut c:mut w 0
+			index slot s:mut c:mut w 1
+			to pl.open c:mut w.to pl.Kind.U8
+			pl.emit s:mut c (vm.Op.Step to data index w.size)
+			give_address s:mut c:mut w to
+		"_ptr_diff"
+			if w.size == 0
+				give_const s:mut c:mut w 0
+				ret true
+			from slot s:mut c:mut w 0
+			till slot s:mut c:mut w 1
+			to pl.open c:mut w.to pl.Kind.I8
+			pl.emit s:mut c (vm.Op.PtrDiff to from till w.size)
+			give_address s:mut c:mut w to
+		"_is_null"
+			data slot s:mut c:mut w 0
+			nothing pl.const_slot s:mut c:mut 0
+			to pl.open_byte c:mut w.to
+			pl.emit s:mut c (vm.Op.Same to data nothing)
+			pl.close_byte s:mut c:mut w.to to
+		"_load" -> load s:mut c:mut w w.size
+		"_cell_load" -> load s:mut c:mut w w.size
+		"_cell_load_monotonic" -> load s:mut c:mut w w.size
+		"_cell_load_acquire" -> load s:mut c:mut w w.size
+		"_load64" -> load s:mut c:mut w 8
+		"_atomic_load" -> load s:mut c:mut w 8
+		"_store" -> store s:mut c:mut w
+		"_cell_store" -> store s:mut c:mut w
+		"_cell_store_monotonic" -> store s:mut c:mut w
+		"_cell_store_release" -> store s:mut c:mut w
+		"_atomic_store" -> store s:mut c:mut w
+		"_ref" -> pl.put s:mut c:mut (table.at w.args 0) w.to
+		"_ref_mut" -> pl.put s:mut c:mut (table.at w.args 0) w.to
+		"_addr" -> pl.put s:mut c:mut (table.at w.args 0) w.to
+		"_addr_mut" -> pl.put s:mut c:mut (table.at w.args 0) w.to
+		"_ptr_cast" -> pl.put s:mut c:mut (table.at w.args 0) w.to
+		"_drop_at"
+			if (solve.needs_drop s.facts:mut s.defs w.type)
+				data slot s:mut c:mut w 0
+				calls.release s:mut c:mut (pl.Spot.Via data 0) w.type
+		"_forget" -> pass
+		"_copy_mem"
+			to slot s:mut c:mut w 0
+			from slot s:mut c:mut w 1
+			bytes bytes_in s:mut c:mut w 2
+			pl.emit s:mut c (vm.Op.CopyMem to from bytes)
+		"_zero_mem"
+			data slot s:mut c:mut w 0
+			bytes bytes_in s:mut c:mut w 1
+			pl.emit s:mut c (vm.Op.ZeroMem data bytes)
+		"_compare_mem"
+			a slot s:mut c:mut w 0
+			b slot s:mut c:mut w 1
+			bytes slot s:mut c:mut w 2
+			to pl.open c:mut w.to pl.Kind.I8
+			pl.emit s:mut c (vm.Op.CompareMem to a b bytes)
+			give_address s:mut c:mut w to
+		"_atomic_add"
+			data slot s:mut c:mut w 0
+			by slot s:mut c:mut w 1
+			to pl.open c:mut w.to pl.Kind.I8
+			pl.emit s:mut c (vm.Op.AtomicAdd to data by)
+			give_address s:mut c:mut w to
+		"_atomic_swap"
+			data slot s:mut c:mut w 0
+			expected slot s:mut c:mut w 1
+			value slot s:mut c:mut w 2
+			to pl.open_byte c:mut w.to
+			pl.emit s:mut c (vm.Op.AtomicSwap to data expected value)
+			pl.close_byte s:mut c:mut w.to to
+		_ -> ret false
+	ret true
+
+fn load s(p.Program):mut c(pl.Maker):mut w(Work) size(int)
+	from slot s:mut c:mut w 0
+	pl.move s:mut c:mut w.to (pl.Spot.Via from 0) size
+
+fn store s(p.Program):mut c(pl.Maker):mut w(Work)
+	at slot s:mut c:mut w 0
+	pl.put s:mut c:mut (table.at w.args 1) (pl.Spot.Via at 0)
+
+// Questions about types and the program, which are answered here and now.
+fn with_types s(p.Program):mut c(pl.Maker):mut w(Work) -> bool
+	match w.name
+		"_size_of" -> give_const s:mut c:mut w w.size
+		"_bits_of" -> give_const s:mut c:mut w (w.size * 8)
+		"_needs_drop" -> give_bool s:mut c:mut w (solve.needs_drop s.facts:mut s.defs w.type)
+		"_is_copy" -> give_bool s:mut c:mut w (solve.is_copy s.facts:mut s.defs w.type)
+		"_is_float" -> give_bool s:mut c:mut w (t.is_float w.type)
+		"_is_signed"
+			match w.type
+				t.Type.Int _ isSigned -> give_bool s:mut c:mut w isSigned
+				_ -> give_bool s:mut c:mut w (t.is_float w.type)
+		"_type_name"
+			at ram.str s.machine.memory:mut (d.show s.defs w.type)
+			from pl.const_slot s:mut c:mut at
+			pl.move s:mut c:mut w.to (pl.Spot.Via from 0) 24
+		"_count"
+			match w.type
+				t.Type.Count value -> give_const s:mut c:mut w value
+				_ -> exit (pl.broken "{d.show s.defs w.type} is not a size")
+		"_trap"
+			spot pl.operand_at s:mut c:mut (table.at w.args 0)
+			at pl.address_of s:mut c:mut spot
+			pl.emit s:mut c (vm.Op.StopWith at)
+		// The order of a map does not depend on the seed, so any will do.
+		"_hash_seed" -> give_const s:mut c:mut w 0
+		"_at_build" -> give_bool s:mut c:mut w true
+		_ -> ret false
+	ret true

@@ -1,0 +1,123 @@
+// `synd run --hot`: the program runs, and after every change of a file its functions `:hot` are built anew and given to
+// it. std/core/_hot.synd is the other side.
+use std/fs
+use std/proc
+use std/text as strings
+use std/time
+use driver/changes
+use driver/library as lib
+use driver/link
+use driver/trouble
+use llvm/output as made
+use system as sys
+
+POLL_MS:const 100
+
+// What one compilation has given: the program and its module, and all the files that they are made of.
+struct:pub Fresh
+	build(made.HotBuild):pub
+	files(list<str>):pub
+
+struct:pub Settings
+	system(sys.System):pub
+	isRelease(bool):pub
+	args(list<str>):pub
+
+fn:pub ending_of system(sys.System) -> str
+	if system.family == sys.Family.Windows
+		ret ".dll"
+	ret ".so"
+
+// Why the running program cannot take the new functions.
+fn refusal now(made.HotBuild) running(made.HotBuild) -> option<str>
+	gone(list<str>) []
+	changed(list<str>) []
+	for name, shape:ref in running.shapes
+		parts name split "/"
+		short (parts get_clone (parts.len - 1)) or ""
+		match now.shapes get name
+			some other
+				if other != shape
+					changed add short:own
+			none -> gone add short:own
+	old "the program keeps running the old way; restart it"
+	if !gone.is_empty
+		ret some "{gone join ", "}: no longer among the `:hot` functions, {old}"
+	if !changed.is_empty
+		ret some "{changed join ", "}: the parameters or types changed, {old}"
+	ret none
+
+fn:pub link_module library(lib.Library) build(made.HotBuild) program(str) out(str) system(sys.System) isRelease(bool) -> result<unit, trouble.Trouble>
+	how link.plain_options system isRelease
+	how.borrowed = some (link.Borrowed (fs.file_name program) (build.shared_ clone))
+	ret link.link library build.module out how
+
+struct Watched
+	files(list<str>)
+	times(list<option<time.DateTime>>)
+	// How many modules the program has been given.
+	number(int)
+
+// Builds a module out of the files as they are now. `say` hears what has come of it.
+fn replace<S> state(S):mut make(func<mut S, result<Fresh, trouble.Trouble>>) library(lib.Library) running(Fresh) child(proc.Child):mut exe(str) folder(str) watched(Watched):mut settings(Settings) say(func<ref str, unit>) -> result<unit, trouble.Trouble>
+	watch time.start
+	from time.now
+	now make:pass state:mut
+	if now.files != watched.files
+		watched.files = now.files clone
+		watched.times = changes.times_since from now.files
+	match refusal now.build running.build
+		some why
+			say why
+			ret ok unit
+		none -> pass
+	ending ending_of settings.system
+	module fs.join [folder clone, "next{ending}"]
+	link_module:pass library now.build exe module settings.system settings.isRelease
+	if (child.poll:safe or none).is_some
+		ret ok unit
+	watched.number += 1
+	// The program takes the file as soon as it sees it, so it appears whole.
+	trouble.kept:pass (fs.move:safe module (fs.join [folder clone, "{watched.number}{ending}"]))
+	more ""
+	if now.build.program.rest != running.build.program.rest
+		more = "; what changed outside `:hot` takes effect after a restart"
+	say "updated in {strings.format_float watch.elapsed_ms 0} ms{more}"
+	ret ok unit
+
+// `make` compiles the program once more, and `asked` names the files that it has looked for; `running` is what it gave
+// before the start, `from` when that began; `hear` gets the mistakes that it finds. The answer is the exit code of the
+// program.
+fn:pub run<S> state(S):mut make(func<mut S, result<Fresh, trouble.Trouble>>) asked(func<ref S, list<str>>) running(Fresh) from(time.DateTime) library(lib.Library) exe(str) settings(Settings) say(func<ref str, unit>) hear(func<ref trouble.Trouble, unit>) -> result<int, trouble.Trouble>
+	if running.build.shapes.is_empty
+		say "there are no `:hot` functions: without the `fn:hot` or `ui:hot` marker nothing will change on the fly"
+	link.link:pass library running.build.program exe (link.plain_options settings.system settings.isRelease)
+	// Beside a program without an ending, so nothing here may have a name that a program can have.
+	folder "{exe}.modules"
+	trouble.kept:pass (fs.mkdir:safe folder)
+	how proc.options
+	how.timeout = 0_ms
+	how.env set "SYNDROM_HOT" (folder clone)
+	trouble.go_on:pass
+	child trouble.kept:pass (proc.attach:safe exe settings.args how)
+	watched Watched (running.files clone) (changes.times_since from running.files) 0
+	loop
+		match trouble.kept:pass (child.poll:safe)
+			some code -> ret ok code
+			none -> pass
+		sleep POLL_MS
+		now changes.times_of watched.files
+		if now == watched.times
+			next
+		watched.times = now
+		// Some editors delete a file and write it again.
+		if (watched.times.0 or none).is_none
+			say "there is no file {watched.files.0 or ""}, the program keeps running the old way"
+			next
+		start time.now
+		match replace state:mut make library running child:mut exe folder watched:mut settings say
+			ok _ -> pass
+			// The program goes on with what it has; the next change is another try.
+			err why
+				changes.watch_more watched.files:mut watched.times:mut (asked state) start
+				hear why

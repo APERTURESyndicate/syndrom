@@ -1,0 +1,712 @@
+// The machine that runs a module of WebAssembly: see _wasm.synd for the form of its code.
+
+// Why it stops.
+_VM_BOUNDS:const "out of bounds memory access"
+_VM_ZERO:const "integer divide by zero"
+_VM_OVERFLOW:const "integer overflow"
+_VM_NO_NUMBER:const "invalid conversion to integer"
+_VM_STACK:const "stack overflow"
+_VM_UNREACHABLE:const "unreachable"
+
+_VM_LEAST(int):const -9223372036854775808
+
+// Whoever runs a module answers its calls and counts its steps.
+trait _WasmHost
+	// Function number `which` of those that the module asks for. A trap is told by `wasm._stop`.
+	fn _call self:mut which(int) args(ptr<u64>) wasm(_Wasm):mut -> u64
+	// How many more steps it may take before asking again; 0 - no more, and `wasm._stop` says why.
+	fn _more self:mut wasm(_Wasm):mut -> int
+
+// An address or a size: 32 bits without a sign.
+fn:inline _wasm_low place(ptr<u64>) -> u64
+	ret _and (_load place) 0xFFFFFFFF
+
+impl _Wasm
+	// The answer is always false: `ret wasm._stop "…"`.
+	fn:cold _stop self:mut why(str):ref -> bool
+		if self.trap.len == 0
+			self.trap = why clone
+		ret false
+
+	// A piece of its memory, or null when the module has no such piece.
+	fn _piece self:ref at(u64) size(u64) -> ptr<u8>
+		all _cast<u64, int> self.size
+		if at > all or size > all - at
+			ret _null<u8>
+		ret _at self.memory (_cast<int, u64> at)
+
+	// How many pages it had before; -1 when it may not have so many.
+	fn _grow_memory self:mut pages(int) -> int
+		before self.size / _WASM_PAGE
+		if self.size + pages * _WASM_PAGE > self.most
+			ret -1
+		if pages == 0
+			ret before
+		if !(self._resize (self.size + pages * _WASM_PAGE))
+			ret -1
+		ret before
+
+// The slots of a line, and what lies in them.
+fn:inline _vm_x_at slots(ptr<u64>) line(int) -> ptr<u64>
+	ret _at slots (_shr (_shl line 32) 48)
+
+fn:inline _vm_y_at slots(ptr<u64>) line(int) -> ptr<u64>
+	ret _at slots (_shr (_shl line 16) 48)
+
+fn:inline _vm_z_at slots(ptr<u64>) line(int) -> ptr<u64>
+	ret _at slots (_shr line 48)
+
+fn:inline _vm_x slots(ptr<u64>) line(int) -> u64
+	ret _load (_vm_x_at slots line)
+
+fn:inline _vm_y slots(ptr<u64>) line(int) -> u64
+	ret _load (_vm_y_at slots line)
+
+fn:inline _vm_z slots(ptr<u64>) line(int) -> u64
+	ret _load (_vm_z_at slots line)
+
+fn:inline _vm_xs slots(ptr<u64>) line(int) -> int
+	ret _load (_ptr_cast<int, u64> (_vm_x_at slots line))
+
+fn:inline _vm_ys slots(ptr<u64>) line(int) -> int
+	ret _load (_ptr_cast<int, u64> (_vm_y_at slots line))
+
+fn:inline _vm_zs slots(ptr<u64>) line(int) -> int
+	ret _load (_ptr_cast<int, u64> (_vm_z_at slots line))
+
+fn:inline _vm_x32 slots(ptr<u64>) line(int) -> u32
+	ret _load (_ptr_cast<u32, u64> (_vm_x_at slots line))
+
+fn:inline _vm_y32 slots(ptr<u64>) line(int) -> u32
+	ret _load (_ptr_cast<u32, u64> (_vm_y_at slots line))
+
+fn:inline _vm_z32 slots(ptr<u64>) line(int) -> u32
+	ret _load (_ptr_cast<u32, u64> (_vm_z_at slots line))
+
+fn:inline _vm_x32s slots(ptr<u64>) line(int) -> i32
+	ret _load (_ptr_cast<i32, u64> (_vm_x_at slots line))
+
+fn:inline _vm_y32s slots(ptr<u64>) line(int) -> i32
+	ret _load (_ptr_cast<i32, u64> (_vm_y_at slots line))
+
+fn:inline _vm_z32s slots(ptr<u64>) line(int) -> i32
+	ret _load (_ptr_cast<i32, u64> (_vm_z_at slots line))
+
+fn:inline _vm_yf slots(ptr<u64>) line(int) -> f32
+	ret _load (_ptr_cast<f32, u64> (_vm_y_at slots line))
+
+fn:inline _vm_zf slots(ptr<u64>) line(int) -> f32
+	ret _load (_ptr_cast<f32, u64> (_vm_z_at slots line))
+
+fn:inline _vm_yd slots(ptr<u64>) line(int) -> float
+	ret _load (_ptr_cast<float, u64> (_vm_y_at slots line))
+
+fn:inline _vm_zd slots(ptr<u64>) line(int) -> float
+	ret _load (_ptr_cast<float, u64> (_vm_z_at slots line))
+
+fn:inline _vm_put slots(ptr<u64>) line(int) value(u64)
+	_store (_vm_x_at slots line) value
+
+// Above a number of 32 bits there are always zeros.
+fn:inline _vm_put32 slots(ptr<u64>) line(int) value(u32)
+	_store (_vm_x_at slots line) (_cast<u64, u32> value)
+
+fn:inline _vm_put_bool slots(ptr<u64>) line(int) value(bool)
+	_store (_vm_x_at slots line) (_cast<u64, bool> value)
+
+fn:inline _vm_putf slots(ptr<u64>) line(int) value(f32)
+	_store (_vm_x_at slots line) (_cast<u64, u32> (_bit_cast<u32, f32> value))
+
+fn:inline _vm_putd slots(ptr<u64>) line(int) value(float)
+	_store (_vm_x_at slots line) (_bit_cast<u64, float> value)
+
+fn:inline _vm_wide line(int) -> int
+	ret _and (_shr line 32) 0xFFFFFFFF
+
+fn:inline _vm_offset line(int) -> int
+	ret _and (_shr line 48) 0xFFFF
+
+fn:inline _vm_place slots(ptr<u64>) line(int) -> int
+	ret (_vm_ys slots line) + (_vm_offset line)
+
+fn:inline _vm_target slots(ptr<u64>) line(int) -> int
+	ret (_vm_xs slots line) + (_vm_offset line)
+
+// The next line after a comparison: the word behind it says where to go.
+fn:inline _vm_go start(ptr<u64>) code(ptr<u64>) isTaken(bool) -> ptr<u64>
+	if isTaken
+		ret _at start (_cast<int, u64> (_load code))
+	ret _at code 1
+
+fn:inline _vm_turn32 a(u32) by(u32) -> u32
+	ret _or (_shl a (_and by 31)) (_shr a (_and (_wrap_sub 0 by) 31))
+
+fn:inline _vm_turn a(u64) by(u64) -> u64
+	ret _or (_shl a (_and by 63)) (_shr a (_and (_wrap_sub 0 by) 63))
+
+// Halves go to the even neighbour.
+fn _vm_nearest x(float) -> float
+	size _abs x
+	if !(size < 4503599627370496.0)
+		ret x + 0.0
+	ret _copysign ((size + 4503599627370496.0) - 4503599627370496.0) x
+
+fn _vm_least a(float) b(float) -> float
+	if a < b
+		ret a
+	if b < a
+		ret b
+	if a == b
+		// Zeros differ in the sign.
+		ret _bit_cast<float, u64> (_or (_bit_cast<u64, float> a) (_bit_cast<u64, float> b))
+	ret a + b
+
+fn _vm_greatest a(float) b(float) -> float
+	if a > b
+		ret a
+	if b > a
+		ret b
+	if a == b
+		ret _bit_cast<float, u64> (_and (_bit_cast<u64, float> a) (_bit_cast<u64, float> b))
+	ret a + b
+
+fn:cold _vm_no_number from(float) -> str
+	if from != from
+		ret _VM_NO_NUMBER
+	ret _VM_OVERFLOW
+
+fn _vm_fit32 from(float) -> u32
+	if from != from
+		ret 0
+	if from <= -2147483648.0
+		ret 0x80000000
+	if from >= 2147483647.0
+		ret 0x7FFFFFFF
+	ret _cast<u32, i32> (_cast<i32, float> from)
+
+fn _vm_fit32u from(float) -> u32
+	if !(from > 0.0)
+		ret 0
+	if from >= 4294967295.0
+		ret 0xFFFFFFFF
+	ret _cast<u32, float> from
+
+fn _vm_fit from(float) -> u64
+	if from != from
+		ret 0
+	if from <= -9223372036854775808.0
+		ret 0x8000000000000000
+	if from >= 9223372036854775808.0
+		ret 0x7FFFFFFFFFFFFFFF
+	ret _cast<u64, int> (_cast<int, float> from)
+
+fn _vm_fitu from(float) -> u64
+	if !(from > 0.0)
+		ret 0
+	if from >= 18446744073709551616.0
+		ret 0xFFFFFFFFFFFFFFFF
+	ret _cast<u64, float> from
+
+fn:inline _vm_arg slots(ptr<u64>) code(ptr<u64>) at(int) -> u64
+	ret _load (_at slots (_cast<int, i16> (_load (_at (_ptr_cast<i16, u64> code) at))))
+
+// The answer of the host may have anything above a number of 32 bits.
+fn _vm_host<H:_WasmHost> wasm(_Wasm):mut host(H):mut number(int) args(ptr<u64>) -> u64
+	made host._call (_load (_at wasm.fns.data number)).code args wasm:mut
+	type (wasm._type_of number).result
+	if type == _WASM_I32 or type == _WASM_F32
+		ret _and made 0xFFFFFFFF
+	ret made
+
+// Runs a function; `args` holds its arguments and gets the result. False when the module has stopped: `trap` says why,
+// and nothing of it may be used any more.
+fn _wasm_run<H:_WasmHost> wasm(_Wasm):mut host(H):mut number(int) args(ptr<u64>) -> bool
+	one _load (_at wasm.fns.data number)
+	if one.isHost
+		_store args (_vm_host wasm:mut host:mut number args)
+		ret wasm.trap.len == 0
+	start wasm.code.data
+	slots _at wasm.stack one.consts
+	limit _at wasm.stack (_WASM_STACK - _WASM_SLOTS - 1000)
+	frames wasm.frames
+	depth 0
+	if one.consts + one.size > _WASM_STACK - _WASM_SLOTS - 1000
+		ret wasm._stop _VM_STACK
+	_copy_mem wasm.stack (_at wasm.consts.data one.constsAt) one.consts
+	_copy_mem slots args one.params
+	_zero_mem (_at slots one.params) one.more
+	code _at start one.code
+	memory wasm.memory
+	size wasm.size
+	found 0
+	steps wasm.spare - one.steps
+	wasm.spare = 0
+	if steps <= 0 and !(_vm_ask steps:mut wasm:mut host:mut)
+		ret false
+	loop
+		line _load (_ptr_cast<int, u64> code)
+		code = _at code 1
+		match _and line 0xFFFF
+			0x01 -> _vm_put slots line (_vm_y slots line)
+			0x02 -> code = _at start (_vm_wide line)
+			0x03
+				if (_vm_x slots line) != 0
+					code = _at start (_vm_wide line)
+			0x04
+				if (_vm_x slots line) == 0
+					code = _at start (_vm_wide line)
+			0x05
+				choice _cast<int, u64> (_vm_x slots line)
+				code = _at start (_cast<int, u64> (_load (_at code (choice min (_vm_wide line)))))
+			0x06
+				if depth == 0
+					wasm.spare = steps
+					ret true
+				depth -= 1
+				back _load (_at frames depth)
+				code = back.code
+				slots = back.slots
+			0x07
+				made _vm_x slots line
+				if depth == 0
+					_store args made
+					wasm.spare = steps
+					ret true
+				depth -= 1
+				back _load (_at frames depth)
+				code = back.code
+				slots = back.slots
+				_store back.to made
+			0x08
+				steps -= _vm_wide line
+				if steps <= 0 and !(_vm_ask steps:mut wasm:mut host:mut)
+					ret false
+			0x0A
+				index _cast<int, u64> (_vm_x slots line)
+				if index >= wasm.table.len
+					ret wasm._stop "undefined element"
+				found = _load (_at wasm.table.data index)
+				if found < 0
+					ret wasm._stop "uninitialized element"
+				if (_load (_at wasm.fns.data found)).type != (_vm_wide line)
+					ret wasm._stop "indirect call type mismatch"
+			0x09
+				target _cast<int, u64> (_load code)
+				code = _at code 1
+				if target < 0
+					target = found
+				next_one _load (_at wasm.fns.data target)
+				count next_one.params
+				to _vm_x_at slots line
+				after _at code ((count + 3) / 4)
+				fresh _at slots (_shr line 48)
+				if next_one.isHost
+					at 0
+					while at < count
+						_store (_at wasm.stack (_WASM_STACK - 1000 + at)) (_vm_arg slots code at)
+						at += 1
+					made _vm_host wasm:mut host:mut target (_at wasm.stack (_WASM_STACK - 1000))
+					if wasm.trap.len > 0
+						ret false
+					// It may write there also when nobody wants a result: the slot is free.
+					_store to made
+					code = after
+					steps -= 10
+				else
+					fresh = _at fresh next_one.consts
+					if (_ptr_diff fresh limit) <= next_one.size or depth == _WASM_DEPTH
+						ret wasm._stop _VM_STACK
+					_copy_mem (_at fresh (-next_one.consts)) (_at wasm.consts.data next_one.constsAt) next_one.consts
+					at 0
+					while at < count
+						_store (_at fresh at) (_vm_arg slots code at)
+						at += 1
+					_zero_mem (_at fresh count) next_one.more
+					_store (_at frames depth) (_WasmFrame after slots to)
+					depth += 1
+					slots = fresh
+					code = _at start next_one.code
+					steps -= next_one.steps
+				if steps <= 0 and !(_vm_ask steps:mut wasm:mut host:mut)
+					ret false
+			0x0B -> ret wasm._stop _VM_UNREACHABLE
+			0x0C
+				if (_load (_at slots (_cast<int, u64> (_load code)))) != 0
+					_vm_put slots line (_vm_y slots line)
+				else
+					_vm_put slots line (_vm_z slots line)
+				code = _at code 1
+			0x0D -> _vm_put slots line (_load (_at wasm.globals.data (_vm_wide line)))
+			0x0E -> _store (_at wasm.globals.data (_vm_wide line)) (_vm_x slots line)
+			0x0F -> _vm_put slots line (_cast<u64, int> (size / _WASM_PAGE))
+			0x10
+				before wasm._grow_memory (_cast<int, u64> (_vm_y slots line))
+				_vm_put slots line (_and (_cast<u64, int> before) 0xFFFFFFFF)
+				// What is new has been cleared.
+				if wasm.size != size
+					steps -= wasm.size / 256
+				memory = wasm.memory
+				size = wasm.size
+				if steps <= 0 and !(_vm_ask steps:mut wasm:mut host:mut)
+					ret false
+			0x11
+				to _vm_xs slots line
+				from _vm_ys slots line
+				count _vm_zs slots line
+				if to + count > size or from + count > size
+					ret wasm._stop _VM_BOUNDS
+				_vm_move (_at memory to) (_at memory from) count
+				steps -= count / 32
+				if steps <= 0 and !(_vm_ask steps:mut wasm:mut host:mut)
+					ret false
+			0x12
+				to _vm_xs slots line
+				count _vm_zs slots line
+				if to + count > size
+					ret wasm._stop _VM_BOUNDS
+				_vm_fill (_at memory to) (_cast<u8, u64> (_vm_y slots line)) count
+				steps -= count / 32
+				if steps <= 0 and !(_vm_ask steps:mut wasm:mut host:mut)
+					ret false
+			0x13
+				part _load (_at wasm.parts.data (_cast<int, u64> (_load code)))
+				code = _at code 1
+				to _vm_xs slots line
+				from _vm_ys slots line
+				count _vm_zs slots line
+				if to + count > size or from + count > part.size
+					ret wasm._stop _VM_BOUNDS
+				_copy_mem (_at memory to) (_at wasm.file.data (part.from + from)) count
+				steps -= count / 32
+				if steps <= 0 and !(_vm_ask steps:mut wasm:mut host:mut)
+					ret false
+			0x14 -> _store (_at wasm.parts.data (_vm_wide line)) (_WasmPart 0 0)
+			0x15
+				_vm_put slots line (_wrap_add (_vm_y slots line) (_load code))
+				code = _at code 1
+			// Loads: the address, then what is added to it.
+			0x29
+				at _vm_place slots line
+				if at > size - 8
+					ret wasm._stop _VM_BOUNDS
+				_vm_put slots line (_load (_ptr_cast<u64, u8> (_at memory at)))
+			0x2C
+				at _vm_place slots line
+				if at > size - 1
+					ret wasm._stop _VM_BOUNDS
+				_vm_put32 slots line (_cast<u32, i8> (_load (_ptr_cast<i8, u8> (_at memory at))))
+			0x2E
+				at _vm_place slots line
+				if at > size - 2
+					ret wasm._stop _VM_BOUNDS
+				_vm_put32 slots line (_cast<u32, i16> (_load (_ptr_cast<i16, u8> (_at memory at))))
+			0x30
+				at _vm_place slots line
+				if at > size - 1
+					ret wasm._stop _VM_BOUNDS
+				_vm_put slots line (_cast<u64, i8> (_load (_ptr_cast<i8, u8> (_at memory at))))
+			0x31
+				at _vm_place slots line
+				if at > size - 1
+					ret wasm._stop _VM_BOUNDS
+				_vm_put slots line (_cast<u64, u8> (_load (_ptr_cast<u8, u8> (_at memory at))))
+			0x32
+				at _vm_place slots line
+				if at > size - 2
+					ret wasm._stop _VM_BOUNDS
+				_vm_put slots line (_cast<u64, i16> (_load (_ptr_cast<i16, u8> (_at memory at))))
+			0x33
+				at _vm_place slots line
+				if at > size - 2
+					ret wasm._stop _VM_BOUNDS
+				_vm_put slots line (_cast<u64, u16> (_load (_ptr_cast<u16, u8> (_at memory at))))
+			0x34
+				at _vm_place slots line
+				if at > size - 4
+					ret wasm._stop _VM_BOUNDS
+				_vm_put slots line (_cast<u64, i32> (_load (_ptr_cast<i32, u8> (_at memory at))))
+			0x35
+				at _vm_place slots line
+				if at > size - 4
+					ret wasm._stop _VM_BOUNDS
+				_vm_put slots line (_cast<u64, u32> (_load (_ptr_cast<u32, u8> (_at memory at))))
+			// Stores: the address, the value, what is added to the address.
+			0x37
+				at _vm_target slots line
+				if at > size - 8
+					ret wasm._stop _VM_BOUNDS
+				_store (_ptr_cast<u64, u8> (_at memory at)) (_vm_y slots line)
+			0x3C
+				at _vm_target slots line
+				if at > size - 1
+					ret wasm._stop _VM_BOUNDS
+				_store (_ptr_cast<u8, u8> (_at memory at)) (_cast<u8, u64> (_vm_y slots line))
+			0x3D
+				at _vm_target slots line
+				if at > size - 2
+					ret wasm._stop _VM_BOUNDS
+				_store (_ptr_cast<u16, u8> (_at memory at)) (_cast<u16, u64> (_vm_y slots line))
+			0x3E
+				at _vm_target slots line
+				if at > size - 4
+					ret wasm._stop _VM_BOUNDS
+				_store (_ptr_cast<u32, u8> (_at memory at)) (_cast<u32, u64> (_vm_y slots line))
+			// Comparisons.
+			0x45 -> _vm_put_bool slots line ((_vm_y32 slots line) == 0)
+			0x46 -> _vm_put_bool slots line ((_vm_y32 slots line) == (_vm_z32 slots line))
+			0x47 -> _vm_put_bool slots line ((_vm_y32 slots line) != (_vm_z32 slots line))
+			0x48 -> _vm_put_bool slots line ((_vm_y32s slots line) < (_vm_z32s slots line))
+			0x49 -> _vm_put_bool slots line ((_vm_y32 slots line) < (_vm_z32 slots line))
+			0x4A -> _vm_put_bool slots line ((_vm_y32s slots line) > (_vm_z32s slots line))
+			0x4B -> _vm_put_bool slots line ((_vm_y32 slots line) > (_vm_z32 slots line))
+			0x4C -> _vm_put_bool slots line ((_vm_y32s slots line) <= (_vm_z32s slots line))
+			0x4D -> _vm_put_bool slots line ((_vm_y32 slots line) <= (_vm_z32 slots line))
+			0x4E -> _vm_put_bool slots line ((_vm_y32s slots line) >= (_vm_z32s slots line))
+			0x4F -> _vm_put_bool slots line ((_vm_y32 slots line) >= (_vm_z32 slots line))
+			0x50 -> _vm_put_bool slots line ((_vm_y slots line) == 0)
+			0x51 -> _vm_put_bool slots line ((_vm_y slots line) == (_vm_z slots line))
+			0x52 -> _vm_put_bool slots line ((_vm_y slots line) != (_vm_z slots line))
+			0x53 -> _vm_put_bool slots line ((_vm_ys slots line) < (_vm_zs slots line))
+			0x54 -> _vm_put_bool slots line ((_vm_y slots line) < (_vm_z slots line))
+			0x55 -> _vm_put_bool slots line ((_vm_ys slots line) > (_vm_zs slots line))
+			0x56 -> _vm_put_bool slots line ((_vm_y slots line) > (_vm_z slots line))
+			0x57 -> _vm_put_bool slots line ((_vm_ys slots line) <= (_vm_zs slots line))
+			0x58 -> _vm_put_bool slots line ((_vm_y slots line) <= (_vm_z slots line))
+			0x59 -> _vm_put_bool slots line ((_vm_ys slots line) >= (_vm_zs slots line))
+			0x5A -> _vm_put_bool slots line ((_vm_y slots line) >= (_vm_z slots line))
+			0x5B -> _vm_put_bool slots line ((_vm_yf slots line) == (_vm_zf slots line))
+			0x5C -> _vm_put_bool slots line ((_vm_yf slots line) != (_vm_zf slots line))
+			0x5D -> _vm_put_bool slots line ((_vm_yf slots line) < (_vm_zf slots line))
+			0x5E -> _vm_put_bool slots line ((_vm_yf slots line) > (_vm_zf slots line))
+			0x5F -> _vm_put_bool slots line ((_vm_yf slots line) <= (_vm_zf slots line))
+			0x60 -> _vm_put_bool slots line ((_vm_yf slots line) >= (_vm_zf slots line))
+			0x61 -> _vm_put_bool slots line ((_vm_yd slots line) == (_vm_zd slots line))
+			0x62 -> _vm_put_bool slots line ((_vm_yd slots line) != (_vm_zd slots line))
+			0x63 -> _vm_put_bool slots line ((_vm_yd slots line) < (_vm_zd slots line))
+			0x64 -> _vm_put_bool slots line ((_vm_yd slots line) > (_vm_zd slots line))
+			0x65 -> _vm_put_bool slots line ((_vm_yd slots line) <= (_vm_zd slots line))
+			0x66 -> _vm_put_bool slots line ((_vm_yd slots line) >= (_vm_zd slots line))
+			// A comparison and a jump in one.
+			0x146 -> code = _vm_go start code ((_vm_x32 slots line) == (_vm_y32 slots line))
+			0x147 -> code = _vm_go start code ((_vm_x32 slots line) != (_vm_y32 slots line))
+			0x148 -> code = _vm_go start code ((_vm_x32s slots line) < (_vm_y32s slots line))
+			0x149 -> code = _vm_go start code ((_vm_x32 slots line) < (_vm_y32 slots line))
+			0x14A -> code = _vm_go start code ((_vm_x32s slots line) > (_vm_y32s slots line))
+			0x14B -> code = _vm_go start code ((_vm_x32 slots line) > (_vm_y32 slots line))
+			0x14C -> code = _vm_go start code ((_vm_x32s slots line) <= (_vm_y32s slots line))
+			0x14D -> code = _vm_go start code ((_vm_x32 slots line) <= (_vm_y32 slots line))
+			0x14E -> code = _vm_go start code ((_vm_x32s slots line) >= (_vm_y32s slots line))
+			0x14F -> code = _vm_go start code ((_vm_x32 slots line) >= (_vm_y32 slots line))
+			0x151 -> code = _vm_go start code ((_vm_x slots line) == (_vm_y slots line))
+			0x152 -> code = _vm_go start code ((_vm_x slots line) != (_vm_y slots line))
+			0x153 -> code = _vm_go start code ((_vm_xs slots line) < (_vm_ys slots line))
+			0x154 -> code = _vm_go start code ((_vm_x slots line) < (_vm_y slots line))
+			0x155 -> code = _vm_go start code ((_vm_xs slots line) > (_vm_ys slots line))
+			0x156 -> code = _vm_go start code ((_vm_x slots line) > (_vm_y slots line))
+			0x157 -> code = _vm_go start code ((_vm_xs slots line) <= (_vm_ys slots line))
+			0x158 -> code = _vm_go start code ((_vm_x slots line) <= (_vm_y slots line))
+			0x159 -> code = _vm_go start code ((_vm_xs slots line) >= (_vm_ys slots line))
+			0x15A -> code = _vm_go start code ((_vm_x slots line) >= (_vm_y slots line))
+			// Whole numbers of 32 bits.
+			0x67 -> _vm_put32 slots line (_cast<u32, int> ((_leading_zeros (_cast<u64, u32> (_vm_y32 slots line))) - 32))
+			0x68 -> _vm_put32 slots line (_cast<u32, int> (_trailing_zeros (_or (_cast<u64, u32> (_vm_y32 slots line)) 0x100000000)))
+			0x69 -> _vm_put32 slots line (_cast<u32, int> (_count_ones (_cast<u64, u32> (_vm_y32 slots line))))
+			0x6A -> _vm_put32 slots line (_wrap_add (_vm_y32 slots line) (_vm_z32 slots line))
+			0x6B -> _vm_put32 slots line (_wrap_sub (_vm_y32 slots line) (_vm_z32 slots line))
+			0x6C -> _vm_put32 slots line (_wrap_mul (_vm_y32 slots line) (_vm_z32 slots line))
+			0x6D
+				by (_vm_z32s slots line)
+				if by == 0
+					ret wasm._stop _VM_ZERO
+				whole (_vm_y32s slots line)
+				if by == -1 and whole == -2147483648
+					ret wasm._stop _VM_OVERFLOW
+				_vm_put32 slots line (_cast<u32, i32> (whole / by))
+			0x6E
+				by (_vm_z32 slots line)
+				if by == 0
+					ret wasm._stop _VM_ZERO
+				_vm_put32 slots line ((_vm_y32 slots line) / by)
+			0x6F
+				by (_vm_z32s slots line)
+				if by == 0
+					ret wasm._stop _VM_ZERO
+				rest by
+				if by == -1
+					rest = 0
+				else
+					rest = (_vm_y32s slots line) % by
+				_vm_put32 slots line (_cast<u32, i32> rest)
+			0x70
+				by (_vm_z32 slots line)
+				if by == 0
+					ret wasm._stop _VM_ZERO
+				_vm_put32 slots line ((_vm_y32 slots line) % by)
+			0x71 -> _vm_put32 slots line (_and (_vm_y32 slots line) (_vm_z32 slots line))
+			0x72 -> _vm_put32 slots line (_or (_vm_y32 slots line) (_vm_z32 slots line))
+			0x73 -> _vm_put32 slots line (_xor (_vm_y32 slots line) (_vm_z32 slots line))
+			0x74 -> _vm_put32 slots line (_shl (_vm_y32 slots line) (_and (_vm_z32 slots line) 31))
+			0x75 -> _vm_put32 slots line (_cast<u32, i32> (_shr (_vm_y32s slots line) (_and (_vm_z32s slots line) 31)))
+			0x76 -> _vm_put32 slots line (_shr (_vm_y32 slots line) (_and (_vm_z32 slots line) 31))
+			0x77 -> _vm_put32 slots line (_vm_turn32 (_vm_y32 slots line) (_vm_z32 slots line))
+			0x78 -> _vm_put32 slots line (_vm_turn32 (_vm_y32 slots line) (_wrap_sub 0 (_vm_z32 slots line)))
+			// Whole numbers of 64 bits.
+			0x79 -> _vm_put slots line (_cast<u64, int> (_leading_zeros (_vm_y slots line)))
+			0x7A -> _vm_put slots line (_cast<u64, int> (_trailing_zeros (_vm_y slots line)))
+			0x7B -> _vm_put slots line (_cast<u64, int> (_count_ones (_vm_y slots line)))
+			0x7C -> _vm_put slots line (_wrap_add (_vm_y slots line) (_vm_z slots line))
+			0x7D -> _vm_put slots line (_wrap_sub (_vm_y slots line) (_vm_z slots line))
+			0x7E -> _vm_put slots line (_wrap_mul (_vm_y slots line) (_vm_z slots line))
+			0x7F
+				by (_vm_zs slots line)
+				if by == 0
+					ret wasm._stop _VM_ZERO
+				whole (_vm_ys slots line)
+				if by == -1 and whole == _VM_LEAST
+					ret wasm._stop _VM_OVERFLOW
+				_vm_put slots line (_cast<u64, int> (whole / by))
+			0x80
+				by (_vm_z slots line)
+				if by == 0
+					ret wasm._stop _VM_ZERO
+				_vm_put slots line ((_vm_y slots line) / by)
+			0x81
+				by (_vm_zs slots line)
+				if by == 0
+					ret wasm._stop _VM_ZERO
+				rest by
+				if by == -1
+					rest = 0
+				else
+					rest = (_vm_ys slots line) % by
+				_vm_put slots line (_cast<u64, int> rest)
+			0x82
+				by (_vm_z slots line)
+				if by == 0
+					ret wasm._stop _VM_ZERO
+				_vm_put slots line ((_vm_y slots line) % by)
+			0x83 -> _vm_put slots line (_and (_vm_y slots line) (_vm_z slots line))
+			0x84 -> _vm_put slots line (_or (_vm_y slots line) (_vm_z slots line))
+			0x85 -> _vm_put slots line (_xor (_vm_y slots line) (_vm_z slots line))
+			0x86 -> _vm_put slots line (_shl (_vm_y slots line) (_and (_vm_z slots line) 63))
+			0x87 -> _vm_put slots line (_cast<u64, int> (_shr (_vm_ys slots line) (_and (_vm_zs slots line) 63)))
+			0x88 -> _vm_put slots line (_shr (_vm_y slots line) (_and (_vm_z slots line) 63))
+			0x89 -> _vm_put slots line (_vm_turn (_vm_y slots line) (_vm_z slots line))
+			0x8A -> _vm_put slots line (_vm_turn (_vm_y slots line) (_wrap_sub 0 (_vm_z slots line)))
+			// Fractional numbers. The sign is a bit like any other, also that of what is not a number.
+			0x8B -> _vm_put32 slots line (_and (_vm_y32 slots line) 0x7FFFFFFF)
+			0x8C -> _vm_put32 slots line (_xor (_vm_y32 slots line) 0x80000000)
+			0x8D -> _vm_putf slots line (_ceil (_vm_yf slots line))
+			0x8E -> _vm_putf slots line (_floor (_vm_yf slots line))
+			0x8F -> _vm_putf slots line (_trunc (_vm_yf slots line))
+			0x90 -> _vm_putf slots line (_cast<f32, float> (_vm_nearest (_cast<float, f32> (_vm_yf slots line))))
+			0x91 -> _vm_putf slots line (_sqrt (_vm_yf slots line))
+			0x92 -> _vm_putf slots line ((_vm_yf slots line) + (_vm_zf slots line))
+			0x93 -> _vm_putf slots line ((_vm_yf slots line) - (_vm_zf slots line))
+			0x94 -> _vm_putf slots line ((_vm_yf slots line) * (_vm_zf slots line))
+			0x95 -> _vm_putf slots line ((_vm_yf slots line) / (_vm_zf slots line))
+			0x96 -> _vm_putf slots line (_cast<f32, float> (_vm_least (_cast<float, f32> (_vm_yf slots line)) (_cast<float, f32> (_vm_zf slots line))))
+			0x97 -> _vm_putf slots line (_cast<f32, float> (_vm_greatest (_cast<float, f32> (_vm_yf slots line)) (_cast<float, f32> (_vm_zf slots line))))
+			0x98 -> _vm_put32 slots line (_or (_and (_vm_y32 slots line) 0x7FFFFFFF) (_and (_vm_z32 slots line) 0x80000000))
+			0x99 -> _vm_put slots line (_and (_vm_y slots line) 0x7FFFFFFFFFFFFFFF)
+			0x9A -> _vm_put slots line (_xor (_vm_y slots line) 0x8000000000000000)
+			0x9B -> _vm_putd slots line (_ceil (_vm_yd slots line))
+			0x9C -> _vm_putd slots line (_floor (_vm_yd slots line))
+			0x9D -> _vm_putd slots line (_trunc (_vm_yd slots line))
+			0x9E -> _vm_putd slots line (_vm_nearest (_vm_yd slots line))
+			0x9F -> _vm_putd slots line (_sqrt (_vm_yd slots line))
+			0xA0 -> _vm_putd slots line ((_vm_yd slots line) + (_vm_zd slots line))
+			0xA1 -> _vm_putd slots line ((_vm_yd slots line) - (_vm_zd slots line))
+			0xA2 -> _vm_putd slots line ((_vm_yd slots line) * (_vm_zd slots line))
+			0xA3 -> _vm_putd slots line ((_vm_yd slots line) / (_vm_zd slots line))
+			0xA4 -> _vm_putd slots line (_vm_least (_vm_yd slots line) (_vm_zd slots line))
+			0xA5 -> _vm_putd slots line (_vm_greatest (_vm_yd slots line) (_vm_zd slots line))
+			0xA6 -> _vm_put slots line (_or (_and (_vm_y slots line) 0x7FFFFFFFFFFFFFFF) (_and (_vm_z slots line) 0x8000000000000000))
+			// From one kind of number to another.
+			0xA7 -> _vm_put32 slots line (_cast<u32, u64> (_vm_y slots line))
+			0xA8
+				from (_cast<float, f32> (_vm_yf slots line))
+				if !(from > -2147483649.0 and from < 2147483648.0)
+					ret wasm._stop (_vm_no_number from)
+				_vm_put32 slots line (_cast<u32, i32> (_cast<i32, float> from))
+			0xA9
+				from (_cast<float, f32> (_vm_yf slots line))
+				if !(from > -1.0 and from < 4294967296.0)
+					ret wasm._stop (_vm_no_number from)
+				_vm_put32 slots line (_cast<u32, float> from)
+			0xAA
+				from (_vm_yd slots line)
+				if !(from > -2147483649.0 and from < 2147483648.0)
+					ret wasm._stop (_vm_no_number from)
+				_vm_put32 slots line (_cast<u32, i32> (_cast<i32, float> from))
+			0xAB
+				from (_vm_yd slots line)
+				if !(from > -1.0 and from < 4294967296.0)
+					ret wasm._stop (_vm_no_number from)
+				_vm_put32 slots line (_cast<u32, float> from)
+			0xAC -> _vm_put slots line (_cast<u64, i32> (_vm_y32s slots line))
+			0xAE
+				from (_cast<float, f32> (_vm_yf slots line))
+				if !(from >= -9223372036854775808.0 and from < 9223372036854775808.0)
+					ret wasm._stop (_vm_no_number from)
+				_vm_put slots line (_cast<u64, int> (_cast<int, float> from))
+			0xAF
+				from (_cast<float, f32> (_vm_yf slots line))
+				if !(from > -1.0 and from < 18446744073709551616.0)
+					ret wasm._stop (_vm_no_number from)
+				_vm_put slots line (_cast<u64, float> from)
+			0xB0
+				from (_vm_yd slots line)
+				if !(from >= -9223372036854775808.0 and from < 9223372036854775808.0)
+					ret wasm._stop (_vm_no_number from)
+				_vm_put slots line (_cast<u64, int> (_cast<int, float> from))
+			0xB1
+				from (_vm_yd slots line)
+				if !(from > -1.0 and from < 18446744073709551616.0)
+					ret wasm._stop (_vm_no_number from)
+				_vm_put slots line (_cast<u64, float> from)
+			0xB2 -> _vm_putf slots line (_cast<f32, i32> (_vm_y32s slots line))
+			0xB3 -> _vm_putf slots line (_cast<f32, u32> (_vm_y32 slots line))
+			0xB4 -> _vm_putf slots line (_cast<f32, int> (_vm_ys slots line))
+			0xB5 -> _vm_putf slots line (_cast<f32, u64> (_vm_y slots line))
+			0xB6 -> _vm_putf slots line (_cast<f32, float> (_vm_yd slots line))
+			0xB7 -> _vm_putd slots line (_cast<float, i32> (_vm_y32s slots line))
+			0xB8 -> _vm_putd slots line (_cast<float, u32> (_vm_y32 slots line))
+			0xB9 -> _vm_putd slots line (_cast<float, int> (_vm_ys slots line))
+			0xBA -> _vm_putd slots line (_cast<float, u64> (_vm_y slots line))
+			0xBB -> _vm_putd slots line (_cast<float, f32> (_vm_yf slots line))
+			0xC0 -> _vm_put32 slots line (_cast<u32, i8> (_cast<i8, u32> (_vm_y32 slots line)))
+			0xC1 -> _vm_put32 slots line (_cast<u32, i16> (_cast<i16, u32> (_vm_y32 slots line)))
+			0xC2 -> _vm_put slots line (_cast<u64, i8> (_cast<i8, u64> (_vm_y slots line)))
+			0xC3 -> _vm_put slots line (_cast<u64, i16> (_cast<i16, u64> (_vm_y slots line)))
+			0xC4 -> _vm_put slots line (_cast<u64, i32> (_cast<i32, u64> (_vm_y slots line)))
+			0x200 -> _vm_put32 slots line (_vm_fit32 (_cast<float, f32> (_vm_yf slots line)))
+			0x201 -> _vm_put32 slots line (_vm_fit32u (_cast<float, f32> (_vm_yf slots line)))
+			0x202 -> _vm_put32 slots line (_vm_fit32 (_vm_yd slots line))
+			0x203 -> _vm_put32 slots line (_vm_fit32u (_vm_yd slots line))
+			0x204 -> _vm_put slots line (_vm_fit (_cast<float, f32> (_vm_yf slots line)))
+			0x205 -> _vm_put slots line (_vm_fitu (_cast<float, f32> (_vm_yf slots line)))
+			0x206 -> _vm_put slots line (_vm_fit (_vm_yd slots line))
+			0x207 -> _vm_put slots line (_vm_fitu (_vm_yd slots line))
+			_ -> ret wasm._stop "unknown code"
+
+// The steps are over: asks for more.
+fn:cold _vm_ask<H:_WasmHost> steps(int):mut wasm(_Wasm):mut host(H):mut -> bool
+	while steps <= 0
+		more host._more wasm:mut
+		if more <= 0
+			ret false
+		steps += more
+	ret true
+
+fn _vm_move to(ptr<u8>) from(ptr<u8>) count(int)
+	_copy_mem to from count
+
+fn _vm_fill to(ptr<u8>) value(u8) count(int)
+	if value == 0
+		_zero_mem to count
+		ret
+	at 0
+	while at < count
+		_store (_at to at) value
+		at += 1

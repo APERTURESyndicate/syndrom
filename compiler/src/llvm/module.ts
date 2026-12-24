@@ -1,0 +1,516 @@
+import type { Span } from "../diag.ts";
+import type { StaticData } from "../interp/static.ts";
+import { fail } from "../parse/cursor.ts";
+import type { Program } from "../sema/collect.ts";
+import type { Fn, Trait } from "../sema/defs.ts";
+import {
+  showType,
+  substitute,
+  substOf,
+  type Type,
+  type TypeOf,
+} from "../sema/types.ts";
+import { describeExport, makeExport, type Exported } from "../sir/export.ts";
+import { makeGlue, makeShim, type Glue } from "../sir/glue.ts";
+import { resolveCall } from "../sir/resolve.ts";
+import type { SirStore } from "../sir/store.ts";
+import type { SirFn } from "../sir/sir.ts";
+import type { System } from "../system.ts";
+import { Cuts } from "./cuts.ts";
+import { emitFn, returnType } from "./fn.ts";
+import { hash64, hotFns, hotName, hotShape } from "./hot.ts";
+import { Layouts } from "./layout.ts";
+
+// A function as it is called: with all types known.
+export type Signature = {
+  params: Type[];
+  ret: Type;
+  // Gets the place of the call as a last hidden argument.
+  isTracked: boolean;
+  // Follows the rules of C for this system instead of our own.
+  isForeign: boolean;
+};
+
+export type Callee =
+  | { kind: "symbol"; symbol: string; signature: Signature }
+  // An operation of a `dyn`: its number in the table.
+  | { kind: "virtual"; index: number; key: string; signature: Signature }
+  // An operation of a COM object, which is its first argument.
+  | { kind: "com"; slot: number; signature: Signature }
+  | { kind: "intrinsic"; name: string; typeArgs: Type[]; signature: Signature };
+
+type Instance = { sir: SirFn; typeArgs: Type[]; symbol: string; signature: Signature };
+
+// What JavaScript sees of a WebAssembly program.
+export type Host = { functions: Exported[]; hasMain: boolean };
+export type Output = { ll: string; imports: Map<string, Set<string>>; host?: Host; hot?: Hot };
+// For `--hot`: whether this is the program or a module of it, and what stands in the program besides its functions
+// `:hot`, to see whether that has changed.
+export type HotRole = "program" | "module";
+export type Hot = { role: HotRole; rest: string };
+
+// Everything in one LLVM module: each function once for every set of types it is used with.
+export class ModuleEmitter {
+  readonly layouts = new Layouts();
+  // Nothing in a program without tasks.
+  readonly cuts: Cuts | undefined;
+  // Names of foreign functions by library.
+  readonly imports = new Map<string, Set<string>>();
+  private readonly symbols = new Map<string, string>();
+  private readonly queue: Instance[] = [];
+  private readonly constants: string[] = [];
+  private readonly texts = new Map<string, string>();
+  private readonly places = new Map<string, string>();
+  private readonly tables = new Map<string, string>();
+  private readonly statics = new Map<StaticData, string>();
+  private readonly declarations = new Map<string, string>();
+  private readonly closureIds = new Map<SirFn, number>();
+  private readonly parts: string[] = [];
+  // Libraries that need not be there, by the functions that are taken from them.
+  private readonly late = new Map<string, string>();
+  private readonly known: Set<string>;
+  private host: Host | undefined;
+  // The functions `:hot` by their number in the table, as long as calls go through it.
+  private readonly slots = new Map<Fn, number>();
+  private symbolCount = 0;
+  // Goes on when `tables` starts anew.
+  private tableCount = 0;
+  private hot: Hot | undefined;
+
+  constructor(
+    readonly program: Program,
+    private readonly store: SirStore,
+    readonly system: System,
+    // The functions that the runtime already defines or declares.
+    private readonly runtime: string,
+  ) {
+    this.cuts = program.hasTasks || program.canQuit ? new Cuts() : undefined;
+    const heads = runtime.split("\n").filter((line) => line.startsWith("declare ") || line.startsWith("define "));
+    this.known = new Set(heads.map((line) => /@([\w.]+)\(/.exec(`${line} `)?.[1] ?? ""));
+  }
+
+  emitEntry(sir: SirFn, symbol: string): void {
+    this.queue.push({ sir, typeArgs: [], symbol, signature: this.signatureOf(sir, []) });
+    this.drain();
+  }
+
+  // A function of the library that the runtime calls by a name of its own.
+  emitHook(symbol: string, name: string): void {
+    this.forward("internal", symbol, this.instance(this.program.langFn(name), []));
+    this.drain();
+  }
+
+  private forward(linkage: string, symbol: string, to: Callee & { kind: "symbol" }, attributes = "", before = "", after = ""): void {
+    const pieces = to.signature.params.flatMap((type) => this.layouts.of(type).pieces ?? []);
+    const args = pieces.map(({ ll }, at) => `${ll} %a${at}`).join(", ");
+    const ret = returnType(this.layouts.of(to.signature.ret));
+    const isVoid = ret === "void";
+    const body = `${before}${isVoid ? "" : "%made = "}call ${ret} ${to.symbol}(${args})${after}\n  ret ${isVoid ? "void" : `${ret} %made`}`;
+    this.parts.push(`define ${linkage} ${ret} ${symbol}(${args}) nounwind${attributes} {\n  ${body}\n}`);
+  }
+
+  // What a WebAssembly program and JavaScript have of each other: the heap, and the functions `:export`.
+  emitHost(fns: Fn[], hasMain: boolean): void {
+    this.emitHook("@heap_take", "_heap_take");
+    this.emitHook("@heap_resize", "_heap_resize");
+    this.emitHook("@heap_give", "_heap_give");
+    if (!hasMain) this.parts.push("define internal i64 @syn_main() nounwind {\n  ret i64 0\n}");
+    // JavaScript goes on after the call, so `exit` ends the program right where it is.
+    const shield = (by: number): string => (this.program.canQuit ? `call void @syn_shield(i64 ${by})` : "");
+    // What a function has printed is seen when it is over, not when the next line ends.
+    const open = (name: string, to: Callee & { kind: "symbol" }): void =>
+      this.forward("hidden", `@"export ${escapeText(name)}"`, to, ` "wasm-export-name"="${escapeText(name)}"`, shield(1) && `${shield(1)}\n  `, `${shield(-1) && `\n  ${shield(-1)}`}\n  call void @syn_flush()`);
+    if (fns.length > 0) {
+      open("$take", this.instance(this.program.langFn("_export_take"), []));
+      open("$free", this.instance(this.program.langFn("_export_free"), []));
+    }
+    for (const fn of fns) {
+      const sir = makeExport(this.program, fn);
+      const target = { kind: "symbol" as const, symbol: this.newSymbol(`export ${fn.name}`, `${fn.name}.export`, []), signature: this.signatureOf(sir, []) };
+      this.queue.push({ sir, typeArgs: [], symbol: target.symbol, signature: target.signature });
+      open(fn.name, target);
+    }
+    this.drain();
+    this.host = { functions: fns.map((fn) => describeExport(this.program, fn)), hasMain };
+  }
+
+  // From here on calls of functions `:hot` go through the table.
+  openSlots(): void {
+    hotFns(this.program.fns).forEach((fn, at) => this.slots.set(fn, at));
+  }
+
+  // The functions `:hot` with all that they call, and the table of them. Inside they call each other directly: whoever
+  // has come in from outside stays in one version to the end.
+  emitHot(role: HotRole, build: bigint): void {
+    const rest = [...this.parts, ...this.constants.filter((line) => !line.startsWith("@at"))].join("\n");
+    this.hot = { role, rest };
+    this.slots.clear();
+    this.symbols.clear();
+    this.tables.clear();
+    const fns = hotFns(this.program.fns);
+    const rows = fns.map((fn) => {
+      const { symbol } = this.instance(fn, []);
+      return `i64 ${hash64(hotName(fn))}, i64 ${hash64(hotShape(fn))}, ptr ${symbol}`;
+    });
+    this.drain();
+    const types = ["i64", "i64", ...fns.flatMap(() => ["i64", "i64", "ptr"])].join(", ");
+    const linkage = role === "program" ? "internal" : this.system.family === "windows" ? "dllexport" : "";
+    this.constants.push(`@syn_hot_table = ${linkage} constant <{ ${types} }> <{ ${[`i64 ${build}`, `i64 ${fns.length}`, ...rows].join(", ")} }>, align 8`);
+    if (role === "module") return;
+    const now = this.instance(this.program.langFn("_hot_now"), []);
+    this.drain();
+    this.parts.push(`define internal ptr @syn_hot_now() nounwind {\n  %table = call ptr ${now.symbol}(ptr @syn_hot_table)\n  ret ptr %table\n}`);
+  }
+
+  // What the program calls instead of a function `:hot`.
+  private slotOf(fn: Fn, slot: number): string {
+    const key = `slot${fn.id}`;
+    const known = this.symbols.get(key);
+    if (known) return known;
+    const symbol = this.newSymbol(key, `${fn.name}.hot`, []);
+    const { params, ret } = this.signatureOfFn(fn, []);
+    const parts = params.map((type) => this.layouts.of(type)).flatMap(({ size, pieces }) => (size === 0 ? [] : (pieces ?? [{ ll: "ptr" }])));
+    const result = this.layouts.of(ret);
+    const to = result.size > 0 && !result.pieces ? [`ptr sret([${result.size} x i8]) align ${result.align} %to`] : [];
+    const all = [...to, ...parts.map(({ ll }, at) => `${ll} %a${at}`)].join(", ");
+    const type = returnType(result);
+    const at = 8 * (2 + 3 * slot + 2);
+    this.parts.push(
+      [
+        `define internal ${type} ${symbol}(${all}) nounwind noinline {`,
+        "  %table = call ptr @syn_hot_now()",
+        `  %at = getelementptr inbounds i8, ptr %table, i64 ${at}`,
+        "  %code = load ptr, ptr %at",
+        `  ${type === "void" ? "" : "%made = "}call ${type} %code(${all})`,
+        type === "void" ? "  ret void" : `  ret ${type} %made`,
+        "}",
+      ].join("\n"),
+    );
+    // Nobody knows what the next version will wait for.
+    this.cuts?.addWait(symbol);
+    return symbol;
+  }
+
+  // The program of tests: each run of it does the one test whose number the runner gives it.
+  emitTests(tests: SirFn[]): void {
+    const start = this.program.fns.find((fn) => fn.name === "_test_start");
+    if (!start) throw new Error("emit: no _test_start");
+    const { symbol } = this.instance(start, []);
+    const cases = tests.map((test, at) => {
+      this.queue.push({ sir: test, typeArgs: [], symbol: `@test.${at}`, signature: this.signatureOf(test, []) });
+      return `t${at}:\n  call void @test.${at}()\n  ret i64 0`;
+    });
+    const table = tests.map((_, at) => `i64 ${at}, label %t${at}`).join(" ");
+    this.parts.push(
+      `define i64 @syn_main() {\n  %at = call i64 ${symbol}()\n  switch i64 %at, label %none [${table}]\n${cases.join("\n")}\nnone:\n  ret i64 0\n}`,
+    );
+    this.drain();
+  }
+
+  private drain(): void {
+    for (let next = this.queue.shift(); next; next = this.queue.shift()) {
+      this.parts.push(emitFn(this, next.sir, next.typeArgs, next.symbol, next.signature));
+    }
+  }
+
+  finish(): Output {
+    const head = `target triple = "${this.system.triple}"`;
+    const kinds = ["nounwind", "nounwind inlinehint", "nounwind cold noinline"];
+    // Endless recursion ends in a trap with --release as well, not in an endless loop.
+    const common = `"disable-tail-calls"="true" ${this.system.attributes}`;
+    const attributes = kinds.map((kind, at) => `attributes #${at} = { ${kind} ${common} }`).join("\n");
+    const all = [
+      head,
+      this.runtime,
+      [...this.declarations.values()].join("\n"),
+      this.constants.join("\n"),
+      ...(this.cuts?.apply(this.parts) ?? this.parts),
+      attributes,
+    ];
+    return { ll: `${all.join("\n\n")}\n`, imports: this.imports, ...(this.host && { host: this.host }), ...(this.hot && { hot: this.hot }) };
+  }
+
+  signatureOf(sir: SirFn, typeArgs: Type[]): Signature {
+    const subst = substOf(sir.typeParams, typeArgs);
+    const types = sir.locals.slice(0, sir.paramCount + 1).map((local) => substitute(local.type, subst));
+    const [ret, ...params] = types;
+    if (!ret) throw new Error("emit: a function without a place for its result");
+    return { params, ret, isTracked: sir.fn?.markers.has("track") ?? false, isForeign: false };
+  }
+
+  private signatureOfFn(fn: Fn, typeArgs: Type[]): Signature {
+    const subst = substOf(fn.typeParams, typeArgs);
+    return {
+      params: fn.params.map((param) => substitute(param.passed, subst)),
+      ret: substitute(fn.ret, subst),
+      isTracked: fn.markers.has("track"),
+      isForeign: fn.extern !== undefined,
+    };
+  }
+
+  // Finds what a call means once the types are known.
+  calleeOf(fn: Fn, typeArgs: Type[]): Callee {
+    const found = resolveCall(this.program, fn, typeArgs);
+    switch (found.kind) {
+      case "intrinsic":
+        return { kind: "intrinsic", name: found.name, typeArgs, signature: this.signatureOfFn(fn, typeArgs) };
+      case "foreign":
+        if (fn.extern?.slot !== undefined) return { kind: "com", slot: fn.extern.slot, signature: this.signatureOfFn(fn, typeArgs) };
+        this.importFn(fn);
+        return { kind: "symbol", symbol: this.foreignSymbol(fn), signature: this.signatureOfFn(fn, typeArgs) };
+      case "fn":
+        return this.instance(found.fn, found.typeArgs);
+      case "virtual":
+        return { kind: "virtual", index: found.index, key: tableKey(fn), signature: this.signatureOfFn(fn, typeArgs) };
+      case "glue":
+        return this.glue(found.what, found.type);
+    }
+  }
+
+  // Functions that JavaScript gives belong to modules, and two of these may have the same names.
+  private foreignSymbol({ name, extern, module, span }: Fn): string {
+    if (this.system.files === "plugin" && !module.isStd) {
+      fail("E1101", span, `a plugin has no external functions, but this is \`${name}\`: the host only gives it what is in the standard library`);
+    }
+    const library = extern?.library ?? "";
+    return this.system.family === "wasm" && library !== "runtime" ? `@"${escapeText(`${library}.${name}`)}"` : `@${name}`;
+  }
+
+  private instance(fn: Fn, typeArgs: Type[]): Callee & { kind: "symbol" } {
+    const signature = this.signatureOfFn(fn, typeArgs);
+    const slot = this.slots.get(fn);
+    if (slot !== undefined) return { kind: "symbol", symbol: this.slotOf(fn, slot), signature };
+    const key = `${fn.id}<${typeArgs.map((type) => type.key).join(",")}>`;
+    const known = this.symbols.get(key);
+    if (known) return { kind: "symbol", symbol: known, signature };
+    const owner = fn.owner?.kind === "impl" ? `${showType(fn.owner.impl.self)}.` : "";
+    const symbol = this.newSymbol(key, `${owner}${fn.name}`, typeArgs);
+    this.queue.push({ sir: this.store.of(fn), typeArgs, symbol, signature });
+    return { kind: "symbol", symbol, signature };
+  }
+
+  private newSymbol(key: string, name: string, typeArgs: Type[]): string {
+    const args = typeArgs.length > 0 ? `<${typeArgs.map(showType).join(", ")}>` : "";
+    const symbol = `@"${escapeText(`${name}${args}#${this.symbolCount++}`)}"`;
+    this.symbols.set(key, symbol);
+    return symbol;
+  }
+
+  glue(what: Glue, type: Type): Callee & { kind: "symbol" } {
+    const key = `${what}:${type.key}`;
+    const known = this.symbols.get(key);
+    const sir = known ? undefined : makeGlue(this.program, what, type);
+    const symbol = known ?? this.newSymbol(key, what, [type]);
+    const signature = sir ? this.signatureOf(sir, []) : this.glueSignatures.get(key);
+    if (!signature) throw new Error("emit: a lost signature");
+    this.glueSignatures.set(key, signature);
+    if (sir) this.queue.push({ sir, typeArgs: [], symbol, signature });
+    return { kind: "symbol", symbol, signature };
+  }
+
+  private readonly glueSignatures = new Map<string, Signature>();
+
+  closure(sir: SirFn, typeArgs: Type[]): string {
+    const id = this.closureIds.get(sir) ?? this.closureIds.size;
+    this.closureIds.set(sir, id);
+    const key = `closure${id}<${typeArgs.map((type) => type.key).join(",")}>`;
+    const known = this.symbols.get(key);
+    if (known) return known;
+    const symbol = this.newSymbol(key, sir.name, typeArgs);
+    this.queue.push({ sir, typeArgs, symbol, signature: this.signatureOf(sir, typeArgs) });
+    return symbol;
+  }
+
+  // The code of a named function in the form of a closure without captures.
+  shim(fn: Fn, typeArgs: Type[], type: Type, span: Span): string {
+    if (type.kind !== "fn") throw new Error("emit: not a function type");
+    const key = `shim${fn.id}<${typeArgs.map((arg) => arg.key).join(",")}>`;
+    const known = this.symbols.get(key);
+    if (known) return known;
+    const symbol = this.newSymbol(key, `${fn.name}.value`, typeArgs);
+    const sir = makeShim(this.program, fn, typeArgs, type.params, type.ret, span);
+    this.queue.push({ sir, typeArgs: [], symbol, signature: this.signatureOf(sir, []) });
+    return symbol;
+  }
+
+  // The operations of a type behind `dyn<Trait>`: its release first, then those of the contract.
+  table(type: Type, wanted: TypeOf<"dyn">): string {
+    const key = `${type.key}:${wanted.key}`;
+    const known = this.tables.get(key);
+    if (known) return known;
+    const name = `@table${this.tableCount++}`;
+    this.tables.set(key, name);
+    const entries = [this.glue("release", type).symbol];
+    for (const method of wanted.trait.methods.values()) {
+      const callee = this.calleeOf(method, [type, ...wanted.args]);
+      entries.push(callee.kind === "symbol" ? callee.symbol : "null");
+      if (callee.kind === "symbol") this.cuts?.addCall(tableKey(method), callee.symbol);
+    }
+    const slots = entries.map((entry) => this.slot(entry));
+    const types = slots.map((slot) => slot.type).join(", ");
+    const items = slots.map((slot) => `${slot.type} ${slot.value}`).join(", ");
+    this.constants.push(`${name} = private unnamed_addr constant <{ ${types} }> <{ ${items} }>, align 8`);
+    return name;
+  }
+
+  // An address takes 8 bytes in a value, even where it has only 4.
+  private slot(address: string): { type: string; value: string } {
+    if (this.system.pointer === 8) return { type: "ptr", value: address };
+    return { type: "<{ ptr, i32 }>", value: `<{ ptr ${address}, i32 0 }>` };
+  }
+
+  needsDrop(type: Type): boolean {
+    return this.program.solver.needsDrop(type);
+  }
+
+  // The bytes of a text; an empty one has an address too.
+  text(text: string): string {
+    const known = this.texts.get(text);
+    if (known) return known;
+    const name = `@text${this.texts.size}`;
+    this.texts.set(text, name);
+    this.constants.push(`${name} = private unnamed_addr constant ${bytesIn(text.length > 0 ? text : "\0")}`);
+    return name;
+  }
+
+  // A whole `str` that lies in the program.
+  str(text: string): string {
+    const bytes = this.text(text);
+    const key = `str:${text}`;
+    const known = this.places.get(key);
+    if (known) return known;
+    const name = `@str${this.places.size}`;
+    this.places.set(key, name);
+    const { size } = this.layouts.of(this.program.langType("str"));
+    if (size !== 24) throw new Error("emit: str is not a pointer and two numbers");
+    this.constants.push(`${name} = private unnamed_addr constant { ptr, i64, i64 } { ptr ${bytes}, i64 ${byteLength(text)}, i64 0 }`);
+    return name;
+  }
+
+  // A value that was computed at build time.
+  static(data: StaticData): string {
+    const known = this.statics.get(data);
+    if (known) return known;
+    const name = `@static${this.statics.size}`;
+    this.statics.set(data, name);
+    const parts: { type: string; value: string }[] = [];
+    let from = 0;
+    const plain = (to: number): void => {
+      if (to === from) return;
+      const bytes = data.bytes.subarray(from, to);
+      const type = `[${bytes.length} x i8]`;
+      parts.push({ type, value: bytes.every((byte) => byte === 0) ? "zeroinitializer" : `c"${escapeBytes(bytes)}"` });
+    };
+    for (const { at, to } of data.links) {
+      plain(at);
+      parts.push(this.slot(this.static(to)));
+      from = at + 8;
+    }
+    plain(data.bytes.length);
+    const type = `<{ ${parts.map((part) => part.type).join(", ")} }>`;
+    const value = `<{ ${parts.map((part) => `${part.type} ${part.value}`).join(", ")} }>`;
+    this.constants.push(`${name} = private unnamed_addr constant ${type} ${value}, align ${data.align}`);
+    return name;
+  }
+
+  // `file:line:col` with its length in front, for the messages of traps.
+  location(span: Span): string {
+    const text = `${span.file}:${span.line}:${span.col}`;
+    const known = this.places.get(text);
+    if (known) return known;
+    const name = `@at${this.places.size}`;
+    this.places.set(text, name);
+    this.constants.push(`${name} = private unnamed_addr constant { i64, ${arrayType(text)} } { i64 ${byteLength(text)}, ${bytesIn(text)} }`);
+    return name;
+  }
+
+  declare(name: string, line: string): void {
+    if (this.declarations.has(name) || this.known.has(name)) return;
+    this.declarations.set(name, line);
+  }
+
+  declareForeign(symbol: string, ret: string, params: string[]): void {
+    const name = symbol.replace(/^@"?|"$/g, "");
+    if (this.system.family === "wasm") {
+      const [module = "", own = ""] = splitAtLast(name, ".");
+      const from = `"wasm-import-module"="${module}" "wasm-import-name"="${own}"`;
+      return this.declare(name, `declare ${ret} ${symbol}(${params.join(", ")}) nounwind${module === "" ? "" : ` ${from}`}`);
+    }
+    const library = this.late.get(name);
+    if (library !== undefined) return this.declareLate(name, library, ret, params);
+    const isDll = this.system.family === "windows";
+    this.declare(name, `declare ${isDll ? "dllimport " : ""}${ret} ${symbol}(${params.join(", ")})`);
+  }
+
+  // The program starts without the library; the address of the function is looked up at its first call.
+  private declareLate(name: string, library: string, ret: string, params: string[]): void {
+    if (this.declarations.has(name)) return;
+    const args = params.map((param, at) => `${param} %a${at}`).join(", ");
+    const names = library.split("|").map((one) => `${one}\0`).join("");
+    const result = ret === "void" ? "" : "%made = ";
+    this.declare(
+      name,
+      [
+        `@"late ${name}" = internal global ptr null`,
+        `@"library ${name}" = private unnamed_addr constant ${bytesIn(`${names}\0`)}`,
+        `@"name ${name}" = private unnamed_addr constant ${bytesIn(`${name}\0`)}`,
+        `define internal ${ret} @${name}(${args}) nounwind alwaysinline {`,
+        `  %known = load atomic ptr, ptr @"late ${name}" monotonic, align 8`,
+        "  %is_new = icmp eq ptr %known, null",
+        "  br i1 %is_new, label %find, label %go",
+        "find:",
+        `  %found = call ptr @syn_late(ptr @"library ${name}", ptr @"name ${name}")`,
+        `  store atomic ptr %found, ptr @"late ${name}" monotonic, align 8`,
+        "  br label %go",
+        "go:",
+        "  %address = phi ptr [ %known, %0 ], [ %found, %find ]",
+        `  ${result}call ${ret} %address(${args})`,
+        ret === "void" ? "  ret void" : `  ret ${ret} %made`,
+        "}",
+      ].join("\n"),
+    );
+  }
+
+  private importFn(fn: Fn): void {
+    const named = fn.extern?.library ?? "";
+    if (named === "") fail("E6001", fn.span, `\`${fn.name}\` does not name the library to take it from: extern "c" "library name"`);
+    // The runtime is a part of the program itself.
+    if (named === "runtime") return;
+    const library = this.system.libraries[named] ?? named;
+    if (library.startsWith("?")) {
+      this.late.set(fn.name, library.slice(1));
+      return;
+    }
+    const names = this.imports.get(library) ?? new Set<string>();
+    names.add(fn.name);
+    this.imports.set(library, names);
+  }
+}
+
+const tableKey = (method: Fn): string => `dyn ${method.id}`;
+
+export function byteLength(text: string): number {
+  return Buffer.byteLength(text, "utf8");
+}
+
+// Everything but printable ASCII goes as `\XX`, and so do the quote and the backslash.
+export function escapeText(text: string): string {
+  return escapeBytes(Buffer.from(text, "utf8"));
+}
+
+function escapeBytes(bytes: Uint8Array): string {
+  let escaped = "";
+  for (const byte of bytes) {
+    const isPlain = byte >= 0x20 && byte <= 0x7e && byte !== 0x22 && byte !== 0x5c;
+    escaped += isPlain ? String.fromCharCode(byte) : `\\${byte.toString(16).padStart(2, "0")}`;
+  }
+  return escaped;
+}
+
+function splitAtLast(text: string, sign: string): [string, string] {
+  const at = text.lastIndexOf(sign);
+  return [text.slice(0, Math.max(at, 0)), text.slice(at + 1)];
+}
+
+const arrayType = (text: string): string => `[${byteLength(text)} x i8]`;
+const bytesIn = (text: string): string => `${arrayType(text)} c"${escapeText(text)}"`;

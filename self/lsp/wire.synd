@@ -1,0 +1,114 @@
+// Messages between the editor and the server: a head with the size in bytes, an empty line and a text in JSON.
+use std/io
+use std/text as letters
+
+// More than any source; a size beyond it is a damaged head, and waiting for so many bytes would last forever.
+MOST(int):const 268435456
+
+enum:pub Arrived
+	Message text(str)
+	Damaged why(str)
+	Over
+
+fn size_in line(str) -> option<int>
+	parts line split ":"
+	name(str) parts get_clone 0 or ""
+	if parts.len != 2 or name.trim.lower != "content-length"
+		ret none
+	number(str) (parts get_clone 1 or "") trim
+	if !number.is_digit or number.bytes > 12
+		ret some -1
+	ret some (number.to_int:safe or -1)
+
+enum:copy Half
+	First
+	Second
+	Not
+
+// What the escape `\\uXXXX` that begins here is of a letter written as two.
+fn half_at text(str) at(int) -> Half
+	if (text byte at or 0) != 92 or (text byte (at + 1) or 0) != 117
+		ret Half.Not
+	third text byte (at + 2) or 0
+	if third != 68 and third != 100
+		ret Half.Not
+	digit (text cut (at + 3) (at + 4) or "") lower
+	if digit == "8" or digit == "9" or digit == "a" or digit == "b"
+		ret Half.First
+	if digit == "c" or digit == "d" or digit == "e" or digit == "f"
+		ret Half.Second
+	ret Half.Not
+
+// A change may cut an emoji in two. A half alone is no letter, JSON with it is refused, and the change would be lost.
+// Another sign of the same length stands in its place, so that nothing after it moves.
+fn:pub without_halves text(str) -> str
+	if !(text has "\\ud") and !(text has "\\uD")
+		ret text clone
+	made ""
+	from 0
+	at 0
+	while at < text.bytes
+		if (text byte at or 0) != 92
+			at += 1
+			next
+		half half_at text at
+		if half == Half.Not
+			at += 2
+			next
+		if half == Half.First and (half_at text (at + 6)) == Half.Second
+			at += 12
+			next
+		made add (text cut from at or "")
+		made add "\\ufffd"
+		at += 6
+		from = at
+	made add (text cut from text.bytes or "")
+	ret made
+
+fn:pub receive -> Arrived
+	size -1
+	hasHead false
+	loop
+		line(option<str>) none
+		match io.read_line:safe
+			ok found -> line = found
+			err why -> ret Arrived.Damaged "{why}"
+		match line
+			some text
+				if text.trim.is_empty
+					if hasHead
+						break
+					next
+				hasHead = true
+				match size_in text
+					some number -> size = number
+					none -> pass
+			none -> ret Arrived.Over
+	if size < 0 or size > MOST
+		ret Arrived.Damaged "the header has no valid Content-Length"
+	match io.read:safe size
+		ok bytes
+			if bytes.len < size
+				ret Arrived.Over
+			match bytes.to_text:safe
+				ok text -> ret Arrived.Message (without_halves text)
+				err _ -> ret Arrived.Damaged "the message is not UTF-8"
+		err why -> ret Arrived.Damaged "{why}"
+
+fn send text(str)
+	io.write "Content-Length: {text.bytes}\r\n\r\n"
+	io.write text
+	io.flush
+
+// `id` and `result` are JSON already.
+fn:pub answer id(str) result(str)
+	send "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}"
+
+fn quoted text(str) -> str
+	ret to_json:safe text or "\"\""
+
+fn:pub refuse id(str) code(int) message(str)
+	send "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":{code},\"message\":{quoted message}}}}}"
+
+fn:pub notify method(str) params(str)
+	send "{{\"jsonrpc\":\"2.0\",\"method\":{quoted method},\"params\":{params}}}"

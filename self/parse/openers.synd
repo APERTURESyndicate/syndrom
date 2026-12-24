@@ -1,0 +1,85 @@
+// Lines that were to open a block but begin with a misspelled word or with one of another language. The reader takes
+// such a line for a variable, and its mistake would show up in the lines below.
+use lex/token as tok
+use parse/ast
+use parse/cursor as cur
+use sema/closest
+
+fn native_word word(str) -> str
+	match word
+		"class" -> ret "struct"
+		"interface" -> ret "trait"
+		"func" -> ret "fn"
+		"function" -> ret "fn"
+		"def" -> ret "fn"
+		"foreach" -> ret "for"
+		"switch" -> ret "match"
+		"elseif" -> ret "elif"
+		"elsif" -> ret "elif"
+		"return" -> ret "ret"
+		_ -> ret ""
+
+fn has_outer code(tok.Code) line(ast.Line) wanted(list<tok.Sign>) -> bool
+	depth 0
+	for at in line.from..(line.to - 1)
+		found (cur.token_at code at).sign
+		if depth == 0 and found != tok.Sign.Nothing and (wanted has found)
+			ret true
+		if found == tok.Sign.Open or found == tok.Sign.OpenList
+			depth += 1
+		elif found == tok.Sign.Close or found == tok.Sign.CloseList
+			depth -= 1
+	ret false
+
+fn is_code_word sign(tok.Sign) -> bool
+	ret [tok.Sign.If, tok.Sign.While, tok.Sign.For, tok.Sign.Loop, tok.Sign.Match, tok.Sign.Ret, tok.Sign.Break, tok.Sign.Next, tok.Sign.Pass, tok.Sign.Select, tok.Sign.Defer, tok.Sign.Fail, tok.Sign.Recover, tok.Sign.On, tok.Sign.Fn] has sign
+
+// A line that a block of values cannot have: an operator, a name with its type, an arm of `match` with an action, a
+// name alone or one with a block of its own.
+fn is_code code(tok.Code) line(ast.Line) -> bool
+	first cur.token_at code line.from
+	if (is_code_word first.sign) or (has_outer code line [tok.Sign.Assign, tok.Sign.SetPlus, tok.Sign.SetMinus, tok.Sign.SetTimes, tok.Sign.SetOver])
+		ret true
+	hasTyped false
+	for at in line.from..(line.to - 1)
+		token cur.token_at code at
+		if token.sign == tok.Sign.Arrow
+			if ["none", "some", "ok", "err", "_"] has (tok.text_of code first)
+				ret true
+			ret at + 1 < line.to and (is_code_word (cur.token_at code (at + 1)).sign)
+		if at > line.from and token.sign == tok.Sign.Open and !token.hasSpace and (cur.token_at code (at - 1)).kind == tok.TokenKind.Id
+			hasTyped = true
+	ret hasTyped or (first.kind == tok.TokenKind.Id and (line.to - line.from == 1 or line.children.len > 0))
+
+fn:pub misspelled_opener word(str) -> option<str>
+	openers ["main", "loop", "while", "for", "if", "elif", "else", "match", "struct", "enum", "trait", "impl", "select", "on_fail", "task", "unsafe", "extern", "test"]
+	match (closest.closest_name word openers)
+		some near -> ret some "unknown word `{word}`; did you mean `{near}`?"
+		none -> ret none
+
+// What is wrong with the first word; nothing where the line may be read as it stands.
+fn:pub strange_opener code(tok.Code) line(ast.Line) -> option<str>
+	word tok.text_of code (cur.token_at code line.from)
+	native native_word word
+	size line.to - line.from
+	isNamed size > 1 and (cur.token_at code (line.from + 1)).kind == tok.TokenKind.Id
+	if word == "try" and size == 1 and line.children.len > 0
+		ret some "there is no `try` block: an error is caught by `on_fail` below the line that may not succeed"
+	isLoop isNamed and size > 2 and (cur.token_at code (line.from + 2)).sign == tok.Sign.In
+	isOverCode false
+	isChoice false
+	for child in line.children
+		if (is_code code child)
+			isOverCode = true
+		if native == "match" and (has_outer code child [tok.Sign.Arrow])
+			isChoice = true
+	// `map fn x(int) -> int`: the block is the body of that function.
+	for at in line.from..(line.to - 1)
+		if (cur.token_at code at).sign == tok.Sign.Fn
+			isOverCode = false
+	isHead line.children.len > 0 and (native == "elif" or (native == "fn" and isNamed))
+	if native == "ret" or (native != "" and (isLoop or isOverCode or isHead or isChoice))
+		ret some "`{word}` is written `{native}` in Syndrom"
+	if isLoop or isOverCode
+		ret misspelled_opener word
+	ret none

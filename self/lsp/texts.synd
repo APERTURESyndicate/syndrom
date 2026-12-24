@@ -1,0 +1,151 @@
+// What needs nothing but the text itself: the outline of a file and its canonical form.
+use diag
+use driver/trouble
+use fmt/format as canon
+use fmt/synx as settings
+use lsp/desk
+use lsp/positions
+use lsp/probe
+use parse/ast
+use table
+
+// How an editor calls the kinds of symbols.
+METHOD(int):const 6
+FIELD(int):const 8
+ENUMERATION(int):const 10
+INTERFACE(int):const 11
+FUNCTION(int):const 12
+CONSTANT(int):const 14
+OBJECT(int):const 19
+VARIANT(int):const 22
+STRUCTURE(int):const 23
+
+struct:json Symbol
+	name(str)
+	kind(int)
+	range(positions.Range)
+	selectionRange(positions.Range)
+	children(list<Symbol>)
+
+struct Outline
+	text(shared<positions.Text>)
+	lines(list<str>)
+	encoding(positions.Encoding)
+
+// The last line of the block under this one.
+fn block_end s(Outline) line(int) -> int
+	level probe.indent_of (table.at s.lines line)
+	last line
+	at line + 1
+	while at < s.lines.len
+		one(ref str) table.at s.lines at
+		if !(probe.is_blank one)
+			if (probe.indent_of one) <= level
+				break
+			last = at
+		at += 1
+	ret last
+
+fn symbol s(Outline) name(str) kind(int) span(diag.Span) children(list<Symbol>):own -> Symbol
+	line (span.line - 1) min (s.lines.len - 1)
+	from (positions.line_start s.text line) + (probe.indent_of (table.at s.lines line))
+	whole positions.range_between s.text from (positions.line_end s.text (block_end s line)) s.encoding
+	ret Symbol (name clone) kind whole (positions.range_of s.text span s.encoding) children:own
+
+fn type_text it(ast.TypeExpr) -> str
+	match it.kind
+		ast.TypeKind.Name path _
+			names(list<str>) []
+			for part:ref in path
+				names add (part.name clone)
+			ret names join "."
+		_ -> ret "…"
+
+fn methods_in s(Outline) all(list<shared<ast.FnDecl>>) kind(int) -> list<Symbol>
+	made(list<Symbol>) []
+	for one:ref in all
+		made add (symbol s one.name.name kind one.name.span [])
+	ret made
+
+fn symbol_of s(Outline) item(ast.Item) -> option<Symbol>
+	inside(list<Symbol>) []
+	match item
+		ast.Item.Fn it -> ret some (symbol s it.name.name FUNCTION it.name.span [])
+		ast.Item.Struct it
+			for field:ref in it.fields
+				inside add (symbol s field.name.name FIELD field.name.span [])
+			ret some (symbol s it.name.name STRUCTURE it.name.span inside:own)
+		ast.Item.Enum it
+			for variant:ref in it.variants
+				inside add (symbol s variant.name.name VARIANT variant.name.span [])
+			ret some (symbol s it.name.name ENUMERATION it.name.span inside:own)
+		ast.Item.Trait it -> ret some (symbol s it.name.name INTERFACE it.name.span (methods_in s it.methods METHOD))
+		ast.Item.Impl it
+			name "impl {type_text it.type}"
+			match it.contract
+				some contract -> name = "impl {type_text contract} for {type_text it.type}"
+				none -> pass
+			ret some (symbol s name OBJECT it.type.span (methods_in s it.methods METHOD))
+		ast.Item.Extern it -> ret some (symbol s "extern {it.abi}" OBJECT it.span (methods_in s it.fns FUNCTION))
+		ast.Item.Test it -> ret some (symbol s "test {it.title}" FUNCTION it.span [])
+		ast.Item.Use _ -> ret none
+
+fn:pub symbols doc(desk.Document) encoding(positions.Encoding) -> str
+	lines probe.lines_of doc
+	match (probe.read_somehow 0 (lines clone)):own
+		some tree
+			s Outline (doc.text clone) lines:own encoding
+			made(list<Symbol>) []
+			for item:ref in tree.items
+				match (symbol_of s item):own
+					some one -> made add one:own
+					none -> pass
+			for stmt:ref in tree.consts
+				match stmt.kind
+					ast.StmtKind.Decl it -> made add (symbol s it.name.name CONSTANT it.name.span [])
+					_ -> pass
+			match tree.startSpan
+				some span -> made add (symbol s "main" FUNCTION span [])
+				none -> pass
+			ret to_json:safe made or "[]"
+		none -> ret "[]"
+
+struct:json Edit
+	range(positions.Range)
+	newText(str)
+
+// Only the lines between the first and the last changed one are replaced: the cursor and the folds of the rest stay.
+fn edit_between text(positions.Text) better(str) encoding(positions.Encoding) -> Edit
+	source(ref str) text.source
+	most (source.bytes) min better.bytes
+	same 0
+	while same < most and (source.byte same) == (better.byte same)
+		same += 1
+	from positions.line_start text (positions.line_of text same)
+	tail 0
+	// The end that is the same begins with a line too.
+	at 0
+	while at < most - same and (source.byte (source.bytes - 1 - at)) == (better.byte (better.bytes - 1 - at))
+		at += 1
+		if (source.byte (source.bytes - at - 1) or 10) == 10 and (better.byte (better.bytes - at - 1) or 10) == 10
+			tail = at
+	put better.cut from (better.bytes - tail) or ""
+	ret Edit (positions.range_between text from (source.bytes - tail) encoding) put:own
+
+// A text with mistakes stays as it is: they are shown anyway.
+fn:pub formatted doc(desk.Document) encoding(positions.Encoding) -> str
+	source(ref str) doc.text.source
+	made(result<str, trouble.Trouble>) err (trouble.refused "")
+	if doc.path ends ".synx"
+		made = settings.format doc.path source
+	else
+		made = canon.format doc.path source
+	match made
+		ok text
+			better text clone
+			if source has "\r\n"
+				better = text replace "\n" "\r\n"
+			if better == source
+				ret "[]"
+			ret to_json:safe [(edit_between doc.text better encoding)] or "[]"
+		err _ -> ret "[]"

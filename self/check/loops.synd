@@ -1,0 +1,469 @@
+// `for`: over ranges, over what lies in a row, and over whatever gives one value after another.
+use diag
+use table
+use wide
+use parse/ast
+use parse/changes
+use sema/hir
+use sema/program as p
+use sema/secret
+use sema/types as t
+use check/calls
+use check/cx
+use check/flow
+use check/limits
+use check/match as patterns
+use check/plugins
+use check/values
+
+// Rounds of a loop in a shader.
+LONGEST(int):const 65536
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+fn is_mode name(str) -> bool
+	ret name == "own" or name == "ref" or name == "mut"
+
+fn marked binding(ast.Binding) mark(str) -> bool
+	match binding.marker
+		some one -> ret one.name == mark
+		none -> ret false
+
+fn whole value(int) type(t.Type) span(diag.Span) -> hir.Hir
+	ret hir.make (hir.HirKind.Int (wide.of value)) (type clone) span
+
+// The caller has opened a scope for the variables.
+fn:pub for_stmt s(p.Program):mut bindings(list<ast.Binding>) iter(shared<ast.Expr>) body(list<ast.Stmt>) span(diag.Span) -> hir.Hir
+	source iter clone
+	mark ""
+	match iter.kind
+		ast.ExprKind.Marked base markers
+			if markers.len == 1 and (is_mode (table.at markers 0).name)
+				source = base clone
+				mark = (table.at markers 0).name clone
+		_ -> pass
+	depth flow.depth s
+	got(result<hir.Hir, diag.Wrong>) for_source s:mut bindings source mark body span
+	match (p.keep s:mut got:own)
+		some made -> ret made:own
+		none -> pass
+	flow.rewind s:mut depth
+	// The body is still checked when the header is wrong.
+	for binding:ref in bindings
+		cx.declare_broken s:mut binding.name
+	labels flow.start_loop s:mut
+	inside p.block s:mut body span
+	round flow.next_label s labels inside:own
+	end flow.leave_loop s:mut labels span
+	ret flow.end_loop s:mut labels [round:own, end:own] span
+
+fn for_source s(p.Program):mut bindings(list<ast.Binding>) source(ast.Expr) mark(str) body(list<ast.Stmt>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	match source.kind
+		ast.ExprKind.Range from to
+			sides range_of:pass s:mut from to
+			ret counter s:mut bindings body (hir.copy sides.from) (hir.copy sides.to) span
+		_ -> pass
+	isOwned mark == "own"
+	for binding:ref in bindings
+		if (marked binding "own")
+			isOwned = true
+	place cx.strip (p.expr:pass s:mut source none)
+	if isOwned
+		ret loop_over s:mut bindings place:own mark isOwned body source.span span
+	// `for note in shelf.lock.notes`: the lock has no name either and is held as long as the loop goes on.
+	made(list<hir.Hir>) []
+	place = cx.keep_root s:mut place made:mut
+	run loop_of:pass s:mut bindings place:own mark body source.span span
+	if made.is_empty
+		ret ok run:own
+	made add run:own
+	ret ok (flow.plain_block made:own span)
+
+fn loop_of s(p.Program):mut bindings(list<ast.Binding>) place(hir.Hir):own mark(str) body(list<ast.Stmt>) source(diag.Span) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	if !(is_closed place)
+		ret loop_over s:mut bindings place:own mark false body source span
+	if (cx.is_place place)
+		ret loop_over s:mut bindings (unbox_all s:mut place:own) mark false body source span
+	// A box that nobody has named lives as long as the loop.
+	box_ cx.keeper s:mut "box" place span
+	inside unbox_all s:mut (cx.read_local s:mut box_ span)
+	run loop_over:pass s:mut bindings inside:own mark false body source span
+	ret ok (flow.plain_block [(cx.let_of box_ place:own span), run:own] span)
+
+fn is_closed place(hir.Hir) -> bool
+	ret (t.is_boxed place.type) and !(t.is_adt place.type t.Lang.Atomic)
+
+fn unbox_all s(p.Program):mut place(hir.Hir):own -> hir.Hir
+	while (is_closed place)
+		place = cx.unbox s:mut place:own
+	ret place
+
+fn loop_over s(p.Program):mut bindings(list<ast.Binding>) place(hir.Hir):own mark(str) isOwned(bool) body(list<ast.Stmt>) source(diag.Span) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	type place.type clone
+	if (t.is_error type)
+		ret err (diag.quiet span)
+	cx.reject_wrapped:pass s place "a loop needs the value itself"
+	if (t.is_adt type t.Lang.Range)
+		kept cx.hidden s:mut "range" (type clone) span
+		taken cx.take:pass s:mut place:own
+		from cx.take:pass s:mut (patterns.part_of s:mut kept 0 t.int_type span)
+		to cx.take:pass s:mut (patterns.part_of s:mut kept 1 t.int_type span)
+		run counter:pass s:mut bindings body from:own to:own span
+		ret ok (flow.plain_block [(cx.let_of kept taken:own span), run:own] span)
+	if isOwned and (calls.methods_named s:mut type "_drain").len > 0
+		taken cx.take:pass s:mut place:own
+		drain ask:pass s:mut taken:own "own" "_drain" [] span
+		ret pull_loop s:mut bindings body drain:own span
+	if (calls.methods_named s:mut type "_iter_len").len > 0
+		ret index_loop s:mut bindings body place:own mark false span
+	if (calls.methods_named s:mut type "_iter").len > 0
+		if (cx.is_place place)
+			walk ask:pass s:mut place:own "" "_iter" [] span
+			ret pull_loop s:mut bindings body walk:own span
+		// What nobody has named lives as long as the loop.
+		kept cx.keeper s:mut "items" place span
+		first cx.let_of kept place:own span
+		walk ask:pass s:mut (cx.read_local s:mut kept span) "" "_iter" [] span
+		run pull_loop:pass s:mut bindings body walk:own span
+		ret ok (flow.plain_block [first:own, run:own] span)
+	if (calls.methods_named s:mut type "_next").len > 0
+		taken cx.take:pass s:mut place:own
+		ret pull_loop s:mut bindings body taken:own span
+	ret err (wrong "E2101" source "`{cx.show s type}` cannot be looped over")
+
+// A method of the library that a loop is made of.
+fn ask s(p.Program):mut receiver(hir.Hir):own mark(str) name(str) args(list<hir.Hir>):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	given_(list<calls.CallArg>) []
+	for arg:own in args:own
+		given_ add (calls.given arg:own)
+	site calls.plain_site name given_:own span
+	site.receiver = some (calls.Receiver receiver:own (mark clone))
+	ret plugins.call_method s:mut site:own span
+
+struct:pub Sides
+	from(hir.Hir):pub
+	to(hir.Hir):pub
+
+fn:pub range_of s(p.Program):mut from(ast.Expr) to(ast.Expr) -> result<Sides, diag.Wrong>
+	what "a range end"
+	low cx.settle:pass s:mut (p.expr:pass s:mut from none)
+	high cx.settle:pass s:mut (p.expr:pass s:mut to (some (low.type clone)))
+	match from.kind
+		ast.ExprKind.Int _
+			if (t.is_int high.type)
+				low = cx.settle:pass s:mut (p.expr:pass s:mut from (some (high.type clone)))
+		_ -> pass
+	if !(t.is_int low.type)
+		ret err (cx.mismatch s:mut low t.int_type what)
+	if !(t.is_int high.type)
+		ret err (cx.mismatch s:mut high t.int_type what)
+	if low.type != high.type
+		low = cx.fit:pass s:mut low:own t.int_type what
+		high = cx.fit:pass s:mut high:own t.int_type what
+	ret ok (Sides low:own high:own)
+
+fn loop_local s(p.Program):mut binding(ast.Binding) type(t.Type) more(cx.More):own -> result<option<int>, diag.Wrong>
+	if binding.name.name == "_"
+		ret ok none
+	ret ok (some (cx.declare:pass s:mut binding.name (type clone) more:own))
+
+fn is_short low(option<t.Bounds>) high(option<t.Bounds>) -> bool
+	match low
+		some from
+			match high
+				some to -> ret wide.less (wide.sub to.max from.min) (wide.of LONGEST)
+				none -> ret false
+		none -> ret false
+
+fn span_of low(option<t.Bounds>) high(option<t.Bounds>) -> option<t.Bounds>
+	match low
+		some from
+			match high
+				some to
+					if (wide.less to.max from.min)
+						ret none
+					ret some (t.Bounds from.min to.max)
+				none -> ret none
+		none -> ret none
+
+// `list item in items` in `ui`: only the rows that are seen.
+fn:pub rows_loop s(p.Program):mut items(ast.ElementItems) body(list<ast.Stmt>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	match items.iter.kind
+		ast.ExprKind.Range from to
+			sides range_of:pass s:mut from to
+			ret rows_of_range s:mut items.bindings body (hir.copy sides.from) (hir.copy sides.to) span
+		_ -> pass
+	place cx.strip (p.expr:pass s:mut items.iter none)
+	if (t.is_error place.type)
+		ret err (diag.quiet span)
+	if (calls.methods_named s:mut place.type "_iter_len").len == 0
+		ret err (wrong "E2101" items.iter.span "`list` shows a list, an array, a map or a range, but this is `{cx.show s place.type}`")
+	ret index_loop s:mut items.bindings body place:own "" true span
+
+fn row_call s(p.Program) name(str) args(list<hir.Hir>):own span(diag.Span) -> hir.Hir
+	ret values.call_hook s "_ui_{name}" [] args:own span
+
+// The guard of a row ends it on every way out of the block.
+fn enter_row s(p.Program):mut at(int) span(diag.Span) -> hir.Hir
+	enter row_call s "enter_row" [(flow.read s:mut at span)] span
+	ret cx.let_of (cx.hidden s:mut "row" (enter.type clone) span) enter:own span
+
+fn wide_side side(hir.Hir):own span(diag.Span) -> hir.Hir
+	if side.type == t.int_type
+		ret side
+	ret hir.make (hir.HirKind.Convert (shared side:own)) t.int_type span
+
+// `list n in 1..count`: the rows are counted from zero, the number is made from the row.
+fn rows_of_range s(p.Program):mut bindings(list<ast.Binding>) body(list<ast.Stmt>) from(hir.Hir):own to(hir.Hir):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	first(ref ast.Binding) table.at bindings 0
+	no_marker:pass first "a loop counter has no markers"
+	start cx.hidden s:mut "from" t.int_type span
+	end cx.hidden s:mut "to" t.int_type span
+	at cx.hidden s:mut "at" t.int_type span
+	size cx.hidden s:mut "size" t.int_type span
+	labels flow.start_loop s:mut
+	lets [(enter_row s:mut at span)]
+	if bindings.len > 1
+		match (loop_local:pass s:mut first t.int_type cx.plain)
+			some index -> lets add (cx.let_of index (flow.read s:mut at span) span)
+			none -> pass
+	match (loop_local:pass s:mut (table.at bindings (bindings.len - 1)) t.int_type cx.plain)
+		some number -> lets add (cx.let_of number (flow.math ast.BinaryOp.Add (flow.read s:mut start span) (flow.read s:mut at span) true span) span)
+		none -> pass
+	lets add (p.block s:mut body span)
+	round flow.next_label s labels (flow.plain_block lets:own span)
+	turn step_round s:mut round:own at size labels span
+	turns flow.end_loop s:mut labels [turn:own] span
+	length flow.math ast.BinaryOp.Sub (flow.read s:mut end span) (flow.read s:mut start span) false span
+	count flow.math ast.BinaryOp.Add length:own (cx.int_at 1 span) false span
+	early [(cx.let_of start (wide_side from:own span) span), (cx.let_of end (wide_side to:own span) span)]
+	early add (cx.let_of at (row_call s "rows_from" [count:own] span) span)
+	early add (cx.let_of size (row_call s "rows_to" [] span) span)
+	early add turns:own
+	ret ok (flow.steps early:own span)
+
+// One round and the step to the next one, as long as there is one.
+fn step_round s(p.Program):mut round(hir.Hir):own at(int) size(int) labels(p.Loop) span(diag.Span) -> hir.Hir
+	isMore flow.compare ast.BinaryOp.Lt (flow.read s:mut at span) (flow.read s:mut size span) span
+	step flow.math ast.BinaryOp.Add (flow.read s:mut at span) (cx.int_at 1 span) true span
+	advance flow.assign_of (cx.read_local s:mut at span) step:own span
+	stop flow.leave_loop s:mut labels span
+	ret cx.if_of isMore:own (flow.plain_block [round:own, advance:own] span) (some stop:own) t.Type.Unit span
+
+fn no_marker binding(ast.Binding) message(str) -> result<unit, diag.Wrong>
+	match binding.marker
+		some one -> ret err (wrong "E1101" one.span (message clone))
+		none -> ret ok
+
+// Both bounds are included, so the end is tested before the step: the counter never leaves the range.
+fn counter s(p.Program):mut bindings(list<ast.Binding>) body(list<ast.Stmt>) from(hir.Hir):own to(hir.Hir):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	first(ref ast.Binding) table.at bindings 0
+	no_marker:pass first "a loop counter has no markers"
+	type from.type clone
+	low limits.interval_of s from
+	high limits.interval_of s to
+	if (cx.is_shader s) and !(is_short low high)
+		advice "`for i in 0..15` or a parameter with a bound, `count(i32)<0..16>`; at most {LONGEST} iterations"
+		ret err (wrong "E6001" span "in a shader the bounds of a loop are known in advance: {advice}")
+	start cx.hidden s:mut "from" (type clone) span
+	end cx.hidden s:mut "to" (type clone) span
+	item(ref ast.Binding) table.at bindings (bindings.len - 1)
+	more cx.plain
+	tree (table.at s.trees s.cx.types.module) clone
+	if !(changes.may_change body item.name.name tree)
+		more.range = span_of low high
+	count cx.hidden s:mut "counter" (type clone) span
+	index(option<int>) none
+	if bindings.len > 1
+		index = loop_local:pass s:mut first t.int_type cx.plain
+	labels flow.start_loop s:mut
+	local loop_local:pass s:mut item type more:own
+	lets(list<hir.Hir>) []
+	match index
+		some id
+			offset distance s:mut count start type span
+			if offset.type != t.int_type
+				offset = hir.make (hir.HirKind.Convert (shared offset:own)) t.int_type span
+			lets add (cx.let_of id offset:own span)
+		none -> pass
+	match local
+		some id -> lets add (cx.let_of id (flow.read s:mut count span) span)
+		none -> pass
+	lets add (p.block s:mut body span)
+	round flow.next_label s labels (flow.plain_block lets:own span)
+	isLast flow.compare ast.BinaryOp.Eq (flow.read s:mut count span) (flow.read s:mut end span) span
+	step flow.math ast.BinaryOp.Add (flow.read s:mut count span) (whole 1 type span) true span
+	leave flow.leave_loop s:mut labels span
+	stop cx.if_of isLast:own leave:own none t.Type.Unit span
+	advance flow.assign_of (cx.read_local s:mut count span) step:own span
+	turns flow.end_loop s:mut labels [round:own, stop:own, advance:own] span
+	isAny flow.compare ast.BinaryOp.Le (flow.read s:mut start span) (flow.read s:mut end span) span
+	run flow.plain_block [(cx.let_of count (flow.read s:mut start span) span), turns:own] span
+	guarded cx.if_of isAny:own run:own none t.Type.Unit span
+	ret ok (flow.steps [(cx.let_of start from:own span), (cx.let_of end to:own span), guarded:own] span)
+
+// A narrow number may be too small for the distance between two others.
+fn distance s(p.Program):mut to(int) from(int) type(t.Type) span(diag.Span) -> hir.Hir
+	a flow.read s:mut to span
+	b flow.read s:mut from span
+	match type
+		t.Type.Int bits _
+			if bits < 64
+				a = hir.make (hir.HirKind.Convert (shared a:own)) t.int_type span
+				b = hir.make (hir.HirKind.Convert (shared b:own)) t.int_type span
+		_ -> pass
+	ret flow.math ast.BinaryOp.Sub a:own b:own true span
+
+fn settle_item s(p.Program):mut item(hir.Hir):own marker(option<ast.Marker>) -> result<hir.Hir, diag.Wrong>
+	match marker
+		some one
+			if one.name == "ref"
+				ret ok item:own
+		none -> pass
+	if (t.is_mut_ref item.type)
+		ret ok item:own
+	ret cx.settle s:mut item:own
+
+// Lists, arrays, sets and maps are walked by position; the borrow keeps them from changing meanwhile.
+fn index_loop s(p.Program):mut bindings(list<ast.Binding>) body(list<ast.Stmt>) place(hir.Hir):own mark(str) isRows(bool) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	type place.type clone
+	isMap t.is_adt type t.Lang.Map
+	first(ref ast.Binding) table.at bindings 0
+	item(ref ast.Binding) table.at bindings (bindings.len - 1)
+	isPair bindings.len > 1
+	if isMap and !isPair
+		ret err (wrong "E2101" span "a map gives pairs: for key, value in scores")
+	isMut (marked item "mut") or mark == "mut"
+	if isPair and isMap
+		no_marker:pass first "a map key cannot be changed"
+	elif isPair
+		no_marker:pass first "the number has no markers"
+	isHidden secret.is_secret s place
+	early(list<hir.Hir>) []
+	owner hir.copy place
+	if !(cx.is_place place) or (!isMut and (cx.unaligned_field s place).is_some)
+		kept cx.keeper s:mut "items" place span
+		taken cx.take:pass s:mut place:own
+		early add (cx.let_of kept taken:own span)
+		owner = cx.read_local s:mut kept span
+	view cx.hidden s:mut "view" (t.ref_of (type clone) isMut) span
+	// `for x in rows.(key) or []`: the list made on the way lives as long as the loop.
+	look cx.keep_temps s:mut (cx.borrow:pass s:mut owner:own isMut) early:mut
+	early add (cx.let_of view look:own span)
+	size cx.hidden s:mut "size" t.int_type span
+	at cx.hidden s:mut "at" t.int_type span
+	length of_view:pass s:mut view "_iter_len" [] span
+	if isRows
+		early add (cx.let_of at (row_call s "rows_from" [length:own] span) span)
+		early add (cx.let_of size (row_call s "rows_to" [] span) span)
+	else
+		early add (cx.let_of size length:own span)
+		early add (cx.let_of at (cx.int_at 0 span) span)
+	// Where the items lie is asked once if the type can tell.
+	data(option<int>) none
+	if (calls.methods_named s:mut type "_iter_data").len > 0
+		start of_view:pass s:mut view "_iter_data" [] span
+		local cx.hidden s:mut "data" (start.type clone) span
+		early add (cx.let_of local start:own span)
+		data = some local
+	labels flow.start_loop s:mut
+	lets(list<hir.Hir>) []
+	if isRows
+		lets add (enter_row s:mut at span)
+	if isPair and first.name.name != "_"
+		number flow.read s:mut at span
+		if isMap
+			number = of_view:pass s:mut view "_key_at" [number:own] span
+		bind:pass s:mut lets:mut first number:own (isMap and isHidden) span
+	if item.name.name != "_"
+		found item_at:pass s:mut view data at isMut span
+		bind:pass s:mut lets:mut item found:own isHidden span
+	lets add (p.block s:mut body span)
+	round flow.next_label s labels (flow.plain_block lets:own span)
+	turn step_round s:mut round:own at size labels span
+	early add (flow.end_loop s:mut labels [turn:own] span)
+	ret ok (flow.steps early:own span)
+
+fn of_view s(p.Program):mut view(int) name(str) args(list<hir.Hir>):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	ret ask s:mut (cx.read_local s:mut view span) "" name args:own span
+
+fn item_at s(p.Program):mut view(int) data(option<int>) at(int) isMut(bool) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	match data
+		some start
+			name "_iter_from"
+			if isMut
+				name = "_iter_from_mut"
+			from cx.take:pass s:mut (cx.read_local s:mut start span)
+			ret of_view s:mut view name [from:own, (flow.read s:mut at span)] span
+		none
+			name "_iter_at"
+			if isMut
+				name = "_iter_at_mut"
+			ret of_view s:mut view name [(flow.read s:mut at span)] span
+
+fn bind s(p.Program):mut lets(list<hir.Hir>):mut binding(ast.Binding) value(hir.Hir):own isSecret(bool) span(diag.Span) -> result<unit, diag.Wrong>
+	made settle_item:pass s:mut value:own binding.marker
+	more cx.plain
+	more.isSecret = isSecret
+	local cx.declare:pass s:mut binding.name (made.type clone) more:own
+	lets add (cx.let_of local made:own span)
+	ret ok
+
+// Takes values from `next` until there are none.
+fn pull_loop s(p.Program):mut bindings(list<ast.Binding>) body(list<ast.Stmt>) source(hir.Hir):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	first(ref ast.Binding) table.at bindings 0
+	last(ref ast.Binding) table.at bindings (bindings.len - 1)
+	from source.type clone
+	more cx.plain
+	more.isSecret = secret.is_secret s source
+	iterator cx.keeper s:mut "iterator" source span
+	count cx.hidden s:mut "at" t.int_type span
+	early [(cx.let_of iterator source:own span)]
+	pull ask:pass s:mut (cx.read_local s:mut iterator span) "" "_next" [] span
+	if !(t.is_option pull.type)
+		ret err (wrong "E2101" span "the `next` of `{cx.show s from}` must return an option")
+	item t.arg_at pull.type 0
+	isTwo bindings.len > 1
+	isPair isTwo and (t.is_adt from t.Lang.MapDrain) and (t.is_tuple item)
+	if isTwo and !isPair
+		early add (cx.let_of count (cx.int_at 0 span) span)
+	labels flow.start_loop s:mut
+	bound cx.hidden s:mut "item" (item clone) span
+	lets(list<hir.Hir>) []
+	if isPair
+		parts(list<option<int>>) []
+		match item
+			t.Type.Tuple types
+				for at, type:ref in types
+					if at < 2
+						parts add (loop_local:pass s:mut (table.at bindings at) type (more clone))
+			_ -> pass
+		value cx.take:pass s:mut (cx.read_local s:mut bound span)
+		lets add (hir.make (hir.HirKind.Unpack parts:own (shared value:own)) t.Type.Unit span)
+	else
+		if isTwo
+			match (loop_local:pass s:mut first t.int_type cx.plain)
+				some index -> lets add (cx.let_of index (flow.read s:mut count span) span)
+				none -> pass
+			step flow.math ast.BinaryOp.Add (flow.read s:mut count span) (cx.int_at 1 span) true span
+			lets add (flow.assign_of (cx.read_local s:mut count span) step:own span)
+		match (loop_local:pass s:mut last item more:own)
+			some local
+				value cx.take:pass s:mut (cx.read_local s:mut bound span)
+				lets add (cx.let_of local value:own span)
+			none -> pass
+	lets add (p.block s:mut body span)
+	round flow.next_label s labels (flow.plain_block lets:own span)
+	mode hir.BindMode.Own
+	if (cx.is_copy s:mut item)
+		mode = hir.BindMode.Copy
+	whole_ pull.type clone
+	caught hir.Pattern item:own span (hir.PatternKind.Bind bound mode)
+	some_ hir.Pattern (whole_ clone) span (hir.PatternKind.Variant 0 [caught:own])
+	other hir.Pattern whole_:own span hir.PatternKind.Any
+	stop flow.leave_loop s:mut labels span
+	arms [(hir.Arm some_:own none (shared round:own) span), (hir.Arm other:own none (shared stop:own) span)]
+	turn hir.make (hir.HirKind.Match (shared pull:own) true arms:own) t.Type.Unit span
+	early add (flow.end_loop s:mut labels [turn:own] span)
+	ret ok (flow.steps early:own span)

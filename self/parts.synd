@@ -1,0 +1,151 @@
+// What the command line asks of the other parts of the compiler. It knows nothing else of them, so a part is joined by one
+// line of `real`; one that is not written yet says so.
+use check/analyze
+use check/whole
+use diag
+use doc/html
+use doc/library as docs
+use doc/show
+use driver/inspect
+use driver/library as lib
+use driver/listing
+use driver/tests
+use driver/trouble
+use driver/written
+use fmt/format as canon
+use fmt/synx as settings
+use lex/lexer
+use lint/rules
+use llvm/hot as reload
+use llvm/output as made
+use llvm/program as code
+use parse/parser
+use sema/loaded
+use sema/program as p
+use sir/sir as mid
+use table
+use system as sys
+
+// A program without mistakes. Its warnings stand in `state` in the order in which people read the files.
+struct:pub Checked
+	state(p.Program):pub
+	start(option<shared<mid.SirFn>>):pub
+	tests(list<tests.Case>):pub
+	// The bodies of `tests`.
+	testSirs(list<shared<mid.SirFn>>):pub
+
+struct:pub Suspect
+	files(diag.Files):pub
+	file(int):pub
+	source(str):pub
+	// The number of the module when the file belongs to the program that has been checked.
+	module(option<int>):pub
+
+struct:pub Parts
+	check(func<loaded.Loaded, ref sys.System, analyze.Purpose, result<Checked, trouble.Trouble>>):pub
+	// These take the runtime of the system from `System.runtime`.
+	emit(func<mut Checked, ref sys.System, result<made.Output, trouble.Trouble>>):pub
+	emit_tests(func<mut Checked, ref sys.System, result<made.Output, trouble.Trouble>>):pub
+	emit_hot(func<mut Checked, ref sys.System, ref lib.Library, result<made.HotBuild, trouble.Trouble>>):pub
+	inspect(func<mut Checked, ref inspect.Question, result<list<inspect.Answer>, trouble.Trouble>>):pub
+	// The canonical text of a `.synd` or a `.synx` file: its name and what is in it.
+	format(func<ref str, ref str, result<str, trouble.Trouble>>):pub
+	// `none` instead of a program when only separate files are looked through.
+	lint(func<ref option<Checked>, ref Suspect, result<list<diag.Diag>, trouble.Trouble>>):pub
+	// The page of a program and that of the library, each under its title.
+	program_page(func<ref Checked, ref str, result<str, trouble.Trouble>>):pub
+	library_page(func<ref lib.Library, ref str, result<str, trouble.Trouble>>):pub
+	// For a terminal: the modules of the library, one of them or a type by its name, a file.
+	show_library(func<ref lib.Library, result<str, trouble.Trouble>>):pub
+	show_named(func<ref lib.Library, ref str, result<option<str>, trouble.Trouble>>):pub
+	show_file(func<ref str, result<str, trouble.Trouble>>):pub
+
+fn check all(loaded.Loaded):own _system(sys.System) why(analyze.Purpose) -> result<Checked, trouble.Trouble>
+	match (whole.check all:own why):own
+		whole.Checked state _ start found testSirs
+			if !state.diags.is_empty
+				ret err (trouble.Trouble.Mistakes (state.diags clone) (state.files clone))
+			cases(list<tests.Case>) []
+			for at, one:ref in found
+				cases add (tests.Case (one.title clone) one.isIsolated ((table.at state.files.names one.span.file) clone) one.span.line at)
+			ret ok (Checked state:own start:own cases testSirs:own)
+
+fn output_of got(result<code.Output, code.Failure>):own it(Checked) -> result<made.Output, trouble.Trouble>
+	match got:own
+		ok output -> ret ok (written.output_of it.state.defs output:own made.Role.Whole)
+		err why -> ret err (written.trouble_of why:own it.state.files)
+
+fn emit it(Checked):mut system(sys.System) -> result<made.Output, trouble.Trouble>
+	got(result<code.Output, code.Failure>) code.emit_program it.state:mut it.start system
+	ret output_of got:own it
+
+fn emit_tests it(Checked):mut system(sys.System) -> result<made.Output, trouble.Trouble>
+	got(result<code.Output, code.Failure>) code.emit_tests it.state:mut it.testSirs system
+	ret output_of got:own it
+
+fn emit_hot it(Checked):mut system(sys.System) library(lib.Library) -> result<made.HotBuild, trouble.Trouble>
+	common trouble.kept:pass (lib.shared_text:safe library system (code.hot_runtime system))
+	match (code.emit_hot it.state:mut it.start system (reload.hash64 common)):own
+		ok build -> ret ok (written.hot_of it.state.defs build:own)
+		err why -> ret err (written.trouble_of why:own it.state.files)
+
+fn inspect_it it(Checked):mut asked(inspect.Question) -> result<list<inspect.Answer>, trouble.Trouble>
+	match (inspect.inspect it.state:mut it.start it.testSirs asked):own
+		ok answers -> ret ok answers:own
+		err why -> ret err (trouble.Trouble.Mistakes [(diag.taken why:own)] (it.state.files clone))
+
+fn format_it file(str) source(str) -> result<str, trouble.Trouble>
+	if (listing.ending_of file) == ".synx"
+		ret settings.format file source
+	ret canon.format file source
+
+// A file that is not a part of the program is only read.
+fn lint_it it(option<Checked>) one(Suspect) -> result<list<diag.Diag>, trouble.Trouble>
+	match it
+		some checked
+			match one.module
+				some module -> ret ok (rules.lint_module checked.state module one.file one.source)
+				none -> pass
+		none -> pass
+	match read_alone one
+		ok found -> ret ok found
+		err diags -> ret err (trouble.Trouble.Mistakes diags (one.files clone))
+
+fn read_alone one(Suspect) -> result<list<diag.Diag>, list<diag.Diag>>
+	text shared (lexer.lex_file:pass one.file (one.source clone))
+	program parser.parse_program:pass one.file text
+	ret ok (rules.lint_file program one.file one.source)
+
+fn program_page it(Checked) title(str) -> result<str, trouble.Trouble>
+	library trouble.kept:pass (lib.open:safe)
+	ret ok (html.page title (docs.program:pass it.state) (trouble.kept:pass (lib.page_style:safe library)))
+
+fn library_page library(lib.Library) title(str) -> result<str, trouble.Trouble>
+	ret ok (html.page title (docs.all:pass library) (trouble.kept:pass (lib.page_style:safe library)))
+
+fn show_library library(lib.Library) -> result<str, trouble.Trouble>
+	ret ok (show.modules (docs.all:pass library))
+
+fn show_named library(lib.Library) name(str) -> result<option<str>, trouble.Trouble>
+	match docs.named:pass library name
+		some found -> ret ok (some (show.module found))
+		none -> ret ok none
+
+fn show_file path(str) -> result<str, trouble.Trouble>
+	ret ok (show.module (docs.file:pass path))
+
+fn:pub real -> Parts
+	all Parts
+		check check
+		emit emit
+		emit_tests emit_tests
+		emit_hot emit_hot
+		inspect inspect_it
+		format format_it
+		lint lint_it
+		program_page program_page
+		library_page library_page
+		show_library show_library
+		show_named show_named
+		show_file show_file
+	ret all

@@ -1,0 +1,710 @@
+// The texts of HTTP/1.1: addresses, heads of messages, chunks, templates of routes. Nothing here waits or knows a
+// socket. The file is read together with std/net only.
+
+// ---- Letters ----
+
+fn:inline _http_lower byte(u8) -> u8
+	if byte >= 65 and byte <= 90
+		ret byte + 32
+	ret byte
+
+// Whether the text goes on with the part, whatever the case of its Latin letters.
+fn _http_goes_on text(str):ref at(int) part(str):ref -> bool
+	if at + part.len > text.len
+		ret false
+	i 0
+	while i < part.len
+		if (_http_lower (text._byte (at + i))) != (_http_lower (part._byte i))
+			ret false
+		i += 1
+	ret true
+
+fn _http_same a(str):ref b(str):ref -> bool
+	ret a.len == b.len and (_http_goes_on a 0 b)
+
+fn _http_cut text(str):ref from(int) to(int) -> str
+	ret _str_of (_at text.data from) (to - from)
+
+// Without spaces and tabs at the ends.
+fn _http_bare text(str):ref from(int) to(int) -> str
+	a from
+	b to
+	while a < b and ((text._byte a) == 32 or (text._byte a) == 9)
+		a += 1
+	while b > a and ((text._byte (b - 1)) == 32 or (text._byte (b - 1)) == 9)
+		b -= 1
+	ret _http_cut text a b
+
+fn _http_small text(str):ref -> str
+	made _str_new text.len
+	made.len = text.len
+	i 0
+	while i < made.len
+		_store (_at made.data i) (_http_lower (text._byte i))
+		i += 1
+	ret made
+
+// Where the byte stands, or `to`.
+fn _http_find text(str):ref byte(u8) from(int) to(int) -> int
+	at from
+	while at < to and (text._byte at) != byte
+		at += 1
+	ret at
+
+fn _http_is_alnum byte(u8) -> bool
+	low _or byte 32
+	ret (byte >= 48 and byte <= 57) or (low >= 97 and low <= 122)
+
+fn _http_among letters(str):ref byte(u8) -> bool
+	ret (_http_find letters byte 0 letters.len) < letters.len
+
+// Letters of a name of a method or a header.
+fn _http_is_token text(str):ref -> bool
+	at 0
+	while at < text.len
+		byte text._byte at
+		if !(_http_is_alnum byte) and !(_http_among "!#$%&'*+-.^_`|~" byte)
+			ret false
+		at += 1
+	ret text.len > 0
+
+fn _http_is_value text(str):ref -> bool
+	at 0
+	while at < text.len
+		byte text._byte at
+		if (byte < 32 and byte != 9) or byte == 127
+			ret false
+		at += 1
+	ret true
+
+fn _http_hex byte(u8) -> int
+	if byte >= 48 and byte <= 57
+		ret (_cast<int, u8> byte) - 48
+	low _or byte 32
+	if low >= 97 and low <= 102
+		ret (_cast<int, u8> low) - 87
+	ret -1
+
+fn _http_put_escape out(str):mut byte(u8)
+	out._put_byte 37
+	digits "0123456789ABCDEF"
+	out._put_byte (digits._byte (_cast<int, u8> (byte / 16)))
+	out._put_byte (digits._byte (_cast<int, u8> (byte % 16)))
+
+// A piece of an address: everything but letters, digits and `-._~` becomes %XX.
+fn _http_encode text(str):ref -> str
+	out _str_new (text.len + 16)
+	at 0
+	while at < text.len
+		byte text._byte at
+		if (_http_is_alnum byte) or byte == 45 or byte == 46 or byte == 95 or byte == 126
+			out._put_byte byte
+		else
+			_http_put_escape out:mut byte
+		at += 1
+	ret out
+
+// %XX back into bytes; none when it is broken or is not UTF-8 afterwards. `isForm`: a plus stands for a space.
+fn _http_decode text(str):ref isForm(bool) -> option<str>
+	out _str_new text.len
+	at 0
+	while at < text.len
+		byte text._byte at
+		if byte == 37
+			if at + 2 >= text.len
+				ret none
+			high _http_hex (text._byte (at + 1))
+			low _http_hex (text._byte (at + 2))
+			if high < 0 or low < 0
+				ret none
+			out._put_byte (_cast<u8, int> (high * 16 + low))
+			at += 3
+		else
+			if byte == 43 and isForm
+				byte = 32
+			out._put_byte byte
+			at += 1
+	if (_utf8_until out.data out.len) < out.len
+		ret none
+	ret some out:own
+
+// `a=1&b=two`; of several values of one name the last one stays.
+fn _http_query text(str):ref -> option<map<str, str>>
+	all(map<str, str>)
+	for part:ref in text split "&"
+		if part.len == 0
+			next
+		end _http_find part 61 0 part.len
+		key _http_decode (_http_cut part 0 end) true
+		value _http_decode (_http_cut part ((end + 1) min part.len) part.len) true
+		match key:own
+			none -> ret none
+			some name
+				match value:own
+					none -> ret none
+					some word -> all set name:own word:own
+	ret some all:own
+
+// `a=1; b=two`.
+fn _http_cookies text(str):ref -> map<str, str>
+	all(map<str, str>)
+	for part:ref in text split ";"
+		end _http_find part 61 0 part.len
+		if end < part.len
+			word _http_bare part (end + 1) part.len
+			if word.len >= 2 and (word._byte 0) == 34 and (word._byte (word.len - 1)) == 34
+				word = _http_cut word 1 (word.len - 1)
+			all set (_http_bare part 0 end) word:own
+	ret all
+
+// ---- Addresses ----
+
+struct _http_Url
+	isSecure(bool)
+	// The way it goes to the system: Latin letters only, no brackets around IPv6.
+	host(str)
+	port(int)
+	// The path and the question.
+	target(str)
+
+// An address for the text of an error, which ends up in journals: no name with a password, no question with a token.
+fn _http_shown text(str):ref -> str
+	from 0
+	if (_http_goes_on text 0 "https://")
+		from = 8
+	elif (_http_goes_on text 0 "http://")
+		from = 7
+	end from
+	while end < text.len and !(_http_among "/?#" (text._byte end))
+		end += 1
+	host from
+	at from
+	while at < end
+		if (text._byte at) == 64
+			host = at + 1
+		at += 1
+	while end < text.len and !(_http_among "?#" (text._byte end))
+		end += 1
+	shown "{_http_cut text 0 from}{_http_cut text host end}"
+	if end < text.len and (text._byte end) == 63
+		shown add "?…"
+	ret shown
+
+fn:cold _http_wrong_url text(str):ref why(str):ref -> Error
+	ret Error.Decode "address `{_http_shown text}`: {why}"
+
+fn:safe _http_url text(str):ref -> _http_Url
+	at 7
+	isSecure false
+	if _http_goes_on text 0 "https://"
+		at = 8
+		isSecure = true
+	elif !(_http_goes_on text 0 "http://")
+		fail _http_wrong_url text "it must start with http:// or https://"
+	end at
+	while end < text.len and !(_http_among "/?#" (text._byte end))
+		end += 1
+	if (_http_find text 64 at end) < end
+		fail _http_wrong_url text "the name and password are passed in the authorization header, not in the address"
+	port 80
+	if isSecure
+		port = 443
+	last end
+	if at < end and (text._byte at) == 91
+		last = _http_find text 93 at end
+		if last == end
+			fail _http_wrong_url text "no `]` after the IPv6 address"
+		at += 1
+		if !(_http_is_v6 text at last)
+			fail _http_wrong_url text "only an IPv6 address goes in brackets"
+	else
+		last = _http_find text 58 at end
+	host _http_host:pass (_http_cut text at last) text
+	if last < end and (text._byte last) == 93
+		last += 1
+	if last < end
+		if (text._byte last) != 58
+			fail _http_wrong_url text "only a port may follow an IPv6 address"
+		number _http_number text (last + 1) end 65535
+		if number < 1
+			fail _http_wrong_url text "a port is a number from 1 to 65535"
+		port = number
+	ret _http_Url isSecure host port (_http_target:pass text end)
+
+// Whether it may be an address of IPv6; the system knows better.
+fn _http_is_v6 text(str):ref from(int) to(int) -> bool
+	at from
+	while at < to
+		byte text._byte at
+		if (_http_hex byte) < 0 and byte != 58 and byte != 46
+			ret false
+		at += 1
+	ret (_http_find text 58 from to) < to
+
+// Decimal digits; -1 when there is anything else or the number is bigger than it may be.
+fn _http_number text(str):ref from(int) to(int) most(int) -> int
+	if from >= to
+		ret -1
+	made 0
+	at from
+	while at < to
+		digit (_cast<int, u8> (text._byte at)) - 48
+		if digit < 0 or digit > 9
+			ret -1
+		// Checked before it grows: a long number would come round to a small one.
+		if made > (most - digit) / 10
+			ret -1
+		made = made * 10 + digit
+		at += 1
+	ret made
+
+// The path as it goes over the net: the part after `#` stays here, spaces and foreign letters become %XX.
+fn:safe _http_target text(str):ref from(int) -> str
+	out _str_new (text.len - from + 1)
+	if from >= text.len or (text._byte from) != 47
+		out._put_byte 47
+	at from
+	while at < text.len and (text._byte at) != 35
+		byte text._byte at
+		if byte < 32 or byte == 127
+			fail _http_wrong_url text "there is a control character in it"
+		if byte <= 32 or byte > 126 or byte == 34 or byte == 60 or byte == 62 or byte == 92 or byte == 94 or byte == 96
+			_http_put_escape out:mut byte
+		else
+			out._put_byte byte
+		at += 1
+	ret out
+
+// The name of a computer in small letters; names in other alphabets go as Punycode.
+fn:safe _http_host name(str):ref url(str):ref -> str
+	if name.len == 0
+		fail _http_wrong_url url "there is no server name"
+	small name.lower
+	out _str_new (small.len + 8)
+	for part:ref in small split "."
+		if out.len > 0
+			out._put_byte 46
+		if part.len == 0 and out.len == 0
+			fail _http_wrong_url url "the server name starts with a dot"
+		isPlain true
+		at 0
+		while at < part.len
+			byte part._byte at
+			if byte >= 128
+				isPlain = false
+			elif !(_http_is_alnum byte) and byte != 45 and byte != 95 and byte != 58
+				fail _http_wrong_url url "there is a stray character in the server name"
+			at += 1
+		if isPlain
+			out add part
+		else
+			out add "xn--"
+			_http_puny out:mut part
+	ret out
+
+// RFC 3492.
+fn _http_puny out(str):mut part(str):ref
+	codes(list<int>) []
+	at 0
+	while at < part.len
+		code _code_at (_at part.data at)
+		codes add code
+		if code < 128
+			out._put_byte (_cast<u8, int> code)
+		at += _width (part._byte at)
+	basic 0
+	for code in codes
+		if code < 128
+			basic += 1
+	if basic > 0
+		out._put_byte 45
+	done basic
+	last 128
+	delta 0
+	bias 72
+	while done < codes.len
+		least 0x7FFFFFFF
+		for code in codes
+			if code >= last
+				least = least min code
+		delta += (least - last) * (done + 1)
+		last = least
+		for code in codes
+			if code < last
+				delta += 1
+			if code == last
+				_http_puny_number out:mut delta bias
+				bias = _http_puny_bias delta (done + 1) (done == basic)
+				delta = 0
+				done += 1
+		delta += 1
+		last += 1
+
+fn _http_puny_number out(str):mut value(int) bias(int)
+	left value
+	k 36
+	loop
+		edge ((k - bias) max 1) min 26
+		if left < edge
+			_http_puny_digit out:mut left
+			ret
+		_http_puny_digit out:mut (edge + (left - edge) % (36 - edge))
+		left = (left - edge) / (36 - edge)
+		k += 36
+
+fn _http_puny_digit out(str):mut digit(int)
+	byte digit + 97
+	if digit >= 26
+		byte = digit + 22
+	out._put_byte (_cast<u8, int> byte)
+
+fn _http_puny_bias delta(int) count(int) isFirst(bool) -> int
+	left delta / 2
+	if isFirst
+		left = delta / 700
+	left += left / count
+	k 0
+	while left > 455
+		left = left / 35
+		k += 36
+	ret k + 36 * left / (left + 38)
+
+impl _http_Url
+	// The value of the header Host.
+	fn _authority self:ref -> str
+		name self.host clone
+		if (_http_find name 58 0 name.len) < name.len
+			name = "[{name}]"
+		usual 80
+		if self.isSecure
+			usual = 443
+		if self.port == usual
+			ret name
+		ret "{name}:{self.port}"
+
+	fn _is_same_origin self:ref other(_http_Url):ref -> bool
+		ret self.isSecure == other.isSecure and self.port == other.port and self.host == other.host
+
+	fn _text self:ref -> str
+		scheme "http"
+		if self.isSecure
+			scheme = "https"
+		ret "{scheme}://{self._authority}{self.target}"
+
+	// Where an address in the header Location leads from here.
+	fn:safe _go self:ref where(str):ref -> _http_Url
+		if (_http_goes_on where 0 "http://") or (_http_goes_on where 0 "https://")
+			ret _http_url:pass where
+		scheme "http"
+		if self.isSecure
+			scheme = "https"
+		if where starts "//"
+			ret _http_url:pass "{scheme}:{where}"
+		base "{scheme}://{self._authority}"
+		if where starts "/"
+			ret _http_url:pass "{base}{_http_tidy where}"
+		path _http_cut self.target 0 (_http_find self.target 63 0 self.target.len)
+		if where.len == 0 or where starts "?" or where starts "#"
+			ret _http_url:pass "{base}{path}{where}"
+		first 0
+		while first < where.len and !(_http_among "/?#" (where._byte first))
+			first += 1
+		if (_http_find where 58 0 first) < first
+			fail _http_wrong_url where "this scheme is not supported"
+		end path.len
+		while end > 0 and (path._byte (end - 1)) != 47
+			end -= 1
+		folder _http_cut path 0 end
+		ret _http_url:pass "{base}{_http_tidy "{folder}{where}"}"
+
+// Takes `.` and `..` out of a path.
+fn _http_tidy text(str):ref -> str
+	end _http_find text 63 0 (_http_find text 35 0 text.len)
+	path _http_cut text 0 end
+	kept(list<str>) []
+	parts path split "/"
+	at 1
+	while at < parts.len
+		part parts get at or ""
+		isLast at == parts.len - 1
+		if part == ".."
+			drop kept.pop
+		elif part != "."
+			kept add (part clone)
+		if isLast and (part == ".." or part == ".")
+			kept add ""
+		at += 1
+	joined kept join "/"
+	rest _http_cut text end text.len
+	ret "/{joined}{rest}"
+
+// ---- Heads ----
+
+struct _http_Head
+	first(str)
+	// Names in small letters; values of the same name are joined by a comma.
+	headers(map<str, str>)
+	// Set-Cookie is the one header that can't be joined.
+	cookies(list<str>)
+
+// Where the head ends (after its empty line), or -1; `seen` bytes have been looked through already.
+fn _http_head_end from(ptr<u8>) size(int) seen(int):mut -> int
+	at (seen - 3) max 0
+	while at < size
+		if (_load (_at from at)) == 10
+			if at + 1 < size and (_load (_at from (at + 1))) == 10
+				ret at + 2
+			if at + 2 < size and (_load (_at from (at + 1))) == 13 and (_load (_at from (at + 2))) == 10
+				ret at + 3
+		at += 1
+	seen = size
+	ret -1
+
+fn:cold _http_wrong_head why(str):ref -> Error
+	ret Error.Decode "HTTP headers: {why}"
+
+// Text of a header: UTF-8, and Latin-1 when it is not.
+fn _http_words from(ptr<u8>) size(int) -> str
+	if (_utf8_until from size) == size
+		ret _str_of from size
+	out _str_new (size * 2)
+	at 0
+	while at < size
+		out._put_code (_cast<int, u8> (_load (_at from at)))
+		at += 1
+	ret out
+
+// `isStrict`: a server takes nothing that could be read in two ways.
+fn:safe _http_head from(ptr<u8>) size(int) isStrict(bool) -> _http_Head
+	text _http_words from size
+	if isStrict and !(text ends "\r")
+		fail _http_wrong_head "the empty line after them is not CRLF"
+	nothing(map<str, str>)
+	head _http_Head "" nothing []
+	at 0
+	number 0
+	while at < text.len
+		end _http_find text 10 at text.len
+		stop _http_line_end text at end
+		if stop == end and isStrict
+			fail _http_wrong_head "a line does not end with CRLF"
+		if number == 0
+			head.first = _http_cut text at stop
+			if !(_http_is_value head.first)
+				fail _http_wrong_head "a control character in the first line"
+		elif stop > at
+			line _http_cut text at stop
+			// A value that goes on in the next line (RFC 9112, 5.2): old servers write so, and nobody else may.
+			while !isStrict and end + 1 < text.len and ((text._byte (end + 1)) == 32 or (text._byte (end + 1)) == 9)
+				at = end + 1
+				end = _http_find text 10 at text.len
+				line = "{line} {_http_bare text at (_http_line_end text at end)}"
+			_http_header:pass head:mut line isStrict
+		number += 1
+		if number > 200
+			fail _http_wrong_head "there are more than two hundred of them"
+		at = end + 1
+	ret head
+
+// Where the text of a line ends when its LF stands at `end`.
+fn _http_line_end text(str):ref from(int) end(int) -> int
+	if end > from and (text._byte (end - 1)) == 13
+		ret end - 1
+	ret end
+
+fn:safe _http_header head(_http_Head):mut line(str):ref isStrict(bool)
+	end _http_find line 58 0 line.len
+	name _http_small (_http_cut line 0 end)
+	if end == line.len or !(_http_is_token name)
+		fail _http_wrong_head "line `{line}` is not `name: value`"
+	value _http_bare line (end + 1) line.len
+	if !(_http_is_value value)
+		fail _http_wrong_head "a control character in `{name}`"
+	if name == "set-cookie"
+		head.cookies add value:own
+		ret
+	match head.headers get_mut name
+		none -> head.headers set name:own value:own
+		some old
+			isSingle ["host", "content-length", "transfer-encoding", "authorization", "content-type"] has name
+			if isStrict and isSingle
+				fail _http_wrong_head "`{name}` is given twice"
+			if name == "cookie"
+				old add "; "
+			else
+				old add ", "
+			old add value
+
+// How long the body is: a number of bytes or one of these.
+_HTTP_CHUNKED:const -1
+_HTTP_TO_THE_END:const -2
+
+fn:safe _http_length head(_http_Head):ref isStrict(bool) other(int) -> int
+	match head.headers get "transfer-encoding"
+		none -> pass
+		some coding
+			small _http_small coding
+			if small == "chunked"
+				if isStrict and (head.headers has "content-length")
+					fail _http_wrong_head "both content-length and transfer-encoding"
+				ret _HTTP_CHUNKED
+			if isStrict
+				fail _http_wrong_head "the coding `{coding}` is not supported"
+			if small ends "chunked"
+				fail _http_wrong_head "the coding `{coding}` is not supported"
+			ret _HTTP_TO_THE_END
+	match head.headers get "content-length"
+		none -> ret other
+		some text
+			if isStrict and text has ","
+				fail _http_wrong_head "content-length `{text}`"
+			made -1
+			for part:ref in text split ","
+				bare _http_bare part 0 part.len
+				number _http_number bare 0 bare.len 1152921504606846975
+				if number < 0 or (made >= 0 and number != made)
+					fail _http_wrong_head "content-length `{text}`"
+				made = number
+			ret made
+
+// The size of a chunk from its line; -1 when it is broken.
+fn _http_chunk line(str):ref -> int
+	end _http_find line 59 0 line.len
+	word _http_bare line 0 end
+	if word.len == 0 or word.len > 15 or (_http_hex (line._byte 0)) < 0 or !(_http_is_value line)
+		ret -1
+	made 0
+	at 0
+	while at < word.len
+		digit _http_hex (word._byte at)
+		if digit < 0
+			ret -1
+		made = made * 16 + digit
+		at += 1
+	ret made
+
+// Whether a list like `keep-alive, Upgrade` has the word.
+fn _http_lists head(map<str, str>):ref name(str):ref word(str):ref -> bool
+	match head get name
+		none -> ret false
+		some text
+			for part:ref in text split ","
+				if _http_same (_http_bare part 0 (_http_find part 59 0 part.len)) word
+					ret true
+			ret false
+
+// Puts the headers under the first line; the empty line after them is for the caller.
+fn:safe _http_put_headers out(str):mut headers(map<str, str>):ref
+	for name, value:ref in headers
+		if !(_http_is_token name) or !(_http_is_value value)
+			fail _http_wrong_head "`{name}` cannot be sent: there are stray characters in the name or the value"
+		out add name
+		out add ": "
+		out add value
+		out add "\r\n"
+
+fn _http_reason status(int) -> str
+	names:map
+		200 -> "OK"
+		201 -> "Created"
+		202 -> "Accepted"
+		204 -> "No Content"
+		206 -> "Partial Content"
+		301 -> "Moved Permanently"
+		302 -> "Found"
+		303 -> "See Other"
+		304 -> "Not Modified"
+		307 -> "Temporary Redirect"
+		308 -> "Permanent Redirect"
+		400 -> "Bad Request"
+		401 -> "Unauthorized"
+		403 -> "Forbidden"
+		404 -> "Not Found"
+		405 -> "Method Not Allowed"
+		408 -> "Request Timeout"
+		409 -> "Conflict"
+		410 -> "Gone"
+		411 -> "Length Required"
+		413 -> "Content Too Large"
+		415 -> "Unsupported Media Type"
+		417 -> "Expectation Failed"
+		422 -> "Unprocessable Content"
+		426 -> "Upgrade Required"
+		429 -> "Too Many Requests"
+		431 -> "Request Header Fields Too Large"
+		500 -> "Internal Server Error"
+		501 -> "Not Implemented"
+		502 -> "Bad Gateway"
+		503 -> "Service Unavailable"
+		504 -> "Gateway Timeout"
+		505 -> "HTTP Version Not Supported"
+	ret names get_clone status or "Status"
+
+// ---- Routes ----
+
+// `/user/{id}/{rest...}` against the parts of a path; the parameters go to `found`.
+fn _http_fits template(list<str>):ref parts(list<str>):ref found(map<str, str>):mut -> bool
+	at 0
+	while at < template.len
+		one _ref (_at template.data at)
+		if one ends "...}}"
+			rest(list<str>) []
+			i at
+			while i < parts.len
+				rest add ((_ref (_at parts.data i)) clone)
+				i += 1
+			found set (_http_cut one 1 (one.len - 4)) (rest join "/")
+			ret true
+		if at >= parts.len
+			ret false
+		part _ref (_at parts.data at)
+		if one starts "{{"
+			if part.len == 0
+				ret false
+			found set (_http_cut one 1 (one.len - 1)) (part clone)
+		elif one != part
+			ret false
+		at += 1
+	ret template.len == parts.len
+
+// The path that these parts make, always in the same letters: `/%61b` and `/ab` lead to one route, so whoever compares
+// paths must not see two.
+fn _http_path parts(list<str>):ref -> str
+	out _str_new 64
+	for part:ref in parts
+		out._put_byte 47
+		at 0
+		while at < part.len
+			byte part._byte at
+			if (_http_is_alnum byte) or (_http_among "-._~!$&'()*+,;=:@" byte)
+				out._put_byte byte
+			else
+				_http_put_escape out:mut byte
+			at += 1
+	ret out
+
+// Whether a part leads up and out of its folder, also behind an encoded slash. Browsers take such parts out of an address
+// themselves; whoever sends them wants a file that nobody has offered.
+fn _http_climbs parts(list<str>):ref -> bool
+	for part:ref in parts
+		from 0
+		at 0
+		while at <= part.len
+			if at == part.len or (part._byte at) == 47 or (part._byte at) == 92
+				if at - from == 2 and (part._byte from) == 46 and (part._byte (from + 1)) == 46
+					ret true
+				from = at + 1
+			at += 1
+	ret false
+
+// The parts of a path, each decoded; none when one of them is broken.
+fn _http_parts path(str):ref -> option<list<str>>
+	made(list<str>) []
+	at 1
+	while at <= path.len
+		end _http_find path 47 at path.len
+		match _http_decode (_http_cut path at end) false
+			none -> ret none
+			some part -> made add part:own
+		at = end + 1
+	ret some made:own

@@ -1,0 +1,1115 @@
+// Messages in the language of the user, and numbers, money, dates and plurals as that language writes them.
+//
+// The messages lie in `locales/ru.synx`, `locales/en.synx`: the name of a file is the tag of its language. The
+// compiler checks the files against each other and puts them into the program (compiler/src/locales), so
+// `i18n.t lang.ui.play` and `i18n.get:safe "ui.play"` are calls that it makes itself. A key in braces is a word to
+// the library and never a message:
+//
+//	{fallback} en          at the top of a file: what is missing here is taken from en, with a warning
+//	{count} plural         in a record: which of its lines is meant depends on the number `count`;
+//	                       the others are `0`, `1` for exact numbers and `zero one two few many other`
+//	{place} ordinal        the same for 1st, 2nd, 3rd
+//	{who} select           by the text of `who`, `other` for all the rest; `true` and `false` for a bool
+//
+// In a text `{name}` is a parameter, `{{` and `}}` are braces. A number, money or a date may say how it is written:
+// `{n:plain}`, `{n:number 2}`, `{n:percent 1}`, `{n:currency EUR}`, `{d:date long}`, `{d:time medium}`,
+// `{d:datetime long short}`.
+use std/time as clock
+use std/_i18n_data as tables
+
+// What the compiler puts in from the files of the program.
+// The tags, one a line, the main language first.
+_I18N_LOCALES:const ""
+_I18N_COUNT:const 0
+// The same and the languages of packages that the program itself does not speak.
+_I18N_SOURCES:const ""
+// Ready texts one after another; for a message and a locale: where its text lies, how long it is, whose it is.
+_I18N_TEXTS:const ""
+_I18N_INDEX:const ""
+// The keys in order, each with its parameters; where the record of each begins and the last one ends.
+_I18N_KEYS:const ""
+_I18N_KEYS_AT:const ""
+
+_I18N_INDEX_WIDTH:const 9
+_I18N_OFFSET_WIDTH:const 4
+
+// Fields of a row in _i18n_data.
+_I18N_SYMBOLS:const 2
+_I18N_CARDINAL:const 3
+_I18N_ORDINAL:const 4
+_I18N_DECIMAL:const 5
+_I18N_GROUP:const 6
+_I18N_GROUPING:const 7
+_I18N_MINUS:const 8
+_I18N_ZERO:const 9
+_I18N_PERCENT:const 10
+_I18N_MONEY:const 11
+_I18N_MONEY_MINUS:const 12
+_I18N_MONEY_DECIMAL:const 13
+_I18N_MONEY_GROUP:const 14
+_I18N_DATES:const 15
+_I18N_TIMES:const 19
+_I18N_GLUE:const 21
+_I18N_HALVES:const 22
+_I18N_MONTHS:const 23
+_I18N_MONTHS_SHORT:const 24
+_I18N_MONTHS_ALONE:const 25
+_I18N_MONTHS_ALONE_SHORT:const 26
+_I18N_DAYS:const 27
+_I18N_DAYS_ALONE:const 28
+_I18N_DAYS_SHORT:const 29
+_I18N_FIELDS:const 30
+
+// A locale somebody has asked for: made once, never changed and never freed, so any thread may read it.
+struct _I18nLocale
+	tag(str)
+	// Its place among the languages of the messages, -1 for none.
+	row(int)
+	fields(list<str>)
+	// The digit zero of its script.
+	zero(int)
+	before(ptr<_I18nLocale>)
+
+// digits · 10^exponent
+struct:copy _I18nNumber
+	digits(u64)
+	exponent(int)
+	isMinus(bool)
+	// 1 - infinity, 2 - not a number.
+	odd(int)
+
+// What is put in place of a parameter.
+enum _I18nArg
+	Number value(_I18nNumber)
+	Text value(str)
+	Flag value(bool)
+	Moment value(clock.DateTime)
+
+// ---- Tags of languages
+
+fn _i18n_is_letter byte(u8) -> bool
+	small _or byte 32
+	ret small >= 97 and small <= 122
+
+fn _i18n_is_digit byte(u8) -> bool
+	ret byte >= 48 and byte <= 57
+
+// `ru_RU.UTF-8`, `RU-ru` -> `ru-RU`, `zh-hant-tw` -> `zh-Hant-TW`; empty when it is no tag.
+fn _i18n_tag text(str):ref -> str
+	out _str_new text.len
+	at 0
+	from 0
+	while at < text.len
+		byte text._byte at
+		if byte == 46 or byte == 64
+			break
+		if byte == 45 or byte == 95
+			if at == from or at - from > 8
+				ret ""
+			from = at + 1
+			out._put_byte 45
+		elif (_i18n_is_letter byte) or ((_i18n_is_digit byte) and from > 0)
+			out._put_byte (_or byte 32)
+		else
+			ret ""
+		at += 1
+	if at - from < 2 or at - from > 8
+		ret ""
+	_i18n_recase out:mut
+	ret _i18n_renamed out:own
+
+// The script begins with a capital, the region is all capitals.
+fn _i18n_recase tag(str):mut
+	from tag._search "-" 0
+	while from >= 0 and from < tag.len
+		to tag._search "-" (from + 1)
+		if to < 0
+			to = tag.len
+		size to - from - 1
+		at from + 1
+		while at < to
+			byte tag._byte at
+			isBig size == 2 or (size == 4 and at == from + 1)
+			if isBig and (_i18n_is_letter byte)
+				_store (_at tag.data at) (byte - 32)
+			at += 1
+		from = to
+
+// Old names of languages.
+fn _i18n_renamed tag(str):own -> str
+	if tag.len > 2 and (tag._byte 2) != 45
+		ret tag
+	name _view tag.data 2
+	rest tag._tail 2
+	if name == "no"
+		ret "nb{rest}"
+	if name == "iw"
+		ret "he{rest}"
+	if name == "in"
+		ret "id{rest}"
+	ret tag
+
+fn _i18n_language tag(str):ref -> str
+	end tag._search "-" 0
+	if end < 0
+		end = tag.len
+	ret _str_of tag.data end
+
+// Where to look when there is nothing for this tag, empty at the end: es-AR -> es-419 -> es.
+fn _i18n_wider tag(str):ref -> str
+	size tag.len
+	while size > 0 and (tag._byte (size - 1)) != 45
+		size -= 1
+	if size == 0
+		ret ""
+	region tag._tail size
+	name _str_of tag.data (size - 1)
+	if name == "zh-Hant"
+		ret "zh-{region}"
+	if name == "zh" and (region == "TW" or region == "HK" or region == "MO")
+		ret "zh-Hant"
+	if region.len == 2
+		if name == "en" and region != "US" and region != "GB"
+			ret "en-GB"
+		if name == "es" and region != "ES"
+			ret "es-419"
+		if name == "pt" and region != "BR" and region != "PT"
+			ret "pt-PT"
+	ret name
+
+// The line of the list with this text.
+fn _i18n_line list(str):ref text(str):ref -> int
+	line 0
+	at 0
+	while at < list.len
+		end list._search "\n" at
+		if end < 0
+			end = list.len
+		if (_view (_at list.data at) (end - at)) == text
+			ret line
+		at = end + 1
+		line += 1
+	ret -1
+
+// The messages nearest to a tag: its own, those of a wider one, any of the same language.
+fn _i18n_row tag(str):ref -> int
+	look tag.clone
+	while look.len > 0
+		found _i18n_line _I18N_LOCALES look
+		if found >= 0
+			ret found
+		look = _i18n_wider look
+	language _i18n_language tag
+	names _I18N_LOCALES.split "\n"
+	for at, name:ref in names
+		if (_i18n_language name) == language
+			ret at
+	ret -1
+
+// ---- Locales
+
+// The row of the data for a tag; none for a language that the library does not know.
+fn _i18n_data_row tag(str):ref -> option<str>
+	from tables._I18N_ROWS._search "\n{tag}|" 0
+	if from < 0
+		ret none
+	from += 1
+	to tables._I18N_ROWS._search "\n" from
+	if to < 0
+		to = tables._I18N_ROWS.len
+	ret some (_view (_at tables._I18N_ROWS.data from) (to - from))
+
+fn _i18n_split text(str):ref -> list<str>
+	parts(list<str>) []
+	at 0
+	loop
+		end text._search "|" at
+		if end < 0
+			break
+		parts add (_view (_at text.data at) (end - at))
+		at = end + 1
+	parts add (_view (_at text.data at) (text.len - at))
+	ret parts
+
+// The fields of a language, those of its parent where it has none of its own.
+fn _i18n_fields tag(str):ref -> list<str>
+	fields _i18n_split (_i18n_root)
+	symbols (_i18n_field fields _I18N_SYMBOLS).clone
+	look tag.clone
+	while look.len > 0
+		match _i18n_data_row look
+			some row
+				fields = _i18n_split row
+				break
+			none -> pass
+		look = _i18n_wider look
+	own (_i18n_field fields _I18N_SYMBOLS).clone
+	parent (_i18n_field fields 1).clone
+	while parent.len > 0
+		match _i18n_data_row parent
+			some row
+				above _i18n_split row
+				_i18n_inherit fields:mut above
+				own = "{own};{_i18n_field above _I18N_SYMBOLS}"
+				parent = (_i18n_field above 1).clone
+			none -> break
+	_i18n_put_field fields:mut _I18N_SYMBOLS "{own};{symbols}"
+	_i18n_same fields:mut _I18N_MONTHS_SHORT _I18N_MONTHS
+	_i18n_same fields:mut _I18N_MONTHS_ALONE _I18N_MONTHS
+	_i18n_same fields:mut _I18N_MONTHS_ALONE_SHORT _I18N_MONTHS_SHORT
+	_i18n_same fields:mut _I18N_DAYS_ALONE _I18N_DAYS
+	_i18n_same fields:mut _I18N_DAYS_SHORT _I18N_DAYS
+	ret fields
+
+fn _i18n_root -> str
+	ret _view tables._I18N_ROWS.data (tables._I18N_ROWS._search "\n" 0)
+
+fn:inline _i18n_field fields(list<str>):ref at(int) -> str:ref<fields>
+	ret _ref (_at fields.data at)
+
+fn _i18n_put_field fields(list<str>):mut at(int) text(str):take
+	place _ref_mut (_at fields.data at)
+	place = text
+
+fn _i18n_inherit fields(list<str>):mut above(list<str>):ref
+	at _I18N_CARDINAL
+	while at < _I18N_FIELDS
+		if (_i18n_field fields at).len == 0
+			_i18n_put_field fields:mut at (_i18n_field above at).clone
+		at += 1
+
+// A list written as `=` is the one with the number `like`.
+fn _i18n_same fields(list<str>):mut at(int) like(int)
+	if (_i18n_field fields at) == "="
+		_i18n_put_field fields:mut at (_i18n_field fields like).clone
+
+// Finds the locale among those made already or makes it.
+fn _i18n_locale tag(str):ref -> ptr<_I18nLocale>
+	_lock (_word _I18N_LOCK)
+	defer
+		_unlock (_word _I18N_LOCK)
+	last _bit_cast<ptr<_I18nLocale>, int> (_atomic_load (_word _I18N_LAST))
+	place last
+	while !(_is_null place)
+		if (_ref place).tag == tag
+			ret place
+		place = (_ref place).before
+	fields _i18n_fields tag
+	zero _code_at (_i18n_field fields _I18N_ZERO).data
+	made _alloc<_I18nLocale> 1
+	_store made (_I18nLocale tag.clone (_i18n_row tag) fields zero last)
+	_atomic_store (_word _I18N_LAST) (_bit_cast<int, ptr<_I18nLocale>> made)
+	ret made
+
+fn _i18n_now -> ptr<_I18nLocale>
+	word _atomic_load (_word _I18N_NOW)
+	if word == 0
+		word = _bit_cast<int, ptr<_I18nLocale>> (_i18n_locale _i18n_first)
+		_atomic_store (_word _I18N_NOW) word
+	ret _bit_cast<ptr<_I18nLocale>, int> word
+
+// The locale of the start: that of the system if there are messages for it, otherwise the main one.
+fn _i18n_first -> str
+	system _i18n_tag _os_i18n_locale
+	if _I18N_LOCALES.len == 0
+		if system.len == 0
+			ret "en"
+		ret system
+	if system.len > 0 and (_i18n_row system) >= 0
+		ret system
+	names _I18N_LOCALES.split "\n"
+	ret _str_of (_i18n_field names 0).data (_i18n_field names 0).len
+
+// Changes the language of the whole program. `ru-RU` takes the messages of `ru` and the formats of its own region.
+fn:pub:safe set_locale tag(str):ref
+	found _i18n_tag tag
+	if found.len == 0
+		fail Error.Convert "`{tag}` is not a locale: something like ru or pt-BR is needed"
+	if _I18N_LOCALES.len > 0 and (_i18n_row found) < 0
+		all _I18N_LOCALES.replace "\n" ", "
+		fail Error.Missing "there are no translations for the locale `{tag}`, there are: {all}"
+	_atomic_store (_word _I18N_NOW) (_bit_cast<int, ptr<_I18nLocale>> (_i18n_locale found))
+
+fn:pub locale -> str
+	ret (_ref _i18n_now).tag.clone
+
+// The languages of the messages, the main one first.
+fn:pub locales -> list<str>
+	if _I18N_LOCALES.len == 0
+		empty(list<str>) []
+		ret empty
+	ret _I18N_LOCALES.split "\n"
+
+// What the user has chosen in the system, whatever the messages of the program are; empty when it does not tell.
+fn:pub system_locale -> str
+	ret _i18n_tag _os_i18n_locale
+
+fn:pub is_rtl -> bool
+	ret _i18n_is_rtl (_ref _i18n_now).tag
+
+fn:pub is_rtl tag(str):ref -> bool
+	ret _i18n_is_rtl (_i18n_tag tag)
+
+fn _i18n_is_rtl tag(str):ref -> bool
+	parts tag split "-"
+	for part:ref in parts
+		if part.len == 4
+			ret "Arab Hebr Thaa Syrc Nkoo Adlm Rohg Samr Mand" has part
+	language _i18n_language tag
+	ret language.len > 0 and (" ar he fa ur ps sd ug yi dv ckb arc syr nqo " has " {language} ")
+
+// ---- Numbers
+
+// What can be written as a number.
+trait _Number
+	fn _i18n_number self:ref -> _I18nNumber
+
+impl<T:_Int> _Number for T
+	fn _i18n_number self:ref -> _I18nNumber
+		wide _cast<u64, T> self
+		if self < 0
+			ret _I18nNumber (_wrap_sub 0 wide) 0 true 0
+		ret _I18nNumber wide 0 false 0
+
+impl<T:_Float> _Number for T
+	fn _i18n_number self:ref -> _I18nNumber
+		wide _cast<float, T> self
+		if wide != wide
+			ret _I18nNumber 0 0 false 2
+		isMinus wide < 0.0
+		size _abs wide
+		if size == 0.0
+			ret _I18nNumber 0 0 false 0
+		if size - size != 0.0
+			ret _I18nNumber 0 0 isMinus 1
+		found _decimal_of size ((_bits_of<T>) == 32)
+		ret _I18nNumber found.digits found.exponent isMinus 0
+
+// Leaves at most `most` digits after the point, half away from zero, and no zeros at their end.
+fn _i18n_rounded value(_I18nNumber) most(int) -> _I18nNumber
+	digits value.digits
+	exponent value.exponent
+	cut -most - exponent
+	if cut > 20
+		digits = 0
+	elif cut > 0
+		while cut > 1
+			digits = digits / 10
+			cut -= 1
+		digits = digits / 10 + (digits % 10) / 5
+		exponent = -most
+	while exponent < 0 and digits % 10 == 0 and digits > 0
+		digits = digits / 10
+		exponent += 1
+	if digits == 0
+		exponent = 0
+	ret _I18nNumber digits exponent (value.isMinus and (digits > 0 or value.odd == 1)) value.odd
+
+fn _i18n_put_digit out(str):mut zero(int) digit(u8)
+	if zero == 48
+		out._put_byte digit
+	else
+		out._put_code (zero + (_cast<int, u8> digit) - 48)
+
+// The size of a number without its sign. `least` digits after the point are shown even when they are zeros.
+fn _i18n_put_size out(str):mut locale(_I18nLocale):ref value(_I18nNumber) least(int) isMoney(bool)
+	if value.odd == 1
+		out add "∞"
+		ret
+	if value.odd == 2
+		out add "NaN"
+		ret
+	shift 0
+	if isMoney
+		shift = _I18N_MONEY_DECIMAL - _I18N_DECIMAL
+	parts 0
+	if value.exponent < 0
+		parts = -value.exponent
+	digits _str_new 32
+	_put_padded digits:mut value.digits ((_digit_count value.digits) max (parts + 1))
+	if value.exponent > 0
+		_put_zeros digits:mut value.exponent
+	whole digits.len - parts
+	group _i18n_field locale.fields (_I18N_GROUP + shift)
+	grouping _i18n_field locale.fields _I18N_GROUPING
+	isGrouped whole >= 3 + (_cast<int, u8> (grouping._byte 0)) - 48
+	step 3
+	if grouping.len > 1
+		step = 2
+	at 0
+	while at < whole
+		left whole - at
+		if isGrouped and at > 0 and left >= 3 and (left - 3) % step == 0
+			out add group
+		_i18n_put_digit out:mut locale.zero (digits._byte at)
+		at += 1
+	if parts == 0 and least <= 0
+		ret
+	out add (_i18n_field locale.fields (_I18N_DECIMAL + shift))
+	while at < digits.len
+		_i18n_put_digit out:mut locale.zero (digits._byte at)
+		at += 1
+	while parts < least
+		_i18n_put_digit out:mut locale.zero 48
+		parts += 1
+
+// `digits` digits after the point; -1 for as many as there are, but not more than `most`.
+fn _i18n_put_number out(str):mut locale(_I18nLocale):ref value(_I18nNumber) digits(int) most(int)
+	count digits
+	if digits < 0
+		count = most
+	found _i18n_rounded value count
+	if found.isMinus
+		out add (_i18n_field locale.fields _I18N_MINUS)
+	_i18n_put_size out:mut locale found digits false
+
+fn _i18n_put_percent out(str):mut locale(_I18nLocale):ref value(_I18nNumber) digits(int)
+	count digits
+	if digits < 0
+		count = 0
+	found _i18n_rounded (_I18nNumber value.digits (value.exponent + 2) value.isMinus value.odd) count
+	if found.isMinus
+		out add (_i18n_field locale.fields _I18N_MINUS)
+	size _str_new 16
+	_i18n_put_size size:mut locale found digits false
+	out add ((_i18n_field locale.fields _I18N_PERCENT) replace "#" size)
+
+// The digits after the point that ISO 4217 gives a currency.
+fn _i18n_money_digits code(str):ref -> int
+	if "BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX UYI VND VUV XAF XOF XPF" has code
+		ret 0
+	if "BHD IQD JOD KWD LYD OMR TND" has code
+		ret 3
+	if code == "CLF" or code == "UYW"
+		ret 4
+	ret 2
+
+// How the language writes a currency; the code itself when it has no sign for it.
+fn _i18n_money_sign locale(_I18nLocale):ref code(str):ref -> str
+	all _i18n_field locale.fields _I18N_SYMBOLS
+	from 0
+	loop
+		from = all._search code from
+		if from < 0
+			ret code.clone
+		end from + code.len
+		if end < all.len and (all._byte end) == 61 and (from == 0 or (all._byte (from - 1)) == 59)
+			to all._search ";" end
+			if to < 0
+				to = all.len
+			ret _str_of (_at all.data (end + 1)) (to - end - 1)
+		from = end
+
+// A sign of a currency and not a letter or a point: such a sign needs no space before a digit.
+fn _i18n_is_sign code(int) -> bool
+	if code >= 0x20A0 and code <= 0x20CF
+		ret true
+	ret code == 36 or (code >= 0xA2 and code <= 0xA5) or code == 0x58F or code == 0x60B or code == 0xE3F or code == 0x17DB or (code >= 0xFFE0 and code <= 0xFFE6)
+
+fn _i18n_last_code text(str):ref -> int
+	at text.len - 1
+	while at > 0 and (_and (text._byte at) 0xC0) == 0x80
+		at -= 1
+	ret _code_at (_at text.data at)
+
+fn _i18n_put_money out(str):mut locale(_I18nLocale):ref value(_I18nNumber) code(str):ref
+	digits _i18n_money_digits code
+	found _i18n_rounded value digits
+	sign _i18n_money_sign locale code
+	pattern _i18n_field locale.fields _I18N_MONEY
+	if found.isMinus
+		pattern = _i18n_field locale.fields _I18N_MONEY_MINUS
+	at 0
+	while at < pattern.len
+		byte pattern._byte at
+		if byte == 35
+			_i18n_put_size out:mut locale found digits true
+			if (pattern._tail (at + 1)) starts "¤" and !(_i18n_is_sign (_code_at sign.data))
+				out._put_code 0xA0
+			at += 1
+		elif byte == 45
+			out add (_i18n_field locale.fields _I18N_MINUS)
+			at += 1
+		elif (pattern._tail at) starts "¤"
+			out add sign
+			at += 2
+			if at < pattern.len and (pattern._byte at) == 35 and !(_i18n_is_sign (_i18n_last_code sign))
+				out._put_code 0xA0
+		else
+			out._put_byte byte
+			at += 1
+
+fn:track _i18n_count digits(int)
+	if digits < -1 or digits > 20
+		_trap "i18n: expected from 0 to 20 digits after the point"
+
+fn _i18n_is_code code(str):ref -> bool
+	at 0
+	while at < code.len
+		byte code._byte at
+		if byte < 65 or byte > 90
+			ret false
+		at += 1
+	ret code.len == 3
+
+fn _i18n_number_text value(_I18nNumber) digits(int) -> str
+	out _str_new 32
+	_i18n_put_number out:mut (_ref _i18n_now) value digits 3
+	ret out
+
+// 1234.5 -> `1 234,5`. Up to three digits after the point, or exactly as many as asked for.
+fn:pub:track number<T:_Number> value(T) digits(int) -1 -> str
+	_i18n_count digits
+	ret _i18n_number_text value._i18n_number digits
+
+fn _i18n_percent_text value(_I18nNumber) digits(int) -> str
+	out _str_new 32
+	_i18n_put_percent out:mut (_ref _i18n_now) value digits
+	ret out
+
+// A share: 0.25 -> `25 %`. Whole percents, or as many digits after the point as asked for.
+fn:pub:track percent<T:_Number> value(T) digits(int) -1 -> str
+	_i18n_count digits
+	ret _i18n_percent_text value._i18n_number digits
+
+fn:track _i18n_money_text value(_I18nNumber) code(str):ref -> str
+	if !(_i18n_is_code code)
+		_trap "i18n.currency: expected a code of ISO 4217 like EUR"
+	out _str_new 32
+	_i18n_put_money out:mut (_ref _i18n_now) value code
+	ret out
+
+// 1234.5 "EUR" -> `1 234,50 €`; the digits after the point are those of the currency.
+fn:pub:track currency<T:_Number> value(T) code(str):ref -> str
+	ret _i18n_money_text value._i18n_number code
+
+// ---- Dates
+
+// The part with this number of a list `a;b;c`; the last one when there are fewer.
+fn _i18n_item list(str):ref number(int) -> str
+	from 0
+	left number
+	loop
+		end list._search ";" from
+		if end < 0
+			ret _view (_at list.data from) (list.len - from)
+		if left == 0
+			ret _view (_at list.data from) (end - from)
+		left -= 1
+		from = end + 1
+
+fn _i18n_put_part out(str):mut locale(_I18nLocale):ref value(int) width(int)
+	digits _str_new 8
+	_put_padded digits:mut (_cast<u64, int> value) ((_digit_count (_cast<u64, int> value)) max width)
+	at 0
+	while at < digits.len
+		_i18n_put_digit out:mut locale.zero (digits._byte at)
+		at += 1
+
+fn _i18n_half hour(int) -> int
+	ret (hour + 11) % 12 + 1
+
+// Some languages have a name for every hour and not only for the halves of the day.
+fn _i18n_half_of names(str):ref hour(int) -> int
+	if (_i18n_item names 23) == (_i18n_item names 1)
+		ret hour / 12
+	ret hour
+
+// The letters are those of tools/gen-locales.ts.
+fn _i18n_put_when out(str):mut locale(_I18nLocale):ref when(clock.DateTime) pattern(str):ref
+	day clock._time_date when._local_day
+	fields _ref (_addr locale.fields)
+	at 0
+	while at < pattern.len
+		byte pattern._byte at
+		at += 1
+		if byte != 37
+			out._put_byte byte
+			next
+		letter pattern._byte at
+		at += 1
+		// d e m n b B Y y A, then H k I l M S p
+		if letter == 100
+			_i18n_put_part out:mut locale day.day 2
+		elif letter == 101
+			_i18n_put_part out:mut locale day.day 1
+		elif letter == 109
+			_i18n_put_part out:mut locale day.month 2
+		elif letter == 110
+			_i18n_put_part out:mut locale day.month 1
+		elif letter == 98
+			out add (_i18n_item (_i18n_field fields _I18N_MONTHS_SHORT) (day.month - 1))
+		elif letter == 66
+			out add (_i18n_item (_i18n_field fields _I18N_MONTHS) (day.month - 1))
+		elif letter == 89
+			_i18n_put_part out:mut locale day.year 1
+		elif letter == 121
+			_i18n_put_part out:mut locale (day.year % 100) 2
+		elif letter == 65
+			out add (_i18n_item (_i18n_field fields _I18N_DAYS) (when.weekday - 1))
+		elif letter == 72
+			_i18n_put_part out:mut locale when.hour 2
+		elif letter == 107
+			_i18n_put_part out:mut locale when.hour 1
+		elif letter == 73
+			_i18n_put_part out:mut locale (_i18n_half when.hour) 2
+		elif letter == 108
+			_i18n_put_part out:mut locale (_i18n_half when.hour) 1
+		elif letter == 77
+			_i18n_put_part out:mut locale when.minute 2
+		elif letter == 83
+			_i18n_put_part out:mut locale when.second 2
+		else
+			out add (_i18n_item (_i18n_field fields _I18N_HALVES) (_i18n_half_of (_i18n_field fields _I18N_HALVES) when.hour))
+
+// short, medium, long, full by their first letters; -1 for anything else.
+fn _i18n_style letter(u8) -> int
+	if letter == 115
+		ret 0
+	if letter == 109
+		ret 1
+	if letter == 108
+		ret 2
+	if letter == 102
+		ret 3
+	ret -1
+
+fn _i18n_put_date out(str):mut locale(_I18nLocale):ref when(clock.DateTime) style(int)
+	_i18n_put_when out:mut locale when (_i18n_field locale.fields (_I18N_DATES + style))
+
+fn _i18n_put_time out(str):mut locale(_I18nLocale):ref when(clock.DateTime) style(int)
+	_i18n_put_when out:mut locale when (_i18n_field locale.fields (_I18N_TIMES + style))
+
+fn _i18n_put_both out(str):mut locale(_I18nLocale):ref when(clock.DateTime) dateStyle(int) timeStyle(int)
+	glue _i18n_item (_i18n_field locale.fields _I18N_GLUE) dateStyle
+	at 0
+	while at < glue.len
+		byte glue._byte at
+		at += 1
+		if byte != 37
+			out._put_byte byte
+			next
+		if (glue._byte at) == 49
+			_i18n_put_date out:mut locale when dateStyle
+		else
+			_i18n_put_time out:mut locale when timeStyle
+		at += 1
+
+fn:track _i18n_date_style name(str):ref -> int
+	if name == "short" or name == "medium" or name == "long" or name == "full"
+		ret _i18n_style (name._byte 0)
+	_trap "i18n: expected short, medium, long or full"
+
+fn:track _i18n_time_style name(str):ref -> int
+	if name == "short" or name == "medium"
+		ret _i18n_style (name._byte 0)
+	_trap "i18n: expected short or medium"
+
+// From `short` to `full`, in the language of the program and the offset of the moment.
+fn:pub:track date when(clock.DateTime) style(str):ref "medium" -> str
+	out _str_new 48
+	_i18n_put_date out:mut (_ref _i18n_now) when (_i18n_date_style style)
+	ret out
+
+// `15:04`, or with seconds when the style is medium.
+fn:pub:track time when(clock.DateTime) style(str):ref "short" -> str
+	out _str_new 16
+	_i18n_put_time out:mut (_ref _i18n_now) when (_i18n_time_style style)
+	ret out
+
+fn:pub:track date_time when(clock.DateTime) dateStyle(str):ref "medium" timeStyle(str):ref "short" -> str
+	out _str_new 64
+	_i18n_put_both out:mut (_ref _i18n_now) when (_i18n_date_style dateStyle) (_i18n_time_style timeStyle)
+	ret out
+
+fn:track _i18n_name long(int) short(int) number(int) style(str):ref -> str
+	fields _ref (_addr (_ref _i18n_now).fields)
+	if style == "long"
+		ret (_i18n_item (_i18n_field fields long) number).clone
+	if style == "short"
+		ret (_i18n_item (_i18n_field fields short) number).clone
+	_trap "i18n: expected long or short"
+
+// The name of a month as it stands alone in a calendar: 5 -> `May`.
+fn:pub:track month_name month(int) style(str):ref "long" -> str
+	if month < 1 or month > 12
+		_trap "i18n.month_name: a month is from 1 to 12"
+	ret _i18n_name _I18N_MONTHS_ALONE _I18N_MONTHS_ALONE_SHORT (month - 1) style
+
+// Monday is 1, Sunday is 7, as in `weekday` of a date.
+fn:pub:track weekday_name day(int) style(str):ref "long" -> str
+	if day < 1 or day > 7
+		_trap "i18n.weekday_name: a day is from 1 to 7"
+	ret _i18n_name _I18N_DAYS_ALONE _I18N_DAYS_SHORT (day - 1) style
+
+// ---- Plurals
+
+// Goes over the rules of tools/gen-locales.ts: `o:v=0&i%10=1&i%100!11;f:...`.
+struct _I18nRules
+	text(ref str)
+	at(int)
+	// The operands of CLDR: the whole part, the digits after the point, how many there are.
+	i(int)
+	f(int)
+	v(int)
+
+impl _I18nRules
+	fn _number self:mut -> int
+		found 0
+		while self.at < self.text.len and (_i18n_is_digit (self.text._byte self.at))
+			found = found * 10 + (_cast<int, u8> (self.text._byte self.at)) - 48
+			self.at += 1
+		ret found
+
+	fn _peek self:ref -> u8
+		if self.at >= self.text.len
+			ret 59
+		ret self.text._byte self.at
+
+	fn _operand self:mut -> int
+		letter self._peek
+		self.at += 1
+		value self.i
+		if letter == 118
+			value = self.v
+		elif letter == 102
+			value = self.f
+		elif letter == 110 and self.f != 0
+			// A number with a fraction is equal to none of the rules.
+			value = -1
+		if self._peek == 37
+			self.at += 1
+			by self._number
+			if value >= 0
+				value = value % by
+		ret value
+
+	// `i%10=2-4` or, with `!`, anything but those.
+	fn _relation self:mut -> bool
+		value self._operand
+		isEqual self._peek == 61
+		self.at += 1
+		low self._number
+		high low
+		if self._peek == 45
+			self.at += 1
+			high = self._number
+		ret (value >= low and value <= high) == isEqual
+
+	// Any of the parts between `/` with all of its relations true.
+	fn _holds self:mut -> bool
+		found false
+		isGood true
+		loop
+			isGood = self._relation and isGood
+			sign self._peek
+			self.at += 1
+			if sign != 38
+				found = found or isGood
+				isGood = true
+			if sign == 59
+				ret found
+
+// The letter of the category: z o t f m, x for `other`.
+fn _i18n_category locale(_I18nLocale):ref value(_I18nNumber) isOrdinal(bool) -> u8
+	if value.odd != 0
+		ret 120
+	field _I18N_CARDINAL
+	if isOrdinal
+		field = _I18N_ORDINAL
+	shown _i18n_rounded value 3
+	reader _I18nRules (_i18n_field locale.fields field) 0 0 0 0
+	if shown.exponent >= 0
+		reader.i = _i18n_low_digits shown.digits shown.exponent
+	else
+		scale(u64) 1
+		while reader.v < -shown.exponent
+			scale = scale * 10
+			reader.v += 1
+		reader.i = _i18n_low_digits (shown.digits / scale) 0
+		reader.f = _cast<int, u64> (shown.digits % scale)
+	while reader.at < reader.text.len
+		letter reader._peek
+		reader.at += 2
+		if reader._holds
+			ret letter
+	ret 120
+
+// The rules look at the last six digits and at small numbers only: a big number is cut so that it stays big.
+fn _i18n_low_digits digits(u64) exponent(int) -> int
+	found _cast<int, u64> (digits % 1000000000)
+	if digits >= 1000000000
+		found += 1000000000
+	left exponent min 9
+	while left > 0
+		found = found * 10
+		left -= 1
+	ret found
+
+fn _i18n_category_name letter(u8) -> str
+	if letter == 122
+		ret "zero"
+	if letter == 111
+		ret "one"
+	if letter == 116
+		ret "two"
+	if letter == 102
+		ret "few"
+	if letter == 109
+		ret "many"
+	ret "other"
+
+// The category of a count in this language: 3 -> `few` in Russian, `other` in English.
+fn:pub plural<T:_Number> count(T) -> str
+	ret _i18n_category_name (_i18n_category (_ref _i18n_now) count._i18n_number false)
+
+// The category of a place: 3 -> `few` in English, as in 3rd.
+fn:pub ordinal<T:_Int> place(T) -> str
+	ret _i18n_category_name (_i18n_category (_ref _i18n_now) place._i18n_number true)
+
+// ---- Messages
+
+fn _i18n_arg<T:_Number> value(T) -> _I18nArg
+	ret _I18nArg.Number value._i18n_number
+
+fn _i18n_arg value(bool) -> _I18nArg
+	ret _I18nArg.Flag value
+
+fn _i18n_arg value(clock.DateTime) -> _I18nArg
+	ret _I18nArg.Moment value
+
+fn _i18n_arg<T:Display> value(T):ref -> _I18nArg
+	ret _I18nArg.Text value.to_str
+
+// Digits with a point, the same in every language.
+fn _i18n_put_plain out(str):mut value(_I18nNumber)
+	if value.odd == 2
+		out add "NaN"
+		ret
+	if value.isMinus
+		out._put_byte 45
+	if value.odd == 1
+		out add "inf"
+		ret
+	parts -(value.exponent min 0)
+	_put_padded out:mut value.digits ((_digit_count value.digits) max (parts + 1))
+	if value.exponent > 0
+		_put_zeros out:mut value.exponent
+	elif parts > 0
+		out._insert_byte (out.len - parts) 46
+
+fn _i18n_put_auto out(str):mut locale(_I18nLocale):ref arg(_I18nArg):ref
+	match arg
+		_I18nArg.Number value -> _i18n_put_number out:mut locale value -1 3
+		_I18nArg.Text text -> out add text
+		_I18nArg.Flag flag -> flag.fmt out:mut
+		_I18nArg.Moment when -> _i18n_put_both out:mut locale when 1 0
+
+fn _i18n_arg_text arg(_I18nArg):ref -> str
+	out _str_new 16
+	match arg
+		_I18nArg.Number value -> _i18n_put_plain out:mut value
+		_I18nArg.Text text -> out add text
+		_I18nArg.Flag flag -> flag.fmt out:mut
+		_I18nArg.Moment when -> when.fmt out:mut
+	ret out
+
+// Carries out a text as the compiler has packed it (compiler/src/locales/text.ts): characters below 32 begin an
+// order, everything else stands for itself.
+fn _i18n_write out(str):mut text(str):ref args(list<_I18nArg>):ref locale(_I18nLocale):ref from(int) end(int)
+	at from
+	while at < end
+		byte text._byte at
+		if byte == 1
+			_i18n_put_value out:mut text args locale (at + 1)
+			at += 3 + (_i18n_option_size (text._byte (at + 2)))
+		elif byte == 2
+			at = _i18n_choose out:mut text args locale (at + 1)
+		else
+			start at
+			while at < end and (text._byte at) > 2
+				at += 1
+			out._put (_at text.data start) (at - start)
+
+// What stands after the letter of a kind.
+fn _i18n_option_size kind(u8) -> int
+	if kind == 109
+		ret 3
+	if kind == 98
+		ret 2
+	if kind == 97 or kind == 112
+		ret 0
+	ret 1
+
+// The number of the parameter, the letter of the kind and what the kind needs.
+fn _i18n_put_value out(str):mut text(str):ref args(list<_I18nArg>):ref locale(_I18nLocale):ref from(int)
+	arg _ref (_at args.data (_decode text from 1))
+	kind text._byte (from + 1)
+	at from + 2
+	match arg
+		_I18nArg.Number value
+			if kind == 112
+				_i18n_put_plain out:mut value
+			elif kind == 110
+				_i18n_put_number out:mut locale value (_i18n_digits (text._byte at)) 3
+			elif kind == 99
+				_i18n_put_percent out:mut locale value (_i18n_digits (text._byte at))
+			elif kind == 109
+				_i18n_put_money out:mut locale value (_view (_at text.data at) 3)
+			else
+				_i18n_put_auto out:mut locale arg
+		_I18nArg.Moment when
+			if kind == 100
+				_i18n_put_date out:mut locale when (_i18n_style (text._byte at))
+			elif kind == 116
+				_i18n_put_time out:mut locale when (_i18n_style (text._byte at))
+			elif kind == 98
+				_i18n_put_both out:mut locale when (_i18n_style (text._byte at)) (_i18n_style (text._byte (at + 1)))
+			else
+				_i18n_put_auto out:mut locale arg
+		_ -> _i18n_put_auto out:mut locale arg
+
+fn _i18n_digits byte(u8) -> int
+	if byte == 45
+		ret -1
+	ret (_cast<int, u8> byte) - 48
+
+// The parameter, the way of choosing, how many branches; each is a name and a text with their lengths.
+fn _i18n_choose out(str):mut text(str):ref args(list<_I18nArg>):ref locale(_I18nLocale):ref from(int) -> int
+	arg _ref (_at args.data (_decode text from 1))
+	mode text._byte (from + 1)
+	left _decode text (from + 2) 1
+	at from + 3
+	name _i18n_arg_text arg
+	category(u8) 0
+	if mode != 115
+		match arg
+			_I18nArg.Number value -> category = _i18n_category locale value (mode == 111)
+			_ -> pass
+	isDone false
+	while left > 0
+		size _decode text at 1
+		key _view (_at text.data (at + 1)) size
+		at += 1 + size
+		length _decode text at 4
+		at += 4
+		if !isDone and (_i18n_is_branch key name category)
+			isDone = true
+			_i18n_write out:mut text args locale at (at + length)
+		at += length
+		left -= 1
+	ret at
+
+// `=5` is that very value, `#f` a category, `*` anything.
+fn _i18n_is_branch key(str):ref name(str):ref category(u8) -> bool
+	first key._byte 0
+	if first == 42
+		ret true
+	if first == 35
+		ret (key._byte 1) == category
+	ret (key._tail 1) == name
+
+// The text of a message for the locale in use. A text taken from another language keeps the plurals of that one.
+fn _i18n_t message(int) args(list<_I18nArg>):ref -> str
+	now _ref _i18n_now
+	row now.row max 0
+	at (message * _I18N_COUNT + row) * _I18N_INDEX_WIDTH
+	from _decode _I18N_INDEX at 4
+	size _decode _I18N_INDEX (at + 4) 3
+	source _decode _I18N_INDEX (at + 7) 2
+	text _view (_at _I18N_TEXTS.data from) size
+	if source != now.row
+		sources _I18N_SOURCES.split "\n"
+		now = _ref (_i18n_locale (_i18n_field sources source))
+	out _str_new (size + 16)
+	_i18n_write out:mut text args now 0 size
+	ret out
+
+// The record of a key: the key, then for each parameter the byte 1, the letter of its type and its name.
+fn _i18n_record number(int) -> str
+	from _decode _I18N_KEYS_AT (number * _I18N_OFFSET_WIDTH) _I18N_OFFSET_WIDTH
+	to _decode _I18N_KEYS_AT ((number + 1) * _I18N_OFFSET_WIDTH) _I18N_OFFSET_WIDTH
+	ret _view (_at _I18N_KEYS.data from) (to - from)
+
+fn _i18n_find key(str):ref -> int
+	low 0
+	high _I18N_KEYS_AT.len / _I18N_OFFSET_WIDTH - 1
+	while low < high
+		middle (low + high) / 2
+		record _i18n_record middle
+		end record._search "\u{1}" 0
+		if end < 0
+			end = record.len
+		found (_view record.data end).cmp key
+		if found == 0
+			ret middle
+		if found < 0
+			low = middle + 1
+		else
+			high = middle
+	ret -1
+
+fn _i18n_kind_name letter(u8) -> str
+	if letter == 110
+		ret "a number"
+	if letter == 100
+		ret "a date (DateTime)"
+	if letter == 98
+		ret "bool"
+	ret "text"
+
+fn _i18n_fits letter(u8) arg(_I18nArg):ref -> bool
+	match arg
+		_I18nArg.Number _ -> ret letter != 100 and letter != 98
+		_I18nArg.Moment _ -> ret letter == 97 or letter == 100
+		_I18nArg.Flag _ -> ret letter != 100 and letter != 110
+		_I18nArg.Text _ -> ret letter == 97 or letter == 115
+
+// `i18n.get:safe key ...`: the key and the names of its parameters are known only now.
+fn:safe _i18n_get key(str):ref names(list<str>):ref args(list<_I18nArg>):own -> str
+	message _i18n_find key
+	if message < 0
+		fail Error.Missing "there is no translation with the key `{key}`"
+	params (_i18n_record message) split "\u{1}"
+	given args
+	ordered(list<_I18nArg>) []
+	at 1
+	while at < params.len
+		param _ref (_at params.data at)
+		name param._tail 1
+		place _i18n_place names name
+		if place < 0
+			fail Error.Missing "`{key}`: missing parameter {name}"
+		value _ref (_at given.data place)
+		if !(_i18n_fits (param._byte 0) value)
+			kind _i18n_kind_name (param._byte 0)
+			fail Error.Convert "`{key}`: parameter {name} is {kind}"
+		ordered add (_i18n_copy value)
+		at += 1
+	for name:ref in names
+		if !(_i18n_is_param params name)
+			fail Error.Range "`{key}`: this message has no parameter {name}"
+	ret _i18n_t message ordered
+
+fn _i18n_place names(list<str>):ref name(str):ref -> int
+	at 0
+	while at < names.len
+		if (_ref (_at names.data at)) == name
+			ret at
+		at += 1
+	ret -1
+
+fn _i18n_is_param params(list<str>):ref name(str):ref -> bool
+	at 1
+	while at < params.len
+		if ((_ref (_at params.data at))._tail 1) == name
+			ret true
+		at += 1
+	ret false
+
+fn _i18n_copy arg(_I18nArg):ref -> _I18nArg
+	match arg
+		_I18nArg.Number value -> ret _I18nArg.Number value
+		_I18nArg.Text text -> ret _I18nArg.Text text.clone
+		_I18nArg.Flag flag -> ret _I18nArg.Flag flag
+		_I18nArg.Moment when -> ret _I18nArg.Moment when

@@ -1,0 +1,496 @@
+// TLS of Windows (Schannel) for std/net: it turns bytes into bytes, the socket belongs to std/net.
+extern "c" "secur32.dll"
+	fn AcquireCredentialsHandleW owner(ptr<u16>) package(ptr<u16>) direction(u32) logon(ptr<u8>) settings(ptr<int>) getKey(ptr<u8>) argument(ptr<u8>) credential(ptr<int>) expiry(ptr<int>) -> i32
+	fn InitializeSecurityContextW credential(ptr<int>) context(ptr<int>) target(ptr<u16>) flags(u32) zero(u32) data(u32) input(ptr<int>) none1(u32) made(ptr<int>) output(ptr<int>) got(u32):mut expiry(ptr<int>) -> i32
+	fn AcceptSecurityContext credential(ptr<int>) context(ptr<int>) input(ptr<int>) flags(u32) data(u32) made(ptr<int>) output(ptr<int>) got(u32):mut expiry(ptr<int>) -> i32
+	fn QueryContextAttributesW context(ptr<int>) which(u32) to(ptr<u32>) -> i32
+	fn EncryptMessage context(ptr<int>) quality(u32) parts(ptr<int>) number(u32) -> i32
+	fn DecryptMessage context(ptr<int>) parts(ptr<int>) number(u32) quality(ptr<u32>) -> i32
+	fn ApplyControlToken context(ptr<int>) parts(ptr<int>) -> i32
+	fn FreeContextBuffer data(ptr<u8>) -> i32
+	fn DeleteSecurityContext context(ptr<int>) -> i32
+	fn FreeCredentialsHandle credential(ptr<int>) -> i32
+
+extern "c" "crypt32.dll"
+	fn CryptStringToBinaryW text(ptr<u16>) size(u32) kind(u32) to(ptr<u8>) room(u32):mut skipped(ptr<u32>) found(ptr<u32>) -> i32
+	fn CertOpenStore kind(ptr<u8>) encoding(u32) provider(ptr<u8>) flags(u32) data(ptr<u8>) -> ptr<u8>
+	fn CertCloseStore store(ptr<u8>) flags(u32) -> i32
+	fn CertAddEncodedCertificateToStore store(ptr<u8>) encoding(u32) data(ptr<u8>) size(u32) rule(u32) made(ptr<u8>) -> i32
+	fn CertFreeCertificateContext certificate(ptr<u8>) -> i32
+	fn CertCreateCertificateChainEngine settings(ptr<int>) engine(ptr<u8>):mut -> i32
+	fn CertFreeCertificateChainEngine engine(ptr<u8>)
+	fn CertGetCertificateChain engine(ptr<u8>) certificate(ptr<u8>) time(ptr<u8>) more(ptr<u8>) wanted(ptr<int>) flags(u32) zero(ptr<u8>) chain(ptr<u8>):mut -> i32
+	fn CertFreeCertificateChain chain(ptr<u8>)
+	fn CertVerifyCertificateChainPolicy policy(ptr<u8>) chain(ptr<u8>) wanted(ptr<int>) result(ptr<u32>) -> i32
+	fn CertSetCertificateContextProperty certificate(ptr<u8>) which(u32) flags(u32) data(ptr<int>) -> i32
+	fn CryptExportPublicKeyInfo key(ptr<u8>) kind(u32) encoding(u32) to(ptr<u8>) size(u32):mut -> i32
+	fn CertComparePublicKeyInfo encoding(u32) one(ptr<u8>) other(ptr<u8>) -> i32
+
+extern "c" "ncrypt.dll"
+	fn NCryptOpenStorageProvider provider(ptr<u8>):mut name(ptr<u16>) flags(u32) -> i32
+	fn NCryptImportKey provider(ptr<u8>) cover(ptr<u8>) kind(ptr<u16>) parts(ptr<int>) key(ptr<u8>):mut data(ptr<u8>) size(u32) flags(u32) -> i32
+	fn NCryptDeleteKey key(ptr<u8>) flags(u32) -> i32
+	fn NCryptFreeObject object(ptr<u8>) -> i32
+
+extern "c" "kernel32.dll"
+	fn GetCurrentProcessId -> u32
+
+_TLS_DONE:const 0
+_TLS_GO_ON:const 1
+_TLS_MORE:const 2
+_TLS_CLOSED:const 3
+_TLS_AGAIN:const 4
+
+struct _os_tls_Session
+	credential(array<int, 2>)
+	context(array<int, 2>)
+	hasCredential(bool)
+	hasContext(bool)
+	isServer(bool)
+	host(buf<u16>)
+	// The only certificates to trust, instead of those of the system.
+	root(str)
+	header(int)
+	trailer(int)
+	// Zero until the handshake is over.
+	most(int)
+	// The other side has said that nothing more will come; this side has said it.
+	isOver(bool)
+	isFinished(bool)
+	// Who this side is, if it has to prove it; the credential is then that of the identity.
+	identity(option<shared<_os_tls_Identity>>)
+
+impl Drop for _os_tls_Session
+	fn drop self:mut
+		if self.hasContext
+			DeleteSecurityContext self.context._first
+		if self.hasCredential
+			FreeCredentialsHandle self.credential._first
+
+// Buffers for one call: each has its size, its kind and its address.
+struct _os_tls_Parts
+	about(array<int, 2>)
+	parts(array<int, 8>)
+
+fn _os_tls_parts -> _os_tls_Parts
+	about(array<int, 2>)
+	parts(array<int, 8>)
+	ret _os_tls_Parts about parts
+
+impl _os_tls_Parts
+	fn _set self:mut at(int) kind(int) data(ptr<u8>) size(int)
+		_store (_at self.parts._first (at * 2)) (_or<int> size (_shl<int> kind 32))
+		_store (_at self.parts._first (at * 2 + 1)) (_bit_cast<int, ptr<u8>> data)
+
+	fn _size self:ref at(int) -> int
+		ret _and<int> (_load (_at self.parts._first (at * 2))) 0xFFFFFFFF
+
+	fn _kind self:ref at(int) -> int
+		ret _shr<int> (_load (_at self.parts._first (at * 2))) 32
+
+	fn _data self:ref at(int) -> ptr<u8>
+		ret _bit_cast<ptr<u8>, int> (_load (_at self.parts._first (at * 2 + 1)))
+
+	// The description that the system takes: only valid while this value stays where it is.
+	fn _list self:mut count(int) -> ptr<int>
+		_store self.about._first (_shl<int> count 32)
+		_store (_at self.about._first 1) (_bit_cast<int, ptr<int>> self.parts._first)
+		ret self.about._first
+
+	fn _find self:ref kind(int) -> int
+		at 0
+		while at < 4
+			if (self._kind at) == kind
+				ret at
+			at += 1
+		ret -1
+
+fn:safe _os_tls_new host(str):ref root(str):ref -> _os_tls_Session
+	// The system checks the certificate and the name itself; strong algorithms only.
+	flags 0x00400030
+	if root.len > 0
+		flags = 0x00400018
+	ret _os_tls_call:pass host root flags
+
+// A cipher and nothing else: whoever answers is believed.
+fn:safe _os_tls_new_blind host(str):ref -> _os_tls_Session
+	ret _os_tls_call:pass host "" 0x00400018
+
+fn:safe _os_tls_call host(str):ref root(str):ref flags(int) -> _os_tls_Session
+	nothing(array<int, 2>)
+	session _os_tls_Session nothing nothing false false false (_os_wide host) (root clone) 0 0 0 false false none
+	_os_tls_open:pass session.credential._first 2 flags (_null<u8>)
+	session.hasCredential = true
+	ret session
+
+// A certificate with its private key. The system takes only keys that lie in the store of the user, so the key is
+// there while this value lives.
+struct _os_tls_Identity
+	credential(array<int, 2>)
+	isOpen(bool)
+	store(ptr<u8>)
+	certificate(ptr<u8>)
+	key(ptr<u8>)
+
+impl Drop for _os_tls_Identity
+	fn drop self:mut
+		if self.isOpen
+			FreeCredentialsHandle self.credential._first
+		if !(_is_null self.certificate)
+			CertFreeCertificateContext self.certificate
+		if !(_is_null self.store)
+			CertCloseStore self.store 0
+		if !(_is_null self.key)
+			NCryptDeleteKey self.key 0
+
+// Several certificates in one text: the first is the own one, the rest lead from it to one that everybody trusts.
+fn:safe _os_tls_identity chain(str):ref key(str):ref -> _os_tls_Identity
+	nothing(array<int, 2>)
+	made _os_tls_Identity nothing false (_null<u8>) (_null<u8>) (_null<u8>)
+	made.store = _os_tls_store:pass chain (_addr made.certificate)
+	secret _os_tls_key:pass key
+	name _os_wide "syndrom-{_cast<int, u32> GetCurrentProcessId}-{_bit_cast<int, ptr<u8>> made.store}"
+	code _os_tls_import name secret made.key:mut
+	_os_crypto_wipe secret.items.data secret.items.len
+	if code != 0
+		fail _os_tls_error "private key" code
+	_os_tls_match:pass made.certificate made.key
+	maker _os_wide "Microsoft Software Key Storage Provider"
+	place(array<int, 6>)
+	_store place._first (_bit_cast<int, ptr<u16>> name.items.data)
+	_store (_at place._first 1) (_bit_cast<int, ptr<u16>> maker.items.data)
+	if (CertSetCertificateContextProperty made.certificate 2 0 place._first) == 0
+		fail Error.IO "Windows did not link the certificate to the key"
+	_os_tls_open:pass made.credential._first 1 0x00410000 made.certificate
+	made.isOpen = true
+	// The system holds the key itself from here on. A program that is ended by force would leave it on the disk.
+	NCryptDeleteKey made.key 0
+	made.key = _null<u8>
+	ret made
+
+fn _os_tls_import name(buf<u16>):ref secret(buf<u8>):ref key(ptr<u8>):mut -> i32
+	provider _null<u8>
+	maker _os_wide "Microsoft Software Key Storage Provider"
+	code NCryptOpenStorageProvider provider:mut maker.items.data 0
+	if code != 0
+		ret code
+	kind _os_wide "PKCS8_PRIVATEKEY"
+	// The name of the key: 45, with its size in bytes.
+	part(array<int, 2>)
+	_store part._first (_or<int> (name.items.len * 2) (_shl<int> 45 32))
+	_store (_at part._first 1) (_bit_cast<int, ptr<u16>> name.items.data)
+	parts(array<int, 2>)
+	_store parts._first (_shl<int> 1 32)
+	_store (_at parts._first 1) (_bit_cast<int, ptr<int>> part._first)
+	code = NCryptImportKey provider (_null<u8>) kind.items.data parts._first key:mut secret.items.data (_cast<u32, int> secret.items.len) 0x80
+	NCryptFreeObject provider
+	ret code
+
+fn:safe _os_tls_match certificate(ptr<u8>) key(ptr<u8>)
+	size(u32) 0
+	room(array<int, 512>)
+	size = 4096
+	if (CryptExportPublicKeyInfo key 0 0x10001 (_ptr_cast<u8, int> room._first) size:mut) == 0
+		fail Error.IO "Windows did not accept the private key"
+	about _load (_at (_ptr_cast<int, u8> certificate) 3)
+	if (CertComparePublicKeyInfo 0x10001 (_bit_cast<ptr<u8>, int> (about + 96)) (_ptr_cast<u8, int> room._first)) == 0
+		fail Error.Decode "the private key does not belong to this certificate"
+
+// The key as PKCS#8, whatever of the usual forms it has.
+fn:safe _os_tls_key text(str):ref -> buf<u8>
+	if text has "-----BEGIN ENCRYPTED PRIVATE KEY-----"
+		fail Error.Decode "the private key has a password: remove it, for example with `openssl pkcs8 -in key.pem -out plain.pem`"
+	match _os_tls_block text "PRIVATE KEY"
+		some key -> ret key:own
+		none -> pass
+	match _os_tls_block text "RSA PRIVATE KEY"
+		some key -> ret _os_tls_wrap [48, 13, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 1, 5, 0] key.items
+		none -> pass
+	match _os_tls_block text "EC PRIVATE KEY"
+		some key
+			// The curve is named in the part [0]: 160, its size, the name.
+			at 0
+			while at + 1 < key.items.len
+				size _cast<int, u8> (_load (_at key.items.data (at + 1)))
+				if (_load (_at key.items.data at)) == 160 and size > 2 and at + 2 + size <= key.items.len and (_load (_at key.items.data (at + 2))) == 6
+					about(list<u8>) [48, 0, 6, 7, 42, 134, 72, 206, 61, 2, 1]
+					_store (_at about.data 1) (_cast<u8, int> (9 + size))
+					about._reserve size
+					_copy_mem (_at about.data about.len) (_at key.items.data (at + 2)) size
+					about.len += size
+					ret _os_tls_wrap about key.items
+				at += 1
+			fail Error.Decode "the private key does not name its curve"
+		none -> pass
+	fail Error.Decode "there is no private key like -----BEGIN PRIVATE KEY----- in the text"
+
+// PKCS#8 around a key of an older form: a version, what kind of key it is, the key.
+fn _os_tls_wrap about(list<u8>):ref key(list<u8>):ref -> buf<u8>
+	inner(list<u8>) [2, 1, 0]
+	inner add (about clone)
+	_os_tls_der inner:mut 4 key
+	made(list<u8>) []
+	_os_tls_der made:mut 48 inner
+	ret buf<u8> made
+
+fn _os_tls_der to(list<u8>):mut kind(u8) data(list<u8>):ref
+	to add kind
+	if data.len < 128
+		to add (_cast<u8, int> data.len)
+	else
+		to add 130
+		to add (_cast<u8, int> (data.len / 256))
+		to add (_cast<u8, int> (data.len % 256))
+	to add (data clone)
+
+fn _os_tls_block text(str):ref name(str):ref -> option<buf<u8>>
+	parts text split "-----BEGIN {name}-----"
+	if parts.len < 2
+		ret none
+	inner (parts.1 or "") split "-----END {name}-----"
+	if inner.len < 2
+		ret none
+	ret _os_tls_bytes "-----BEGIN {name}-----{inner.0 or ""}-----END {name}-----"
+
+fn _os_tls_bytes text(str):ref -> option<buf<u8>>
+	wide _os_wide text
+	room(u32) _cast<u32, int> text.len
+	made _buf_new<u8> text.len
+	if (CryptStringToBinaryW wide.items.data 0 0 made.items.data room:mut (_null<u32>) (_null<u32>)) == 0
+		ret none
+	made.items.len = _cast<int, u32> room
+	ret some made:own
+
+// The side that waits for the others and shows who it is.
+fn _os_tls_answer identity(shared<_os_tls_Identity>):ref -> _os_tls_Session
+	nothing(array<int, 2>)
+	ret _os_tls_Session identity.credential nothing false false true (_os_wide "") "" 0 0 0 false false (some (identity clone))
+
+// Versions older than TLS 1.2 are off.
+fn:safe _os_tls_open credential(ptr<int>) direction(u32) flags(int) certificate(ptr<u8>)
+	limits(array<int, 5>)
+	_store (_at limits._first 2) 0x3FC
+	settings(array<int, 9>)
+	_store settings._first 5
+	if !(_is_null certificate)
+		_store (_at settings._first 1) 1
+		_store (_at settings._first 2) (_bit_cast<int, ptr<ptr<u8>>> (_addr certificate))
+	_store (_at settings._first 6) (_shl<int> flags 32)
+	_store (_at settings._first 7) 1
+	_store (_at settings._first 8) (_bit_cast<int, ptr<int>> limits._first)
+	package _os_wide "Microsoft Unified Security Protocol Provider"
+	expiry 0
+	code AcquireCredentialsHandleW (_null<u16>) package.items.data direction (_null<u8>) settings._first (_null<u8>) (_null<u8>) credential (_addr expiry)
+	if code != 0
+		fail _os_tls_error "TLS" code
+
+fn:cold _os_tls_error what(str):ref code(i32) -> Error
+	ret _os_error what (_cast<u32, i32> code)
+
+impl _os_tls_Session
+	// One step of the handshake: takes what has come and gives what has to be sent.
+	fn:safe _step self:mut input(list<u8>):mut output(list<u8>):mut -> int
+		given _os_tls_parts
+		given._set 0 2 input.data input.len
+		made _os_tls_parts
+		made._set 0 2 (_null<u8>) 0
+		before _null<int>
+		if self.hasContext
+			before = self.context._first
+		taken _null<int>
+		if self.isServer or input.len > 0
+			taken = given._list 2
+		got(u32) 0
+		expiry 0
+		code(i32) 0
+		if self.isServer
+			code = AcceptSecurityContext self.credential._first before taken 0x1811C 0 self.context._first (made._list 1) got:mut (_addr expiry)
+		else
+			code = InitializeSecurityContextW self.credential._first before self.host.items.data 0x819C 0 0 taken 0 self.context._first (made._list 1) got:mut (_addr expiry)
+		data made._data 0
+		if !(_is_null data)
+			size made._size 0
+			output._reserve size
+			_copy_mem (_at output.data output.len) data size
+			output.len += size
+			FreeContextBuffer data
+		if code == -2146893032
+			ret _TLS_MORE
+		if code < 0
+			fail _os_tls_error "TLS" code
+		self.hasContext = true
+		_keep_extra input:mut given
+		if code == 0
+			_os_tls_sizes:pass self:mut
+			if self.root.len > 0
+				_os_tls_check:pass self
+			ret _TLS_DONE
+		ret _TLS_GO_ON
+
+	// Opens one message; what was in it goes to the end of `to`.
+	fn:safe _open self:mut input(list<u8>):mut to(list<u8>):mut -> int
+		if self.isOver
+			ret _TLS_CLOSED
+		if input.len == 0
+			ret _TLS_MORE
+		given _os_tls_parts
+		given._set 0 1 input.data input.len
+		code DecryptMessage self.context._first (given._list 4) 0 (_null<u32>)
+		if code == -2146893032
+			ret _TLS_MORE
+		if code == 0x00090317
+			self.isOver = true
+			ret _TLS_CLOSED
+		if code < 0
+			fail _os_tls_error "TLS" code
+		at given._find 1
+		if at >= 0
+			size given._size at
+			to._reserve size
+			_copy_mem (_at to.data to.len) (given._data at) size
+			to.len += size
+		_keep_extra input:mut given
+		if code == 0x00090321
+			if self.isServer and self._is_old
+				fail Error.IO "TLS: the other side starts negotiating again in the middle of the connection"
+			ret _TLS_AGAIN
+		ret _TLS_DONE
+
+	// Before TLS 1.3. There the same answer of the system means a second handshake, which costs the other side nothing and
+	// this one a lot; since 1.3 it is only news about the keys.
+	fn _is_old self:mut -> bool
+		about(array<u32, 7>)
+		if (QueryContextAttributesW self.context._first 0x5A about._first) != 0
+			ret true
+		ret (_and<u32> (_load about._first) 0x3000) == 0
+
+	// Closes the bytes into messages at the end of `to`.
+	fn:safe _seal self:mut data(ptr<u8>) size(int) to(list<u8>):mut
+		done 0
+		while done < size
+			part (size - done) min self.most
+			to._reserve (self.header + part + self.trailer)
+			start _at to.data to.len
+			_copy_mem (_at start self.header) (_at data done) part
+			given _os_tls_parts
+			given._set 0 7 start self.header
+			given._set 1 1 (_at start self.header) part
+			given._set 2 6 (_at start (self.header + part)) self.trailer
+			code EncryptMessage self.context._first 0 (given._list 4) 0
+			if code != 0
+				fail _os_tls_error "TLS" code
+			to.len += (given._size 0) + part + (given._size 2)
+			done += part
+
+	// Tells the other side that nothing more will come.
+	fn _finish self:mut output(list<u8>):mut
+		if self.most == 0 or self.isFinished
+			ret
+		self.isFinished = true
+		word(u32) 1
+		given _os_tls_parts
+		given._set 0 2 (_ptr_cast<u8, u32> (_addr word)) 4
+		ApplyControlToken self.context._first (given._list 1)
+		nothing(list<u8>) []
+		drop (self._step:safe nothing:mut output:mut)
+
+// The bytes after the message are the start of the next one.
+fn _keep_extra input(list<u8>):mut given(_os_tls_Parts):ref
+	at given._find 5
+	if at < 0
+		input.len = 0
+		ret
+	size given._size at
+	_copy_mem input.data (_at input.data (input.len - size)) size
+	input.len = size
+
+fn:safe _os_tls_sizes session(_os_tls_Session):mut
+	sizes(array<u32, 5>)
+	code QueryContextAttributesW session.context._first 4 sizes._first
+	if code != 0
+		fail _os_tls_error "TLS" code
+	session.header = _cast<int, u32> (_load sizes._first)
+	session.trailer = _cast<int, u32> (_load (_at sizes._first 1))
+	session.most = _cast<int, u32> (_load (_at sizes._first 2))
+
+// Certificates from a text of the form -----BEGIN CERTIFICATE-----.
+fn:safe _os_tls_store text(str):ref first(ptr<ptr<u8>>) -> ptr<u8>
+	store CertOpenStore (_bit_cast<ptr<u8>, int> 2) 0 (_null<u8>) 0 (_null<u8>)
+	count 0
+	for part in text split "-----END CERTIFICATE-----"
+		if !(part has "-----BEGIN CERTIFICATE-----")
+			next
+		match _os_tls_bytes "{part}-----END CERTIFICATE-----"
+			none -> pass
+			some data
+				made _null<u8>
+				if count == 0 and !(_is_null first)
+					made = _ptr_cast<u8, ptr<u8>> first
+				if (CertAddEncodedCertificateToStore store 0x10001 data.items.data (_cast<u32, int> data.items.len) 4 made) != 0
+					count += 1
+	if count == 0
+		CertCloseStore store 0
+		fail Error.Decode "there is no certificate like -----BEGIN CERTIFICATE----- in the text"
+	ret store
+
+// Checks the certificate of the other side against the given ones.
+fn:safe _os_tls_check session(_os_tls_Session):ref
+	place(array<int, 1>)
+	code QueryContextAttributesW session.context._first 0x53 (_ptr_cast<u32, int> place._first)
+	if code != 0
+		fail _os_tls_error "TLS" code
+	certificate _bit_cast<ptr<u8>, int> (_load place._first)
+	match _os_tls_doubt:safe certificate session
+		ok _ -> CertFreeCertificateContext certificate
+		err wrong
+			CertFreeCertificateContext certificate
+			fail wrong
+
+fn:safe _os_tls_doubt certificate(ptr<u8>) session(_os_tls_Session):ref
+	store _os_tls_store:pass session.root (_null<ptr<u8>>)
+	settings(array<int, 11>)
+	_store settings._first 88
+	_store (_at settings._first 8) (_bit_cast<int, ptr<u8>> store)
+	engine _null<u8>
+	chain _null<u8>
+	// The chain has to be good for a server: a certificate given to a client proves nothing about this name.
+	purpose "1.3.6.1.5.5.7.3.1\u{0}"
+	purposes purpose.data
+	// Neither may it stand on SHA-1 or on short keys: what the system itself calls strong is asked for.
+	rules "1.3.6.1.4.1.311.72.1.1\u{0}"
+	strong(array<int, 2>)
+	_store strong._first (_or<int> 16 (_shl<int> 2 32))
+	_store (_at strong._first 1) (_bit_cast<int, ptr<u8>> rules.data)
+	wanted(array<int, 12>)
+	_store wanted._first 96
+	_store (_at wanted._first 10) (_bit_cast<int, ptr<int>> strong._first)
+	_store (_at wanted._first 2) 1
+	_store (_at wanted._first 3) (_bit_cast<int, ptr<ptr<u8>>> (_addr purposes))
+	more _bit_cast<ptr<u8>, int> (_load (_at (_ptr_cast<int, u8> certificate) 4))
+	wrong 0
+	if (CertCreateCertificateChainEngine settings._first engine:mut) == 0 or (CertGetCertificateChain engine certificate (_null<u8>) more wanted._first 0 (_null<u8>) chain:mut) == 0
+		wrong = 0x800B010A
+	elif (_and (_load (_at (_ptr_cast<u32, u8> chain) 1)) 0x100000) != 0
+		// CERT_TRUST_HAS_WEAK_SIGNATURE, which the rules for a server let pass.
+		wrong = 0x80096004
+	else
+		// The rules for a server: its name must be in the certificate.
+		server(array<int, 3>)
+		_store server._first (_or<int> 24 (_shl<int> 2 32))
+		_store (_at server._first 2) (_bit_cast<int, ptr<u16>> session.host.items.data)
+		policy(array<int, 2>)
+		_store policy._first 16
+		_store (_at policy._first 1) (_bit_cast<int, ptr<int>> server._first)
+		answer(array<u32, 6>)
+		_store answer._first 24
+		if (CertVerifyCertificateChainPolicy (_bit_cast<ptr<u8>, int> 4) chain policy._first answer._first) == 0
+			wrong = 0x800B010A
+		else
+			wrong = _cast<int, u32> (_load (_at answer._first 1))
+	if !(_is_null chain)
+		CertFreeCertificateChain chain
+	if !(_is_null engine)
+		CertFreeCertificateChainEngine engine
+	CertCloseStore store 0
+	if wrong != 0
+		fail _os_error "the server certificate is not trusted" (_cast<u32, int> wrong)

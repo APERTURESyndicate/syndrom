@@ -1,0 +1,148 @@
+// What the sockets of all systems have in common: addresses and the search for one that answers.
+
+// An address as the systems keep it: up to 28 bytes, the family at the start.
+struct:pub:copy _os_net_Address
+	words(array<int, 4>)
+	size(int)
+
+fn _os_net_nowhere -> _os_net_Address
+	words(array<int, 4>)
+	ret _os_net_Address words 28
+
+impl _os_net_Address
+	fn:inline _bytes self:ref -> ptr<u8>
+		ret _ptr_cast<u8, int> self.words._first
+
+	fn _is_v6 self:ref -> bool
+		ret (_os_net_family self) == _os_net_V6
+
+	// An address of this computer itself: 127.0.0.0/8 or ::1.
+	fn _is_near self:ref -> bool
+		data self._bytes
+		if !self._is_v6
+			ret (_load (_at data 4)) == 127
+		ret self._host == "::1"
+
+	fn _port self:ref -> int
+		data self._bytes
+		ret (_cast<int, u8> (_load (_at data 2))) * 256 + (_cast<int, u8> (_load (_at data 3)))
+
+	fn _set_port self:mut port(int)
+		data self._bytes
+		_store (_at data 2) (_cast<u8, int> (port / 256))
+		_store (_at data 3) (_cast<u8, int> (port % 256))
+
+	// Together with the port: 127.0.0.1:80 or [::1]:80.
+	fn _text self:ref -> str
+		if self._is_v6
+			ret "[{self._host}]:{self._port}"
+		ret "{self._host}:{self._port}"
+
+	// Without the port: 127.0.0.1 or ::1.
+	fn _host self:ref -> str
+		data self._bytes
+		if !self._is_v6
+			ret _v4_text (_at data 4)
+		ret _v6_text (_at data 8)
+
+fn _v4_text data(ptr<u8>) -> str
+	a _load data
+	b _load (_at data 1)
+	c _load (_at data 2)
+	d _load (_at data 3)
+	ret "{a}.{b}.{c}.{d}"
+
+// The longest run of zero groups becomes `::`.
+fn _v6_text data(ptr<u8>) -> str
+	bestAt -1
+	bestSize 1
+	at 0
+	while at < 8
+		size 0
+		while at + size < 8 and (_v6_group data (at + size)) == 0
+			size += 1
+		if size > bestSize
+			bestAt = at
+			bestSize = size
+		at += (size max 1)
+	out _str_new 40
+	at = 0
+	while at < 8
+		if at == bestAt
+			out add "::"
+			at += bestSize
+			next
+		if out.len > 0 and !(out ends "::")
+			out add ":"
+		out add (_hex_text (_v6_group data at))
+		at += 1
+	ret out
+
+fn _v6_group data(ptr<u8>) at(int) -> int
+	high _cast<int, u8> (_load (_at data (at * 2)))
+	ret high * 256 + (_cast<int, u8> (_load (_at data (at * 2 + 1))))
+
+fn _hex_text value(int) -> str
+	if value < 16
+		ret _hex_digit value
+	ret "{_hex_text (value / 16)}{_hex_digit (value % 16)}"
+
+fn _hex_digit value(int) -> str
+	out _str_new 1
+	if value < 10
+		out._put_byte (_cast<u8, int> (48 + value))
+	else
+		out._put_byte (_cast<u8, int> (87 + value))
+	ret out
+
+// Closes the socket if the way out is not the usual one.
+struct _os_net_Guard
+	socket(ptr<u8>)
+
+impl Drop for _os_net_Guard
+	fn drop self:mut
+		if !(_is_null self.socket)
+			_os_net_close self.socket
+
+// What to look for besides the addresses of a name: those to listen on, or only one that is written in numbers.
+_NET_TO_LISTEN:const 1
+_NET_IN_NUMBERS:const 4
+
+// Connects to the first address that answers. A silent one gets a quarter of a second before the next one is tried
+// beside it (RFC 8305). This one blocks its thread and gives up when the task is cancelled.
+fn:safe _os_net_connect host(str):ref port(int) found(list<_os_net_Address>):ref ns(int) until(int) -> _os_net_Try
+	reason(Error) Error.IO "{host}:{port}: cannot connect"
+	tries(list<_os_net_Try>) []
+	at 0
+	turn 0
+	loop
+		if _must_leave
+			fail Error.TaskCancelled "the task is cancelled"
+		now _os_now
+		if now >= until
+			fail Error.Timeout "{host}:{port}: no answer within {duration ns}"
+		if at < found.len and (tries.len == 0 or now >= turn)
+			turn = now + 250000000
+			address found.(at) or _os_net_nowhere
+			at += 1
+			match _os_net_begin:safe address
+				ok guard -> tries._push (_os_net_Try guard address)
+				err wrong -> reason = wrong:own
+			next
+		if tries.len == 0
+			fail reason
+		_os_net_look tries
+		one 0
+		while one < tries.len
+			code _os_net_outcome (_ref (_at tries.data one))
+			if code == 0
+				ret tries.remove_at:pass one
+			if code > 0
+				reason = _os_net_error (_ref (_at tries.data one)).address._text (_cast<i32, int> code)
+				drop (tries remove_at:safe one)
+			else
+				one += 1
+
+struct _os_net_Try
+	guard(_os_net_Guard)
+	address(_os_net_Address)

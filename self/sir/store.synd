@@ -1,0 +1,62 @@
+// The middle form of every function that is needed, made once.
+use diag
+use table
+use sema/defs as d
+use sema/hir
+use sema/program as p
+use sema/types as t
+use sir/lower
+use sir/sir as mid
+
+// Mistakes of ownership go to `sirDiags`.
+fn:pub sir_of s(p.Program):mut fn_id(int) -> result<shared<mid.SirFn>, diag.Wrong>
+	match (table.at s.sirs fn_id)
+		some known -> ret ok (known clone)
+		none -> pass
+	p.check_fn s:mut fn_id
+	target d.fn_of s.defs fn_id
+	// Its mistakes are reported already, and there is nothing whole to lower.
+	if (table.at s.fnStates fn_id) == p.FnState.Failed
+		ret err (diag.quiet target.span)
+	body (table.at s.bodies fn_id) clone
+	match body
+		some whole
+			source source_of target.name target.module target.gives target.span
+			source.typeParams = target.typeParams clone
+			source.decl = some fn_id
+			made lower_body:pass s:mut whole source:own
+			table.put s.sirs:mut fn_id (some (made clone))
+			ret ok made
+		none -> pass
+	print "bug in the compiler: `{target.name}` has no body"
+	exit 70
+
+// Something with a body that is not a function of the source: `main`, a test, a value for build time.
+fn:pub source_of name(str) module(int) gives(t.Type) span(diag.Span) -> lower.Source
+	ret lower.Source (name clone) module [] (gives clone) span none false none
+
+fn:pub lower_body s(p.Program):mut body(shared<hir.Body>) source(lower.Source):own -> result<shared<mid.SirFn>, diag.Wrong>
+	match (lower.lower_body s:mut body source:own):own
+		lower.Lowered sir mistakes
+			diags lower.settle s:mut sir:mut
+			add_inner diags:mut sir mistakes
+			if sir.isStd and !diags.is_empty
+				s.diags add diags:own
+				ret err (diag.quiet sir.span)
+			s.sirDiags add diags:own
+			ret ok (shared sir:own)
+
+// The mistakes in the closures that the function makes, in the order in which they stand in it.
+fn add_inner diags(list<diag.Diag>):mut sir(mid.SirFn) mistakes(map<int, list<diag.Diag>>)
+	if mistakes.is_empty
+		ret unit
+	for block:ref in sir.blocks
+		for stmt:ref in block.stmts
+			match stmt.kind
+				mid.StmtKind.Assign _ value
+					match value
+						mid.Rvalue.Closure body _
+							diags add (mistakes get_clone body.id or [])
+							add_inner diags:mut body mistakes
+						_ -> pass
+				_ -> pass

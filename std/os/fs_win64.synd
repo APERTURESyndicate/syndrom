@@ -1,0 +1,353 @@
+// The calls to Windows that std/fs needs; std/io opens its files through the same long paths.
+extern "c" "kernel32.dll"
+	fn GetFileAttributesW path(ptr<u16>) -> u32
+	fn GetFileAttributesExW path(ptr<u16>) level(i32) data(ptr<u32>) -> i32
+	fn SetFileAttributesW path(ptr<u16>) attributes(u32) -> i32
+	fn FindFirstFileW pattern(ptr<u16>) found(ptr<u16>) -> ptr<u8>
+	fn FindNextFileW search(ptr<u8>) found(ptr<u16>) -> i32
+	fn FindClose search(ptr<u8>) -> i32
+	fn CreateDirectoryW path(ptr<u16>) security(ptr<u8>) -> i32
+	fn CopyFileExW from(ptr<u16>) to(ptr<u16>) progress(ptr<u8>) data(ptr<u8>) stop(ptr<int>) flags(u32) -> i32
+	fn MoveFileExW from(ptr<u16>) to(ptr<u16>) flags(u32) -> i32
+	fn DeleteFileW path(ptr<u16>) -> i32
+	fn RemoveDirectoryW path(ptr<u16>) -> i32
+	fn GetFullPathNameW path(ptr<u16>) size(u32) to(ptr<u16>) name(ptr<u8>) -> u32
+	fn GetCurrentDirectoryW size(u32) to(ptr<u16>) -> u32
+	fn GetTempPathW size(u32) to(ptr<u16>) -> u32
+	fn CreateFileW path(ptr<u16>) access(u32) share(u32) security(ptr<u8>) mode(u32) flags(u32) like(ptr<u8>) -> ptr<u8>
+	fn GetFinalPathNameByHandleW file(ptr<u8>) to(ptr<u16>) size(u32) flags(u32) -> u32
+	fn GetFileInformationByHandle file(ptr<u8>) data(ptr<u32>) -> i32
+	fn CloseHandle file(ptr<u8>) -> i32
+	fn GetLastError -> u32
+
+_os_fs_SEPARATOR:const "\\"
+
+fn:inline _os_fs_is_sep byte(u8) -> bool
+	ret byte == 92 or byte == 47
+
+// How many bytes at the start name a root: `C:\`, `C:`, `\`, `\\server\share\`.
+fn _os_fs_root_len path(str):ref -> int
+	size path.len
+	if size >= 2 and (path._byte 1) == 58
+		if size >= 3 and (_os_fs_is_sep (path._byte 2))
+			ret 3
+		ret 2
+	if size == 0 or !(_os_fs_is_sep (path._byte 0))
+		ret 0
+	if size < 2 or !(_os_fs_is_sep (path._byte 1))
+		ret 1
+	at 2
+	parts 0
+	while at < size
+		if _os_fs_is_sep (path._byte at)
+			parts += 1
+			if parts == 2
+				ret at + 1
+		at += 1
+	ret size
+
+// The path from the root as the system counts it, without a prefix for long paths.
+fn:safe _os_fs_full path(str):ref -> str
+	if path.len == 0
+		fail Error.IO "empty path"
+	if path has "\u{0}"
+		fail Error.IO "there is a zero character in the path"
+	wide _os_wide path
+	size(u32) 260
+	loop
+		text _buf_new<u16> (_cast<int, u32> size)
+		got GetFullPathNameW wide.items.data size text.items.data (_null<u8>)
+		if got == 0
+			fail _os_error path GetLastError
+		if got < size
+			ret _os_narrow text.items.data (_cast<int, u32> got)
+		size = got + 1
+
+// The path from the root to what `remove_all` is given, without the prefix for long paths.
+fn:safe _os_fs_real path(str):ref -> str
+	full _os_fs_full:pass path
+	ret _os_fs_short full
+
+fn _os_fs_short full(str):ref -> str
+	if full.starts "\\\\?\\UNC\\"
+		rest _view (_at full.data 8) (full.len - 8)
+		ret "\\\\{rest}"
+	if full.starts "\\\\?\\"
+		ret _str_of (_at full.data 4) (full.len - 4)
+	ret full clone
+
+// A file or a folder that is only asked about.
+fn:safe _os_fs_asked path(str):ref -> ptr<u8>
+	wide _os_fs_wide:pass path
+	file CreateFileW wide.items.data 0 7 (_null<u8>) 3 0x02000000 (_null<u8>)
+	if _os_is_absent file
+		code GetLastError
+		fail _os_error path code
+	ret file
+
+// The path that is left when every link in this one is followed.
+fn:safe _os_fs_follow path(str):ref what(str):ref -> str
+	file _os_fs_asked:pass path
+	text _buf_new<u16> 32768
+	got GetFinalPathNameByHandleW file text.items.data 32768 0
+	code GetLastError
+	drop (CloseHandle file)
+	if got == 0 or got >= 32768
+		fail _os_error what code
+	ret _os_fs_short (_os_narrow text.items.data (_cast<int, u32> got))
+
+// These two together tell a file from every other one.
+struct:copy _os_fs_Identity
+	device(int)
+	number(int)
+
+fn:safe _os_fs_identity path(str):ref -> _os_fs_Identity
+	file _os_fs_asked:pass path
+	data(array<u32, 13>)
+	from data._first
+	done GetFileInformationByHandle file from
+	code GetLastError
+	drop (CloseHandle file)
+	if done == 0
+		fail _os_error path code
+	high _cast<int, u32> (_load (_at from 11))
+	low _cast<int, u32> (_load (_at from 12))
+	ret _os_fs_Identity (_cast<int, u32> (_load (_at from 7))) (_or (_shl high 32) low)
+
+fn:safe _os_fs_is_link path(str):ref -> bool
+	found _os_fs_attributes:pass path
+	if found < 0 or (_and found 0x400) == 0
+		ret false
+	wide _os_fs_wide:pass path
+	data _alloc<u16> 296
+	search FindFirstFileW wide.items.data data
+	code GetLastError
+	tag _load (_at data 19)
+	_free data 296
+	if _os_is_absent search
+		fail _os_error path code
+	drop (FindClose search)
+	ret _os_fs_is_name tag
+
+// The bit of a tag that stands for another name.
+fn:inline _os_fs_is_name tag(u16) -> bool
+	ret (_and tag 0x2000) != 0
+
+// Whether two full paths name one file.
+fn _os_fs_is_one a(str):ref b(str):ref -> bool
+	ret a.lower == b.lower
+
+// Whether the program stands in this folder or below it.
+fn:safe _os_fs_is_around path(str):ref -> bool
+	low path.lower
+	current _os_fs_current_dir:pass
+	here current.lower
+	ret here == low or (here.starts "{low}\\")
+
+// UTF-16 with the prefix that lifts the limit of 260 characters.
+fn:safe _os_fs_wide path(str):ref -> buf<u16>
+	if (path.starts "\\\\?\\") and !(path has "\u{0}")
+		ret _os_wide path
+	full _os_fs_full:pass path
+	if (full.starts "\\\\?\\") or (full.starts "\\\\.\\")
+		ret _os_wide full
+	long _str_new (full.len + 8)
+	long add "\\\\?\\"
+	if full.starts "\\\\"
+		long add "UNC\\"
+		long._put (_at full.data 2) (full.len - 2)
+	else
+		long add full
+	ret _os_wide long
+
+fn:inline _os_fs_is_gone code(u32) -> bool
+	ret code == 2 or code == 3
+
+// The attributes of what the path names, or -1 when there is nothing.
+fn:safe _os_fs_attributes path(str):ref -> int
+	wide _os_fs_wide:pass path
+	found GetFileAttributesW wide.items.data
+	if found == 0xFFFFFFFF
+		code GetLastError
+		if _os_fs_is_gone code
+			ret -1
+		fail _os_error path code
+	ret _cast<int, u32> found
+
+struct _os_fs_Stat
+	attributes(int)
+	size(int)
+	// Nanoseconds since 1970.
+	modified(int)
+
+fn:safe _os_fs_stat path(str):ref -> _os_fs_Stat
+	wide _os_fs_wide:pass path
+	data _alloc<u32> 9
+	if (GetFileAttributesExW wide.items.data 0 data) == 0
+		code GetLastError
+		_free data 9
+		fail _os_error path code
+	attributes _cast<int, u32> (_load data)
+	low _cast<int, u32> (_load (_at data 5))
+	high _cast<int, u32> (_load (_at data 6))
+	stamp high * 4294967296 + low
+	sizeHigh _cast<int, u32> (_load (_at data 7))
+	sizeLow _cast<int, u32> (_load (_at data 8))
+	_free data 9
+	ret _os_fs_Stat attributes (sizeHigh * 4294967296 + sizeLow) ((stamp - 116444736000000000) * 100)
+
+struct _os_fs_Entry
+	name(str)
+	isDir(bool)
+	// A symbolic link or a junction: it leads somewhere else.
+	isLink(bool)
+	isReadOnly(bool)
+
+impl Ord for _os_fs_Entry
+	fn cmp self:ref other(_os_fs_Entry):ref -> int
+		ret self.name.cmp other.name
+
+// Everything in a folder but `.` and `..`, in the order of the names.
+fn:safe _os_fs_entries path(str):ref -> list<_os_fs_Entry>
+	pattern _str_new (path.len + 2)
+	pattern add path
+	if path.len > 0 and !(_os_fs_is_sep (path._byte (path.len - 1))) and (path._byte (path.len - 1)) != 58
+		pattern add "\\"
+	pattern add "*"
+	wide _os_fs_wide:pass pattern
+	data _alloc<u16> 296
+	found(list<_os_fs_Entry>) []
+	search FindFirstFileW wide.items.data data
+	if _os_is_absent search
+		code GetLastError
+		_free data 296
+		// The root of an empty drive has not even `.`.
+		if code == 2
+			ret found
+		fail _os_error path code
+	loop
+		if _has_tasks and _must_leave
+			break
+		attributes _cast<int, u16> (_load data)
+		size 0
+		while size < 260 and (_load (_at data (22 + size))) != 0
+			size += 1
+		name _os_narrow (_at data 22) size
+		if name != "." and name != ".."
+			isLink (_and attributes 0x400) != 0 and (_os_fs_is_name (_load (_at data 19)))
+			found add (_os_fs_Entry name ((_and attributes 0x10) != 0) isLink ((_and attributes 1) != 0))
+		if (FindNextFileW search data) == 0
+			break
+	code GetLastError
+	drop (FindClose search)
+	_free data 296
+	_go_on:pass
+	if code != 18
+		fail _os_error path code
+	found sort
+	ret found
+
+// A folder that is there already is no mistake; false when its parent is missing.
+fn:safe _os_fs_make_dir path(str):ref -> bool
+	wide _os_fs_wide:pass path
+	if (CreateDirectoryW wide.items.data (_null<u8>)) != 0
+		ret true
+	code GetLastError
+	if code == 3
+		ret false
+	if code == 183 or code == 5
+		found _os_fs_attributes:pass path
+		if found >= 0 and (_and found 0x10) != 0
+			ret true
+	fail _os_error path code
+
+// A folder of one's own; false when the name is taken.
+fn:safe _os_fs_make_new path(str):ref -> bool
+	wide _os_fs_wide:pass path
+	if (CreateDirectoryW wide.items.data (_null<u8>)) != 0
+		ret true
+	code GetLastError
+	if code == 183
+		ret false
+	fail _os_error path code
+
+fn:safe _os_fs_copy from(str):ref to(str):ref overwrite(bool)
+	source _os_fs_wide:pass from
+	target _os_fs_wide:pass to
+	flags(u32) 1
+	if overwrite
+		flags = 0
+	// When the word is set, the system stops and removes what it has written.
+	stop _null<int>
+	if _has_tasks
+		stop = _leave_word
+	if (CopyFileExW source.items.data target.items.data (_null<u8>) (_null<u8>) stop flags) == 0
+		code GetLastError
+		fail _os_error "{from} -> {to}" code
+
+fn:safe _os_fs_move from(str):ref to(str):ref overwrite(bool)
+	source _os_fs_wide:pass from
+	target _os_fs_wide:pass to
+	// Across drives the file is copied; over an existing one only when asked.
+	flags(u32) 2
+	if overwrite
+		flags = 3
+	if (MoveFileExW source.items.data target.items.data flags) == 0
+		code GetLastError
+		fail _os_error "{from} -> {to}" code
+
+fn:safe _os_fs_delete path(str):ref isDir(bool)
+	wide _os_fs_wide:pass path
+	done(i32) 0
+	if isDir
+		done = RemoveDirectoryW wide.items.data
+	else
+		done = DeleteFileW wide.items.data
+	if done == 0
+		code GetLastError
+		fail _os_error path code
+
+fn:safe _os_fs_make_writable path(str):ref
+	wide _os_fs_wide:pass path
+	if (SetFileAttributesW wide.items.data 128) == 0
+		code GetLastError
+		fail _os_error path code
+
+// A folder that is being read. Here it is known by its path alone.
+struct _os_fs_Folder
+	path(str)
+
+fn:safe _os_fs_enter path(str):ref -> _os_fs_Folder
+	ret _os_fs_Folder (path clone)
+
+fn:safe _os_fs_enter_inner _folder(_os_fs_Folder):ref _name(str):ref path(str):ref -> _os_fs_Folder
+	ret _os_fs_Folder (path clone)
+
+fn:safe _os_fs_entries_of folder(_os_fs_Folder):ref _path(str):ref -> list<_os_fs_Entry>
+	ret _os_fs_entries:pass folder.path
+
+// Deletes what lies in the folder and never goes through a link.
+fn:safe _os_fs_empty path(str):ref
+	entries _os_fs_entries:pass path
+	for entry:ref in entries
+		_go_on:pass
+		full "{path}\\{entry.name}"
+		if entry.isReadOnly
+			_os_fs_make_writable:pass full
+		if entry.isDir and !entry.isLink
+			_os_fs_empty:pass full
+		_os_fs_delete:pass full entry.isDir
+
+fn:safe _os_fs_current_dir -> str
+	text _buf_new<u16> 32768
+	got GetCurrentDirectoryW 32768 text.items.data
+	if got == 0 or got >= 32768
+		fail _os_error "the working folder" GetLastError
+	ret _os_narrow text.items.data (_cast<int, u32> got)
+
+fn:safe _os_fs_temp_dir -> str
+	text _buf_new<u16> 32768
+	got GetTempPathW 32768 text.items.data
+	if got == 0 or got >= 32768
+		fail _os_error "the temporary folder" GetLastError
+	ret _os_narrow text.items.data (_cast<int, u32> got)

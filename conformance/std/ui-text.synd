@@ -1,0 +1,253 @@
+use std/gpu
+use std/ui
+
+struct Form
+	name(str)
+	note(str)
+	secret(str)
+	changes(int)
+	sent(list<str>)
+
+ui Fields form(Form):mut
+	column padding 10
+		input form.name:mut placeholder "Имя" key "name" width 120 autofocus true
+			on_change
+				form.changes += 1
+			on_submit
+				form.sent add (form.name clone)
+		text_area form.note:mut key "note" width 140 rows 3
+		input form.secret:mut key "secret" secret true max_length 4
+
+fn new_form -> Form
+	ret Form "" "" "" 0 []
+
+// "Ctrl+Shift+Left": presses all of them and lets them go.
+fn press win(gpu.Window):ref keys(str):ref
+	names keys split "+"
+	for name:ref in names
+		win.send_key name
+	for name:ref in names
+		win.send_key name down false
+
+// What is typed and pressed, one step in a frame: a text in quotes, everything else is keys.
+fn play_step win(gpu.Window):ref step(str):ref
+	if step starts "'"
+		win.send_text (step replace "'" "")
+	else
+		press win step
+
+fn:safe play steps(list<str>):ref form(Form):mut
+	win gpu.window:pass "Fields" 400 300 hidden true vsync false
+	turn 0
+	frame _dt
+		draw_ui Fields form:mut
+		if turn > steps.len
+			break
+		if turn < steps.len
+			play_step win (steps.(turn) or "")
+		turn += 1
+		gpu.present win
+
+test "letters, arrows, Backspace and Delete"
+	form new_form
+	play:pass ["'Привет'", "Left", "Left", "'-'", "Backspace", "Backspace", "Delete", "Home", "'>'", "End", "'!'"] form:mut
+	assert form.name == ">Прит!"
+	assert form.changes == 7
+
+test "several presses in one frame go in order"
+	form new_form
+	win gpu.window:pass "Fields" 400 300 hidden true vsync false
+	turn 0
+	frame _dt
+		draw_ui Fields form:mut
+		turn += 1
+		if turn == 1
+			win.send_text "мир"
+			win.send_key "Home"
+			win.send_text "Привет, "
+			win.send_key "End"
+			win.send_text "!"
+		elif turn == 3
+			break
+	assert form.name == "Привет, мир!"
+	assert form.changes == 1
+
+test "words: Ctrl with arrows, Backspace and Delete"
+	form new_form
+	play:pass ["'раз, два  три'", "Ctrl+Left", "Ctrl+Left", "'|'"] form:mut
+	assert form.name == "раз, |два  три"
+	form = new_form
+	play:pass ["'раз, два  три'", "Ctrl+Left", "Ctrl+Backspace", "Home", "Ctrl+Delete"] form:mut
+	assert form.name == ", три"
+	form = new_form
+	play:pass ["'раз два'", "Home", "Ctrl+Right", "'|'", "Ctrl+End", "'.'", "Ctrl+Home", "'.'"] form:mut
+	assert form.name == ".раз |два."
+
+test "selection: Shift, Ctrl+A, replacing, cut and paste"
+	form new_form
+	play:pass ["'abcdef'", "Shift+Left", "Shift+Left", "'X'"] form:mut
+	assert form.name == "abcdX"
+	form = new_form
+	play:pass ["'abcdef'", "Shift+Home", "Left", "'>'"] form:mut
+	assert form.name == ">abcdef"
+	form = new_form
+	play:pass ["'abc'", "Ctrl+A", "Ctrl+C", "End", "Ctrl+V", "Ctrl+V"] form:mut
+	assert form.name == "abcabcabc"
+	assert ui.clipboard_text == "abc"
+	form = new_form
+	play:pass ["'раз два'", "Ctrl+Shift+Left", "Ctrl+X", "Home", "Ctrl+V"] form:mut
+	assert form.name == "двараз "
+
+test "undo and redo"
+	form new_form
+	play:pass ["'раз'", "' два'", "Ctrl+Z"] form:mut
+	assert form.name == ""
+	play:pass ["'раз'", "Left", "Right", "'два'", "Ctrl+Z"] form:mut
+	assert form.name == "раз"
+	form = new_form
+	play:pass ["'раз'", "Ctrl+Backspace", "Ctrl+Z", "'!'"] form:mut
+	assert form.name == "раз!"
+	form = new_form
+	play:pass ["'раз'", "Ctrl+Z", "Ctrl+Y"] form:mut
+	assert form.name == "раз"
+	form = new_form
+	play:pass ["'раз'", "Ctrl+A", "'два'", "Ctrl+Z", "Ctrl+Z", "Ctrl+Shift+Z"] form:mut
+	assert form.name == "раз"
+
+// One character for a person: a family, a flag, a letter with an accent.
+test "a character is never split"
+	family "👨‍👩‍👧"
+	form new_form
+	play:pass ["'a{family}b'", "Left", "Backspace"] form:mut
+	assert form.name == "ab"
+	form = new_form
+	play:pass ["'🇱🇻e\u{301}'", "Home", "Right", "'|'", "Right", "'|'"] form:mut
+	assert form.name == "🇱🇻|e\u{301}|"
+	form = new_form
+	play:pass ["'é🇱🇻'", "Backspace", "Backspace", "Backspace"] form:mut
+	assert form.name == ""
+
+test "Enter sends a field, and in an area starts a line"
+	form new_form
+	play:pass ["'раз'", "Enter", "' два'", "Enter", "Tab", "'a'", "Enter", "'b'"] form:mut
+	assert (form.sent join "|") == "раз|раз два"
+	assert form.name == "раз два"
+	assert form.note == "a\nb"
+
+test "letters typed after Enter wait for the handler"
+	form new_form
+	win gpu.window:pass "Fields" 400 300 hidden true vsync false
+	turn 0
+	frame _dt
+		draw_ui Fields form:mut
+		if form.sent.len == 1
+			form.name = ""
+			form.sent add "-"
+		turn += 1
+		if turn == 1
+			win.send_text "раз"
+			win.send_key "Enter"
+			win.send_text "два"
+		elif turn == 4
+			break
+	assert form.name == "два"
+
+test "area: up and down arrows remember the place, Home and End stay in their line"
+	form new_form
+	play:pass ["Tab", "'abcdef'", "Enter", "'ab'", "Enter", "'abcdef'", "Up", "'1'", "Down", "End", "Up", "Up", "'2'"] form:mut
+	assert form.note == "abcdef2\nab1\nabcdef"
+	form = new_form
+	play:pass ["Tab", "'abc'", "Enter", "'def'", "Home", "'>'", "Up", "Home", "'>'", "End", "'<'", "Ctrl+End", "'.'"] form:mut
+	assert form.note == ">abc<\n>def."
+
+test "a password is not copied, the length is limited"
+	form new_form
+	ui.copy_text "старое"
+	play:pass ["Tab", "Tab", "'abcdef'", "Ctrl+A", "Ctrl+C", "Ctrl+X"] form:mut
+	assert form.secret == "abcd"
+	assert ui.clipboard_text == "старое"
+
+test "paste: a single line has no other lines"
+	form new_form
+	ui.copy_text "раз\r\nдва\tтри\u{7}"
+	play:pass ["Ctrl+V", "Tab", "Ctrl+V"] form:mut
+	assert form.name == "раз два три"
+	assert form.note == "раз\nдва\tтри"
+
+// The mouse.
+
+fn hold win(gpu.Window):ref at(vec2)
+	win.send_mouse at
+	win.send_button "left" at
+
+test "the mouse places the caret and drags a selection, two clicks take a word, three take all"
+	form new_form
+	win gpu.window:pass "Fields" 400 300 hidden true vsync false
+	form.name = "раз два три"
+	turn 0
+	left(vec2) vec2 0.0 0.0
+	middle(vec2) vec2 0.0 0.0
+	frame _dt
+		draw_ui Fields form:mut
+		turn += 1
+		if turn == 1
+			place ui.find "name" or (gpu.Rect 0.0 0.0 0.0 0.0)
+			left = vec2 (place.x + 3.0) (place.y + place.height * 0.5)
+			// In the middle of the second word.
+			size gpu.measure_text "раз д" 14.0
+			middle = vec2 (place.x + (10.0 + size.x) * win.scale) left.y
+			hold win left
+			win.send_button "left" left down false
+			win.send_text ">"
+		elif turn == 2
+			assert form.name == ">раз два три"
+			form.name = "раз два три"
+		elif turn == 3
+			hold win middle
+			win.send_button "left" middle down false
+			hold win middle
+			win.send_button "left" middle down false
+			win.send_text "2"
+		elif turn == 4
+			assert form.name == "раз 2 три"
+			form.name = "раз два три"
+		elif turn == 5
+			hold win middle
+			win.send_mouse left
+			win.send_button "left" left down false
+			win.send_text "-"
+		elif turn == 6
+			assert (form.name starts "-")
+			assert form.name.len < 20
+			form.name = "раз два три"
+		elif turn == 7
+			for _i in 1..3
+				hold win middle
+				win.send_button "left" middle down false
+			win.send_text "всё"
+		elif turn == 9
+			break
+	assert form.name == "всё"
+
+test "the program changes the text itself: the caret stays inside, undo forgets the old"
+	form new_form
+	win gpu.window:pass "Fields" 400 300 hidden true vsync false
+	turn 0
+	frame _dt
+		draw_ui Fields form:mut
+		turn += 1
+		if turn == 1
+			win.send_text "длинный текст"
+		elif turn == 2
+			form.name = "да"
+		elif turn == 3
+			win.send_text "!"
+		elif turn == 4
+			assert form.name == "да!"
+			press win "Ctrl+Z"
+		elif turn == 5
+			assert form.name == "да"
+			press win "Ctrl+Z"
+		elif turn == 6
+			assert form.name == "да"
+			break

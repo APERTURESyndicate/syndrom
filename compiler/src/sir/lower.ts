@@ -1,0 +1,998 @@
+import type { Span } from "../diag.ts";
+import type { Program } from "../sema/collect.ts";
+import type { Fn, Module } from "../sema/defs.ts";
+import { childrenOf, takesParts, type Body, type Hir, type HirOf, type Local, type Pattern } from "../sema/hir.ts";
+import {
+  boolType,
+  partType,
+  refOf,
+  showLimit,
+  tupleOf,
+  unitType,
+  type Limit,
+  type Type,
+  type TypeParam,
+} from "../sema/types.ts";
+import { localPlace, pruneBlocks, tagType, type Block, type Operand, type Place, type Proj, type Rvalue, type SirFn, type SirStmt, type Term } from "./sir.ts";
+
+export type Source = {
+  name: string;
+  module: Module;
+  typeParams: TypeParam[];
+  ret: Type;
+  span: Span;
+  fn?: Fn;
+  isMain?: boolean;
+  cancel?: Cancel;
+};
+
+// What a function does when its task is cancelled while it calls another one: "leave" - releases all it has and
+// returns; "finish" - lets the call end as if nothing had happened; "never" - it runs in the first task of
+// the program, which nobody can cancel. `exit` cancels whatever calls it.
+export type Cancel = "leave" | "finish" | "never";
+
+// The library is written with raw memory, so only the functions that are marked for it are left in the middle.
+function cancelOf({ module, fn, cancel }: Source): Cancel {
+  if (cancel) return cancel;
+  if (module.isStd) return fn?.markers.has("cut") ? "leave" : "finish";
+  return fn?.owner?.kind === "impl" && fn.owner.impl.trait?.trait.lang === "drop" ? "finish" : "leave";
+}
+
+// Translates the body of a function, of `main` or of a test.
+export function lowerBody(program: Program, body: Body, source: Source): SirFn {
+  const lowerer = new Lowerer(program, source, false);
+  for (const param of body.params) lowerer.addParam(param);
+  return lowerer.finish(body.value);
+}
+
+// What has to be done when control leaves a scope, in the reverse order of its appearance.
+type Entry =
+  | { kind: "local"; id: number }
+  | { kind: "place"; place: Place }
+  // A flag that goes down on the way out.
+  | { kind: "unset"; place: Place }
+  | { kind: "defer"; body: Hir };
+
+// A statement has a scope of its own for the values that live until its end.
+type Scope = { entries: Entry[]; isStatement: boolean };
+
+const no: Rvalue = { kind: "use", arg: { kind: "const", value: false, type: boolType } };
+
+type Target = { depth: number; block: number; dest: Place };
+
+class Lowerer {
+  private readonly sir: SirFn;
+  private current = 0;
+  private scopes: Scope[] = [];
+  private readonly places = new Map<Local, Place>();
+  private readonly labels = new Map<number, Target>();
+  // Blocks that release a frame bit by bit, shared by all calls that may be cut short: by what comes after them.
+  private readonly releases = new Map<number, Map<Entry, number>>();
+  private lastRelease: number | undefined;
+  // What the arguments of the next call have lent instead of a place with a limit.
+  private lent: { place: Place; kept: Place; limit: Limit; span: Span }[] = [];
+  // What a cancellation does here; while the frame is being released, nothing.
+  private cancel: Cancel;
+
+  constructor(
+    private readonly program: Program,
+    private readonly source: Source,
+    isClosure: boolean,
+  ) {
+    const { name, module, typeParams, ret, span, fn } = source;
+    this.sir = { name, module, typeParams, locals: [], paramCount: 0, blocks: [], span, ...(fn && { fn }), isClosure };
+    this.cancel = program.hasTasks || program.canQuit ? cancelOf(source) : "never";
+    this.newLocal(ret, span);
+    this.current = this.newBlock();
+    this.scopes.push({ entries: [], isStatement: true });
+  }
+
+  addParam(param: Local): void {
+    const id = this.newLocal(param.type, param.span, param.name);
+    this.sir.paramCount++;
+    this.places.set(param, localPlace(id, param.type));
+    this.scopes[0]?.entries.push({ kind: "local", id });
+  }
+
+  finish(value: Hir): SirFn {
+    const { span } = value;
+    const { ret } = this.source;
+    if (this.source.isMain) {
+      // `main` without `ret` ends with the code 0.
+      this.effect(value);
+      this.assign(localPlace(0, ret), { kind: "use", arg: { kind: "const", value: 0n, type: ret } }, span);
+    } else this.into(value, localPlace(0, ret));
+    this.exitTo(0, span);
+    this.end({ kind: "ret", span });
+    pruneBlocks(this.sir);
+    dropUselessDeaths(this.sir);
+    return this.sir;
+  }
+
+  private newLocal(type: Type, span: Span, name?: string): number {
+    this.sir.locals.push({ type, span, ...(name !== undefined && { name }) });
+    return this.sir.locals.length - 1;
+  }
+
+  // A value without a name; it is released at the end of the statement.
+  private newTemp(type: Type, span: Span): Place {
+    const id = this.newLocal(type, span);
+    this.scopes.findLast((scope) => scope.isStatement)?.entries.push({ kind: "local", id });
+    return localPlace(id, type);
+  }
+
+  private newBlock(): number {
+    this.sir.blocks.push({ stmts: [], term: { kind: "unreachable", span: this.source.span } });
+    return this.sir.blocks.length - 1;
+  }
+
+  private get block(): Block {
+    const block = this.sir.blocks[this.current];
+    if (!block) throw new Error("lower: no current block");
+    return block;
+  }
+
+  private push(stmt: SirStmt): void {
+    this.block.stmts.push(stmt);
+  }
+
+  // Closes the block; what is lowered after a jump lands in a block that nothing leads to.
+  private end(term: Term, next?: number): void {
+    this.block.term = term;
+    this.current = next ?? this.newBlock();
+  }
+
+  private goto(to: number, span: Span, next?: number): void {
+    this.end({ kind: "goto", to, span }, next);
+  }
+
+  private assign(dest: Place, value: Rvalue, span: Span): void {
+    this.push({ kind: "assign", dest, value, span });
+  }
+
+  private scoped<T>(isStatement: boolean, span: Span, run: () => T): T {
+    this.scopes.push({ entries: [], isStatement });
+    const result = run();
+    this.exitTo(this.scopes.length - 1, span);
+    this.scopes.pop();
+    return result;
+  }
+
+  // Emits the ends of all scopes above `depth`; the scopes themselves stay for the other ways out.
+  private exitTo(depth: number, span: Span): void {
+    const { scopes } = this;
+    for (let at = scopes.length - 1; at >= depth; at--) {
+      const scope = scopes[at];
+      if (!scope) continue;
+      const { entries } = scope;
+      for (let last = entries.length - 1; last >= 0; last--) {
+        const entry = entries[last];
+        if (entry?.kind === "place") this.push({ kind: "drop", place: entry.place, span });
+        else if (entry?.kind === "unset") this.assign(entry.place, no, span);
+        else if (entry?.kind === "local") {
+          const type = this.sir.locals[entry.id]?.type ?? unitType;
+          if (this.program.solver.needsDrop(type)) this.push({ kind: "drop", place: localPlace(entry.id, type), span });
+          this.push({ kind: "dead", local: entry.id, span });
+        } else if (entry) {
+          // The cleanup sees what was there when it was registered.
+          this.scopes = [...scopes.slice(0, at), { ...scope, entries: entries.slice(0, last) }];
+          this.scoped(true, span, () => this.effect(entry.body));
+        }
+      }
+    }
+    this.scopes = scopes;
+  }
+
+  // After a call: when the task has been cancelled during it, the function releases all it has and leaves too.
+  private mayUnwind(dest: Place, span: Span): void {
+    if (this.cancel !== "leave") return;
+    const next = this.newBlock();
+    this.end({ kind: "check", to: next, unwind: this.unwinding(dest, span), span }, next);
+  }
+
+  // The call has not filled `dest`.
+  private unwinding(dest: Place | undefined, span: Span): number {
+    const isEmpty = dest && dest.proj.length === 0;
+    const stmts: SirStmt[] = [...(isEmpty ? [{ kind: "forget" as const, local: dest.local, span }] : [])];
+    stmts.push({ kind: "unwinding", isOver: false, span });
+    return this.sideBlock(stmts, this.releaseAll(span), span);
+  }
+
+  private sideBlock(stmts: SirStmt[], to: number, span: Span): number {
+    this.sir.blocks.push({ stmts, term: { kind: "goto", to, span } });
+    return this.sir.blocks.length - 1;
+  }
+
+  private releaseAll(span: Span): number {
+    this.lastRelease ??= this.finalRelease();
+    let to = this.lastRelease;
+    this.scopes.forEach((scope, at) => {
+      scope.entries.forEach((entry, index) => {
+        const known = this.releases.get(to) ?? new Map<Entry, number>();
+        this.releases.set(to, known);
+        const block = known.get(entry) ?? this.release(entry, to, [...this.scopes.slice(0, at), { ...scope, entries: scope.entries.slice(0, index) }], span);
+        known.set(entry, block);
+        to = block;
+      });
+    });
+    return to;
+  }
+
+  // The result may be ready when a `defer` that runs after it is cut short.
+  private finalRelease(): number {
+    const { ret, span } = this.source;
+    const stmts: SirStmt[] = this.program.solver.needsDrop(ret) ? [{ kind: "drop", place: localPlace(0, ret), span }] : [];
+    stmts.push({ kind: "unwinding", isOver: true, span });
+    this.sir.blocks.push({ stmts, term: { kind: "unwound", span } });
+    return this.sir.blocks.length - 1;
+  }
+
+  private release(entry: Entry, to: number, below: Scope[], span: Span): number {
+    if (entry.kind === "place") return this.sideBlock([{ kind: "drop", place: entry.place, span }], to, span);
+    if (entry.kind === "unset") return this.sideBlock([{ kind: "assign", dest: entry.place, value: no, span }], to, span);
+    if (entry.kind === "local") {
+      const type = this.sir.locals[entry.id]?.type ?? unitType;
+      const stmts: SirStmt[] = this.program.solver.needsDrop(type) ? [{ kind: "drop", place: localPlace(entry.id, type), span }] : [];
+      return this.sideBlock([...stmts, { kind: "dead", local: entry.id, span }], to, span);
+    }
+    // The call that is being cut short has not given back yet what it was lent.
+    const { current, scopes, cancel, lent } = this;
+    const start = this.newBlock();
+    Object.assign(this, { current: start, scopes: below, cancel: "never", lent: [] });
+    this.scoped(true, span, () => this.effect(entry.body));
+    this.goto(to, span);
+    Object.assign(this, { current, scopes, cancel, lent });
+    return start;
+  }
+
+  // Evaluates for the sake of the effects; the value is released at the end of the statement.
+  private effect(hir: Hir): void {
+    this.into(hir, this.newTemp(hir.type.kind === "never" ? unitType : hir.type, hir.span));
+  }
+
+  private statement(hir: Hir): void {
+    const { span } = hir;
+    if (hir.kind !== "let") {
+      this.scoped(true, span, () => this.effect(hir));
+      return;
+    }
+    const { local, init } = hir;
+    const id = this.newLocal(local.type, local.span, local.isHidden ? undefined : local.name);
+    const made = this.sir.locals[id];
+    if (made && local.limit) made.limit = local.limit;
+    const place = localPlace(id, local.type);
+    this.places.set(local, place);
+    this.scopes.findLast((scope) => !scope.isStatement)?.entries.push({ kind: "local", id });
+    if (init) this.scoped(true, span, () => this.into(init, place));
+  }
+
+  private into(hir: Hir, dest: Place): void {
+    const { span } = hir;
+    switch (hir.kind) {
+      case "int":
+      case "float":
+      case "bool":
+      case "str":
+      case "unit":
+      case "static":
+      case "copy":
+      case "move":
+        this.assign(dest, { kind: "use", arg: this.operand(hir) }, span);
+        return;
+      case "local":
+      case "field":
+      case "deref":
+      case "item":
+        // A place in the position of a statement: nothing is taken out of it.
+        this.place(hir);
+        return;
+      case "temp":
+        this.into(hir.value, dest);
+        return;
+      case "ref": {
+        const { place } = hir;
+        if (place.kind === "temp" && place.value.kind === "str" && !hir.isMut) {
+          this.assign(dest, { kind: "use", arg: this.operand(hir) }, span);
+          return;
+        }
+        this.assign(dest, { kind: "ref", place: this.place(place), isMut: hir.isMut }, span);
+        return;
+      }
+      case "call":
+        this.call(hir, dest);
+        return;
+      case "invoke": {
+        const [callee, ...args] = this.operands([hir.callee, ...hir.args]);
+        if (callee) this.push({ kind: "invoke", dest, callee, args, span, ...(this.cancel === "finish" && { isWhole: true }) });
+        this.mayUnwind(dest, span);
+        this.takeBack();
+        if (hir.type.kind === "never") this.end({ kind: "unreachable", span });
+        return;
+      }
+      case "fnValue":
+        this.assign(dest, { kind: "fnValue", fn: hir.fn, typeArgs: hir.typeArgs }, span);
+        return;
+      case "make":
+        this.assign(dest, { kind: "make", variant: hir.variant, fields: this.operands(hir.fields) }, span);
+        return;
+      case "negate":
+      case "not":
+        this.assign(dest, { kind: hir.kind, arg: this.operand(hir.arg) }, span);
+        return;
+      case "math": {
+        const [left, right] = this.pair(hir.left, hir.right);
+        this.assign(dest, { kind: "math", op: hir.op, left, right, isProved: hir.isProved ?? false }, span);
+        return;
+      }
+      case "compare": {
+        const [left, right] = this.pair(hir.left, hir.right);
+        this.assign(dest, { kind: "compare", op: hir.op, left, right }, span);
+        return;
+      }
+      case "both":
+      case "either": {
+        const [yes, no, join] = [this.newBlock(), this.newBlock(), this.newBlock()];
+        this.condition(hir, yes, no);
+        const store = (value: boolean): void =>
+          this.assign(dest, { kind: "use", arg: { kind: "const", value, type: boolType } }, span);
+        this.current = yes;
+        store(true);
+        this.goto(join, span, no);
+        store(false);
+        this.goto(join, span, join);
+        return;
+      }
+      case "convert":
+        this.assign(dest, { kind: "convert", arg: this.operand(hir.arg) }, span);
+        return;
+      case "limit":
+        this.limit(hir, dest);
+        return;
+      case "closure":
+        this.closure(hir, dest, false);
+        return;
+      case "dyn":
+        this.assign(dest, { kind: "dyn", arg: this.operand(hir.arg) }, span);
+        return;
+      case "block":
+        this.scoped(false, span, () => {
+          for (const stmt of hir.body) this.statement(stmt);
+          if (hir.value) this.into(hir.value, dest);
+        });
+        return;
+      case "let":
+        this.statement(hir);
+        return;
+      case "assign":
+        this.assignTo(hir);
+        return;
+      case "unpack":
+        this.unpack(hir);
+        return;
+      case "if": {
+        const [yes, no, join] = [this.newBlock(), this.newBlock(), this.newBlock()];
+        this.condition(hir.cond, yes, no);
+        this.current = yes;
+        this.into(hir.then, dest);
+        this.goto(join, span, no);
+        if (hir.else) this.into(hir.else, dest);
+        this.goto(join, span, join);
+        return;
+      }
+      case "match":
+        this.match(hir, dest);
+        return;
+      case "loop": {
+        const top = this.newBlock();
+        this.goto(top, span, top);
+        this.scoped(false, span, () => this.statement(hir.body));
+        this.goto(top, span);
+        return;
+      }
+      case "label": {
+        const block = this.newBlock();
+        this.labels.set(hir.label.id, { depth: this.scopes.length, block, dest });
+        this.into(hir.body, dest);
+        this.goto(block, span, block);
+        return;
+      }
+      case "leave": {
+        const target = this.labels.get(hir.label.id);
+        if (!target) throw new Error("lower: a jump to an unknown label");
+        if (hir.value) this.into(hir.value, target.dest);
+        this.exitTo(target.depth, span);
+        this.goto(target.block, span);
+        return;
+      }
+      case "ret":
+        this.into(hir.value, localPlace(0, this.source.ret));
+        this.exitTo(0, span);
+        this.end({ kind: "ret", span });
+        return;
+      case "defer":
+        this.scopes.findLast((scope) => !scope.isStatement)?.entries.push({ kind: "defer", body: hir.body });
+        return;
+      case "trap":
+        this.end({ kind: "trap", reason: hir.reason, span });
+        return;
+    }
+  }
+
+  private call(hir: HirOf<"call">, dest: Place): void {
+    const { fn, typeArgs, span } = hir;
+    const args = this.operands(hir.args);
+    if (fn.makes) this.assign(dest, { kind: "make", variant: fn.makes.variant, fields: args }, span);
+    else {
+      this.push({ kind: "call", dest, fn, typeArgs, args, span, ...(this.cancel === "finish" && { isWhole: true }) });
+      if ((fn.intrinsic === "_raise" || fn.intrinsic === "_quit") && this.cancel === "leave") this.goto(this.unwinding(undefined, span), span);
+      else if (!fn.extern && !fn.intrinsic) this.mayUnwind(dest, span);
+    }
+    this.takeBack();
+    if (hir.type.kind === "never") this.end({ kind: "unreachable", span });
+  }
+
+  private operand(hir: Hir): Operand {
+    const { type, span } = hir;
+    switch (hir.kind) {
+      case "int":
+      case "float":
+      case "bool":
+        return { kind: "const", value: hir.value, type };
+      case "str":
+        return { kind: "str", text: hir.text, type };
+      case "unit":
+        return { kind: "unit", type };
+      case "static":
+        return { kind: "static", data: hir.data, type };
+      case "copy":
+      case "move":
+        return { kind: hir.kind, place: this.place(hir.place), type };
+      case "ref": {
+        const { place } = hir;
+        if (place.kind === "temp" && place.value.kind === "str" && !hir.isMut) {
+          return { kind: "strRef", text: place.value.text, type };
+        }
+      }
+    }
+    const temp = this.newTemp(type.kind === "never" ? unitType : type, span);
+    this.into(hir, temp);
+    return { kind: "move", place: temp, type: temp.type };
+  }
+
+  // The operands of one statement, from left to right. References are made last, right before the statement,
+  // so that `xs add (xs len)` may still read what it is about to change.
+  private operands(list: Hir[]): Operand[] {
+    const isChanging = list.some((hir) => hir.kind === "ref" && hir.isMut);
+    const late = list.map((hir, at): (() => Operand) => {
+      const { type, span } = hir;
+      const isLiteral = hir.kind === "ref" && hir.place.kind === "temp" && hir.place.value.kind === "str";
+      if (hir.kind === "ref" && !isLiteral) {
+        const made = this.refPlace(hir.place);
+        const place = list.slice(at + 1).some(hasEffects) ? this.settled(made, span) : made;
+        return () => {
+          const temp = this.newTemp(type, span);
+          this.assign(temp, { kind: "ref", place, isMut: hir.isMut }, span);
+          return { kind: "move", place: hir.limit ? this.lend(temp, place, hir.limit, span) : temp, type };
+        };
+      }
+      const arg = this.operand(hir);
+      if (arg.kind !== "copy" || !(isChanging || list.slice(at + 1).some(hasEffects))) return () => arg;
+      const temp = this.newTemp(type, span);
+      this.assign(temp, { kind: "use", arg }, span);
+      return () => ({ kind: "move", place: temp, type });
+    });
+    return late.map((make) => make());
+  }
+
+  // The place with the indexes that it has now, whatever becomes of the variables that they were read from.
+  private settled(place: Place, span: Span): Place {
+    const proj = place.proj.map((step): Proj => {
+      if (step.kind !== "item" || step.index.kind !== "copy") return step;
+      const { type } = step.index;
+      const temp = this.newTemp(type, span);
+      this.assign(temp, { kind: "use", arg: step.index }, span);
+      return { ...step, index: { kind: "copy", place: temp, type } };
+    });
+    return { ...place, proj };
+  }
+
+  // The function works on a copy: it may leave there what the limit does not allow, and may never come back from the
+  // call. The reference to the place stays until then, so that nobody else touches it meanwhile.
+  private lend(owner: Place, from: Place, limit: Limit, span: Span): Place {
+    const { type } = from;
+    const kept = this.newTemp(type, span);
+    const [made, source] = [this.sir.locals[kept.local], this.sir.locals[from.local]];
+    if (made) made.isTrial = true;
+    if (made && source?.name !== undefined) made.stands = source.name;
+    const place = derefPlace(owner, type);
+    if (this.program.solver.isCopy(type)) this.assign(kept, { kind: "use", arg: { kind: "copy", place, type } }, span);
+    else {
+      const clone = this.program.solver.trait("clone").methods.get("clone");
+      if (!clone) throw new Error("lower: Clone has no clone");
+      this.push({ kind: "call", dest: kept, fn: clone, typeArgs: [type], args: [this.lookAt(place, span)], span });
+    }
+    const temp = this.newTemp(owner.type, span);
+    this.assign(temp, { kind: "ref", place: kept, isMut: true }, span);
+    this.lent.push({ place, kept, limit, span });
+    return temp;
+  }
+
+  // After the call: what it has left in the copies goes into the places if their limits allow it.
+  private takeBack(): void {
+    for (const { place, kept, limit, span } of this.lent.splice(0)) {
+      const { type } = kept;
+      if (this.program.solver.isCopy(type)) {
+        this.assign(place, { kind: "limit", arg: { kind: "copy", place: kept, type }, limit }, span);
+        continue;
+      }
+      this.oneOf(kept, limit, span);
+      this.push({ kind: "drop", place, span });
+      this.assign(place, { kind: "use", arg: { kind: "move", place: kept, type } }, span);
+    }
+  }
+
+  private lookAt(place: Place, span: Span): Operand {
+    const type = refOf(place.type, false);
+    const temp = localPlace(this.newLocal(type, span), type);
+    this.assign(temp, { kind: "ref", place, isMut: false }, span);
+    return { kind: "copy", place: temp, type };
+  }
+
+  // A closure that is only lent to a call keeps what it captures in the frame of the caller.
+  private refPlace(place: Hir): Place {
+    if (place.kind !== "temp" || place.value.kind !== "closure") return this.place(place);
+    const temp = this.newTemp(place.type, place.span);
+    this.closure(place.value, temp, true);
+    return temp;
+  }
+
+  private pair(left: Hir, right: Hir): [Operand, Operand] {
+    const [a, b] = this.operands([left, right]);
+    if (!a || !b) throw new Error("lower: an operand is lost");
+    return [a, b];
+  }
+
+  private place(hir: Hir): Place {
+    const { type } = hir;
+    switch (hir.kind) {
+      case "local": {
+        const place = this.places.get(hir.local);
+        if (!place) throw new Error(`lower: \`${hir.local.name}\` has no place`);
+        return place;
+      }
+      case "field": {
+        const base = this.place(hir.base);
+        return { ...base, proj: [...base.proj, { kind: "field", variant: hir.variant, index: hir.index, type }], type };
+      }
+      case "deref":
+        return derefPlace(this.place(hir.base), type);
+      case "item": {
+        const base = this.place(hir.base);
+        const index = this.operand(hir.index);
+        return { ...base, proj: [...base.proj, { kind: "item", index, type }], type };
+      }
+      default: {
+        const value = hir.kind === "temp" ? hir.value : hir;
+        const temp = this.newTemp(type, hir.span);
+        this.into(value, temp);
+        return temp;
+      }
+    }
+  }
+
+  // What is decided while the program is built: the other way is not even in it.
+  private builtWith(intrinsic: string | undefined): boolean | undefined {
+    if (intrinsic === "_has_tasks") return this.program.hasTasks;
+    return intrinsic === "_is_profiled" ? this.program.isProfiled : undefined;
+  }
+
+  // Jumps to one of the blocks. What a comparison borrows or makes is released before the jump.
+  private condition(hir: Hir, yes: number, no: number): void {
+    const { span } = hir;
+    const known = hir.kind === "call" ? this.builtWith(hir.fn.intrinsic) : undefined;
+    if (known !== undefined) {
+      this.goto(known ? yes : no, span);
+      return;
+    }
+    if (hir.kind === "not") {
+      this.condition(hir.arg, no, yes);
+      return;
+    }
+    if (hir.kind === "both" || hir.kind === "either") {
+      const middle = this.newBlock();
+      if (hir.kind === "both") this.condition(hir.left, middle, no);
+      else this.condition(hir.left, yes, middle);
+      this.current = middle;
+      this.condition(hir.right, yes, no);
+      return;
+    }
+    const answer = localPlace(this.newLocal(boolType, span), boolType);
+    this.scoped(true, span, () => this.into(hir, answer));
+    this.end({ kind: "if", cond: { kind: "copy", place: answer, type: boolType }, then: yes, else: no, span });
+  }
+
+  private limit(hir: HirOf<"limit">, dest: Place): void {
+    const { arg, limit, type, span } = hir;
+    if (!limit.values) {
+      this.assign(dest, { kind: "limit", arg: this.operand(arg), limit }, span);
+      return;
+    }
+    const value = this.newTemp(type, span);
+    this.into(arg, value);
+    this.oneOf(type.kind === "ref" ? derefPlace(value, type.to) : value, limit, span);
+    this.assign(dest, { kind: "use", arg: { kind: "move", place: value, type } }, span);
+  }
+
+  // Goes on only when the text at the place is one of those that the limit names.
+  private oneOf(place: Place, limit: Limit, span: Span): void {
+    const done = this.newBlock();
+    for (const text of limit.values ?? []) this.testStr(place, text, done, span);
+    this.end({ kind: "trap", reason: `value out of ${showLimit(limit)}`, span }, done);
+  }
+
+  // Goes to `yes` when the string at the place has this text, otherwise goes on.
+  private testStr(place: Place, text: string, yes: number, span: Span): void {
+    const eq = this.program.solver.trait("eq").methods.get("eq");
+    if (!eq) throw new Error("lower: Eq has no eq");
+    const mine = this.lookAt(place, span);
+    const answer = localPlace(this.newLocal(boolType, span), boolType);
+    const args: Operand[] = [mine, { kind: "strRef", text, type: mine.type }];
+    this.push({ kind: "call", dest: answer, fn: eq, typeArgs: [place.type], args, span });
+    const next = this.newBlock();
+    this.end({ kind: "if", cond: { kind: "copy", place: answer, type: boolType }, then: yes, else: next, span }, next);
+  }
+
+  private closure(hir: HirOf<"closure">, dest: Place, isLent: boolean): void {
+    const { frame, params, body, span } = hir;
+    const { captures } = frame;
+    const { module, typeParams, name } = this.source;
+    const ret = dest.type.kind === "fn" ? dest.type.ret : body.type;
+    // A closure from `main` may run in a task of its own.
+    const own = cancelOf(this.source);
+    const cancel = own === "never" ? "leave" : own;
+    const inner = new Lowerer(this.program, { name: `${name}.fn`, module, typeParams, ret, span, cancel }, true);
+    const flagType = this.needsFlag(hir) ? this.program.langType("atomic", boolType) : undefined;
+    const envType = tupleOf([...captures.map((capture) => capture.inner.type), ...(flagType ? [flagType] : [])]);
+    const inside = inner.addEnv(envType, captures.map((capture) => capture.inner), span);
+    for (const param of params) inner.addParam(param);
+    if (flagType) inner.enterOnce(partOf(partOf(inside, 0, captures.length), 0, 0), span);
+    const made = inner.finish(body);
+    const parts = captures.map(({ outer, inner: { type }, mode }): Operand => {
+      const place = this.places.get(outer);
+      if (!place) throw new Error(`lower: \`${outer.name}\` is captured before it exists`);
+      if (mode === "copy") return { kind: "copy", place, type };
+      if (mode === "own") return { kind: "move", place, type };
+      const temp = this.newTemp(type, span);
+      const target = outer.type.kind === "ref" ? derefPlace(place, outer.type.to) : place;
+      this.assign(temp, { kind: "ref", place: target, isMut: mode === "mut" }, span);
+      return { kind: "move", place: temp, type };
+    });
+    if (flagType) {
+      const flag = this.newTemp(flagType, span);
+      this.assign(flag, { kind: "make", variant: 0, fields: [{ kind: "const", value: false, type: boolType }] }, span);
+      parts.push({ kind: "move", place: flag, type: flagType });
+    }
+    const env = this.newTemp(envType, span);
+    this.assign(env, { kind: "make", variant: 0, fields: parts }, span);
+    if (!isLent) {
+      this.assign(dest, { kind: "closure", body: made, env: { kind: "move", place: env, type: envType } }, span);
+      return;
+    }
+    const lentType = refOf(envType, true);
+    const lent = this.newTemp(lentType, span);
+    this.assign(lent, { kind: "ref", place: env, isMut: true }, span);
+    this.assign(dest, { kind: "closure", body: made, env: { kind: "move", place: lent, type: lentType } }, span);
+  }
+
+  // A closure that changes what it has captured must not begin again before it is done: it would change things under
+  // its own hands. Nobody but itself can prevent that, for the type does not show it. It can come to that when somebody
+  // it calls has the closure too, or when another task runs meanwhile.
+  private needsFlag({ frame, params, body }: HirOf<"closure">): boolean {
+    const { solver, hasTasks } = this.program;
+    const isChanging = frame.captures.some(({ mode, inner }) => mode === "mut" || (mode !== "ref" && inner.isWritten));
+    if (!isChanging) return false;
+    const isQuick = (hir: Hir): boolean => {
+      if (hir.kind === "invoke" || hir.kind === "closure" || (hir.kind === "call" && !hir.fn.intrinsic)) return false;
+      return !solver.needsDrop(hir.type) && childrenOf(hir).every(isQuick);
+    };
+    return params.some(({ type }) => solver.hidesLoans(type)) || (hasTasks && !isQuick(body));
+  }
+
+  // The flag is up while the closure runs; it goes down on every way out.
+  private enterOnce(flag: Place, span: Span): void {
+    const [busy, free] = [this.newBlock(), this.newBlock()];
+    this.end({ kind: "if", cond: { kind: "copy", place: flag, type: boolType }, then: busy, else: free, span }, busy);
+    this.end({ kind: "trap", reason: "a function that changes what it has captured is called again before it is done", span }, free);
+    this.assign(flag, { kind: "use", arg: { kind: "const", value: true, type: boolType } }, span);
+    this.scopes[0]?.entries.push({ kind: "unset", place: flag });
+  }
+
+  private addEnv(type: Type, inner: Local[], span: Span): Place {
+    const to = refOf(type, true);
+    const id = this.newLocal(to, span);
+    this.sir.paramCount++;
+    const env = derefPlace(localPlace(id, to), type);
+    inner.forEach((local, index) => {
+      const step = { kind: "field" as const, variant: 0, index, type: local.type };
+      this.places.set(local, { ...env, proj: [...env.proj, step], type: local.type });
+    });
+    return env;
+  }
+
+  private assignTo(hir: HirOf<"assign">): void {
+    const { span } = hir;
+    // Only the indexes come first: a reference that a call returns as the place would be in the way of the value.
+    const early = isPath(hir.place) && hasEffects(hir.value) ? this.settled(this.place(hir.place), span) : undefined;
+    let value = this.operand(hir.value);
+    const dest = early ?? this.place(hir.place);
+    // `xs = xs`: the value leaves the place before the old one is released there.
+    if (value.kind === "move" && value.place.local === dest.local) {
+      const temp = this.newTemp(value.type, span);
+      this.assign(temp, { kind: "use", arg: value }, span);
+      value = { kind: "move", place: temp, type: value.type };
+    }
+    if (this.program.solver.needsDrop(dest.type)) this.push({ kind: "drop", place: dest, span });
+    this.assign(dest, { kind: "use", arg: value }, span);
+  }
+
+  private unpack(hir: HirOf<"unpack">): void {
+    const { locals, value, span } = hir;
+    const whole = this.newTemp(value.type, span);
+    this.into(value, whole);
+    const outer = this.scopes.findLast((scope) => !scope.isStatement);
+    locals.forEach((local, index) => {
+      const type = value.type.kind === "tuple" ? (value.type.items[index] ?? unitType) : unitType;
+      const part: Place = { ...whole, proj: [{ kind: "field", variant: 0, index, type }], type };
+      if (!local) {
+        if (this.program.solver.needsDrop(type)) this.push({ kind: "drop", place: part, span });
+        return;
+      }
+      const id = this.newLocal(type, local.span, local.isHidden ? undefined : local.name);
+      this.places.set(local, localPlace(id, type));
+      outer?.entries.push({ kind: "local", id });
+      this.assign(localPlace(id, type), { kind: "use", arg: { kind: "peek", place: part, type } }, span);
+    });
+    this.push({ kind: "forget", local: whole.local, span });
+  }
+
+  private match(hir: HirOf<"match">, dest: Place): void {
+    const { subject, isOwn, arms, span } = hir;
+    let whole: Place;
+    if (isOwn) {
+      whole = this.newTemp(subject.type, span);
+      const made = this.sir.locals[whole.local];
+      if (made && subject.kind === "move" && subject.place.kind === "local" && !subject.place.local.isHidden) made.stands = subject.place.local.name;
+      this.into(subject, whole);
+    } else whole = this.place(subject);
+    const join = this.newBlock();
+    const jumps = this.jumpTable(arms, whole, join, dest);
+    for (const arm of arms.slice(jumps)) {
+      const next = this.newBlock();
+      const { pattern, guard, body } = arm;
+      this.test(pattern, whole, next);
+      this.scoped(false, arm.span, () => {
+        const takes = isOwn && takesParts(pattern);
+        const rest: Place[] = [];
+        if (guard) {
+          this.bind(pattern, whole, rest, "look");
+          this.guard(guard, whole, isOwn, next);
+        }
+        this.bind(pattern, whole, rest, guard ? "take" : "all");
+        if (takes) {
+          // From here on the parts answer for themselves.
+          this.push({ kind: "forget", local: whole.local, span: arm.span });
+          this.scopes.at(-1)?.entries.unshift(...rest.map((place) => ({ kind: "place" as const, place })));
+        }
+        this.into(body, dest);
+      });
+      this.goto(join, arm.span, next);
+    }
+    // The arms cover everything, which is checked before.
+    this.end({ kind: "unreachable", span }, join);
+  }
+
+  // Until the condition has answered, what is being taken apart must stay as it is: the pattern has fitted it.
+  private guard(cond: Hir, whole: Place, isOwn: boolean, no: number): void {
+    const { span } = cond;
+    const yes = this.newBlock();
+    if (isOwn || !hasEffects(cond)) {
+      this.condition(cond, yes, no);
+      this.current = yes;
+      return;
+    }
+    const type = refOf(whole.type, false);
+    const held = localPlace(this.newLocal(type, span), type);
+    this.assign(held, { kind: "ref", place: whole, isMut: false }, span);
+    const release = (): void => this.assign(localPlace(this.newLocal(type, span), type), { kind: "use", arg: { kind: "copy", place: held, type } }, span);
+    const failed = this.newBlock();
+    this.condition(cond, yes, failed);
+    this.current = failed;
+    release();
+    this.goto(no, span, yes);
+    release();
+  }
+
+  // The arms at the beginning that only name numbers, if there are enough of them: one jump finds the right one. Returns
+  // how many of them it has taken care of, and goes on where none of them fits.
+  private jumpTable(arms: HirOf<"match">["arms"], outer: Place, join: number, dest: Place): number {
+    const place = follow(outer);
+    const { type } = place;
+    const end = arms.findIndex(({ pattern, guard }) => guard || pattern.kind !== "value" || typeof pattern.value !== "bigint");
+    const count = end === -1 ? arms.length : end;
+    if (type.kind !== "int" || count < 4) return 0;
+    const rest = this.newBlock();
+    const cases = arms.slice(0, count).flatMap(({ pattern }) =>
+      pattern.kind === "value" && typeof pattern.value === "bigint" ? [{ value: pattern.value, to: this.newBlock() }] : [],
+    );
+    const span = arms[0]?.span ?? this.source.span;
+    this.end({ kind: "switch", value: { kind: "copy", place, type }, cases, else: rest, span }, rest);
+    cases.forEach(({ to }, at) => {
+      const arm = arms[at];
+      if (!arm) return;
+      this.current = to;
+      this.scoped(false, arm.span, () => this.into(arm.body, dest));
+      this.goto(join, arm.span, rest);
+    });
+    return count;
+  }
+
+  // Goes on when the value has the shape of the pattern, otherwise jumps to `no`.
+  private test(pattern: Pattern, outer: Place, no: number): void {
+    const { span } = pattern;
+    const place = follow(outer);
+    const check = (value: Rvalue): void => {
+      const answer = localPlace(this.newLocal(boolType, span), boolType);
+      this.assign(answer, value, span);
+      const yes = this.newBlock();
+      this.end({ kind: "if", cond: { kind: "copy", place: answer, type: boolType }, then: yes, else: no, span }, yes);
+    };
+    const { type } = place;
+    const mine: Operand = { kind: "copy", place, type };
+    switch (pattern.kind) {
+      case "any":
+      case "bind":
+        return;
+      case "value": {
+        const { value } = pattern;
+        if (typeof value === "string") {
+          const yes = this.newBlock();
+          this.testStr(place, value, yes, span);
+          this.goto(no, span, yes);
+          return;
+        }
+        check({ kind: "compare", op: "==", left: mine, right: { kind: "const", value, type } });
+        return;
+      }
+      case "range":
+        check({ kind: "compare", op: ">=", left: mine, right: { kind: "const", value: pattern.min, type } });
+        check({ kind: "compare", op: "<=", left: mine, right: { kind: "const", value: pattern.max, type } });
+        return;
+      case "variant": {
+        const { variant, fields } = pattern;
+        const count = type.kind === "adt" && type.def.kind === "enum" ? type.def.variants.length : 1;
+        if (count > 1) {
+          const tag = localPlace(this.newLocal(tagType, span), tagType);
+          this.assign(tag, { kind: "tag", place }, span);
+          const right: Operand = { kind: "const", value: BigInt(variant), type: tagType };
+          check({ kind: "compare", op: "==", left: { kind: "copy", place: tag, type: tagType }, right });
+        }
+        fields.forEach((field, index) => this.test(field, partOf(place, variant, index), no));
+      }
+    }
+  }
+
+  // Names the parts of the value. `rest` collects those that nobody takes but somebody has to release. With a condition
+  // it goes in two steps: "look" leaves everything where it is, and "take" comes when the arm has been chosen.
+  private bind(pattern: Pattern, outer: Place, rest: Place[], step: "all" | "look" | "take"): void {
+    const { span } = pattern;
+    const keep = (place: Place): void => {
+      if (step !== "look" && this.program.solver.needsDrop(place.type)) rest.push(place);
+    };
+    switch (pattern.kind) {
+      case "any":
+      case "value":
+      case "range":
+        keep(outer);
+        return;
+      case "variant": {
+        const place = follow(outer);
+        // What lies behind a reference has an owner of its own.
+        const left = outer.type.kind === "ref" ? [] : rest;
+        pattern.fields.forEach((field, index) => this.bind(field, partOf(place, pattern.variant, index), left, step));
+        return;
+      }
+      case "bind": {
+        const { local, mode } = pattern;
+        const isMut = mode === "ref" && local.type.kind === "ref" && local.type.isMut;
+        if (step === "look" && mode === "own") {
+          this.places.set(local, outer);
+          return;
+        }
+        if (step === "take" && mode !== "own") {
+          const known = this.places.get(local);
+          if (mode === "ref") keep(outer);
+          if (isMut && known) this.assign(known, { kind: "ref", place: follow(outer), isMut }, span);
+          return;
+        }
+        const id = this.newLocal(local.type, local.span, local.isHidden ? undefined : local.name);
+        const dest = localPlace(id, local.type);
+        this.places.set(local, dest);
+        this.scopes.at(-1)?.entries.push({ kind: "local", id });
+        if (mode === "ref") {
+          keep(outer);
+          this.assign(dest, { kind: "ref", place: follow(outer), isMut: isMut && step !== "look" }, span);
+        } else this.assign(dest, { kind: "use", arg: { kind: mode === "own" ? "peek" : "copy", place: outer, type: outer.type } }, span);
+      }
+    }
+  }
+}
+
+export function derefPlace(place: Place, type: Type): Place {
+  return { ...place, proj: [...place.proj, { kind: "deref", type }], type };
+}
+
+// Goes through references to the value itself.
+function follow(place: Place): Place {
+  let to = place;
+  while (to.type.kind === "ref") to = derefPlace(to, to.type.to);
+  return to;
+}
+
+function partOf(place: Place, variant: number, index: number): Place {
+  const type = partType(place.type, variant, index);
+  return { ...place, proj: [...place.proj, { kind: "field", variant, index, type }], type };
+}
+
+// A variable or a part of it that nothing has to be called for.
+function isPath(hir: Hir): boolean {
+  if (hir.kind === "local") return true;
+  return (hir.kind === "field" || hir.kind === "deref" || hir.kind === "item") && isPath(hir.base);
+}
+
+// Whether evaluating may change a variable that an earlier operand has read.
+function hasEffects(hir: Hir): boolean {
+  switch (hir.kind) {
+    case "int":
+    case "float":
+    case "bool":
+    case "str":
+    case "unit":
+    case "local":
+    case "fnValue":
+      return false;
+    case "copy":
+    case "move":
+    case "ref":
+      return hasEffects(hir.place);
+    case "field":
+    case "deref":
+      return hasEffects(hir.base);
+    case "item":
+      return hasEffects(hir.base) || hasEffects(hir.index);
+    case "temp":
+      return hasEffects(hir.value);
+    case "negate":
+    case "not":
+    case "convert":
+    case "limit":
+      return hasEffects(hir.arg);
+    case "math":
+    case "compare":
+    case "both":
+    case "either":
+      return hasEffects(hir.left) || hasEffects(hir.right);
+    case "make":
+      return hir.fields.some(hasEffects);
+    default:
+      return true;
+  }
+}
+
+// The end of a variable matters only when something may still point to it.
+function dropUselessDeaths(sir: SirFn): void {
+  const borrowed = new Set<number>();
+  for (const { stmts } of sir.blocks) {
+    for (const stmt of stmts) if (stmt.kind === "assign" && stmt.value.kind === "ref") borrowed.add(stmt.value.place.local);
+  }
+  for (const block of sir.blocks) block.stmts = block.stmts.filter((stmt) => stmt.kind !== "dead" || borrowed.has(stmt.local));
+}

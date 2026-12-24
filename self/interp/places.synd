@@ -1,0 +1,433 @@
+// Where values lie in the frame while the code of a function is being laid out, and the operations that move them.
+use diag
+use table
+use wide
+use interp/code as vm
+use interp/instances
+use interp/memory as ram
+use llvm/layout as lay
+use sema/defs as d
+use sema/program as p
+use sema/types as t
+use sir/sir as mid
+
+// Constants beyond these are put in place anew every time.
+CONSTS_MOST:const:pub 24
+
+// What a value of 64 bits or less is.
+enum:pub:copy Kind
+	I1
+	I2
+	I4
+	I8
+	U1
+	U2
+	U4
+	U8
+	F4
+	F8
+
+// Where a value lies: in the frame, or behind an address that lies there.
+enum:pub:copy Spot
+	Frame at(int)
+	Via via(int) by(int)
+
+struct:pub Maker
+	instance(int):pub
+	sir(shared<mid.SirFn>):pub
+	subst(t.Subst):pub
+	types(list<t.Type>):pub
+	offsets(list<int>):pub
+	isChecked(bool):pub
+	// The place in the source of what is being laid out.
+	span(diag.Span):pub
+	// Bytes for values on the way: where they begin, how many there are, how many are taken and have ever been.
+	scratch(int):pub
+	scratchSize(int):pub
+	used(int):pub
+	most(int):pub
+	consts(list<int>):pub
+	constsTo(int):pub
+	// Where the frame of the next call begins, and how much of it the arguments may take.
+	base(int):pub
+	passed(int):pub
+	// The first operations of the blocks.
+	firsts(list<int>):pub
+	// Operations and switches that still name a block and not its first operation.
+	jumps(list<int>):pub
+	ways(list<int>):pub
+
+fn:pub broken what(str) -> int
+	print "bug in the compiler: evaluation at build time: {what}"
+	ret exit 70
+
+fn:pub mono c(Maker) type(t.Type) -> t.Type
+	ret t.substitute type c.subst
+
+// The places of values that lie one after another, as the variables of a frame do, and the end of the last one.
+fn:pub arrange s(p.Program):mut types(list<t.Type>) -> list<int>, int
+	offsets(list<int>) []
+	end 0
+	for type:ref in types
+		layout layout_of s:mut type
+		at lay.round_up end layout.align
+		offsets add at
+		end = at + layout.size
+	ret offsets, end
+
+fn:pub layout_of s(p.Program):mut type(t.Type) -> shared<lay.Layout>
+	ret lay.of s.machine.layouts:mut s.defs type
+
+fn:pub size_of s(p.Program):mut type(t.Type) -> int
+	ret (layout_of s:mut type).size
+
+fn:pub emit s(p.Program):mut c(Maker) op(vm.Op)
+	s.machine.code.ops add op
+	s.machine.code.spans add c.span
+
+fn:pub change s(p.Program):mut at(int) op(vm.Op)
+	table.put s.machine.code.ops:mut at op
+
+// Stops here with a text that is known beforehand.
+fn:pub stop s(p.Program):mut c(Maker) reason(str):own
+	which s.machine.code.reasons.len
+	s.machine.code.reasons add reason:own
+	emit s:mut c (vm.Op.Stop which)
+
+// Numbers.
+
+fn:pub kind_of s(p.Program):mut type(t.Type) -> option<Kind>
+	match type
+		t.Type.Int bits isSigned
+			match bits
+				8
+					if isSigned
+						ret some Kind.I1
+					ret some Kind.U1
+				16
+					if isSigned
+						ret some Kind.I2
+					ret some Kind.U2
+				32
+					if isSigned
+						ret some Kind.I4
+					ret some Kind.U4
+				_
+					if isSigned
+						ret some Kind.I8
+					ret some Kind.U8
+		t.Type.Float bits
+			if bits == 32
+				ret some Kind.F4
+			ret some Kind.F8
+		t.Type.Bool -> ret some Kind.U1
+		t.Type.Ptr _ -> ret some Kind.U8
+		t.Type.Ref _ _ -> ret some Kind.U8
+		_ -> pass
+	layout layout_of s:mut type
+	if layout.scalar.is_none
+		ret none
+	ret some (unsigned_kind layout.size)
+
+fn:pub unsigned_kind size(int) -> Kind
+	match size
+		1 -> ret Kind.U1
+		2 -> ret Kind.U2
+		4 -> ret Kind.U4
+		_ -> ret Kind.U8
+
+fn:pub number_kind s(p.Program):mut type(t.Type) -> Kind
+	match (kind_of s:mut type)
+		some kind -> ret kind
+		none -> ret exit (broken "{d.show s.defs type} is not a single number")
+
+fn:pub size_in kind(Kind) -> int
+	match kind
+		Kind.I1 -> ret 1
+		Kind.U1 -> ret 1
+		Kind.I2 -> ret 2
+		Kind.U2 -> ret 2
+		Kind.I4 -> ret 4
+		Kind.U4 -> ret 4
+		Kind.F4 -> ret 4
+		_ -> ret 8
+
+fn:pub is_fraction kind(Kind) -> bool
+	ret kind == Kind.F4 or kind == Kind.F8
+
+fn:pub is_signed kind(Kind) -> bool
+	ret kind == Kind.I1 or kind == Kind.I2 or kind == Kind.I4 or kind == Kind.I8
+
+// The least and the greatest number of a kind that `int` can hold.
+fn:pub range_in kind(Kind) -> int, int
+	match kind
+		Kind.I1 -> ret -128, 127
+		Kind.I2 -> ret -32768, 32767
+		Kind.I4 -> ret -2147483648, 2147483647
+		Kind.U1 -> ret 0, 255
+		Kind.U2 -> ret 0, 65535
+		Kind.U4 -> ret 0, 4294967295
+		_ -> ret -9223372036854775808, 9223372036854775807
+
+// Places.
+
+// A place for a value on the way, until the statement is over.
+fn:pub scratch c(Maker):mut size(int) -> int
+	at c.used
+	c.used += lay.round_up size 8
+	c.most = c.most max c.used
+	// What does not fit is laid out anew with more room; until then any place will do.
+	if c.used > c.scratchSize
+		ret c.scratch
+	ret c.scratch + at
+
+fn:pub moved spot(Spot) by(int) -> Spot
+	match spot
+		Spot.Frame at -> ret Spot.Frame (at + by)
+		Spot.Via via more -> ret Spot.Via via (more + by)
+
+fn:pub place_at s(p.Program):mut c(Maker):mut place(mid.Place) -> Spot
+	type (table.at c.types place.local) clone
+	spot Spot.Frame (table.at c.offsets place.local)
+	for step:ref in place.proj
+		match step
+			mid.Proj.Field variant index _
+				spot = moved spot (lay.offset_of s.machine.layouts:mut s.defs type variant index)
+				type = d.part_type s.defs type variant index
+			mid.Proj.Deref to
+				via pointer_in s:mut c:mut spot
+				spot = Spot.Via via (shared_offset s:mut type)
+				type = mono c to
+			mid.Proj.Item index to
+				type = mono c to
+				spot = item_at s:mut c:mut spot index (size_of s:mut type)
+	ret spot
+
+// How far the value of a `shared` lies behind its counters.
+fn shared_offset s(p.Program):mut type(t.Type) -> int
+	if (t.is_adt type t.Lang.Shared)
+		match (d.part_type s.defs type 0 0)
+			t.Type.Ptr to -> ret lay.offset_of s.machine.layouts:mut s.defs to 0 1
+			_ -> pass
+	ret 0
+
+fn item_at s(p.Program):mut c(Maker):mut base(Spot) index(mid.Operand) size(int) -> Spot
+	match index.kind
+		mid.OperandKind.Const value
+			match value
+				t.Scalar.Int whole -> ret moved base ((wide.low_int whole) * size)
+				_ -> pass
+		_ -> pass
+	from slot_of s:mut c:mut index
+	to scratch c:mut 8
+	match base
+		Spot.Frame at -> emit s:mut c (vm.Op.Item to at from size)
+		Spot.Via via by -> emit s:mut c (vm.Op.ItemVia to via by from size)
+	ret Spot.Via to 0
+
+// The place in the frame with the address that lies at the spot.
+fn pointer_in s(p.Program):mut c(Maker):mut spot(Spot) -> int
+	match spot
+		Spot.Frame at -> ret at
+		Spot.Via via by
+			to scratch c:mut 8
+			emit s:mut c (vm.Op.Load8 to via by)
+			ret to
+
+// The place in the frame with the address of the spot itself.
+fn:pub address_of s(p.Program):mut c(Maker):mut spot(Spot) -> int
+	match spot
+		Spot.Frame at
+			to scratch c:mut 8
+			emit s:mut c (vm.Op.Place to at)
+			ret to
+		Spot.Via via by
+			if by == 0
+				ret via
+			to scratch c:mut 8
+			emit s:mut c (vm.Op.Shift to via by)
+			ret to
+
+fn:pub move s(p.Program):mut c(Maker):mut to(Spot) from(Spot) size(int)
+	if size == 0 or to == from
+		ret
+	match to
+		Spot.Frame at
+			match from
+				Spot.Frame source -> copy_in s:mut c at source size
+				Spot.Via via by -> load s:mut c at via by size
+		Spot.Via via by
+			match from
+				Spot.Frame source -> store s:mut c via by source size
+				Spot.Via via2 by2
+					if size == 1 or size == 2 or size == 4 or size == 8
+						between scratch c:mut 8
+						load s:mut c between via2 by2 size
+						store s:mut c via by between size
+					else
+						emit s:mut c (vm.Op.MoveMany via by via2 by2 size)
+
+fn copy_in s(p.Program):mut c(Maker) to(int) from(int) size(int)
+	match size
+		1 -> emit s:mut c (vm.Op.Copy1 to from)
+		2 -> emit s:mut c (vm.Op.Copy2 to from)
+		4 -> emit s:mut c (vm.Op.Copy4 to from)
+		8 -> emit s:mut c (vm.Op.Copy8 to from)
+		_ -> emit s:mut c (vm.Op.CopyMany to from size)
+
+fn load s(p.Program):mut c(Maker) to(int) via(int) by(int) size(int)
+	match size
+		1 -> emit s:mut c (vm.Op.Load1 to via by)
+		2 -> emit s:mut c (vm.Op.Load2 to via by)
+		4 -> emit s:mut c (vm.Op.Load4 to via by)
+		8 -> emit s:mut c (vm.Op.Load8 to via by)
+		_ -> emit s:mut c (vm.Op.LoadMany to via by size)
+
+fn store s(p.Program):mut c(Maker) via(int) by(int) from(int) size(int)
+	match size
+		1 -> emit s:mut c (vm.Op.Store1 via by from)
+		2 -> emit s:mut c (vm.Op.Store2 via by from)
+		4 -> emit s:mut c (vm.Op.Store4 via by from)
+		8 -> emit s:mut c (vm.Op.Store8 via by from)
+		_ -> emit s:mut c (vm.Op.StoreMany via by from size)
+
+// Operands.
+
+fn:pub const_slot s(p.Program):mut c(Maker):mut value(int) -> int
+	match c.consts index_of value
+		some at -> ret c.constsTo + 8 * at
+		none -> pass
+	if c.consts.len < CONSTS_MOST
+		c.consts add value
+		ret c.constsTo + 8 * (c.consts.len - 1)
+	to scratch c:mut 8
+	emit s:mut c (vm.Op.Const to value)
+	ret to
+
+// The 64 bits that stand for a constant while it is computed with; with `isStored` those that lie in the memory.
+fn bits_of s(p.Program):mut value(t.Scalar) kind(Kind) isStored(bool) -> int
+	match value
+		t.Scalar.Bool answer
+			if answer
+				ret 1
+			ret 0
+		t.Scalar.Int whole
+			if !(is_fraction kind)
+				ret wide.low_int whole
+			ret fraction_bits s:mut (wide.to_float whole) kind isStored
+		t.Scalar.Float number -> ret fraction_bits s:mut number kind isStored
+
+// The first bytes of the memory belong to nobody.
+fn fraction_bits s(p.Program):mut value(float) kind(Kind) isStored(bool) -> int
+	at 8
+	ram.wake s.machine.memory:mut
+	ram.put_int s.machine.memory:mut at 0
+	if kind == Kind.F8
+		ram.put_float s.machine.memory:mut at value
+	elif isStored
+		ram.put_f32 s.machine.memory:mut at value.to_f32
+	else
+		ram.put_float s.machine.memory:mut at value.to_f32.to_float
+	ret ram.int_at s.machine.memory:mut at
+
+fn const_of s(p.Program):mut c(Maker):mut arg(mid.Operand) isStored(bool) -> option<int>
+	match arg.kind
+		mid.OperandKind.Const value
+			kind number_kind s:mut (mono c arg.type)
+			ret some (const_slot s:mut c:mut (bits_of s:mut value kind isStored))
+		mid.OperandKind.StrRef text -> ret some (const_slot s:mut c:mut (ram.str s.machine.memory:mut text))
+		mid.OperandKind.Static data -> ret some (const_slot s:mut c:mut (instances.static_at s:mut data))
+		_ -> ret none
+
+// The place in the frame with a number of 64 bits: the variable itself when it is long enough.
+fn:pub slot_of s(p.Program):mut c(Maker):mut arg(mid.Operand) -> int
+	match (const_of s:mut c:mut arg false)
+		some slot -> ret slot
+		none -> pass
+	match (mid.place_of arg)
+		some place
+			spot place_at s:mut c:mut place
+			kind number_kind s:mut (mono c arg.type)
+			ret widened s:mut c:mut spot kind
+		none -> ret exit (broken "the value is not a number")
+
+fn:pub widened s(p.Program):mut c(Maker):mut spot(Spot) kind(Kind) -> int
+	size size_in kind
+	from 0
+	match spot
+		Spot.Frame at
+			if size == 8
+				ret at
+			from = at
+		Spot.Via via by
+			from = scratch c:mut 8
+			load s:mut c from via by size
+			if size == 8
+				ret from
+	to scratch c:mut 8
+	match kind
+		Kind.I1 -> emit s:mut c (vm.Op.WideI1 to from)
+		Kind.I2 -> emit s:mut c (vm.Op.WideI2 to from)
+		Kind.I4 -> emit s:mut c (vm.Op.WideI4 to from)
+		Kind.U1 -> emit s:mut c (vm.Op.WideU1 to from)
+		Kind.U2 -> emit s:mut c (vm.Op.WideU2 to from)
+		Kind.U4 -> emit s:mut c (vm.Op.WideU4 to from)
+		_ -> emit s:mut c (vm.Op.WideF4 to from)
+	ret to
+
+// The place in the frame with one byte of a `bool`.
+fn:pub byte_of s(p.Program):mut c(Maker):mut arg(mid.Operand) -> int
+	match (mid.place_of arg)
+		some place
+			match (place_at s:mut c:mut place)
+				Spot.Frame at -> ret at
+				Spot.Via via by
+					to scratch c:mut 8
+					emit s:mut c (vm.Op.Load1 to via by)
+					ret to
+		none -> ret slot_of s:mut c:mut arg
+
+// Where an operand that is not a number lies.
+fn:pub operand_at s(p.Program):mut c(Maker):mut arg(mid.Operand) -> Spot
+	match arg.kind
+		mid.OperandKind.Str text -> ret Spot.Via (const_slot s:mut c:mut (ram.str s.machine.memory:mut text)) 0
+		_ -> pass
+	match (mid.place_of arg)
+		some place -> ret place_at s:mut c:mut place
+		none -> ret exit (broken "the value has no place")
+
+fn:pub put s(p.Program):mut c(Maker):mut arg(mid.Operand) to(Spot)
+	size size_of s:mut (mono c arg.type)
+	if size == 0
+		ret
+	match (const_of s:mut c:mut arg true)
+		some slot -> move s:mut c:mut to (Spot.Frame slot) size
+		none -> move s:mut c:mut to (operand_at s:mut c:mut arg) size
+
+// A result of 64 bits is computed in its variable when that is as long, otherwise on the way there.
+fn:pub open c(Maker):mut to(Spot) kind(Kind) -> int
+	match to
+		Spot.Frame at
+			if (size_in kind) == 8
+				ret at
+		_ -> pass
+	ret scratch c:mut 8
+
+fn:pub close s(p.Program):mut c(Maker):mut to(Spot) kind(Kind) from(int)
+	if kind != Kind.F4
+		move s:mut c:mut to (Spot.Frame from) (size_in kind)
+		ret
+	match to
+		Spot.Frame at -> emit s:mut c (vm.Op.ShortF4 at from)
+		_
+			emit s:mut c (vm.Op.ShortF4 from from)
+			move s:mut c:mut to (Spot.Frame from) 4
+
+// The same for an answer of one byte.
+fn:pub open_byte c(Maker):mut to(Spot) -> int
+	match to
+		Spot.Frame at -> ret at
+		_ -> ret scratch c:mut 8
+
+fn:pub close_byte s(p.Program):mut c(Maker):mut to(Spot) from(int)
+	move s:mut c:mut to (Spot.Frame from) 1

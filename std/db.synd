@@ -1,0 +1,1709 @@
+// Databases: a key-value journal of its own, SQLite of the system and PostgreSQL over the net.
+use std/net
+use std/_pg as postgres
+
+// ---- Key-value store ----
+// The file: eight bytes of head, then records `length, crc of length, crc of body, body`. A body is one
+// transaction: operations `1, key, value` (set) and `2, key` (delete), sizes as four bytes.
+_DB_MAGIC:const "SYNDKV\u{1}\u{0}"
+_DB_HEAD:const 8
+_DB_FRAME:const 12
+_DB_RECORD:const 1073741824
+// Compaction waits until this much of the file is waste, and more than half of it.
+_DB_WASTE:const 1048576
+
+struct _DbUndo
+	key(str)
+	old(option<list<u8>>)
+
+struct _DbKv
+	path(str)
+	file(ptr<u8>)
+	lock(ptr<u8>)
+	isOpen(bool)
+	// Bytes of the file, and of the pairs that are alive in it.
+	size(int)
+	live(int)
+	values(map<str, list<u8>>)
+	table(list<u32>)
+	isInTransaction(bool)
+	serial(int)
+	pending(list<u8>)
+	undo(list<_DbUndo>)
+	refs(int)
+
+struct:pub Store
+	state(ptr<_DbKv>)
+
+struct:pub KvTransaction
+	state(ptr<_DbKv>)
+	serial(int)
+
+fn _db_crc_table -> list<u32>
+	table _list_new<u32> 256
+	while table.len < 256
+		value(u32) _cast<u32, int> table.len
+		bit 0
+		while bit < 8
+			low _and value 1
+			value = _shr value 1
+			if low == 1
+				value = _xor value 0xEDB88320
+			bit += 1
+		table._push value
+	ret table
+
+fn _db_crc table(list<u32>):ref data(ptr<u8>) size(int) -> int
+	crc(u32) 0xFFFFFFFF
+	at 0
+	while at < size
+		slot _and (_cast<int, u32> (_xor crc (_cast<u32, u8> (_load (_at data at))))) 255
+		crc = _xor (_load (_at table.data slot)) (_shr crc 8)
+		at += 1
+	ret _cast<int, u32> (_xor crc 0xFFFFFFFF)
+
+fn _db_put_size out(list<u8>):mut value(int)
+	at 0
+	while at < 4
+		out._push (_cast<u8, int> (_and (_shr value (at * 8)) 255))
+		at += 1
+
+fn _db_get_size data(ptr<u8>) -> int
+	value 0
+	at 3
+	while at >= 0
+		value = value * 256 + (_cast<int, u8> (_load (_at data at)))
+		at -= 1
+	ret value
+
+fn _db_put_bytes out(list<u8>):mut data(ptr<u8>) size(int)
+	_db_put_size out:mut size
+	out._reserve size
+	_copy_mem (_at out.data out.len) data size
+	out.len += size
+
+fn _db_put_set out(list<u8>):mut key(str):ref value(list<u8>):ref
+	out._push 1
+	_db_put_bytes out:mut key.data key.len
+	_db_put_bytes out:mut value.data value.len
+
+fn _db_put_del out(list<u8>):mut key(str):ref
+	out._push 2
+	_db_put_bytes out:mut key.data key.len
+
+fn _db_weight key(str):ref value(list<u8>):ref -> int
+	ret 9 + key.len + value.len
+
+// A value goes into SYNXB as the only field of a record: the format knows no other root.
+fn:safe _db_pack value(SynxValue):take -> list<u8>
+	all(fields<SynxValue>) fields.new
+	all set "v" value:own
+	root SynxValue.Record all
+	ret _synxb_encode:pass root
+
+fn:safe _db_unpack bytes(list<u8>):ref -> SynxValue
+	root _synxb_decode:pass bytes.data bytes.len
+	match root:own
+		SynxValue.Record all
+			match all remove "v"
+				some value -> ret value
+				none -> fail Error.Decode "the record has no value"
+		_ -> fail Error.Decode "the record has no value"
+
+fn:cold _db_damaged path(str):ref at(int) -> Error
+	ret Error.Decode "{path}: the file is damaged at byte {at}"
+
+fn _db_is_zero data(ptr<u8>) size(int) -> bool
+	at 0
+	while at < size
+		if (_load (_at data at)) != 0
+			ret false
+		at += 1
+	ret true
+
+fn:safe _db_read_all file(ptr<u8>) path(str):ref -> list<u8>
+	size _os_io_size:pass file path
+	bytes _list_new<u8> size
+	drop (_os_io_seek:pass file path 0 0)
+	while bytes.len < size
+		got _os_io_read:pass file path (_at bytes.data bytes.len) (size - bytes.len)
+		if got == 0
+			fail Error.IO "{path}: the file was not read to the end"
+		bytes.len += got
+	ret bytes
+
+fn:safe _db_write_head file(ptr<u8>) path(str):ref
+	_os_db_cut:pass file path 0
+	_os_io_write:pass file path _DB_MAGIC.data _DB_HEAD
+	_os_io_flush:pass file path
+
+impl _DbKv
+	fn _forget_all self:mut
+		self.values clear
+		self.live = 0
+
+	fn _apply_set self:mut key(str):take value(list<u8>):take -> option<list<u8>>
+		weight _db_weight key value
+		match self.values remove key
+			some old
+				self.live -= _db_weight key old
+				self.live += weight
+				drop (self.values._insert key value)
+				ret some old
+			none
+				self.live += weight
+				drop (self.values._insert key value)
+				ret none
+
+	fn _apply_del self:mut key(str):ref -> option<list<u8>>
+		match self.values remove key
+			some old
+				self.live -= _db_weight key old
+				ret some old
+			none -> ret none
+
+	// The bytes of one length-prefixed part of a body; false when it does not fit.
+	fn _part self:ref body(ptr<u8>) size(int) at(int):mut from(int):mut length(int):mut -> bool
+		if size - at < 4
+			ret false
+		length = _db_get_size (_at body at)
+		from = at + 4
+		if length > size - from
+			ret false
+		at = from + length
+		ret true
+
+	fn:safe _replay_body self:mut body(ptr<u8>) size(int) place(int)
+		at 0
+		while at < size
+			kind _load (_at body at)
+			at += 1
+			from 0
+			length 0
+			if (kind != 1 and kind != 2) or !(self._part body size at:mut from:mut length:mut)
+				fail _db_damaged self.path place
+			if (_utf8_until (_at body from) length) < length
+				fail _db_damaged self.path place
+			key _str_of (_at body from) length
+			if kind == 2
+				drop (self._apply_del key)
+				next
+			if !(self._part body size at:mut from:mut length:mut)
+				fail _db_damaged self.path place
+			value _list_new<u8> length
+			_copy_mem value.data (_at body from) length
+			value.len = length
+			drop (self._apply_set key value)
+
+	// Takes every whole record; an unfinished one at the end is cut off.
+	fn:safe _replay self:mut bytes(list<u8>):ref
+		data bytes.data
+		size bytes.len
+		at _DB_HEAD
+		while size - at >= _DB_FRAME
+			length _db_get_size (_at data at)
+			if (_db_crc self.table (_at data at) 4) != (_db_get_size (_at data (at + 4)))
+				// A record torn in its sizes, with zeros up to the length that the file had already got: a whole one
+				// always has a body, and that begins with 1 or 2.
+				if _db_is_zero (_at data (at + 8)) (size - at - 8)
+					break
+				fail _db_damaged self.path at
+			if length > size - at - _DB_FRAME
+				break
+			body _at data (at + _DB_FRAME)
+			if (_db_crc self.table body length) != (_db_get_size (_at data (at + 8)))
+				if at + _DB_FRAME + length == size
+					break
+				fail _db_damaged self.path at
+			self._replay_body:pass body length at
+			at += _DB_FRAME + length
+		self.size = at
+		if at < size
+			_os_db_cut:pass self.file self.path at
+			_os_io_flush:pass self.file self.path
+
+	fn:safe _load_file self:mut
+		bytes _db_read_all:pass self.file self.path
+		if bytes.len < _DB_HEAD
+			// A head cut short by a crash, or a new file.
+			if (_compare_mem bytes.data _DB_MAGIC.data bytes.len) != 0
+				fail Error.Decode "{self.path}: this is not a store file"
+			_db_write_head:pass self.file self.path
+			_os_db_named:pass self.path
+			self.size = _DB_HEAD
+			ret
+		if (_compare_mem bytes.data _DB_MAGIC.data 6) != 0
+			fail Error.Decode "{self.path}: this is not a store file"
+		if (_compare_mem bytes.data _DB_MAGIC.data _DB_HEAD) != 0
+			fail Error.Version "{self.path}: unknown version of the store"
+		self._replay:pass bytes
+
+	fn:safe _alive self:ref
+		if !self.isOpen
+			fail Error.IO "{self.path}: the store is already closed"
+
+	fn _frame self:ref body(list<u8>):ref -> list<u8>
+		out _list_new<u8> (body.len + _DB_FRAME)
+		_db_put_size out:mut body.len
+		check _db_crc self.table out.data 4
+		_db_put_size out:mut check
+		_db_put_size out:mut (_db_crc self.table body.data body.len)
+		_copy_mem (_at out.data out.len) body.data body.len
+		out.len += body.len
+		ret out
+
+	fn:safe _write_record self:mut record(list<u8>):ref
+		drop (_os_io_seek:pass self.file self.path self.size 0)
+		_os_io_write:pass self.file self.path record.data record.len
+		_os_io_flush:pass self.file self.path
+
+	// One record at the end, on the disk before the answer. A failed write leaves the file as it was.
+	fn:safe _append self:mut body(list<u8>):ref
+		if body.len > _DB_RECORD
+			fail Error.Range "{self.path}: a record is larger than 1 GiB"
+		record self._frame body
+		match self._write_record:safe record
+			ok _ -> self.size += record.len
+			err wrong
+				match _os_db_cut:safe self.file self.path self.size
+					ok _ -> pass
+					// The tail is unknown now: the next opening sorts it out.
+					err _ -> self._shut
+				fail wrong
+
+	fn _shut self:mut
+		if !self.isOpen
+			ret
+		self.isOpen = false
+		self.isInTransaction = false
+		self.pending clear
+		self.undo clear
+		self._forget_all
+		drop (_os_io_close:safe self.file self.path)
+		_os_db_unlock self.lock "{self.path}.lock"
+
+	fn:safe _write_compact self:ref file(ptr<u8>) path(str):ref -> int
+		_db_write_head:pass file path
+		size _DB_HEAD
+		for key, value in self.values
+			body _list_new<u8> (_db_weight key value)
+			_db_put_set body:mut key value
+			record self._frame body
+			_os_io_write:pass file path record.data record.len
+			size += record.len
+		_os_io_flush:pass file path
+		ret size
+
+	// A new file with the live pairs takes the place of the old one in one step.
+	fn:safe _compact self:mut
+		fresh "{self.path}.new"
+		file _os_io_open:pass fresh 0x40000000 2
+		_os_db_alike self.file file
+		size 0
+		match self._write_compact:safe file fresh
+			ok made -> size = made
+			err wrong
+				drop (_os_io_close:safe file fresh)
+				drop (_os_fs_delete:safe fresh false)
+				fail wrong
+		drop (_os_io_close:safe file fresh)
+		drop (_os_io_close:safe self.file self.path)
+		failed(option<Error>) none
+		match _os_db_replace:safe fresh self.path
+			ok _ -> self.size = size
+			err wrong -> failed = some wrong
+		match _os_db_file:safe self.path
+			ok again -> self.file = again
+			err wrong
+				self.isOpen = false
+				self._forget_all
+				_os_db_unlock self.lock "{self.path}.lock"
+				fail wrong
+		match failed:own
+			some wrong
+				drop (_os_fs_delete:safe fresh false)
+				fail wrong
+			none -> pass
+
+	// Compaction on its own account: what was written stays written whether it succeeds or not.
+	fn _tidy self:mut
+		waste self.size - _DB_HEAD - self.live
+		if self.isInTransaction or waste < _DB_WASTE or waste < self.size / 2
+			ret
+		match self._compact:safe
+			ok _ -> pass
+			err _ -> pass
+
+	fn:safe _set self:mut key(str):ref value(SynxValue):take
+		self._alive:pass:safe
+		bytes _db_pack:pass value
+		if self.isInTransaction
+			_db_put_set self.pending:mut key bytes
+			old self._apply_set (key clone) bytes
+			self.undo._push (_DbUndo (key clone) old)
+			ret
+		body _list_new<u8> (_db_weight key bytes)
+		_db_put_set body:mut key bytes
+		self._append:pass body
+		drop (self._apply_set (key clone) bytes)
+		self._tidy
+
+	fn:safe _del self:mut key(str):ref -> bool
+		self._alive:pass:safe
+		if !(self.values has key)
+			ret false
+		if self.isInTransaction
+			_db_put_del self.pending:mut key
+			old self._apply_del key
+			self.undo._push (_DbUndo (key clone) old)
+			ret true
+		body _list_new<u8> (key.len + 5)
+		_db_put_del body:mut key
+		self._append:pass body
+		drop (self._apply_del key)
+		self._tidy
+		ret true
+
+	fn:safe _begin self:mut
+		self._alive:pass:safe
+		if self.isInTransaction
+			fail Error.IO "{self.path}: a transaction is already under way"
+		self.isInTransaction = true
+		self.serial += 1
+
+	fn:safe _commit self:mut
+		self._alive:pass:safe
+		if !self.isInTransaction
+			ret
+		if self.pending.len > 0
+			body self.pending clone
+			self._append:pass body
+		self.isInTransaction = false
+		self.pending clear
+		self.undo clear
+		self._tidy
+
+	fn _rollback self:mut
+		if !self.isInTransaction
+			ret
+		while self.undo.len > 0
+			step self.undo._take_at (self.undo.len - 1)
+			match step:own
+				_DbUndo key old
+					match old:own
+						some value -> drop (self._apply_set key value)
+						none -> drop (self._apply_del key)
+		self.isInTransaction = false
+		self.pending clear
+
+fn _db_release_kv state(ptr<_DbKv>)
+	kv _ref_mut state
+	kv.refs -= 1
+	if kv.refs == 0
+		kv._shut
+		_drop_at state
+		_free state 1
+
+fn:pub:safe open_kv path(str):ref -> Store
+	full _os_fs_full:pass path
+	lock _os_db_lock:pass "{full}.lock"
+	drop (_os_fs_delete:safe "{full}.new" false)
+	match _os_db_file:safe full
+		ok file
+			values _map_new<str, list<u8>> 0
+			state _alloc<_DbKv> 1
+			_store state (_DbKv (full clone) file lock true _DB_HEAD 0 values _db_crc_table false 0 [] [] 1)
+			store Store state
+			// A failed load drops the store, and that closes both handles.
+			kv _ref_mut state
+			kv._load_file:pass
+			kv._tidy
+			ret store
+		err wrong
+			_os_db_unlock lock "{full}.lock"
+			fail wrong
+
+impl Drop for Store
+	fn drop self:mut
+		kv _ref_mut self.state
+		kv._shut
+		_db_release_kv self.state
+
+impl Store
+	fn:pub:safe set<T:_Data> self:mut key(str):ref value(T):ref
+		match value._to_data:safe
+			ok made
+				kv _ref_mut self.state
+				kv._set:pass key made
+			err wrong -> fail _end_error wrong ""
+
+	// A key that is not there is none; a value of another type is an error.
+	fn:pub:safe get<T:_Data> self:ref key(str):ref -> option<T>
+		kv _ref_mut self.state
+		kv._alive:pass:safe
+		match kv.values get key
+			some bytes
+				value _db_unpack:pass bytes
+				match T._from_data:safe value
+					ok made -> ret some made
+					err wrong -> fail _end_error (_under key 0 wrong) ""
+			none -> ret none
+
+	fn:pub has self:ref key(str):ref -> bool
+		kv _ref self.state
+		ret kv.values has key
+
+	// False when there was no such key.
+	fn:pub:safe del self:mut key(str):ref -> bool
+		kv _ref_mut self.state
+		ret kv._del:pass key
+
+	// All the keys in the order of their bytes.
+	fn:pub keys self:ref -> list<str>
+		kv _ref self.state
+		made kv.values keys
+		made sort
+		ret made
+
+	fn:pub len self:ref -> int
+		kv _ref self.state
+		ret kv.values.len
+
+	// Until `commit`, changes are seen by this store alone and are not on the disk. Dropping takes them back.
+	fn:pub:safe begin self:mut -> KvTransaction
+		kv _ref_mut self.state
+		kv._begin:pass
+		kv.refs += 1
+		ret KvTransaction self.state kv.serial
+
+	// Writes the open transaction; without one everything is on the disk already.
+	fn:pub:safe commit self:mut
+		kv _ref_mut self.state
+		kv._commit:pass
+
+	fn:pub:safe compact self:mut
+		kv _ref_mut self.state
+		kv._alive:pass:safe
+		if kv.isInTransaction
+			fail Error.IO "{kv.path}: finish the transaction first"
+		kv._compact:pass
+
+	// An open transaction is taken back.
+	fn:pub:safe close self:mut
+		kv _ref_mut self.state
+		kv._shut
+
+impl Drop for KvTransaction
+	fn drop self:mut
+		kv _ref_mut self.state
+		if kv.serial == self.serial
+			kv._rollback
+		_db_release_kv self.state
+
+impl KvTransaction
+	fn:pub:safe commit self:mut
+		kv _ref_mut self.state
+		if kv.serial != self.serial or !kv.isInTransaction
+			fail Error.IO "{kv.path}: the transaction is already finished"
+		kv._commit:pass
+
+	fn:pub rollback self:mut
+		kv _ref_mut self.state
+		if kv.serial == self.serial
+			kv._rollback
+
+// ---- SQL ----
+
+// A statement with its parameters apart from its text. Plain text is not a query.
+struct:pub SQLQuery
+	text(str)
+	params(list<SynxValue>)
+
+// Either SQLite or PostgreSQL; the address of the other one is null.
+struct _DbSql
+	lite(ptr<_Sqlite>)
+	pg(ptr<postgres._Pg>)
+	isOpen(bool)
+	// The number of the last transaction, and who holds this: the connection and its transactions.
+	serial(int)
+	refs(int)
+	// How long one statement may take, zero for as long as it needs.
+	limitNs(int)
+	// The pool that has lent the connection, or null, and whether it would get back more than it has given: SQLite cannot
+	// be told to forget the settings and temporary tables of a connection.
+	pool(ptr<_DbPool>)
+	isStained(bool)
+
+struct:pub Sql
+	state(ptr<_DbSql>)
+
+struct:pub Transaction
+	state(ptr<_DbSql>)
+	serial(int)
+	isDone(bool)
+
+struct _DbStatement
+	handle(ptr<u8>)
+
+impl Drop for _DbStatement
+	fn drop self:mut
+		_sqlite_finalize self.handle
+
+// What `q:sql "…"` is turned into by the compiler; the database checks the rest when the query runs.
+fn _sql_query text(str):take params(list<SynxValue>):take -> SQLQuery
+	ret SQLQuery text params
+
+// The text of a query is read here without knowing whether SQLite or PostgreSQL will get it: what only one of them has
+// as quotes means nothing in the other. At the end of the text there is a blank.
+fn _sql_byte text(str):ref at(int) -> int
+	if at >= text.len
+		ret 32
+	ret _cast<int, u8> (text._byte at)
+
+fn _sql_is_blank byte(int) -> bool
+	ret byte == 32 or (byte >= 9 and byte <= 13)
+
+fn _sql_is_letter byte(int) -> bool
+	ret (byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122) or byte == 95 or byte >= 128
+
+fn _sql_is_digit byte(int) -> bool
+	ret byte >= 48 and byte <= 57
+
+fn _sql_is_word byte(int) -> bool
+	ret (_sql_is_letter byte) or (_sql_is_digit byte) or byte == 36
+
+// What begins at `from`, inside the quotes, ends after `close`; past the end of the text when it is never closed.
+fn _sql_quoted text(str):ref from(int) close(int) hasSlash(bool) -> int
+	at from
+	while at < text.len
+		byte _sql_byte text at
+		at += 1
+		if hasSlash and byte == 92
+			at += 1
+		elif byte == close
+			// Two of them in a row stand for one; only `[a]` has no such thing.
+			if close == 93 or (_sql_byte text at) != close
+				ret at
+			at += 1
+	ret text.len + 1
+
+// `$$…$$` and `$tag$…$tag$`.
+fn _sql_dollar text(str):ref from(int) -> int
+	at from + 1
+	while (_sql_is_letter (_sql_byte text at)) or (at > from + 1 and (_sql_is_digit (_sql_byte text at)))
+		at += 1
+	if (_sql_byte text at) != 36
+		ret from
+	at += 1
+	size at - from
+	while at + size <= text.len
+		same 0
+		while same < size and (text._byte (at + same)) == (text._byte (from + same))
+			same += 1
+		if same == size
+			ret at + size
+		at += 1
+	ret text.len + 1
+
+fn _sql_comment text(str):ref from(int) -> int
+	depth 1
+	first 0
+	at from + 2
+	while at + 1 < text.len
+		byte _sql_byte text at
+		next_ _sql_byte text (at + 1)
+		if byte == 47 and next_ == 42
+			depth += 1
+			at += 1
+		elif byte == 42 and next_ == 47
+			depth -= 1
+			at += 1
+			if first == 0
+				first = at + 1
+			if depth == 0
+				ret at + 1
+		at += 1
+	// In SQLite they do not go one into another, and the first end is the end.
+	if first > 0
+		ret first
+	ret text.len + 1
+
+// Where a quoted text or a comment that starts at `at` ends; `at` itself when nothing starts there. `at` is not in the
+// middle of a word.
+fn _sql_skip text(str):ref at(int) -> int
+	byte _sql_byte text at
+	next_ _sql_byte text (at + 1)
+	if byte == 39 or byte == 34
+		ret _sql_quoted text (at + 1) byte false
+	if (byte == 69 or byte == 101) and next_ == 39
+		ret _sql_quoted text (at + 2) 39 true
+	if byte == 36
+		ret _sql_dollar text at
+	if byte == 47 and next_ == 42
+		ret _sql_comment text at
+	if byte != 45 or next_ != 45
+		ret at
+	end at + 2
+	while end < text.len and (_sql_byte text end) != 10
+		end += 1
+	ret end
+
+// The same with the names of SQLite: `[a b]` and the one in backquotes, which MySQL has too.
+fn _db_skip text(str):ref at(int) depth(int) -> int
+	byte _sql_byte text at
+	if byte == 96
+		ret _sql_quoted text (at + 1) 96 false
+	if byte == 91 and depth == 0 and !(_sql_is_array text at)
+		ret _sql_quoted text (at + 1) 93 false
+	ret _sql_skip text at
+
+_SQL_BEFORE_BRACKET:const " all and as between by case cast column distinct else except exists from group having in index into intersect is join like limit not offset on or order pragma references returning select set table then trigger union update using values view when where with "
+
+// `[` opens an array of PostgreSQL after ARRAY and right after a value or a name; anywhere else a name of SQLite.
+fn _sql_is_array text(str):ref at(int) -> bool
+	end at
+	while end > 0 and (_sql_is_blank (_sql_byte text (end - 1)))
+		end -= 1
+	if end == 0
+		ret false
+	last _sql_byte text (end - 1)
+	if last == 41 or last == 93 or last == 34 or last == 63 or last == 0
+		ret end == at
+	from end
+	while from > 0 and (_sql_is_word (_sql_byte text (from - 1)))
+		from -= 1
+	word (_str_of (_at text.data from) (end - from)) lower
+	if word == "array"
+		ret true
+	ret end == at and word.len > 0 and !(_SQL_BEFORE_BRACKET has " {word} ")
+
+struct _DbScan
+	marks(int)
+	// Whether a place for a value has a number: `?1` or `$1`.
+	isNumbered(bool)
+	// Whether anything but blanks and comments follows a `;`.
+	hasMore(bool)
+	isBlank(bool)
+
+fn _db_scan text(str):ref -> _DbScan
+	marks 0
+	isNumbered false
+	hasMore false
+	isBlank true
+	isAfter false
+	depth 0
+	at 0
+	while at < text.len
+		byte _sql_byte text at
+		end _db_skip text at depth
+		if (end > at and (byte == 45 or byte == 47)) or (_sql_is_blank byte)
+			at = end max (at + 1)
+			next
+		if byte == 59
+			isAfter = true
+			at += 1
+			next
+		isBlank = false
+		hasMore = hasMore or isAfter
+		if end > at
+			at = end
+			next
+		at += 1
+		if byte == 63 or byte == 36
+			isNumbered = isNumbered or (_sql_is_digit (_sql_byte text at))
+		if byte == 63
+			marks += 1
+		elif byte == 91
+			depth += 1
+		elif byte == 93
+			depth = (depth - 1) max 0
+		elif _sql_is_word byte
+			while _sql_is_word (_sql_byte text at)
+				at += 1
+	ret _DbScan marks isNumbered hasMore isBlank
+
+// A trigger and a function in SQL have statements of their own inside, each with its `;`.
+fn _db_has_body text(str):ref -> bool
+	low text.lower
+	start low.trim
+	ret (start.starts "create") and ((low has "trigger") or (low has "atomic"))
+
+// What the compiler asks about the text of a `:sql` while the program is built. There `{…}` is the byte 0, and a
+// name from `db.name` the byte 1. The answer is empty or `place, byte 1, message`; the place is the number of a
+// character, -1 for the whole text. The names and the grammar itself are checked by the database.
+_SQL_WORD:const 1
+_SQL_VALUE:const 2
+_SQL_NAME:const 3
+// `'text'` and a number.
+_SQL_CONST:const 4
+_SQL_QUOTED:const 5
+_SQL_SIGN:const 6
+
+struct _SqlToken
+	kind(int)
+	from(int)
+	// A word in small letters or a sign.
+	text(str)
+
+// What a list between brackets, or the end of a statement, consists of.
+_SQL_ANY:const 0
+_SQL_COLUMNS:const 1
+_SQL_TERMS:const 2
+_SQL_CHANGES:const 3
+
+struct _SqlLevel
+	from(int)
+	part(int)
+	close(str)
+	isCall(bool)
+
+// Commands of both databases: the one that does not know the word says so itself.
+_SQL_COMMANDS:const " select insert update delete replace with values create drop alter pragma explain begin commit end rollback savepoint release attach detach analyze reindex vacuum abort call checkpoint close cluster comment copy deallocate declare discard do execute fetch grant import listen lock merge move notify prepare reassign refresh reset revoke security set show start table truncate unlisten "
+_SQL_BEFORE_NAME:const " from join into update table index view trigger column collate pragma references savepoint release reindex analyze exists as to "
+_SQL_TERM_ENDS:const " asc desc nulls collate limit having window order union except intersect "
+_SQL_PARTS:const " limit having where from using returning window union except intersect rows range groups values select "
+_SQL_PLAIN:const " pragma drop alter truncate grant revoke comment set show reset listen notify unlisten lock refresh discard copy "
+// In their brackets FROM and IN stand between values: `extract(year from x)`, `position(a in b)`.
+_SQL_CALLS:const " extract substring trim overlay position "
+
+fn _sql_problem text(str):ref -> str
+	match _sql_look:safe text
+		ok _ -> ret ""
+		err wrong
+			parts wrong.message split "\u{1}"
+			place int.parse:safe (parts.0 or "") or -1
+			count 0
+			for at in 0..(place - 1)
+				byte _cast<int, u8> (text._byte at)
+				if byte < 128 or byte >= 192
+					count += 1
+			if place < 0
+				count = -1
+			ret "{count}\u{1}{parts.1 or ""}"
+
+fn:cold _sql_wrong place(int) message(str):ref -> Error
+	ret Error.Decode "{place}\u{1}{message}"
+
+// Nothing can be put into quotes or a comment.
+fn:safe _sql_closed text(str):ref from(int) to(int)
+	if to > text.len
+		fail _sql_wrong from "a quote or a comment is not closed"
+	for at in from..(to - 1)
+		byte _sql_byte text at
+		if byte == 0
+			fail _sql_wrong at "there are no parameters inside quotes and comments: a place for a value is written without quotes"
+		if byte == 1
+			fail _sql_wrong at "a name from `db.name` is already quoted and needs no second quotes"
+
+fn:safe _sql_tokens text(str):ref -> list<_SqlToken>
+	made(list<_SqlToken>) []
+	depth 0
+	at 0
+	while at < text.len
+		from at
+		byte _sql_byte text at
+		at = _db_skip text from depth
+		if at > from
+			_sql_closed:pass text from at
+			if byte == 34 or byte == 91 or byte == 96
+				made add (_SqlToken _SQL_QUOTED from "")
+			elif byte != 45 and byte != 47
+				made add (_SqlToken _SQL_CONST from "")
+			next
+		at += 1
+		if _sql_is_blank byte
+			next
+		sign _sql_sign text from
+		if byte == 0
+			made add (_SqlToken _SQL_VALUE from "")
+		elif byte == 1
+			made add (_SqlToken _SQL_NAME from "")
+		elif sign.len > 0
+			at = from + sign.len
+			made add (_SqlToken _SQL_SIGN from sign:own)
+		elif _sql_is_mark text from depth
+			fail _sql_wrong from "a place for a value is written as an interpolation {{…}}: the compiler puts the `?`, `:name`, `@name` and `$name` signs itself"
+		elif (_sql_is_letter byte) or (_sql_is_digit byte)
+			isNumber _sql_is_digit byte
+			while (_sql_is_letter (_sql_byte text at)) or (_sql_is_digit (_sql_byte text at)) or (_sql_byte text at) == 36 or (isNumber and (_sql_byte text at) == 46)
+				at += 1
+			if isNumber
+				made add (_SqlToken _SQL_CONST from "")
+			else
+				word _str_of (_at text.data from) (at - from)
+				made add (_SqlToken _SQL_WORD from (word lower))
+		else
+			if byte == 91
+				depth += 1
+			elif byte == 93
+				depth = (depth - 1) max 0
+			made add (_SqlToken _SQL_SIGN from (_str_of (_at text.data from) 1))
+	ret made
+
+// Signs of PostgreSQL that would look like the beginning of `:name` or `@name`.
+fn _sql_sign text(str):ref at(int) -> str
+	for sign in ["::", "@@", "<@"]
+		if (_sql_byte text at) == (_sql_byte sign 0) and (_sql_byte text (at + 1)) == (_sql_byte sign 1)
+			ret sign clone
+	ret ""
+
+// A place for a value that has been written by hand. Between the brackets of an array `:` stands between two numbers.
+fn _sql_is_mark text(str):ref at(int) depth(int) -> bool
+	byte _sql_byte text at
+	next_ _sql_byte text (at + 1)
+	if byte == 63
+		ret true
+	if byte == 58 and depth > 0
+		ret false
+	ret (byte == 58 or byte == 64 or byte == 36) and ((_sql_is_letter next_) or (_sql_is_digit next_))
+
+fn _sql_is_one token(_SqlToken):ref words(str):ref -> bool
+	ret token.kind == _SQL_WORD and (words has " {token.text} ")
+
+fn _sql_is_sign token(_SqlToken):ref sign(str):ref -> bool
+	ret token.kind == _SQL_SIGN and token.text == sign
+
+// Statements with `;` of their own inside: those of a trigger and of a function between BEGIN ATOMIC and END.
+fn _sql_has_body tokens(list<_SqlToken>):ref -> bool
+	isBegin false
+	for at, token in tokens
+		if (at > 0 and at < 5 and (_sql_is_one token " trigger ")) or (isBegin and (_sql_is_one token " atomic "))
+			ret true
+		isBegin = _sql_is_one token " begin "
+	ret false
+
+fn:safe _sql_look text(str):ref
+	tokens _sql_tokens:pass text
+	if tokens.len == 0
+		fail _sql_wrong -1 "empty query"
+	start 0
+	while start + 1 < tokens.len and (_sql_is_sign (_ref (_at tokens.data start)) "(")
+		start += 1
+	first _ref (_at tokens.data start)
+	if !(_sql_is_one first _SQL_COMMANDS)
+		fail _sql_wrong first.from "a query starts with a command: SELECT, INSERT, UPDATE, DELETE, CREATE and others"
+	hasBody (_sql_is_one first " create ") and (_sql_has_body tokens)
+	levels [_SqlLevel 0 _SQL_ANY "" false]
+	// `INSERT INTO players (name, hp)`: the brackets after the name hold columns.
+	isInto false
+	for at, token in tokens
+		level _ref_mut (_at levels.data (levels.len - 1))
+		if token.kind == _SQL_VALUE
+			_sql_place:pass tokens at level
+		elif (_sql_is_sign token "(") or (_sql_is_sign token "[")
+			part _SQL_ANY
+			close "]"
+			if token.text == "("
+				close = ")"
+				if isInto
+					part = _SQL_COLUMNS
+				isInto = false
+			isCall at > 0 and (_sql_is_one (_ref (_at tokens.data ((at - 1) max 0))) _SQL_CALLS)
+			levels add (_SqlLevel token.from part close:own isCall)
+		elif (_sql_is_sign token ")") or (_sql_is_sign token "]")
+			if levels.len == 1
+				fail _sql_wrong token.from "an extra closing parenthesis"
+			if level.close != token.text
+				fail _sql_wrong level.from "a parenthesis is not closed"
+			levels.len -= 1
+		elif _sql_is_sign token ";"
+			if levels.len == 1 and at + 1 < tokens.len and !hasBody and !(_sql_is_sign (_ref (_at tokens.data (at + 1))) ";")
+				fail _sql_wrong (_ref (_at tokens.data (at + 1))).from "one statement runs at a time"
+		elif token.kind == _SQL_WORD
+			if token.text == "by"
+				level.part = _SQL_TERMS
+			elif token.text == "set"
+				level.part = _SQL_CHANGES
+			elif _sql_is_one token _SQL_PARTS
+				level.part = _SQL_ANY
+				isInto = false
+			elif token.text == "into"
+				isInto = true
+	if levels.len > 1
+		fail _sql_wrong (_ref (_at levels.data (levels.len - 1))).from "a parenthesis is not closed"
+
+// Whether a value can stand where the token number `at` does.
+fn:safe _sql_place tokens(list<_SqlToken>):ref at(int) level(_SqlLevel):ref
+	part level.part
+	first _ref (_at tokens.data 0)
+	from (_ref (_at tokens.data at)).from
+	if _sql_is_one first _SQL_PLAIN
+		fail _sql_wrong from "there are no parameters in {first.text upper}"
+	if at == 0
+		ret
+	last _ref (_at tokens.data (at - 1))
+	early _ref (_at tokens.data ((at - 2) max 0))
+	isLast at + 1 == tokens.len
+	isBeforeDot false
+	isTermEnd isLast
+	if !isLast
+		follower _ref (_at tokens.data (at + 1))
+		isBeforeDot = _sql_is_sign follower "."
+		isTermEnd = (_sql_is_one follower _SQL_TERM_ENDS) or (_sql_is_sign follower ",") or (_sql_is_sign follower ")") or (_sql_is_sign follower ";")
+	starts (_sql_is_sign last ",") or (_sql_is_one last " by set ")
+	if part == _SQL_TERMS and starts and isTermEnd
+		fail _sql_wrong from "you cannot sort or group by a parameter: to the database it is one and the same value; `db.name:safe` gives a column name"
+	isName (_sql_is_one last _SQL_BEFORE_NAME) or (_sql_is_sign last ".") or isBeforeDot or part == _SQL_COLUMNS or (part == _SQL_CHANGES and starts)
+	// Here an expression follows the same words.
+	if (_sql_is_one last " from in ") and level.isCall
+		ret
+	if (_sql_is_one last " to ") and (_sql_is_one early " similar ")
+		isName = false
+	if (_sql_is_one last " from ") and (_sql_is_one early " distinct ")
+		isName = false
+	if (_sql_is_one last " as ") and (_sql_is_one first " attach ")
+		isName = false
+	if (_sql_is_one last " into ") and (_sql_is_one first " vacuum ")
+		isName = false
+	if _sql_is_sign last "::"
+		fail _sql_wrong from "a type follows `::`, and only a value can be a parameter"
+	if isName
+		fail _sql_wrong from "a table or column name goes here, and only a value can be a parameter; `db.name:safe` gives a name"
+	if _sql_is_one last " in "
+		fail _sql_wrong from "a list in parentheses follows IN: `IN ({{a}}, {{b}})`"
+	if last.kind == _SQL_VALUE or last.kind == _SQL_CONST or (_sql_is_sign last ")")
+		fail _sql_wrong from "there is no comma or operator before the parameter"
+
+// What can stand in a query for a value: SQL knows signed numbers of 64 bits at most.
+trait _SqlValue
+	fn _to_sql self:ref -> SynxValue
+
+impl _SqlValue for i64
+	fn _to_sql self:ref -> SynxValue
+		ret SynxValue.Integer self
+
+impl _SqlValue for i32
+	fn _to_sql self:ref -> SynxValue
+		ret SynxValue.Integer self
+
+impl _SqlValue for i16
+	fn _to_sql self:ref -> SynxValue
+		ret SynxValue.Integer self
+
+impl _SqlValue for i8
+	fn _to_sql self:ref -> SynxValue
+		ret SynxValue.Integer self
+
+impl _SqlValue for u32
+	fn _to_sql self:ref -> SynxValue
+		ret SynxValue.Integer self
+
+impl _SqlValue for u16
+	fn _to_sql self:ref -> SynxValue
+		ret SynxValue.Integer self
+
+impl _SqlValue for u8
+	fn _to_sql self:ref -> SynxValue
+		ret SynxValue.Integer self
+
+impl _SqlValue for f64
+	fn _to_sql self:ref -> SynxValue
+		ret SynxValue.Float self
+
+impl _SqlValue for f32
+	fn _to_sql self:ref -> SynxValue
+		ret SynxValue.Float self
+
+impl _SqlValue for bool
+	fn _to_sql self:ref -> SynxValue
+		ret SynxValue.Bool self
+
+impl _SqlValue for str
+	fn _to_sql self:ref -> SynxValue
+		ret SynxValue.Text (self clone)
+
+impl _SqlValue for list<u8>
+	fn _to_sql self:ref -> SynxValue
+		made _list_new<SynxValue> self.len
+		for byte in self
+			made._push (SynxValue.Integer byte)
+		ret SynxValue.List made
+
+impl _SqlValue for buf<u8>
+	fn _to_sql self:ref -> SynxValue
+		ret self.items._to_sql
+
+// A value whose kind is known only at run time; a record in it is refused when the query runs.
+impl _SqlValue for SynxValue
+	fn _to_sql self:ref -> SynxValue
+		ret self clone
+
+impl<T:_SqlValue> _SqlValue for option<T>
+	fn _to_sql self:ref -> SynxValue
+		match self
+			some value -> ret value._to_sql
+			none -> ret SynxValue.Null
+
+fn:pub:safe sql text(str):take params(list<SynxValue>):take -> SQLQuery
+	found _db_scan text
+	if found.isBlank
+		fail Error.Decode "SQL: empty query"
+	if found.hasMore and !(_db_has_body text)
+		fail Error.Decode "SQL: one statement runs at a time"
+	if found.isNumbered
+		fail Error.Decode "SQL: parameters are written as plain `?`, without numbers or `$`"
+	if found.marks != params.len
+		fail Error.Decode "SQL: the parameters do not match the `?` places: expected {found.marks}, found {params.len}"
+	ret SQLQuery text params
+
+// A name of a table or a column in quotes. It is the only thing that goes into the text of a query itself.
+struct:pub SQLName
+	text(str)
+
+impl Display for SQLName
+	fn fmt self:ref out(str):mut
+		out add self.text
+
+// No parameter can stand for a name; `text` may come from anywhere, but it is better chosen from a list of one's own.
+fn:pub:safe name text(str):ref -> SQLName
+	at 0
+	while at < text.len
+		byte text._byte at
+		isLetter (byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122) or byte == 95
+		if !isLetter and !(at > 0 and byte >= 48 and byte <= 57)
+			break
+		at += 1
+	if at == 0 or at < text.len
+		fail Error.Decode "SQL: a name may only have Latin letters, digits and `_` and does not start with a digit"
+	ret SQLName "\"{text}\""
+
+impl _DbSql
+	fn:inline _is_pg self:ref -> bool
+		ret !(_is_null self.pg)
+
+	fn:safe _alive self:ref
+		if !self.isOpen
+			fail Error.IO "SQL: the database is already closed"
+
+	fn _shut self:mut
+		if !self.isOpen
+			ret
+		link _DbLink self.lite self.pg
+		if !(_is_null self.pool)
+			if self._in_transaction
+				drop (self._run:safe "ROLLBACK" 10000000000)
+			isGood !self.isStained and !self._in_transaction
+			self.isOpen = false
+			_db_give_back self.pool link isGood
+			ret
+		self.isOpen = false
+		link._close
+
+	fn:safe _prepare self:ref query(SQLQuery):ref -> _DbStatement
+		if query.text has "\u{0}"
+			fail Error.Decode "SQL: there is a zero character in the query"
+		tail 0
+		handle _sqlite_prepare:pass self.lite query.text tail:mut
+		statement _DbStatement handle
+		if _is_null handle
+			fail Error.Decode "SQL: empty query"
+		rest _view (_at query.text.data tail) (query.text.len - tail)
+		if !(_db_scan rest).isBlank
+			fail Error.Decode "SQL: one statement runs at a time"
+		wanted _sqlite_params handle
+		if wanted != query.params.len
+			fail Error.Decode "SQL: wrong number of parameters: expected {wanted}, found {query.params.len}"
+		at 0
+		for value:ref in query.params
+			at += 1
+			_sqlite_bind:pass self.lite handle at value
+		ret statement
+
+	fn:safe _exec self:ref query(SQLQuery):ref -> int
+		statement self._prepare:pass query
+		before _sqlite_total self.lite
+		while _sqlite_step:pass self.lite statement.handle
+			pass
+		// The count of the last change stays from earlier statements unless this one has changed something.
+		if (_sqlite_total self.lite) == before
+			ret 0
+		ret _sqlite_changes self.lite
+
+	fn:safe _query<T:_Data> self:ref query(SQLQuery):ref isOne(bool) -> list<T>
+		statement self._prepare:pass query
+		made(list<T>) []
+		casts(list<_DbCast>) []
+		while _sqlite_step:pass self.lite statement.handle
+			if isOne and made.len == 1
+				fail Error.Range "SQL: the query returned more than one row"
+			one _db_take<T, _DbStatement>:pass statement casts:mut
+			made add one:own
+		ret made
+
+	fn _in_transaction self:ref -> bool
+		if self._is_pg
+			pg _ref self.pg
+			ret !pg._is_lost and pg.status != 73
+		ret _sqlite_in_transaction self.lite
+
+	// SQLite keeps its thread for as long as a statement takes, so it is given another one while there are other tasks.
+	fn _mark self:mut query(SQLQuery):ref
+		if !(_is_null self.pool) and !(_db_is_plain query.text)
+			self.isStained = true
+
+	fn:safe:cut _do self:mut query(SQLQuery):ref ns(int) -> int
+		self._alive:pass:safe
+		if !self._is_pg
+			self._mark query
+			_sqlite_start self.lite ns
+			ret _aside<result<int, Error>>:pass (fn => self._exec:safe query) false
+		text _db_numbered:pass query
+		until net._net_until ns
+		pg _ref_mut self.pg
+		_turn postgres._PgTurn self.pg
+		match pg._ask:safe text query.params 0 until
+			ok _ -> pass
+			err wrong -> fail _db_late wrong
+		match pg._rest:safe until
+			ok _ -> ret pg.changed
+			err wrong -> fail _db_late wrong
+
+	fn:safe:cut _run self:mut text(str):ref ns(int)
+		query _sql_query (text clone) []
+		drop (self._do:pass query ns)
+
+// A deadline of the net, told in the words of a query.
+fn _db_late wrong(Error):take -> Error
+	if wrong.code == "Timeout"
+		ret Error.Timeout "SQL: the query did not finish in time"
+	ret wrong
+
+// Every `?` that is a place for a value becomes `$1`, `$2` and so on. Here the text is read as PostgreSQL reads it.
+fn:safe _db_numbered query(SQLQuery):ref -> str
+	text _ref (_addr query.text)
+	if text has "\u{0}"
+		fail Error.Decode "SQL: there is a zero character in the query"
+	out _str_new (text.len + 16)
+	count 0
+	at 0
+	while at < text.len
+		from at
+		at = _sql_skip text from
+		if at > text.len
+			fail Error.Decode "SQL: a quote or a comment is not closed"
+		if at == from
+			at += 1
+			byte _sql_byte text from
+			if byte == 63
+				count += 1
+				out add "${count}"
+				next
+			if _sql_is_word byte
+				if byte == 36 and (_sql_is_digit (_sql_byte text at))
+					fail Error.Decode "SQL: parameters are written as plain `?`, without numbers or `$`"
+				while _sql_is_word (_sql_byte text at)
+					at += 1
+		out._put (_at text.data from) (at - from)
+	if count != query.params.len
+		fail Error.Decode "SQL: wrong number of parameters: expected {count}, found {query.params.len}"
+	ret out
+
+_DB_PLAIN:const " SELECT INSERT UPDATE DELETE REPLACE WITH VALUES BEGIN COMMIT END ROLLBACK SAVEPOINT RELEASE "
+
+// Whether a statement of SQLite leaves nothing behind but what is in the base, judging by its first word.
+fn _db_is_plain text(str):ref -> bool
+	at 0
+	loop
+		after _sql_skip text at
+		if after == at and at < text.len and (_sql_is_blank (_sql_byte text at))
+			after += 1
+		if after == at
+			break
+		at = after
+	from at
+	while _sql_is_word (_sql_byte text at)
+		at += 1
+	word _http_cut text from at
+	ret _DB_PLAIN has " {word.upper} "
+
+fn _db_release_sql state(ptr<_DbSql>)
+	con _ref_mut state
+	con.refs -= 1
+	if con.refs == 0
+		con._shut
+		_free state 1
+
+// `path` is a file of SQLite, or `:memory:`, or an address `postgres://user:password@host:port/base`.
+fn:pub:safe:cut open_sql path(str):ref -> Sql
+	link _db_open:pass path 0
+	ret _db_lent link (_null<_DbPool>)
+
+fn _db_lent link(_DbLink) pool(ptr<_DbPool>) -> Sql
+	ret Sql (_new (_DbSql link.lite link.pg true 0 1 0 pool false))
+
+// `until` is a moment, zero for as long as it takes.
+fn:safe:cut _db_open path(str):ref until(int) -> _DbLink
+	if (path.starts "postgres://") or (path.starts "postgresql://")
+		pg postgres._pg_open:pass path until
+		ret _DbLink (_null<_Sqlite>) pg
+	if path.len == 0 or (path has "\u{0}")
+		fail Error.IO "SQL: the path is empty or has a zero character in it"
+	lite _aside<result<ptr<_Sqlite>, Error>>:pass (fn => _sqlite_open:safe path) false
+	link _DbLink lite (_null<postgres._Pg>)
+	made _db_lent link (_null<_DbPool>)
+	con _ref_mut made.state
+	con._run:pass "PRAGMA journal_mode=WAL" (_db_left until)
+	con._run:pass "PRAGMA foreign_keys=ON" (_db_left until)
+	// The connection outlives this first handle.
+	con.isOpen = false
+	ret link
+
+// How long it is until that moment.
+fn _db_left until(int) -> int
+	if until == 0
+		ret 0
+	ret (until - _os_now) max 1
+
+// The current row of an answer. `wanted` is what the type has asked for, in the words of its error, after the plain
+// value did not fit; empty before that.
+trait _DbRow
+	fn _width self:ref -> int
+	fn _title self:ref at(int) -> str
+	fn:safe _cell self:ref at(int) wanted(str):ref -> SynxValue
+
+// SQLite has no bool: a column is taken as one only after the type has asked for it.
+impl _DbRow for _DbStatement
+	fn _width self:ref -> int
+		ret _sqlite_columns self.handle
+
+	fn _title self:ref at(int) -> str
+		ret _sqlite_column self.handle at
+
+	fn:safe _cell self:ref at(int) wanted(str):ref -> SynxValue
+		value _sqlite_value:pass self.handle at
+		number value.as_int or -1
+		if wanted == "bool" and (number == 0 or number == 1)
+			ret SynxValue.Bool (number == 1)
+		ret value
+
+impl _DbRow for postgres._PgTurn
+	fn _width self:ref -> int
+		ret (_ref self.pg).columns.len
+
+	fn _title self:ref at(int) -> str
+		pg _ref self.pg
+		ret (_ref (_at pg.columns.data at)).name clone
+
+	fn:safe _cell self:ref at(int) wanted(str):ref -> SynxValue
+		pg _ref self.pg
+		ret pg._cell:pass at wanted
+
+// A column that is read as what the type wants to have.
+struct _DbCast
+	key(str)
+	wanted(str)
+
+fn _db_wanted casts(list<_DbCast>):ref key(str):ref -> str
+	for one:ref in casts
+		if one.key == key
+			ret one.wanted clone
+	ret ""
+
+fn:safe _db_row<R:_DbRow> row(R):ref casts(list<_DbCast>):ref -> SynxValue
+	all(fields<SynxValue>) fields.new
+	at 0
+	count row._width
+	while at < count
+		key row._title at
+		if all has key
+			fail Error.Decode "SQL: column `{key}` is selected twice"
+		value row._cell:pass at (_db_wanted casts key)
+		all set key:own value:own
+		at += 1
+	ret SynxValue.Record all
+
+_DB_WANTS:const ": expected "
+_DB_HAS:const ", found "
+
+// The type has refused a column. Remembers what it wants instead, if the database can give that.
+fn:safe _db_learn<R:_DbRow> row(R):ref message(str):ref casts(list<_DbCast>):mut -> bool
+	parts message split _DB_WANTS
+	if parts.len != 2
+		ret false
+	key parts.0 or ""
+	words (parts.1 or "") split _DB_HAS
+	if words.len != 2 or (_db_wanted casts key).len > 0
+		ret false
+	wanted words.0 or ""
+	at 0
+	count row._width
+	while at < count
+		if (row._title at) == key
+			value row._cell:pass at wanted
+			if (_kind_of value) == (words.1 or "")
+				ret false
+			casts add (_DbCast (key clone) (wanted clone))
+			ret true
+		at += 1
+	ret false
+
+// The only column of a row, for a `T` that is not a record: `int`, `str`, `option<bool>`.
+fn:safe _db_single<T:_Data, R:_DbRow> row(R):ref -> T
+	value row._cell:pass 0 ""
+	match T._from_data:safe value
+		ok made -> ret made
+		err wrong
+			words wrong.message split _DB_HAS
+			if (wrong.message.starts _DB_WANTS) and words.len == 2
+				first words.0 or ""
+				wanted _str_of (_at first.data _DB_WANTS.len) (first.len - _DB_WANTS.len)
+				again row._cell:pass 0 wanted
+				match T._from_data:safe again
+					ok made -> ret made
+					err still -> fail _end_error still ""
+			fail _end_error wrong ""
+
+fn:safe _db_take<T:_Data, R:_DbRow> row(R):ref casts(list<_DbCast>):mut -> T
+	loop
+		all _db_row:pass row casts
+		match T._from_data:safe all
+			ok made -> ret made
+			err wrong
+				if (wrong.message.starts _DB_WANTS) and (wrong.message.ends "found a record") and row._width == 1
+					ret _db_single<T, R>:pass row
+				if !(_db_learn:pass row wrong.message casts:mut)
+					fail _end_error wrong ""
+
+// The query comes by its address: a `T` could hold references for all that the compiler knows, but it never does.
+fn:safe:cut _db_rows<T:_Data> state(ptr<_DbSql>) query(ptr<SQLQuery>) isOne(bool) -> list<T>
+	con _ref_mut state
+	con._alive:pass:safe
+	if con._is_pg
+		until net._net_until con.limitNs
+		made(result<list<T>, Error>) _db_pg_rows<T>:safe con.pg (_ref query) isOne until
+		match made:own
+			ok rows -> ret rows:own
+			err wrong -> fail _db_late wrong
+	con._mark (_ref query)
+	_sqlite_start con.lite con.limitNs
+	if !_is_alone
+		_sqlite_try con.lite
+		made(result<list<T>, Error>) con._query<T>:safe (_ref query) isOne
+		if _sqlite_tried con.lite
+			match made:own
+				ok rows -> ret rows:own
+				err wrong -> fail wrong:own
+	ret _aside<result<list<T>, Error>>:pass (fn => con._query<T>:safe (_ref query) isOne) false
+
+fn:safe:cut _db_pg_rows<T:_Data> from(ptr<postgres._Pg>) query(SQLQuery):ref isOne(bool) until(int) -> list<T>
+	text _db_numbered:pass query
+	pg _ref_mut from
+	turn postgres._PgTurn from
+	most 0
+	if isOne
+		most = 2
+	pg._ask:pass:safe text query.params most until
+	made(list<T>) []
+	casts(list<_DbCast>) []
+	while pg._row:pass:safe until
+		if isOne and made.len == 1
+			pg._rest:pass:safe until
+			fail Error.Range "SQL: the query returned more than one row"
+		one _db_take<T, postgres._PgTurn>:pass turn casts:mut
+		made add one:own
+	ret made
+
+impl Drop for Sql
+	fn drop self:mut
+		con _ref_mut self.state
+		con._shut
+		_db_release_sql self.state
+
+impl Sql
+	// How long one statement may take, waiting for a lock included: after that it is stopped with `Error.Timeout`. Zero
+	// takes the limit away.
+	fn:pub:track set_timeout self:mut time(duration)
+		con _ref_mut self.state
+		con.limitNs = _time_to_ns time
+
+	// How many rows the statement has changed.
+	fn:pub:safe:cut exec self:mut query(SQLQuery):ref -> int
+		con _ref_mut self.state
+		ret con._do:pass query con.limitNs
+
+	fn:pub:safe:cut query<T:_Data> self:mut query(SQLQuery):ref -> list<T>
+		ret _db_rows<T>:pass self.state (_addr query) false
+
+	// None without rows; more than one row is an error.
+	fn:pub:safe:cut one<T:_Data> self:mut query(SQLQuery):ref -> option<T>
+		made _db_rows<T>:pass self.state (_addr query) true
+		ret made pop
+
+	// The number of the row that was inserted last. Only SQLite counts them: PostgreSQL gives it back from the query itself
+	// with RETURNING.
+	fn:pub:track last_id self:ref -> int
+		con _ref self.state
+		if !con.isOpen
+			ret 0
+		if con._is_pg
+			_trap "last_id: PostgreSQL does not have it, use RETURNING"
+		ret _sqlite_last_id con.lite
+
+	fn:pub:safe:cut begin self:mut -> Transaction
+		con _ref_mut self.state
+		con._alive:pass:safe
+		if con._in_transaction
+			fail Error.IO "SQL: a transaction is already under way"
+		// In SQLite a transaction that begins by reading may not be let to write later.
+		start "BEGIN IMMEDIATE"
+		if con._is_pg
+			start = "BEGIN"
+		con._run:pass start con.limitNs
+		con.serial += 1
+		con.refs += 1
+		ret Transaction self.state con.serial false
+
+	// An open transaction is taken back.
+	fn:pub:safe:cut close self:mut
+		con _ref_mut self.state
+		con._shut
+
+impl Transaction
+	fn _is_current self:ref -> bool
+		con _ref self.state
+		ret !self.isDone and con.isOpen and con.serial == self.serial and con._in_transaction
+
+	// A commit that SQLite has refused leaves the transaction open: it can be tried again, or dropped. PostgreSQL takes
+	// the transaction back, and after an error in it there is nothing to commit any more.
+	fn:pub:safe:cut commit self:mut
+		con _ref_mut self.state
+		if con.isOpen and !self.isDone and con._is_pg
+			if (_ref con.pg)._is_lost
+				fail Error.IO "SQL: the connection is lost, and the transaction with it"
+		if !self._is_current
+			fail Error.IO "SQL: the transaction is already finished"
+		if con._is_pg
+			if (_ref con.pg).status == 69
+				fail Error.IO "SQL: there was an error in the transaction, it can only be rolled back"
+		con._run:pass "COMMIT" con.limitNs
+		self.isDone = true
+
+	fn:pub:safe:cut rollback self:mut
+		if self._is_current
+			con _ref_mut self.state
+			con._run:pass "ROLLBACK" 10000000000
+		self.isDone = true
+
+impl Drop for Transaction
+	fn drop self:mut
+		drop (self.rollback:safe)
+		_db_release_sql self.state
+
+// ---- Pool ----
+
+// A few connections that stay open and are lent one at a time. The variable is a handle: all its copies lead to the same
+// pool.
+struct:pub Pool
+	core(ptr<_DbPool>)
+
+// A connection that nobody holds; both addresses are null when it still has to be opened.
+struct:copy _DbLink
+	lite(ptr<_Sqlite>)
+	pg(ptr<postgres._Pg>)
+
+struct:racy _DbPool
+	lock(int)
+	// Handles and lent connections; handles alone.
+	refs(int)
+	handles(int)
+	path(str)
+	size(int)
+	// How many connections there are, with those that are being opened.
+	count(int)
+	idle(list<_DbLink>)
+	line(_Line<_DbLink>)
+	isClosed(bool)
+
+fn _db_nothing -> _DbLink
+	ret _DbLink (_null<_Sqlite>) (_null<postgres._Pg>)
+
+impl _DbLink
+	fn _is_nothing self -> bool
+		ret (_is_null self.lite) and (_is_null self.pg)
+
+	fn _close self
+		if !(_is_null self.pg)
+			postgres._pg_close self.pg
+		elif !(_is_null self.lite)
+			lite self.lite
+			_aside<unit> (fn => _sqlite_close lite) false
+
+	fn:cut _is_fit self until(int) -> bool
+		if _is_null self.pg
+			ret !(_is_null self.lite)
+		limit _os_now + 5000000000
+		if until > 0
+			limit = limit min until
+		ret (_ref_mut self.pg)._is_fit limit
+
+// The first connection is opened at once, so a wrong address is known here.
+fn:pub:safe:cut open_pool path(str):ref size(int) -> Pool
+	if size < 1 or size > 10000
+		fail Error.Range "SQL: a pool has from 1 to 10000 connections, not {size}"
+	if path.len == 0 or path == ":memory:"
+		fail Error.IO "SQL: an in-memory database has one connection, a pool needs a file or an address"
+	first _db_open:pass path 0
+	ret Pool (_new (_DbPool 0 1 1 (path clone) size 1 [first] _line<_DbLink> false))
+
+fn:cold _db_pool_closed -> Error
+	ret Error.IO "SQL: the pool is closed"
+
+impl Pool
+	// Waits for a free connection; zero - for as long as it takes. It is an ordinary one, and it comes back to the pool by
+	// itself, when it is closed or at the end of its life, with an open transaction taken back.
+	fn:pub:safe:cut:track take self:ref timeout(duration) (duration 10000000000) -> Sql
+		until net._net_until (_time_to_ns timeout)
+		core _ref_mut self.core
+		link core._wait:pass:safe until
+		slot _DbSlot self.core link true
+		if !(link._is_fit until)
+			slot._close
+			slot.link = _db_open:pass:safe core.path until
+		drop (_atomic_add (_addr core.refs) 1)
+		slot.isHeld = false
+		ret _db_lent slot.link self.core
+
+	// How many connections there can be.
+	fn:pub size self:ref -> int
+		ret (_ref self.core).size
+
+	// Nobody gets a connection any more; those that are lent are closed when they come back.
+	fn:pub close self:mut
+		(_ref_mut self.core)._shut
+
+impl Clone for Pool
+	fn clone self:ref -> Pool
+		core _ref self.core
+		drop (_atomic_add (_addr core.refs) 1)
+		drop (_atomic_add (_addr core.handles) 1)
+		ret Pool self.core
+
+impl Drop for Pool
+	fn drop self:mut
+		core _ref_mut self.core
+		if (_atomic_add (_addr core.handles) (-1)) == 1
+			core._shut
+		_db_release_pool self.core
+
+impl Send for Pool
+impl Sync for Pool
+
+fn _db_release_pool core(ptr<_DbPool>)
+	if (_atomic_add (_addr (_ref core).refs) (-1)) == 1
+		_drop_at core
+		_free core 1
+
+// A place in the pool between the moment when it has been given and the one when a connection stands in it. If that does
+// not work out, somebody else may try.
+struct _DbSlot
+	core(ptr<_DbPool>)
+	link(_DbLink)
+	isHeld(bool)
+
+impl _DbSlot
+	fn _close self:mut
+		link self.link
+		self.link = _db_nothing
+		link._close
+
+impl Drop for _DbSlot
+	fn drop self:mut
+		if self.isHeld
+			self._close
+			(_ref_mut self.core)._put _db_nothing
+
+// A connection comes back from whoever has had it.
+fn _db_give_back pool(ptr<_DbPool>) link(_DbLink) isGood(bool)
+	core _ref_mut pool
+	kept link
+	isKept isGood and !core.isClosed
+	if isKept and !(_is_null link.pg)
+		match (_ref_mut link.pg)._clean:safe (_os_now + 1000000000)
+			ok _ -> pass
+			err _ -> isKept = false
+	if !isKept
+		link._close
+		kept = _db_nothing
+	core._put kept
+	_db_release_pool pool
+
+impl _DbPool
+	fn:safe:cut _wait self:mut until(int) -> _DbLink
+		_cut_here
+		lock _addr self.lock
+		_lock lock
+		if self.isClosed
+			_unlock lock
+			fail _db_pool_closed
+		if self.idle.len > 0
+			self.idle.len -= 1
+			link _load (_at self.idle.data self.idle.len)
+			_unlock lock
+			ret link
+		if self.count < self.size
+			self.count += 1
+			_unlock lock
+			ret _db_nothing
+		mine _seat<_DbLink> none (_null<int>) 0
+		self.line._join (_addr_mut mine:mut)
+		_unlock lock
+		timer _Timer until (-1) _here
+		watched _null<_Timer>
+		if until > 0
+			timer._set
+			watched = _addr timer
+		while (_atomic_load (_addr mine.state)) == 0
+			_park _place
+			if (_atomic_load (_addr mine.state)) == 0 and (_must_leave or (_is_out watched))
+				_lock lock
+				isLeft mine.isLined
+				self.line._leave (_addr_mut mine:mut)
+				_unlock lock
+				if isLeft
+					_cut_here
+					fail Error.Timeout "SQL: no connection of the pool became free in time, there are {self.size} in all"
+		_lock lock
+		_unlock lock
+		if mine.state == 2
+			fail _db_pool_closed
+		link mine._give
+		if _must_leave
+			_slot _DbSlot (_addr_mut self:mut) link true
+			_cut_here
+		ret link
+
+	// Whoever has waited longest gets the connection, or the right to open one.
+	fn _put self:mut link(_DbLink)
+		lock _addr self.lock
+		_lock lock
+		seat self.line._call
+		if !(_is_null seat)
+			other _ref_mut seat
+			other.item = some link
+			other._settle 1
+			_unlock lock
+			ret
+		isLost self.isClosed or link._is_nothing
+		if isLost
+			self.count -= 1
+		else
+			self.idle._push link
+		_unlock lock
+		if isLost
+			link._close
+
+	fn _shut self:mut
+		lock _addr self.lock
+		_lock lock
+		self.isClosed = true
+		loop
+			seat self.line._call
+			if _is_null seat
+				break
+			(_ref_mut seat)._settle 2
+		links(list<_DbLink>) []
+		_swap links:mut self.idle:mut
+		self.count -= links.len
+		_unlock lock
+		for link in links
+			link._close

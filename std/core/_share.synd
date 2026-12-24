@@ -1,0 +1,595 @@
+// What tasks share: channels, mutexes and weak references. How it works and why - docs/design-tasks.md.
+
+// The place of a task that waits for its turn. It lies on the stack of that task.
+struct:racy _Seat<T>
+	job(ptr<_Task>)
+	before(ptr<_Seat<T>>)
+	after(ptr<_Seat<T>>)
+	isLined(bool)
+	// 0 - it waits, 1 - it has been served, 2 - the channel has been closed.
+	state(int)
+	item(option<T>)
+	// In a `select` only one seat can win this word; it gets the number of the arm counted from one.
+	claim(ptr<int>)
+	arm(int)
+
+// Those who wait, in the order they have come.
+struct:racy _Line<T>
+	first(ptr<_Seat<T>>)
+	last(ptr<_Seat<T>>)
+
+fn _seat<T> item(option<T>):take claim(ptr<int>) arm(int) -> _Seat<T>
+	nobody _null<_Seat<T>>
+	ret _Seat<T> _here nobody nobody false 0 item claim arm
+
+fn _line<T> -> _Line<T>
+	ret _Line<T> (_null<_Seat<T>>) (_null<_Seat<T>>)
+
+impl<T> _Seat<T>
+	// Whoever leaves the seat takes the lock once more, so the seat is still there while it is being woken.
+	fn _settle self:mut state(int)
+		_atomic_store (_addr self.state) state
+		_wake self.job
+
+	fn _give self:mut -> T
+		held _load (_addr self.item)
+		_store (_addr_mut self.item:mut) none
+		match held:own
+			some item -> ret item:own
+			none -> _trap "a seat without a value"
+
+impl<T> _Line<T>
+	fn _join self:mut seat(ptr<_Seat<T>>)
+		one _ref_mut seat
+		one.before = self.last
+		one.after = _null<_Seat<T>>
+		one.isLined = true
+		if _is_null self.last
+			self.first = seat
+		else
+			other _ref_mut self.last
+			other.after = seat
+		self.last = seat
+
+	fn _leave self:mut seat(ptr<_Seat<T>>)
+		one _ref_mut seat
+		if !one.isLined
+			ret
+		one.isLined = false
+		if _is_null one.before
+			self.first = one.after
+		else
+			other _ref_mut one.before
+			other.after = one.after
+		if _is_null one.after
+			self.last = one.before
+		else
+			other _ref_mut one.after
+			other.before = one.before
+
+	// The first one that still waits; it is not in the line any more.
+	fn _call self:mut -> ptr<_Seat<T>>
+		loop
+			seat self.first
+			if _is_null seat
+				ret seat
+			self._leave seat
+			one _ref seat
+			if _is_null one.claim
+				ret seat
+			if _atomic_swap one.claim 0 (one.arm + 1)
+				ret seat
+
+	// Waits until the seat has been served. Returns false when the task has to leave instead.
+	fn _sit self:mut seat(ptr<_Seat<T>>) lock(ptr<int>) place(ptr<u8>) -> bool
+		one _ref seat
+		state _addr one.state
+		loop
+			_park place
+			if (_atomic_load state) != 0
+				_lock lock
+				_unlock lock
+				ret true
+			if _must_leave
+				_lock lock
+				isLeft one.isLined
+				self._leave seat
+				_unlock lock
+				ret !isLeft
+
+// A channel: values go from task to task. The variable is a handle, and all its copies lead to the same channel.
+struct:pub chan<T>
+	core(ptr<_Chan<T>>)
+
+struct:racy _Chan<T>
+	refs(int)
+	lock(int)
+	isClosed(bool)
+	// How many values it keeps while nobody takes them.
+	room(int)
+	ring(ptr<T>)
+	first(int)
+	count(int)
+	getters(_Line<T>)
+	putters(_Line<T>)
+
+fn _closed -> Error
+	ret Error.ChannelClosed "the channel is closed"
+
+impl<T:_Owned> chan<T>
+	// Without a size a value goes from hand to hand: whoever sends waits for whoever receives.
+	fn:pub new -> chan<T>
+		ret chan<T> (_new (_Chan<T> 1 0 false 0 (_null<T>) 0 0 _line<T> _line<T>))
+
+	fn:pub:track new room(int) -> chan<T>
+		if room < 0
+			_trap "chan: negative size"
+		ring _null<T>
+		if room > 0
+			ring = _alloc<T> room
+		ret chan<T> (_new (_Chan<T> 1 0 false room ring 0 0 _line<T> _line<T>))
+
+	fn:pub:safe:cut:track send self:ref item(T):own
+		_cut_here
+		core _ref_mut self.core
+		lock _addr core.lock
+		_lock lock
+		if core.isClosed
+			_unlock lock
+			fail _closed
+		getter core.getters._call
+		if !(_is_null getter)
+			other _ref_mut getter
+			other.item = some item:own
+			other._settle 1
+			_unlock lock
+			ret
+		if core.count < core.room
+			core._put item
+			_unlock lock
+			ret
+		mine _seat (some item:own) (_null<int>) 0
+		core.putters._join (_addr_mut mine:mut)
+		_unlock lock
+		if !(core.putters._sit (_addr_mut mine:mut) lock _place)
+			_raise
+		if mine.state == 2
+			fail _closed
+
+	fn:pub:safe:cut:track recv self:ref -> T
+		_cut_here
+		core _ref_mut self.core
+		lock _addr core.lock
+		_lock lock
+		match core._get
+			some item
+				_unlock lock
+				ret item:own
+			none -> pass
+		if core.isClosed
+			_unlock lock
+			fail _closed
+		mine _seat<T> none (_null<int>) 0
+		core.getters._join (_addr_mut mine:mut)
+		_unlock lock
+		if !(core.getters._sit (_addr_mut mine:mut) lock _place)
+			_raise
+		if mine.state == 2
+			fail _closed
+		ret mine._give
+
+	// Sends only if nobody has to wait for that.
+	fn:pub:safe try_send self:ref item(T):own
+		core _ref_mut self.core
+		lock _addr core.lock
+		_lock lock
+		if core.isClosed
+			_unlock lock
+			fail _closed
+		getter core.getters._call
+		if !(_is_null getter)
+			other _ref_mut getter
+			other.item = some item:own
+			other._settle 1
+			_unlock lock
+			ret
+		isFull core.count >= core.room
+		if !isFull
+			core._put item
+			_unlock lock
+			ret
+		_unlock lock
+		fail Error.ChannelFull "there is no room in the channel"
+
+	// What is there right now.
+	fn:pub try_recv self:ref -> option<T>
+		core _ref_mut self.core
+		lock _addr core.lock
+		_lock lock
+		item core._get
+		_unlock lock
+		ret item:own
+
+	// Nothing more will be sent; what the channel still keeps can be received.
+	fn:pub close self:ref
+		core _ref_mut self.core
+		lock _addr core.lock
+		_lock lock
+		core.isClosed = true
+		loop
+			seat core.getters._call
+			if _is_null seat
+				break
+			other _ref_mut seat
+			other._settle 2
+		loop
+			seat core.putters._call
+			if _is_null seat
+				break
+			other _ref_mut seat
+			other._settle 2
+		_unlock lock
+
+	fn:pub is_closed self:ref -> bool
+		core _ref self.core
+		_lock (_addr core.lock)
+		isClosed core.isClosed
+		_unlock (_addr core.lock)
+		ret isClosed
+
+	// How many values wait in the channel.
+	fn:pub len self:ref -> int
+		core _ref self.core
+		_lock (_addr core.lock)
+		count core.count
+		_unlock (_addr core.lock)
+		ret count
+
+	fn _iter self:ref -> _Incoming<T>
+		ret _Incoming<T> (self clone)
+
+// What `on` has started in a function: a task for each event. Those that are not over go together with the function.
+struct _Listeners
+	over(chan<result<unit, Error>>)
+	count(int)
+	jobs(list<_Job<unit>>)
+
+fn _listeners_new -> _Listeners
+	ret _Listeners (chan<result<unit, Error>>.new) 0 []
+
+impl _Listeners
+	fn:cut _add self:mut run(func<result<unit, Error>>):take
+		self.count += 1
+		over self.over clone
+		self.jobs._push (_spawn<unit> (fn capture [run:own, over:own] => _listen run over) false)
+
+fn:cut _listen run(func<result<unit, Error>>):ref over(chan<result<unit, Error>>):ref
+	// First the function goes on to its next wait: what it puts below belongs together with this one.
+	_step_aside
+	made(result<unit, Error>) run
+	over.send:safe made:own or unit
+
+// Waits for all of them; the first error ends the waiting.
+fn:safe:cut _listen_out into(_Listeners):mut
+	while into.count > 0
+		into.count -= 1
+		how(result<unit, Error>) into.over.recv:pass
+		how:pass
+
+// The same in a function that has no way to pass an error up: its handlers have none either.
+fn:cut _listen_on into(_Listeners):mut
+	_listen_out:safe into:mut or unit
+
+// `for message in bus`: until the channel is closed and empty.
+struct _Incoming<T>
+	bus(chan<T>)
+
+impl<T:_Owned> _Incoming<T>
+	fn:cut:track _next self:mut -> option<T>
+		match self.bus.recv:safe
+			ok item -> ret some item:own
+			err _ -> ret none
+
+// The lock is held.
+impl<T> _Chan<T>
+	fn _get self:mut -> option<T>
+		if self.count > 0
+			item _load (_at self.ring self.first)
+			self.first += 1
+			if self.first == self.room
+				self.first = 0
+			self.count -= 1
+			seat self.putters._call
+			if !(_is_null seat)
+				self._put (_hand_over seat)
+			ret some item:own
+		seat self.putters._call
+		if _is_null seat
+			ret none
+		ret some (_hand_over seat)
+
+	fn _put self:mut item(T):take
+		at self.first + self.count
+		if at >= self.room
+			at -= self.room
+		_store (_at self.ring at) item
+		self.count += 1
+
+fn _hand_over<T> seat(ptr<_Seat<T>>) -> T
+	one _ref_mut seat
+	item one._give
+	one._settle 1
+	ret item:own
+
+impl<T> Clone for chan<T>
+	fn clone self:ref -> chan<T>
+		drop (_atomic_add (_addr (_ref self.core).refs) 1)
+		ret chan<T> self.core
+
+impl<T> Drop for chan<T>
+	fn drop self:mut
+		core _ref_mut self.core
+		if (_atomic_add (_addr core.refs) -1) != 1
+			ret
+		while core.count > 0
+			core.count -= 1
+			_drop_at (_at core.ring core.first)
+			core.first += 1
+			if core.first == core.room
+				core.first = 0
+		if core.room > 0
+			_free core.ring core.room
+		_free self.core 1
+
+impl<T:Send> Send for chan<T>
+impl<T:Send> Sync for chan<T>
+
+// `select`: the task sits in the lines of several channels at once.
+struct:racy _Pick
+	claim(int)
+	timer(_Timer)
+	hasTimer(bool)
+	// The arm to begin with: the first one must not always win.
+	turn(int)
+
+fn:cut _pick_new arms(int) -> _Pick
+	_cut_here
+	turn _atomic_add (_word _TURN) 1
+	ret _Pick 0 (_timer_after 0) false (_rem_floor turn arms)
+
+fn _pick_turn pick(_Pick):mut -> int
+	ret pick.turn
+
+fn _rem_floor a(int) b(int) -> int
+	rest a % b
+	if rest < 0
+		ret rest + b
+	ret rest
+
+fn _pick_time pick(_Pick):mut ns(int)
+	pick.hasTimer = true
+	pick.timer.at = _sat_add _os_now ns
+	pick.timer._set
+
+struct:racy _Arm<T>
+	bus(chan<T>)
+	seat(_Seat<T>)
+
+fn _arm_new<T> bus(chan<T>):ref pick(_Pick):mut arm(int) -> _Arm<T>
+	ret _Arm<T> (bus clone) (_seat<T> none (_addr pick.claim) arm)
+
+// Takes what is there at once, otherwise joins those who wait. Returns whether this arm has won.
+fn _arm_try<T> arm(_Arm<T>):mut -> bool
+	core _ref_mut arm.bus.core
+	lock _addr core.lock
+	_lock lock
+	isReady core.count > 0 or !(_is_null core.putters.first) or core.isClosed
+	if !isReady
+		core.getters._join (_addr_mut arm.seat:mut)
+		_unlock lock
+		ret false
+	isMine _atomic_swap arm.seat.claim 0 (arm.seat.arm + 1)
+	if isMine
+		arm.seat.item = core._get
+		if arm.seat.item is_some
+			arm.seat.state = 1
+		else
+			arm.seat.state = 2
+	_unlock lock
+	ret isMine
+
+// Which arm has won.
+fn:cut:track _pick_wait pick(_Pick):mut late(int) -> int
+	claim _addr pick.claim
+	loop
+		got _atomic_load claim
+		if got != 0
+			ret got - 1
+		if pick.hasTimer and pick.timer.index < 0
+			if _atomic_swap claim 0 (late + 1)
+				ret late
+			next
+		if _must_leave
+			if _atomic_swap claim 0 -1
+				_raise
+			next
+		_park _place
+
+fn _arm_result<T> arm(_Arm<T>):mut -> result<T, Error>
+	lock _addr (_ref arm.bus.core).lock
+	// Whoever has served the seat may still be busy with it.
+	_lock lock
+	_unlock lock
+	if arm.seat.state == 2
+		ret err _closed
+	ret ok arm.seat._give
+
+impl<T> Drop for _Arm<T>
+	fn drop self:mut
+		core _ref_mut self.bus.core
+		_lock (_addr core.lock)
+		core.getters._leave (_addr_mut self.seat:mut)
+		_unlock (_addr core.lock)
+
+// A value that only one task at a time may use. The variable is a handle: all its copies lead to the same value.
+struct:pub mutex<T>
+	core(ptr<_Mutex<T>>)
+
+struct:racy _Mutex<T>
+	refs(int)
+	lock(int)
+	isHeld(bool)
+	line(_Line<unit>)
+	value(T)
+
+// The value of a mutex while it is locked; the end of this variable unlocks it.
+struct:pub locked<T>
+	data(ptr<T>)
+	core(ptr<_Mutex<T>>)
+
+impl<T:_Owned> mutex<T>
+	fn:pub new value(T):take -> mutex<T>
+		ret mutex<T> (_new (_Mutex<T> 1 0 false _line<unit> value))
+
+	// Waits until the value is free. Other tasks run meanwhile.
+	fn:pub:cut:track lock self:ref -> locked<T>
+		_cut_here
+		core _ref_mut self.core
+		lock _addr core.lock
+		_lock lock
+		if !core.isHeld
+			core.isHeld = true
+			_unlock lock
+		else
+			mine _seat<unit> none (_null<int>) 0
+			core.line._join (_addr_mut mine:mut)
+			_unlock lock
+			if !(core.line._sit (_addr_mut mine:mut) lock _place)
+				_raise
+		drop (_atomic_add (_addr core.refs) 1)
+		ret locked<T> (_addr_mut core.value:mut) self.core
+
+	fn:pub try_lock self:ref -> option<locked<T>>
+		core _ref_mut self.core
+		lock _addr core.lock
+		_lock lock
+		isFree !core.isHeld
+		core.isHeld = true
+		_unlock lock
+		if !isFree
+			ret none
+		drop (_atomic_add (_addr core.refs) 1)
+		ret some (locked<T> (_addr_mut core.value:mut) self.core)
+
+fn _mutex_let_go<T> data(ptr<_Mutex<T>>)
+	if (_atomic_add (_addr (_ref data).refs) -1) == 1
+		_drop_at data
+		_free data 1
+
+impl<T> Clone for mutex<T>
+	fn clone self:ref -> mutex<T>
+		drop (_atomic_add (_addr (_ref self.core).refs) 1)
+		ret mutex<T> self.core
+
+impl<T> Drop for mutex<T>
+	fn drop self:mut
+		_mutex_let_go self.core
+
+impl<T> Drop for locked<T>
+	fn drop self:mut
+		core _ref_mut self.core
+		_lock (_addr core.lock)
+		seat core.line._call
+		if _is_null seat
+			core.isHeld = false
+		else
+			// It goes to the one that has waited longest without being free in between.
+			other _ref_mut seat
+			other._settle 1
+		_unlock (_addr core.lock)
+		_mutex_let_go self.core
+
+impl<T:Send> Send for mutex<T>
+impl<T:Send> Sync for mutex<T>
+
+impl<T:Send+Sync> Send for shared<T>
+impl<T:Send+Sync> Sync for shared<T>
+impl<T:Send+Sync> Send for weak<T>
+impl<T:Send+Sync> Sync for weak<T>
+
+// `every`: a clock that skips the rounds it has missed.
+struct _Clock
+	at(int)
+	period(int)
+
+fn _clock_new period(int) -> _Clock
+	ret _Clock _os_now (period max 1)
+
+fn:cut:track _clock_wait clock(_Clock):mut
+	now _os_now
+	clock.at = _sat_add clock.at clock.period
+	if clock.at < now
+		clock.at += (now - clock.at + clock.period - 1) / clock.period * clock.period
+	_task_sleep (clock.at - now) _place
+
+// `n:atomic 0`: a number that tasks may change at the same time. Every operation on it is one step for all the others.
+struct:pub:racy atomic<T>
+	value(T)
+
+trait _Cell
+	pass
+
+impl<T:_Cell> atomic<T>
+	fn:pub new value(T) -> atomic<T>
+		ret atomic<T> value
+
+	fn:pub load self:ref -> T
+		ret _cell_load (_addr self.value)
+
+	fn:pub store self:ref value(T)
+		_cell_store (_addr self.value) value
+
+	// Puts the new value and gives the old one.
+	fn:pub swap self:ref value(T) -> T
+		ret _cell_put (_addr self.value) value
+
+	// Puts the new value only over the expected one and tells whether it has.
+	fn:pub replace self:ref expected(T) value(T) -> bool
+		ret _cell_swap (_addr self.value) expected value
+
+fn:inline _atomic_read<T:_Cell> cell(atomic<T>):ref -> T
+	ret _cell_load (_addr cell.value)
+
+fn:inline _atomic_write<T:_Cell> cell(atomic<T>):ref value(T)
+	_cell_store (_addr cell.value) value
+
+fn:inline _atomic_replace<T:_Cell> cell(atomic<T>):ref expected(T) value(T) -> bool
+	ret _cell_swap (_addr cell.value) expected value
+
+fn:track _atomic_plus<T:_Int> cell(atomic<T>):ref by(T)
+	drop ((_cell_add (_addr cell.value) by) + by)
+
+fn:track _atomic_minus<T:_Int> cell(atomic<T>):ref by(T)
+	drop ((_cell_sub (_addr cell.value) by) - by)
+
+fn:track _atomic_times<T:_Int> cell(atomic<T>):ref by(T)
+	place _addr cell.value
+	loop
+		old _cell_load place
+		if _cell_swap place old (old * by)
+			ret
+
+fn:track _atomic_over<T:_Int> cell(atomic<T>):ref by(T)
+	place _addr cell.value
+	loop
+		old _cell_load place
+		if _cell_swap place old (old / by)
+			ret
+
+impl<T:_Cell+Display> Display for atomic<T>
+	fn fmt self:ref out(str):mut
+		self.load.fmt out:mut
+
+impl<T:Display> Display for locked<T>
+	fn fmt self:ref out(str):mut
+		(_ref self.data).fmt out:mut

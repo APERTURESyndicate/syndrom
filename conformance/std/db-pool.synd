@@ -1,0 +1,237 @@
+// A pool of connections does the same over SQLite and over PostgreSQL: test/db-postgres.test.ts runs this once more with
+// SYNDROM_POOL_BASE.
+use std/db
+use std/net
+use std/time
+
+fn base -> str
+	ret env "SYNDROM_POOL_BASE" or "pool.db"
+
+fn:safe open size(int) -> db.Pool
+	pool db.open_pool:pass base size
+	conn pool.take:pass
+	drop (conn exec:pass "DROP TABLE IF EXISTS hits")
+	drop (conn exec:pass "CREATE TABLE hits (id int)")
+	ret pool:own
+
+fn:safe hit conn(db.Sql):mut id(int)
+	q:sql "INSERT INTO hits VALUES ({id})"
+	drop (conn exec:pass q)
+
+fn:safe hits conn(db.Sql):mut -> int
+	ret (conn one<int>:pass "SELECT count(*) FROM hits") or -1
+
+test:isolated "connections go round in turn"
+	pool open:pass 1
+	for i in 1..20
+		conn pool.take:pass
+		hit:pass conn:mut i
+	conn pool.take:pass
+	assert (hits:pass conn:mut) == 20
+	// Closing gives it back at once, and then it is not ours any more.
+	conn close:pass
+	assert (conn exec:safe "SELECT 1").is_err
+	again pool.take:pass 1_s
+	assert (hits:pass again:mut) == 20
+
+struct Crowd
+	now(atomic<int>)
+	most(atomic<int>)
+
+fn:safe visits pool(db.Pool):own crowd(shared<Crowd>):own id(int)
+	conn pool.take:pass
+	crowd.now += 1
+	if crowd.now > crowd.most
+		crowd.most = crowd.now
+	hit:pass conn:mut id
+	sleep 3
+	crowd.now -= 1
+
+test:isolated "there are no more of them than asked for"
+	pool open:pass 3
+	crowd shared.new (Crowd (atomic 0) (atomic 0))
+	jobs(list<task<result<unit, Error>>>) []
+	for i in 1..30
+		one pool clone
+		all crowd clone
+		jobs add (task visits one:own all:own i)
+	for job in jobs:own
+		await job:pass
+	// How many of them get to open before the crowd is gone depends on the computer.
+	assert crowd.most <= 3
+	conn pool.take:pass
+	assert (hits:pass conn:mut) == 30
+	_second pool.take:pass
+	_third pool.take:pass
+	match pool.take:safe 20_ms
+		ok _ -> assert false
+		err wrong -> assert wrong.code == "Timeout"
+
+fn:safe waits pool(db.Pool):own order(chan<int>):own id(int)
+	_conn pool.take:pass
+	order send:pass id
+
+test:isolated "whoever came first gets it first"
+	pool open:pass 1
+	conn pool.take:pass
+	order chan<int> 10
+	jobs(list<task<result<unit, Error>>>) []
+	for i in 1..5
+		one pool clone
+		way order clone
+		jobs add (task waits one:own way:own i)
+		sleep 2
+	conn close:pass
+	for i in 1..5
+		assert order.recv:pass == i
+	for job in jobs:own
+		await job:pass
+
+test:isolated "waiting ends at the deadline and with the task, and no connection is lost"
+	pool open:pass 1
+	conn pool.take:pass
+	watch time.start
+	match pool.take:safe 50_ms
+		ok _ -> assert false
+		err wrong -> assert wrong.code == "Timeout" and ("{wrong}" has "there are 1 in all")
+	assert watch.elapsed >= 50_ms
+	order chan<int> 10
+	one pool clone
+	way order clone
+	job task waits one:own way:own 1
+	match await job timeout 50
+		ok _ -> assert false
+		err wrong -> assert wrong.code == "Timeout"
+	conn close:pass
+	again pool.take:pass 1_s
+	assert (hits:pass again:mut) == 0
+	assert order.len == 0
+
+test:isolated "an open transaction is rolled back"
+	pool open:pass 1
+	conn pool.take:pass
+	_tx conn begin:pass
+	hit:pass conn:mut 1
+	conn close:pass
+	leaves:pass pool
+	other pool.take:pass 1_s
+	assert (hits:pass other:mut) == 0
+	tx other begin:pass
+	hit:pass other:mut 3
+	tx commit:pass
+	other close:pass
+	last pool.take:pass 1_s
+	assert (hits:pass last:mut) == 1
+
+// A transaction that outlives its connection has no power over the next user of it, and an error does not get in the way.
+fn:safe leaves pool(db.Pool):ref
+	tx(option<db.Transaction>) none
+	if pool.size == 1
+		conn pool.take:pass
+		tx = some (conn begin:pass)
+		hit:pass conn:mut 2
+		drop (conn exec:safe "SELECT нет_такого")
+	other pool.take:pass 1_s
+	mine other begin:pass
+	hit:pass other:mut 2
+	match tx:mut
+		some old -> assert (old commit:safe).is_err
+		none -> assert false
+	tx = none
+	mine rollback:pass
+	assert (hits:pass other:mut) == 0
+
+test:isolated "the next one sees nothing from the previous one"
+	pool open:pass 1
+	conn pool.take:pass
+	conn.set_timeout 1_ms
+	drop (conn exec:safe "CREATE TEMP TABLE mine (id int)")
+	conn close:pass
+	other pool.take:pass
+	drop (other exec:safe "CREATE TEMP TABLE mine (id int)")
+	assert (other query<int>:pass "SELECT id FROM mine") == []
+	other close:pass
+	last pool.take:pass
+	assert (last exec:safe "SELECT id FROM mine").is_err
+	assert (hits:pass last:mut) == 0
+
+test:isolated "a closed pool"
+	pool open:pass 1
+	conn pool.take:pass
+	order chan<int> 10
+	one pool clone
+	way order clone
+	job task waits one:own way:own 1
+	sleep 20
+	pool close
+	match await job
+		ok _ -> assert false
+		err wrong -> assert "{wrong}" has "the pool is closed"
+	match pool.take:safe
+		ok _ -> assert false
+		err wrong -> assert "{wrong}" has "the pool is closed"
+	hit:pass conn:mut 1
+	assert (hits:pass conn:mut) == 1
+
+test:isolated "a connection outlives the name of the pool"
+	conn lends:pass
+	hit:pass conn:mut 1
+	assert (hits:pass conn:mut) == 1
+
+fn:safe lends -> db.Sql
+	pool open:pass 2
+	conn pool.take:pass
+	ret conn:own
+
+fn:safe works pool(db.Pool):own from(int)
+	for i in 1..25
+		conn pool.take:pass
+		hit:pass conn:mut (from + i)
+
+test:isolated "a pool shared by threads"
+	pool open:pass 2
+	jobs(list<task<result<unit, Error>>>) []
+	for i in 1..6
+		one pool clone
+		jobs add (task:parallel works one:own (i * 100))
+	for job in jobs:own
+		await job:pass
+	conn pool.take:pass
+	assert (hits:pass conn:mut) == 150
+	assert (conn one<int>:pass "SELECT count(DISTINCT id) FROM hits") == (some 150)
+
+fn:safe asks port(int) id(int) -> str
+	ret (net.get:pass "http://127.0.0.1:{port}/hit/{id}").body clone
+
+test:isolated "a pool in a server"
+	pool open:pass 2
+	port 28231
+	task
+		server port
+			route get "/hit/{{id}}" req
+				conn pool.take:pass
+				hit:pass conn:mut (int.parse:pass (req.params get_clone "id" or "0"))
+				ret "{(hits:pass conn:mut) > 0}"
+	loop
+		match net.connect:safe "127.0.0.1" port
+			ok _ -> break
+			err _ -> sleep 10
+	jobs(list<task<result<str, Error>>>) []
+	for i in 1..20
+		jobs add (task asks port i)
+	for job in jobs:own
+		assert (await job:pass) == "true"
+	conn pool.take:pass
+	assert (hits:pass conn:mut) == 20
+
+test:isolated "what a pool cannot be"
+	for size in [0, -1, 10001]
+		match db.open_pool:safe base size
+			ok _ -> assert false
+			err wrong -> assert wrong.code == "Range"
+	for path in ["", ":memory:"]
+		match db.open_pool:safe path 2
+			ok _ -> assert false
+			err wrong -> assert "{wrong}" has "an in-memory database"
+	assert (db.open_pool:safe "нет/такой/папки.db" 2).is_err
+	assert (db.open_pool:safe "postgres://host/base" 2).is_err

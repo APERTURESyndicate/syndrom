@@ -1,0 +1,352 @@
+// The command line of a program. The compiler turns a block `cli` into a description that lies in the program and
+// into the variables of its `run`. How the words that people type are read, the help and the mistakes are here.
+
+// An `arg` or a `flag`.
+struct _CliItem
+	name(str)
+	// `-o`, `--out`, `--output`: the short one comes first. An argument has none.
+	keys(list<str>)
+	note(str)
+	// The default as the help shows it.
+	start(str)
+	// The type of a value for the help: `int`, `json|xml`.
+	kind(str)
+	// What a value has to be: `a whole number`. Without it the type itself says what is wrong.
+	wish(str)
+	bounds(str)
+	choices(list<str>)
+	isSwitch(bool)
+	isMany(bool)
+	isRequired(bool)
+
+struct _CliCommand
+	name(str)
+	note(str)
+	// Those of the program itself come first in every command, so that their numbers stay the same.
+	items(list<_CliItem>)
+	// The numbers of flags that exclude each other.
+	rivals(list<list<int>>)
+	hasRun(bool)
+
+struct _CliSpec
+	name(str)
+	version(str)
+	about(str)
+	// The first one is the program without a command.
+	commands(list<_CliCommand>)
+
+struct _CliFound
+	command(int)
+	// What was typed for every item of the command.
+	values(list<list<str>>)
+	// How many arguments have been read.
+	count(int)
+
+// Reads the command line. After a mistake, the help and the version the program ends right here.
+fn _cli_read spec(_CliSpec):ref -> _CliFound
+	found _CliFound 0 [] 0
+	_cli_open found:mut (_cli_command spec 0)
+	match _cli_take:safe spec found:mut _os_args
+		ok _ -> ret found
+		err wrong -> _cli_stop spec found.command wrong.message
+
+fn _cli_command spec(_CliSpec):ref at(int) -> _CliCommand:ref<spec>
+	ret _ref (_at spec.commands.data at)
+
+fn _cli_open found(_CliFound):mut command(_CliCommand):ref
+	while found.values.len < command.items.len
+		found.values add []
+
+fn:safe _cli_take spec(_CliSpec):ref found(_CliFound):mut words(list<str>):ref
+	at 0
+	isPlain false
+	while at < words.len
+		word _ref (_at words.data at)
+		at += 1
+		if isPlain or !(_cli_is_key word)
+			_cli_word:pass spec found:mut word
+			next
+		if word == "--"
+			isPlain = true
+			next
+		cut word._search "=" 0
+		size cut
+		if cut < 0
+			size = word.len
+		key _view word.data size
+		if key == "--help" or key == "-h" or key == "--version"
+			if cut >= 0
+				fail Error.Custom "option {key} takes no value"
+			_cli_show spec found.command key
+		command _cli_command spec found.command
+		number _cli_find command key
+		if number < 0
+			fail Error.Custom "unknown option {key}{_cli_near key (_cli_keys command)}"
+		item _ref (_at command.items.data number)
+		if cut >= 0
+			_cli_add:pass found:mut number item key (word._tail (cut + 1))
+		elif item.isSwitch
+			_cli_add:pass found:mut number item key "true"
+		elif at == words.len
+			fail Error.Custom "option {key} needs a value"
+		elif _cli_is_key (_ref (_at words.data at))
+			fail Error.Custom "option {key} needs a value; if it starts with `-`, write {key}=…"
+		else
+			_cli_add:pass found:mut number item key (_ref (_at words.data at))
+			at += 1
+	_cli_finish:pass (_cli_command spec found.command) found spec
+
+// `-` alone is a common name for the standard input, and `-5` is a number.
+fn _cli_is_key word(str):ref -> bool
+	if word.len < 2 or (word._byte 0) != 45
+		ret false
+	second word._byte 1
+	if second == 46 and word.len > 2
+		second = word._byte 2
+	ret second < 48 or second > 57
+
+fn _cli_find command(_CliCommand):ref key(str):ref -> int
+	for at, item in command.items
+		for known in item.keys
+			if known == key
+				ret at
+	ret -1
+
+fn _cli_keys command(_CliCommand):ref -> list<str>
+	keys(list<str>) ["--help", "--version"]
+	for item in command.items
+		for key in item.keys
+			keys add (key clone)
+	ret keys
+
+fn:safe _cli_add found(_CliFound):mut number(int) item(_CliItem):ref key(str):ref text(str):ref
+	values _ref_mut (_at found.values.data number)
+	if values.len > 0 and !item.isMany
+		fail Error.Custom "option {key} is given twice"
+	values._push (_str_of text.data text.len)
+
+// A word without a dash: the name of a command or an argument.
+fn:safe _cli_word spec(_CliSpec):ref found(_CliFound):mut word(str):ref
+	if found.command == 0 and spec.commands.len > 1
+		names _cli_names spec
+		for at, name in names
+			if name == word
+				found.command = at + 1
+				_cli_open found:mut (_cli_command spec found.command)
+				ret
+		fail Error.Custom "unknown command `{word}`{_cli_near word names}"
+	command _cli_command spec found.command
+	left found.count
+	for at, item in command.items
+		if item.keys.len > 0
+			next
+		if left == 0 or item.isMany
+			values _ref_mut (_at found.values.data at)
+			values._push (_str_of word.data word.len)
+			found.count += 1
+			ret
+		left -= 1
+	fail Error.Custom "unexpected argument `{word}`"
+
+fn _cli_names spec(_CliSpec):ref -> list<str>
+	names(list<str>) []
+	for at, command in spec.commands
+		if at > 0
+			names add (command.name clone)
+	ret names
+
+// What can be said only after the last word.
+fn:safe _cli_finish command(_CliCommand):ref found(_CliFound):ref spec(_CliSpec):ref
+	if !command.hasRun
+		fail Error.Custom "a command is needed: {(_cli_names spec) join ", "}"
+	missing(list<str>) []
+	for at, item in command.items
+		if item.isRequired and (_cli_count found at) == 0
+			missing add (_cli_label item)
+	if missing.len == 1
+		fail Error.Custom "missing argument {missing join ""}"
+	if missing.len > 1
+		fail Error.Custom "missing arguments: {missing join ", "}"
+	for group in command.rivals
+		given(list<str>) []
+		for number in group
+			if (_cli_count found number) > 0
+				given add (_cli_label (_ref (_at command.items.data number)))
+		if given.len > 1
+			fail Error.Custom "options cannot be used together: {given join ", "}"
+
+fn _cli_label item(_CliItem):ref -> str
+	if item.keys.len > 0
+		ret "--{item.name}"
+	ret "<{item.name}>"
+
+// The values for the variables of `run`.
+fn _cli_count found(_CliFound):ref item(int) -> int
+	values _ref (_at found.values.data item)
+	ret values.len
+
+fn _cli_text found(_CliFound):ref item(int) at(int) -> str:ref<found>
+	values _ref (_at found.values.data item)
+	ret _ref (_at values.data at)
+
+fn _cli_value<T:Parse> spec(_CliSpec):ref found(_CliFound):ref item(int) at(int) -> T
+	match T.parse:safe (_cli_text found item at)
+		ok value -> ret value
+		err wrong
+			one _ref (_at (_cli_command spec found.command).items.data item)
+			if one.wish == ""
+				_cli_stop spec found.command "{_cli_label one}: {wrong}"
+			_cli_outside spec found item at
+
+// The number of the word among those that are allowed.
+fn _cli_choice spec(_CliSpec):ref found(_CliFound):ref item(int) at(int) -> int
+	one _ref (_at (_cli_command spec found.command).items.data item)
+	text _cli_text found item at
+	for number, choice in one.choices
+		if choice == text
+			ret number
+	_cli_outside spec found item at
+
+fn:cold _cli_outside spec(_CliSpec):ref found(_CliFound):ref item(int) at(int) -> never
+	one _ref (_at (_cli_command spec found.command).items.data item)
+	text _cli_text found item at
+	_cli_stop spec found.command "{_cli_label one}: expected {_cli_wish one}, not `{text}`{_cli_near text one.choices}"
+
+fn _cli_wish item(_CliItem):ref -> str
+	if item.bounds == ""
+		ret item.wish clone
+	ret "{item.wish} {item.bounds}"
+
+fn _cli_path spec(_CliSpec):ref command(int) -> str
+	if command == 0
+		ret spec.name clone
+	ret "{spec.name} {(_cli_command spec command).name}"
+
+fn:cold _cli_stop spec(_CliSpec):ref command(int) wrong(str):ref -> never
+	path _cli_path spec command
+	out "{path}: {wrong}\nHelp: {path} --help\n"
+	_out_flush
+	_stderr_put out.data out.len
+	_exit 2
+
+// The nearest known word, one or two letters away.
+fn _cli_near word(str):ref known(list<str>):ref -> str
+	least 3
+	found ""
+	for one in known
+		size _cli_distance word one
+		if size < least and size < ((len word) max (len one))
+			least = size
+			found = one clone
+	if found == ""
+		ret ""
+	ret "; did you mean {found}?"
+
+fn _cli_distance from(str):ref to(str):ref -> int
+	row(list<int>) []
+	for at in 0..(len to)
+		row add at
+	line 0
+	for letter in from
+		before line
+		line += 1
+		_store row.data line
+		at 1
+		for other in to
+			above _load (_at row.data at)
+			cost before
+			if letter != other
+				cost += 1
+			_store (_at row.data at) (cost min ((above + 1) min ((_load (_at row.data (at - 1))) + 1)))
+			before = above
+			at += 1
+	ret _load (_at row.data (row.len - 1))
+
+fn _cli_show spec(_CliSpec):ref command(int) key(str):ref -> never
+	if key == "--version"
+		_out_put "{spec.name} {spec.version}\n"
+	else
+		_out_put (_cli_help spec command)
+	_exit 0
+
+struct _CliRow
+	left(str)
+	right(str)
+
+fn _cli_help spec(_CliSpec):ref command(int) -> str
+	one _cli_command spec command
+	path _cli_path spec command
+	out path clone
+	about one.note clone
+	if command == 0
+		out add " {spec.version}"
+		about = spec.about clone
+	if about != ""
+		out add " — {about}"
+	out add "\n\nUsage: {path} [options]"
+	commands(list<_CliRow>) []
+	if command == 0 and spec.commands.len > 1
+		hint "<command>"
+		if one.hasRun
+			hint = "[command]"
+		out add " {hint}"
+		for at, other in spec.commands
+			if at > 0
+				commands add (_CliRow (other.name clone) (other.note clone))
+	arguments(list<_CliRow>) []
+	flags(list<_CliRow>) []
+	for item in one.items
+		if item.keys.len > 0
+			flags add (_CliRow (_cli_flag_shape item) (_cli_about item))
+			next
+		shape _cli_argument_shape item
+		out add " {shape}"
+		arguments add (_CliRow shape:own (_cli_about item))
+	flags add (_CliRow "-h, --help" "Show this help")
+	flags add (_CliRow "    --version" "Show the version")
+	out add "\n"
+	_cli_put_rows out:mut "Commands" commands
+	_cli_put_rows out:mut "Arguments" arguments
+	_cli_put_rows out:mut "Options" flags
+	ret out
+
+fn _cli_put_rows out(str):mut title(str):ref rows(list<_CliRow>):ref
+	if rows.len == 0
+		ret
+	out add "\n{title}:\n"
+	width 0
+	for row in rows
+		width = width max (len row.left)
+	for row in rows
+		out add "  {row.left}{" " repeat (width - (len row.left))}  {row.right}\n"
+
+fn _cli_argument_shape item(_CliItem):ref -> str
+	more ""
+	if item.isMany
+		more = "…"
+	if item.isRequired
+		ret "<{item.name}{more}>"
+	ret "[{item.name}{more}]"
+
+fn _cli_flag_shape item(_CliItem):ref -> str
+	shape item.keys join ", "
+	if (_ref item.keys.data).starts "--"
+		shape = "    {shape}"
+	if item.isSwitch
+		ret shape
+	ret "{shape} <{item.kind}>"
+
+// The description with everything that a person has to know about the value.
+fn _cli_about item(_CliItem):ref -> str
+	more(list<str>) []
+	if item.keys.len == 0 and item.wish != ""
+		more add (_cli_wish item)
+	elif item.bounds != "" and item.choices.len == 0
+		more add (item.bounds clone)
+	if item.keys.len > 0 and item.isMany
+		more add "can be repeated"
+	if item.start != ""
+		more add "default: {item.start}"
+	if more.len == 0
+		ret item.note clone
+	ret "{item.note} ({more join "; "})"

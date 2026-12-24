@@ -1,0 +1,73 @@
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { availableParallelism, tmpdir } from "node:os";
+import { join } from "node:path";
+import { hostSystem } from "../system.ts";
+import { link } from "./build.ts";
+import { compileTests, type Warn } from "./compile.ts";
+import type { Site } from "./load.ts";
+
+export type TestResult = { title: string; file: string; line: number; isOk: boolean; ms: number; output: string };
+
+export type TestOptions = Site & { filter?: string; seed?: number; release: boolean; warn?: Warn; onResult: (result: TestResult) => void };
+
+const hangMs = 60_000;
+
+// Runs the tests of the file and of the modules it uses. Each has a process of its own: a trap ends only that test,
+// and what one test does to its memory another never sees. `known` keeps the tests of shared modules from running twice.
+export async function runTests(file: string, options: TestOptions, known: Set<string> = new Set()): Promise<TestResult[]> {
+  const { output, tests } = compileTests(file, options);
+  const wanted = tests.flatMap((test, at) => {
+    const place = `${test.span.file}:${test.span.line}`;
+    if (known.has(place) || (options.filter && !test.title.toLowerCase().includes(options.filter.toLowerCase()))) return [];
+    known.add(place);
+    return [{ ...test, at }];
+  });
+  if (wanted.length === 0) return [];
+  const dir = await mkdtemp(join(tmpdir(), "syndrom-test-"));
+  try {
+    const system = options.system ?? hostSystem;
+    const exe = join(dir, `tests${system.exe}`);
+    await link(output, exe, { release: options.release, workDir: dir, system });
+    const results: TestResult[] = [];
+    const queue = wanted.map((test, order) => ({ test, order }));
+    const finished: (TestResult | undefined)[] = wanted.map(() => undefined);
+    let shown = 0;
+    const worker = async (): Promise<void> => {
+      for (let next = queue.shift(); next; next = queue.shift()) {
+        const { test, order } = next;
+        const cwd = test.isIsolated ? join(dir, `test-${test.at}`) : (options.root ?? process.cwd());
+        if (test.isIsolated) await mkdir(cwd);
+        const run = await runOne(exe, test.at, cwd, options.seed);
+        finished[order] = { title: test.title, file: test.span.file, line: test.span.line, ...run };
+        // The results are shown in the order of the file, whichever test ends first.
+        for (let result = finished[shown]; result; result = finished[++shown]) {
+          results.push(result);
+          options.onResult(result);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(8, availableParallelism() >> 1)) }, worker));
+    return results;
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function runOne(exe: string, at: number, cwd: string, seed?: number): Promise<{ isOk: boolean; ms: number; output: string }> {
+  const env = { ...process.env, SYNDROM_TEST: `${at}`, ...(seed !== undefined && { SYNDROM_SEED: `${seed}` }) };
+  const from = performance.now();
+  const child = Bun.spawn([exe], { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  let isHung = false;
+  const timer = setTimeout(() => {
+    isHung = true;
+    child.kill();
+  }, hangMs);
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  clearTimeout(timer);
+  const output = [stdout, stderr, isHung ? `stopped: ran longer than ${hangMs / 1000} s` : ""].map((text) => text.trimEnd()).filter(Boolean);
+  return { isOk: code === 0 && !isHung, ms: performance.now() - from, output: output.join("\n") };
+}

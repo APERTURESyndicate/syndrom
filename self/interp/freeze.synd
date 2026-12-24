@@ -1,0 +1,169 @@
+// Values of the machine that become a part of the program: their bytes and the places where addresses go.
+use table
+use interp/instances
+use interp/machine as m
+use interp/memory as ram
+use llvm/layout as lay
+use sema/defs as d
+use sema/program as p
+use sema/types as t
+
+// The bytes that are being gathered; `at` is where the machine keeps the value.
+struct Draft
+	at(int)
+	bytes(list<u8>)
+	// Where an address goes, and the number of the value it leads to.
+	links(list<tuple<int, int>>)
+
+// So many values of the type in a row. The answer is their number in `Program.statics`, or the type that cannot be kept
+// in the program.
+fn:pub freeze s(p.Program):mut at(int) type(t.Type) count(int) -> result<int, t.Type>
+	key m.FrozenKey at count (type clone)
+	match s.machine.frozen.numbers get key
+		some known -> ret ok known
+		none -> pass
+	layout lay.of s.machine.layouts:mut s.defs type
+	number s.statics.len
+	s.statics add (p.StaticData [] layout.align [])
+	instances.keep_static s:mut number at
+	s.machine.frozen.numbers set key:own number
+	whole layout.size * count
+	s.machine.frozen.kept add (m.Kept at (at + whole))
+	if (is_plain type)
+		bytes at_least_one (ram.bytes_at s.machine.memory at whole):own
+		table.put s.statics:mut number (p.StaticData bytes layout.align [])
+		ret ok number
+	draft Draft at (zeros whole) []
+	for index in 0..(count - 1)
+		add_part:pass s:mut draft:mut (layout.size * index) type
+	draft.links sort
+	links(list<p.Link>) []
+	for one in draft.links
+		links add (p.Link one.0 one.1)
+	match draft:own
+		Draft _ bytes _ -> table.put s.statics:mut number (p.StaticData (at_least_one bytes:own) layout.align links)
+	ret ok number
+
+fn is_plain type(t.Type) -> bool
+	ret (t.is_number type) or (t.is_bool type)
+
+fn at_least_one bytes(list<u8>):own -> list<u8>
+	all bytes
+	if all.is_empty
+		all add 0
+	ret all
+
+fn zeros size(int) -> list<u8>
+	all(list<u8>) []
+	all reserve size
+	for _ in 1..size
+		all add 0
+	ret all
+
+// What a reference points to must itself lie in the program.
+fn:pub freeze_ref s(p.Program):mut at(int) type(t.Type) -> result<int, t.Type>
+	match type
+		t.Type.Ref inner isMut
+			to ram.int_at s.machine.memory:mut at
+			if !isMut and (is_kept s to)
+				ret freeze s:mut to inner 1
+		_ -> pass
+	ret err (type clone)
+
+fn is_kept s(p.Program) at(int) -> bool
+	for one in s.machine.frozen.kept
+		if at >= one.from and at < one.to
+			ret true
+	ret ram.is_text s.machine.memory at
+
+// Copies field by field, so that nothing gets in from the gaps between them.
+fn add_part s(p.Program):mut draft(Draft):mut offset(int) type(t.Type) -> result<unit, t.Type>
+	at draft.at + offset
+	layout lay.of s.machine.layouts:mut s.defs type
+	match type
+		t.Type.Int _ _ -> take_bits s draft:mut offset layout.size
+		t.Type.Float _ -> take_bits s draft:mut offset layout.size
+		t.Type.Bool -> take_bits s draft:mut offset layout.size
+		t.Type.Unit -> pass
+		t.Type.Ref _ _
+			number freeze_ref:pass s:mut at type
+			draft.links add (offset, number)
+		t.Type.Tuple _ -> add_fields:pass s:mut draft:mut offset type layout 0
+		t.Type.Array item _
+			step lay.size_of s.machine.layouts:mut s.defs item
+			from 0
+			while from < layout.size
+				add_part:pass s:mut draft:mut (offset + from) item
+				from += step
+		t.Type.Adt _ _ _ -> add_adt:pass s:mut draft:mut offset type layout
+		_ -> ret err (type clone)
+	ret ok unit
+
+fn take_bits s(p.Program) draft(Draft):mut from(int) size(int)
+	for index, byte in ram.bytes_at s.machine.memory (draft.at + from) size
+		table.put draft.bytes:mut (from + index) byte
+
+fn add_fields s(p.Program):mut draft(Draft):mut offset(int) type(t.Type) layout(lay.Layout) variant(int) -> result<unit, t.Type>
+	offsets(list<int>) layout.variants get_clone variant or []
+	for index, field:ref in (d.variant_types s.defs type variant)
+		add_part:pass s:mut draft:mut (offset + (offsets.(index) or 0)) field
+	ret ok unit
+
+fn add_adt s(p.Program):mut draft(Draft):mut offset(int) type(t.Type) layout(lay.Layout) -> result<unit, t.Type>
+	at draft.at + offset
+	defs s.defs clone
+	match (d.adt_of defs type)
+		some adt
+			if adt.isStd and (adt.lang == "str" or adt.lang == "list")
+				offsets(list<int>) layout.variants get_clone 0 or []
+				data offsets.0 or 0
+				length offsets.1 or 0
+				count ram.int_at s.machine.memory:mut (at + length)
+				// No capacity: the memory is not from the heap.
+				take_bits s draft:mut (offset + length) 8
+				number freeze_behind:pass s:mut (at + data) type count
+				draft.links add ((offset + data), number)
+				ret ok unit
+			if adt.isStd and adt.lang == "box"
+				number freeze_behind:pass s:mut at type 1
+				draft.links add (offset, number)
+				ret ok unit
+			// A constant lies where nobody can write, and such a number is changed through any reference to it.
+			if adt.lang == "atomic"
+				ret err (type clone)
+			variant 0
+			if adt.isEnum
+				variant = variant_at s:mut at layout.tag
+			match layout.tag
+				lay.Tag.Number from size -> take_bits s draft:mut (offset + from) size
+				_ -> pass
+			// The insides of a type of the library say nothing to the reader.
+			if adt.isStd
+				for part:ref in (d.variant_types defs type variant)
+					if (t.is_ptr part)
+						ret err (type clone)
+			add_fields:pass s:mut draft:mut offset type layout variant
+			ret ok unit
+		none -> ret err (type clone)
+
+// The values that the pointer at `at` looks at; the first field of `type` says what they are.
+fn freeze_behind s(p.Program):mut at(int) type(t.Type) count(int) -> result<int, t.Type>
+	match (d.part_type s.defs type 0 0)
+		t.Type.Ptr item
+			to ram.int_at s.machine.memory:mut at
+			ret freeze s:mut to item count
+		_ -> ret err (type clone)
+
+fn variant_at s(p.Program):mut at(int) tag(lay.Tag) -> int
+	match tag
+		lay.Tag.None -> ret 0
+		lay.Tag.Number offset size
+			value ram.int_at s.machine.memory:mut (at + offset)
+			match size
+				1 -> ret value bit_and 0xFF
+				2 -> ret value bit_and 0xFFFF
+				_ -> ret value bit_and 0xFFFFFFFF
+		lay.Tag.Niche offset empty
+			if (ram.int_at s.machine.memory:mut (at + offset)) == 0
+				ret empty
+			ret 1 - empty

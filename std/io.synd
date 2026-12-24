@@ -1,0 +1,260 @@
+// Open files and the standard streams.
+
+// An open file. Reading goes through a block of its own; writing goes straight to the system.
+struct:pub File
+	handle(ptr<u8>)
+	path(str)
+	block(ptr<u8>)
+	// What of the block is not taken yet.
+	from(int)
+	to(int)
+	isOpen(bool)
+	canRead(bool)
+	canWrite(bool)
+
+_IO_BLOCK:const 65536
+// The longest line `read_line` puts together.
+_IO_LINE:const 67108864
+
+fn:safe _io_file path(str):ref access(u32) mode(u32) canRead(bool) -> File
+	handle _os_io_open:pass path access mode
+	ret _io_of handle path canRead (access != 0x80000000)
+
+// A file that is open already.
+fn _io_of handle(ptr<u8>) path(str):ref canRead(bool) canWrite(bool) -> File
+	ret File handle (path clone) (_alloc<u8> _IO_BLOCK) 0 0 true canRead canWrite
+
+// Opens a file that is there, for reading.
+fn:pub:safe open path(str):ref -> File
+	ret _io_file:pass path 0x80000000 3 true
+
+// An empty file for writing and reading; what was there is gone.
+fn:pub:safe create path(str):ref -> File
+	ret _io_file:pass path 0xC0000000 2 true
+
+// A new file that nobody but its owner may read, for tokens and keys. One that is there already is an error: who may
+// read that was decided by somebody else.
+fn:pub:safe create_private path(str):ref -> File
+	handle _os_io_open_private:pass path
+	ret _io_of handle path true true
+
+// Every write goes to the end; a missing file is made.
+fn:pub:safe append path(str):ref -> File
+	// The right to append and nothing else, so that no seek can write over what is there.
+	ret _io_file:pass path 4 4 false
+
+impl Drop for File
+	fn drop self:mut
+		if self.isOpen
+			self.isOpen = false
+			drop (_os_io_close:safe self.handle self.path)
+		_free self.block _IO_BLOCK
+
+impl File
+	fn:safe _alive self:ref
+		if !self.isOpen
+			fail Error.IO "{self.path}: the file is already closed"
+
+	fn:pub path self:ref -> str
+		ret self.path clone
+
+	// Takes the next block from the file; false at its end.
+	fn:safe _fill self:mut -> bool
+		got _os_io_read:pass self.handle self.path self.block _IO_BLOCK
+		self.from = 0
+		self.to = got
+		ret got > 0
+
+	fn:safe _take self:mut into(buf<u8>):mut count(int) -> int
+		have (self.to - self.from) min count
+		into.items._reserve have
+		_copy_mem (_at into.items.data into.items.len) (_at self.block self.from) have
+		into.items.len += have
+		self.from += have
+		ret have
+
+	// At most `count` bytes; an empty block means the end of the file.
+	fn:pub:safe read self:mut count(int) -> buf<u8>
+		self._alive:pass:safe
+		if count < 0
+			fail Error.Range "{self.path}: cannot read {count} bytes"
+		made _buf_new<u8> 0
+		while made.items.len < count
+			if self.from == self.to
+				if !(self._fill:pass:safe)
+					break
+			drop (self._take:pass:safe made:mut (count - made.items.len))
+		ret made
+
+	// Everything from here to the end.
+	fn:pub:safe read_all self:mut -> buf<u8>
+		self._alive:pass:safe
+		made _buf_new<u8> 0
+		loop
+			if self.from == self.to
+				if !(self._fill:pass:safe)
+					break
+			drop (self._take:pass:safe made:mut (self.to - self.from))
+		ret made
+
+	// The next line without its end, `\n` or `\r\n`; none after the last one.
+	fn:pub:safe read_line self:mut -> option<str>
+		self._alive:pass:safe
+		line _str_new 0
+		hasAny false
+		loop
+			if self.from == self.to
+				if !(self._fill:pass:safe)
+					break
+			hasAny = true
+			start self.from
+			while self.from < self.to and (_load (_at self.block self.from)) != 10
+				self.from += 1
+			line._put (_at self.block start) (self.from - start)
+			if line.len > _IO_LINE
+				fail Error.Range "{self.path}: a line is longer than {_IO_LINE} bytes"
+			if self.from < self.to
+				self.from += 1
+				break
+		if !hasAny
+			ret none
+		if line.len > 0 and (line._byte (line.len - 1)) == 13
+			line.len -= 1
+		if (_utf8_until line.data line.len) < line.len
+			fail Error.Decode "{self.path}: the text is not UTF-8"
+		ret some line
+
+	// Gives back to the system what was read ahead, so that the next write goes where the reading stopped.
+	fn:safe _settle self:mut
+		if self.from < self.to and self.canRead
+			drop (_os_io_seek:pass self.handle self.path (self.from - self.to) 1)
+		self.from = 0
+		self.to = 0
+
+	fn:safe _put self:mut data(ptr<u8>) size(int)
+		self._alive:pass:safe
+		self._settle:pass:safe
+		_os_io_write:pass self.handle self.path data size
+
+	fn:pub:safe write self:mut data(buf<u8>):ref
+		self._put:pass:safe data.items.data data.items.len
+
+	fn:pub:safe write_text self:mut text(str):ref
+		self._put:pass:safe text.data text.len
+
+	// Returns when the system has put what was written on the disk.
+	fn:pub:safe flush self:mut
+		self._alive:pass:safe
+		// A file opened only for reading has nothing to flush, and the system refuses to.
+		if !self.canWrite
+			ret
+		_os_io_flush:pass self.handle self.path
+
+	// Moves to this many bytes from the start and tells where that is.
+	fn:pub:safe seek self:mut at(int) -> int
+		self._alive:pass:safe
+		if at < 0
+			fail Error.Range "{self.path}: there is nothing before the start of the file"
+		self.from = 0
+		self.to = 0
+		ret _os_io_seek:pass self.handle self.path at 0
+
+	// The place of the next byte to be read or written.
+	fn:pub:safe position self:mut -> int
+		self._alive:pass:safe
+		found _os_io_seek:pass self.handle self.path 0 1
+		ret found - (self.to - self.from)
+
+	fn:pub:safe size self:ref -> int
+		self._alive:pass:safe
+		ret _os_io_size:pass self.handle self.path
+
+	// Closing a closed file does nothing.
+	fn:pub:safe close self:mut
+		if !self.isOpen
+			ret
+		self.isOpen = false
+		self.from = 0
+		self.to = 0
+		_os_io_close:pass self.handle self.path
+
+// The next line of standard input without its end; none when the input is over.
+fn:pub:safe:cut read_line -> option<str>
+	_stdout_flush
+	ret _read_line
+
+// Bytes of standard input. They lie in the block that `read_line` reads from, so the two can take turns.
+
+fn _input_word at(int) -> ptr<int>
+	ret _word (_LINE + at)
+
+// Reads the next block when the last one is used up; false at the end of the input.
+fn _fill_input -> bool
+	if (_load (_input_word 1)) < (_load (_input_word 2))
+		ret true
+	if (_load (_input_word 0)) == 0
+		_store (_input_word 0) (_bit_cast<int, ptr<u8>> (_alloc<u8> _IO_BLOCK))
+	got _os_read_input (_bit_cast<ptr<u8>, int> (_load (_input_word 0))) _IO_BLOCK
+	_store (_input_word 1) 0
+	_store (_input_word 2) got
+	ret got > 0
+
+fn _take_input count(int) -> buf<u8>
+	made _buf_new<u8> 0
+	_lock (_word _LINE_LOCK)
+	while made.items.len < count and _fill_input
+		from _load (_input_word 1)
+		have ((_load (_input_word 2)) - from) min (count - made.items.len)
+		made.items._reserve have
+		_copy_mem (_at made.items.data made.items.len) (_at (_bit_cast<ptr<u8>, int> (_load (_input_word 0))) from) have
+		made.items.len += have
+		_store (_input_word 1) (from + have)
+	_unlock (_word _LINE_LOCK)
+	ret made
+
+// Exactly `count` bytes of standard input; there are fewer of them only when the input is over.
+fn:pub:safe:cut read count(int) -> buf<u8>
+	if count < 0
+		fail Error.Range "input: cannot read {count} bytes"
+	_stdout_flush
+	if _has_tasks
+		ret _blocking<buf<u8>> (fn => _take_input count)
+	ret _take_input count
+
+// Waits for standard input, but not longer than `ms`: true when `read` or `read_line` has something to take or the
+// input is over.
+fn:pub:cut has_input ms(int) -> bool
+	if (_load (_input_word 1)) < (_load (_input_word 2))
+		ret true
+	_stdout_flush
+	if _has_tasks
+		ret _blocking<bool> (fn => _os_io_has_input ms)
+	ret _os_io_has_input ms
+
+// Text to standard output with no line break.
+fn:pub write text(str):ref
+	_stdout_put text.data text.len
+
+fn:pub write<T:Display> value(T):ref
+	out _str_new 64
+	value.fmt out:mut
+	_stdout_put out.data out.len
+
+// Sends on what `write` has kept back.
+fn:pub flush
+	_stdout_flush
+
+fn _io_error out(str):mut
+	out._put_byte 10
+	_stdout_flush
+	_stderr_put out.data out.len
+
+fn:pub print_err text(str):ref
+	out _str_new (text.len + 1)
+	out add text
+	_io_error out:mut
+
+fn:pub print_err<T:Display> value(T):ref
+	out _str_new 64
+	value.fmt out:mut
+	_io_error out:mut

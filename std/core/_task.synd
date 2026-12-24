@@ -1,0 +1,948 @@
+// Tasks: every thread has fibers and a scheduler of its own. How it works and why - docs/design-tasks.md.
+
+// Words of a thread: runtime/tasks.ll.
+_MY_SHIELD:const 1
+_MY_TASK:const 2
+_MY_WORKER:const 3
+
+// Kinds of messages between threads.
+_WAKE:const 1
+_LOOK:const 2
+// Not from a thread but from the system: an order has been carried out.
+_ORDER:const 3
+
+struct:racy _Task
+	fiber(ptr<_Fiber>)
+	worker(ptr<_Worker>)
+	// In the queue of those that can run.
+	following(ptr<_Task>)
+	run(func<unit>)
+	refs(int)
+	// 0 - nothing, 1 - somebody has woken it, 2 - it waits for that.
+	permit(int)
+	// 0 - it runs, 1 - it has ended, otherwise the task that waits for its end.
+	link(int)
+	cancelled(int)
+	// Its word of the thread while other tasks run.
+	shield(int)
+	// Where in the source it waits.
+	place(ptr<u8>)
+	// The error it has ended with, while nobody has seen it.
+	lost(option<str>)
+	// What the profiler keeps about it: null, unless there is one.
+	profile(ptr<_Profile>)
+
+// What the system does while the task waits: the first four words are its OVERLAPPED. It lies on the stack of the task.
+struct:racy:repr_c _Order
+	words(array<int, 4>)
+	job(ptr<_Task>)
+	isDone(int)
+	// How many bytes have gone through.
+	size(int)
+
+struct:racy _Fiber
+	system(ptr<u8>)
+	job(ptr<_Task>)
+	following(ptr<_Fiber>)
+	start(func<unit>)
+
+struct:racy _Worker
+	port(ptr<u8>)
+	// The thread itself, if it is one of a pool.
+	thread(ptr<u8>)
+	first(ptr<_Task>)
+	last(ptr<_Task>)
+	// Fibers whose tasks have ended.
+	spare(ptr<_Fiber>)
+	spares(int)
+	timers(list<ptr<_Timer>>)
+	// Orders to the system that it has not carried out yet.
+	pending(int)
+	turns(int)
+	// Orders that were carried out at once.
+	quick(int)
+	// The queue it takes new tasks from; the thread of `main` has none.
+	pool(ptr<_Pool>)
+	isIdle(bool)
+	following(ptr<_Worker>)
+	start(func<unit>)
+
+struct:racy _Timer
+	at(int)
+	// Its place among the timers of the worker; below zero when it is not there.
+	index(int)
+	job(ptr<_Task>)
+
+// Threads that take new tasks from one queue: those of `task:parallel` and those for calls that block.
+struct:racy _Pool
+	lock(int)
+	first(ptr<_Task>)
+	last(ptr<_Task>)
+	idle(ptr<_Worker>)
+	count(int)
+	limit(int)
+
+fn _new<T> value(T):take -> ptr<T>
+	made _alloc<T> 1
+	_store made value
+	ret made
+
+fn:inline _word at(int) -> ptr<int>
+	ret _ptr_cast<int, u64> (_at _globals at)
+
+fn:inline _is_same<T> a(ptr<T>) b(ptr<T>) -> bool
+	ret (_bit_cast<int, ptr<T>> a) == (_bit_cast<int, ptr<T>> b)
+
+fn _nothing
+	pass
+
+fn:inline _has_threads -> bool
+	ret (_load (_word _THREADS)) != 0
+
+// Locks that are held for a few steps and never while waiting. One thread needs none.
+fn:inline _lock place(ptr<int>)
+	if _has_tasks
+		if _has_threads
+			_os_lock place
+
+fn:inline _unlock place(ptr<int>)
+	if _has_tasks
+		if _has_threads
+			_os_unlock place
+
+// The task that runs now.
+fn:inline _here -> ptr<_Task>
+	word _load (_at _words _MY_TASK)
+	if word == 0
+		ret _enter (_null<_Pool>) _os_port_new
+	ret _bit_cast<ptr<_Task>, int> word
+
+// Makes the thread a worker, and what runs on it now the first of its tasks.
+fn:inline _my_worker -> ptr<_Worker>
+	ret _bit_cast<ptr<_Worker>, int> (_load (_at _words _MY_WORKER))
+
+fn:cold _enter pool(ptr<_Pool>) port(ptr<u8>) -> ptr<_Task>
+	nobody _null<_Task>
+	thread _null<u8>
+	if !(_is_null pool)
+		thread = _os_thread_me
+	worker _new (_Worker port thread nobody nobody (_null<_Fiber>) 0 [] 0 0 0 pool false (_null<_Worker>) _nothing)
+	fiber _new (_Fiber _os_fiber_here nobody (_null<_Fiber>) _nothing)
+	job _new (_Task fiber worker nobody _nothing 1 0 0 0 0 (_null<u8>) none (_null<_Profile>))
+	_store (_at _words _MY_TASK) (_bit_cast<int, ptr<_Task>> job)
+	_store (_at _words _MY_WORKER) (_bit_cast<int, ptr<_Worker>> worker)
+	if _is_null pool
+		_store (_word _ROOT) (_bit_cast<int, ptr<_Task>> job)
+		_store (_word _BUSY) 1
+	ret job
+
+impl _Task
+	fn:inline _permit self:ref -> ptr<int>
+		ret _addr self.permit
+
+	fn:inline _link self:ref -> ptr<int>
+		ret _addr self.link
+
+	fn:inline _cancelled self:ref -> ptr<int>
+		ret _addr self.cancelled
+
+	// Keeps what the thread knows about the task while others run on it.
+	fn:inline _give_way self:mut
+		self.shield = _load (_at _words _MY_SHIELD)
+		if _is_profiled
+			if !(_is_null self.profile)
+				(_ref_mut self.profile)._pause
+
+fn _hold job(ptr<_Task>)
+	drop (_atomic_add (_addr (_ref job).refs) 1)
+
+fn _let_go job(ptr<_Task>)
+	if (_atomic_add (_addr (_ref job).refs) -1) == 1
+		_drop_at job
+		_free job 1
+
+fn:inline _follow job(ptr<_Task>) by(ptr<_Task>)
+	one _ref_mut job
+	one.following = by
+
+impl _Worker
+	fn _put_last self:mut job(ptr<_Task>)
+		_follow job (_null<_Task>)
+		if _is_null self.first
+			self.first = job
+		else
+			_follow self.last job
+		self.last = job
+
+	fn _put_first self:mut job(ptr<_Task>)
+		_follow job self.first
+		if _is_null self.first
+			self.last = job
+		self.first = job
+
+	fn _take self:mut -> ptr<_Task>
+		self.turns += 1
+		// Those who are always ready must not keep the others from being woken.
+		if self.turns % 64 == 0
+			self._look_around
+		job self.first
+		if _is_null job
+			if !(_is_null self.pool)
+				ret self._take_new
+			ret job
+		self.first = (_ref job).following
+		ret job
+
+	// The next of the parallel tasks that nobody has begun.
+	fn _take_new self:mut -> ptr<_Task>
+		pool _ref_mut self.pool
+		_lock (_addr pool.lock)
+		job pool.first
+		if !(_is_null job)
+			pool.first = (_ref job).following
+		_unlock (_addr pool.lock)
+		if !(_is_null job)
+			one _ref_mut job
+			one.worker = _addr_mut self:mut
+		ret job
+
+	fn _fiber self:mut -> ptr<_Fiber>
+		spare self.spare
+		if !(_is_null spare)
+			self.spare = (_ref spare).following
+			self.spares -= 1
+			ret spare
+		made _new (_Fiber (_null<u8>) (_null<_Task>) (_null<_Fiber>) _nothing)
+		fiber _ref_mut made
+		fiber.start = (fn => _live made)
+		fiber.system = _os_fiber_new (_addr<func<unit>> fiber.start)
+		ret made
+
+	// Keeps the fiber that this runs on for the next task.
+	fn _keep self:mut fiber(ptr<_Fiber>)
+		if self.spares >= 256
+			extra self.spare
+			self.spare = (_ref extra).following
+			self.spares -= 1
+			_os_fiber_free (_ref extra).system
+			_drop_at extra
+			_free extra 1
+		one _ref_mut fiber
+		one.following = self.spare
+		self.spare = fiber
+		self.spares += 1
+
+	// Timers: a heap with the nearest one at the top.
+	fn _set self:mut timer(ptr<_Timer>)
+		self.timers._push timer
+		self._lift (self.timers.len - 1)
+
+	fn _put_timer self:mut at(int) timer(ptr<_Timer>)
+		_store (_at self.timers.data at) timer
+		one _ref_mut timer
+		one.index = at
+
+	fn _lift self:mut from(int)
+		at from
+		timer _load (_at self.timers.data at)
+		while at > 0
+			above _load (_at self.timers.data ((at - 1) / 2))
+			if (_ref above).at <= (_ref timer).at
+				break
+			self._put_timer at above
+			at = (at - 1) / 2
+		self._put_timer at timer
+
+	fn _sink self:mut from(int)
+		at from
+		size self.timers.len
+		timer _load (_at self.timers.data at)
+		loop
+			below at * 2 + 1
+			if below >= size
+				break
+			if below + 1 < size
+				one _load (_at self.timers.data below)
+				two _load (_at self.timers.data (below + 1))
+				if (_ref two).at < (_ref one).at
+					below += 1
+			nearest _load (_at self.timers.data below)
+			if (_ref timer).at <= (_ref nearest).at
+				break
+			self._put_timer at nearest
+			at = below
+		self._put_timer at timer
+
+	fn _unset self:mut timer(ptr<_Timer>)
+		at (_ref timer).index
+		if at < 0
+			ret
+		one _ref_mut timer
+		one.index = -1
+		self.timers.len -= 1
+		size self.timers.len
+		if at == size
+			ret
+		self._put_timer at (_load (_at self.timers.data size))
+		self._sink at
+		self._lift at
+
+	// Wakes those whose time has come.
+	fn _fire self:mut now(int)
+		while self.timers.len > 0
+			timer _load self.timers.data
+			if (_ref timer).at > now
+				ret
+			self._unset timer
+			_wake (_ref timer).job
+
+	fn _look_around self:mut
+		if self.timers.len > 0
+			self._fire _os_now
+		if _has_threads or self.pending > 0
+			self._receive 0 false
+
+	// Takes the messages that have come, waiting for the first one if need be. `isOut`: the worker has not been
+	// counted among the busy; it is one of them again before the messages stop to count.
+	fn _receive self:mut ms(int) isOut(bool)
+		events(array<int, 64>)
+		data events._first
+		got _os_port_wait self.port data 16 ms
+		if isOut
+			drop (_atomic_add (_word _BUSY) 1)
+		at 0
+		// Messages of other threads; each of them has counted its receiver among the busy.
+		sent 0
+		while at < got
+			kind _load (_at data (at * 4))
+			what _load (_at data (at * 4 + 1))
+			if kind == _ORDER
+				_carried_out what (_and<int> (_load (_at data (at * 4 + 3))) 0xFFFFFFFF)
+			else
+				sent += 1
+				if kind == _WAKE
+					self._put_last (_bit_cast<ptr<_Task>, int> what)
+			at += 1
+		if sent > 0
+			drop (_atomic_add (_word _BUSY) (-sent))
+
+	// There is nothing to run: waits until there may be.
+	fn _wait self:mut
+		now 0
+		if self.timers.len > 0
+			now = _os_now
+			self._fire now
+			if !(_is_null self.first)
+				ret
+		_out_flush
+		isTimed self.timers.len > 0
+		until 0
+		if isTimed
+			until = (_ref (_load self.timers.data)).at
+		if !_has_threads and self.pending == 0
+			if !isTimed
+				_stuck
+			_os_sleep_ns (until - now)
+			ret
+		if !(_is_null self.pool) and !(_go_idle (_addr_mut self:mut))
+			ret
+		ms -1
+		if isTimed
+			ms = (until - now + 999999) / 1000000
+		// Whoever waits for others alone is not busy; when nobody is, nobody will ever wake anyone.
+		isOut !isTimed and self.pending == 0
+		if isOut
+			if (_atomic_add (_word _BUSY) -1) == 1
+				_stuck
+		self._receive ms isOut
+		if !(_is_null self.pool)
+			_leave_idle (_addr_mut self:mut)
+
+// Nobody can go on. The place is where the first task waits: it is the one that keeps the program running.
+fn:cold _stuck
+	root _bit_cast<ptr<_Task>, int> (_load (_word _ROOT))
+	_trap_at "deadlock: every task is waiting" (_ref root).place
+
+// Goes on with the next task that can run; comes back when it is the turn of this fiber again.
+fn _switch worker(ptr<_Worker>) mine(ptr<_Fiber>)
+	owner _ref_mut worker
+	loop
+		job owner._take
+		if !(_is_null job)
+			_resume job mine
+			ret
+		owner._wait
+
+fn _resume job(ptr<_Task>) mine(ptr<_Fiber>)
+	one _ref_mut job
+	if _is_null one.fiber
+		one.fiber = (_ref_mut one.worker)._fiber
+		fiber _ref_mut one.fiber
+		fiber.job = job
+	_store (_at _words _MY_TASK) (_bit_cast<int, ptr<_Task>> job)
+	if _is_profiled
+		if !(_is_null one.profile)
+			(_ref_mut one.profile)._resume
+	if !(_is_same one.fiber mine)
+		_os_fiber_switch (_ref one.fiber).system
+
+// What every fiber does: one task after another.
+fn _live fiber(ptr<_Fiber>)
+	_os_fiber_guard
+	loop
+		job (_ref fiber).job
+		worker (_ref job).worker
+		_carry_out job
+		(_ref_mut worker)._keep fiber
+		_switch worker fiber
+
+fn _carry_out job(ptr<_Task>)
+	_store (_at _words _MY_SHIELD) 0
+	one _ref_mut job
+	if (_atomic_load one._cancelled) == 0
+		drop (_run one.run)
+	// What the task has captured is released here, where a release may still wait.
+	one.run = _nothing
+	if _is_profiled
+		_profile_free one.profile
+	waiting _atomic_put one._link 1
+	if waiting != 0
+		other _bit_cast<ptr<_Task>, int> waiting
+		_wake other
+		_let_go other
+	_let_go job
+
+// Lets the task go on, or keeps it from its next wait. It may look for nothing: whoever waits checks what for.
+fn _wake job(ptr<_Task>)
+	permit (_ref job)._permit
+	loop
+		if (_atomic_load permit) == 2
+			if _atomic_swap permit 2 0
+				_make_ready job
+				ret
+		elif _atomic_put_if_free permit
+			ret
+
+fn _atomic_put_if_free permit(ptr<int>) -> bool
+	if (_atomic_load permit) == 1
+		ret true
+	ret _atomic_swap permit 0 1
+
+fn _make_ready job(ptr<_Task>)
+	worker (_ref job).worker
+	if _is_same worker _my_worker
+		(_ref_mut worker)._put_last job
+		ret
+	drop (_atomic_add (_word _BUSY) 1)
+	_os_port_post (_ref worker).port _WAKE (_ptr_cast<u8, _Task> job)
+
+// Waits until somebody wakes the task.
+fn _park place(ptr<u8>)
+	me _here
+	one _ref_mut me
+	if !(_atomic_swap one._permit 0 2)
+		_atomic_store one._permit 0
+		ret
+	one.place = place
+	one._give_way
+	_switch one.worker one.fiber
+	_store (_at _words _MY_SHIELD) one.shield
+
+// Lets others run and goes on after them.
+fn _step_aside
+	me _here
+	one _ref_mut me
+	one._give_way
+	(_ref_mut one.worker)._put_last me
+	_switch one.worker one.fiber
+	_store (_at _words _MY_SHIELD) one.shield
+
+// After `exit` the program releases what it has, but a task that never waits must not keep it for ever.
+fn _quit_later code(int)
+	start _new<func<unit>> (fn => _quit_after code)
+	_os_thread_start start
+
+fn _quit_after code(int)
+	_os_sleep_ns 5000000000
+	_exit code
+
+// Whether the task has been cancelled and nothing keeps it from leaving at once.
+fn _must_leave -> bool
+	if (_load (_at _words _MY_SHIELD)) != 0
+		ret false
+	ret (_atomic_load (_ref _here)._cancelled) != 0
+
+// A place where a cancelled task ends.
+fn:cut _cut_here
+	if _must_leave
+		_raise
+
+// The same between two steps of a long piece of work inside `_blocking`, which nobody can leave in the middle.
+fn:safe _go_on
+	if _has_tasks and _must_leave
+		fail Error.TaskCancelled "the task is cancelled"
+
+// A word that stops being zero when the task has to leave, for calls to the system that watch one.
+fn _leave_word -> ptr<int>
+	if (_load (_at _words _MY_SHIELD)) != 0
+		ret _null<int>
+	ret (_ref _here)._cancelled
+
+fn _new_task run(func<unit>):take worker(ptr<_Worker>) -> ptr<_Task>
+	// One owner is the handle, the other is the task itself while it runs.
+	ret _new (_Task (_null<_Fiber>) worker (_null<_Task>) run 2 0 0 0 0 (_null<u8>) none (_null<_Profile>))
+
+// Begins the task at once; whoever has started it goes on at its first wait.
+fn _start run(func<unit>):take -> ptr<_Task>
+	me _here
+	one _ref_mut me
+	job _new_task run one.worker
+	one._give_way
+	(_ref_mut one.worker)._put_first me
+	_resume job one.fiber
+	_store (_at _words _MY_SHIELD) one.shield
+	ret job
+
+// One pool is for `task:parallel`, the other for calls that block their thread.
+fn _pool at(int) limit(int) -> ptr<_Pool>
+	place _word at
+	word _atomic_load place
+	if word != 0
+		ret _bit_cast<ptr<_Pool>, int> word
+	_store (_word _THREADS) 1
+	_os_timers_exact
+	made _new (_Pool 0 (_null<_Task>) (_null<_Task>) (_null<_Worker>) 0 (limit max 1))
+	if _atomic_swap place 0 (_bit_cast<int, ptr<_Pool>> made)
+		ret made
+	_free made 1
+	ret _bit_cast<ptr<_Pool>, int> (_atomic_load place)
+
+fn _start_parallel run(func<unit>):take -> ptr<_Task>
+	ret _start_in (_pool _POOL _os_processors) run
+
+fn _start_in to(ptr<_Pool>) run(func<unit>):take -> ptr<_Task>
+	drop _here
+	job _new_task run (_null<_Worker>)
+	pool _ref_mut to
+	lock _addr pool.lock
+	_lock lock
+	if _is_null pool.first
+		pool.first = job
+	else
+		_follow pool.last job
+	pool.last = job
+	idle pool.idle
+	isNew false
+	if !(_is_null idle)
+		one _ref_mut idle
+		pool.idle = one.following
+		one.isIdle = false
+	elif pool.count < pool.limit
+		pool.count += 1
+		isNew = true
+	_unlock lock
+	if !(_is_null idle)
+		drop (_atomic_add (_word _BUSY) 1)
+		_os_port_post (_ref idle).port _LOOK (_null<u8>)
+	elif isNew
+		drop (_atomic_add (_word _BUSY) 1)
+		start _new<func<unit>> (fn => _serve to)
+		_os_thread_start start
+	ret job
+
+// The first fiber of a thread of the pool: it has no task and only passes the turn to those that have.
+fn _serve pool(ptr<_Pool>)
+	port _port_in pool
+	if _is_null port
+		ret
+	one _ref (_enter pool port)
+	loop
+		_switch one.worker one.fiber
+
+// A server with more connections than files must outlive that, so a new thread tries again until some are closed. Null
+// when the others have taken all the work meanwhile: then it is not needed.
+fn _port_in pool(ptr<_Pool>) -> ptr<u8>
+	seen _null<_Task>
+	since _os_now
+	loop
+		port _os_port_try
+		if !(_is_null port)
+			ret port
+		job _first_or_leave pool
+		if _is_null job
+			ret port
+		now _os_now
+		if !(_is_same job seen)
+			seen = job
+			since = now
+		elif now - since > 10000000000
+			_trap "too many open files"
+		_os_sleep_ns 5000000
+
+// The first task that nobody has begun. When there is none, the thread that asks is not counted any more.
+fn _first_or_leave pool(ptr<_Pool>) -> ptr<_Task>
+	own _ref_mut pool
+	_lock (_addr own.lock)
+	job own.first
+	if _is_null job
+		own.count -= 1
+	_unlock (_addr own.lock)
+	if _is_null job
+		if (_atomic_add (_word _BUSY) -1) == 1
+			_stuck
+	ret job
+
+// Returns false when there is a new task to take.
+fn _go_idle worker(ptr<_Worker>) -> bool
+	one _ref_mut worker
+	pool _ref_mut one.pool
+	lock _addr pool.lock
+	_lock lock
+	isFree _is_null pool.first
+	if isFree and !one.isIdle
+		one.isIdle = true
+		one.following = pool.idle
+		pool.idle = worker
+	_unlock lock
+	ret isFree
+
+fn _leave_idle worker(ptr<_Worker>)
+	one _ref_mut worker
+	pool _ref_mut one.pool
+	lock _addr pool.lock
+	_lock lock
+	if one.isIdle
+		one.isIdle = false
+		if _is_same pool.idle worker
+			pool.idle = one.following
+		else
+			before pool.idle
+			while !(_is_same (_ref before).following worker)
+				before = (_ref before).following
+			link _ref_mut before
+			link.following = one.following
+	_unlock lock
+
+fn _cancel job(ptr<_Task>)
+	if (_atomic_put (_ref job)._cancelled 1) == 0
+		_wake job
+
+// Waits for the end of the task. `isFirm`: whatever happens; otherwise until this task is cancelled or the timer
+// goes off as well. Returns whether the task has ended.
+fn _join job(ptr<_Task>) place(ptr<u8>) isFirm(bool) timer(ptr<_Timer>) -> bool
+	link (_ref job)._link
+	me _here
+	mine _bit_cast<int, ptr<_Task>> me
+	loop
+		seen _atomic_load link
+		if seen == 1
+			ret true
+		if seen == 0
+			_hold me
+			if !(_atomic_swap link 0 mine)
+				_let_go me
+				next
+		if !isFirm
+			if _must_leave
+				ret false
+			if !(_is_null timer)
+				if (_ref timer).index < 0
+					ret false
+		_park place
+
+// The same for a task that is leaving already.
+fn _join_until job(ptr<_Task>) place(ptr<u8>) timer(_Timer):mut -> bool
+	words _words
+	_store (_at words _MY_SHIELD) ((_load (_at words _MY_SHIELD)) + 1)
+	isOver _join job place false (_addr timer)
+	_store (_at words _MY_SHIELD) ((_load (_at words _MY_SHIELD)) - 1)
+	ret isOver
+
+fn _timer_after ns(int) -> _Timer
+	ret _Timer (_sat_add _os_now ns) (-1) _here
+
+impl _Timer
+	fn _set self:mut
+		(_ref_mut (_ref _here).worker)._set (_addr_mut self:mut)
+
+impl Drop for _Timer
+	fn drop self:mut
+		if self.index >= 0
+			(_ref_mut (_ref _here).worker)._unset (_addr_mut self:mut)
+
+fn:cut _task_sleep ns(int) place(ptr<u8>)
+	_cut_here
+	if ns == 0
+		_step_aside
+		_cut_here
+		ret
+	timer _timer_after ns
+	timer._set
+	while timer.index >= 0 and !_must_leave
+		_park place
+	_cut_here
+
+// The same without leaving: whoever calls it looks at `_must_leave` itself.
+fn _nap ns(int)
+	if !_has_tasks
+		_os_sleep_ns ns
+		ret
+	timer _timer_after ns
+	timer._set
+	while timer.index >= 0 and !_must_leave
+		_park (_null<u8>)
+
+// Orders to the system: the task gives one, waits, and reads what has come of it. The task may be gone as soon as it sees
+// that the order is done, so whoever carries it out holds the task until it has been woken. That may be another thread and
+// happen before the order has even been given to the end, so the task is held from the start.
+fn _order_new -> _Order
+	words(array<int, 4>)
+	_hold _here
+	ret _Order words _here 0 0
+
+// The order has not been given after all, or there was nothing to wait for.
+fn:inline _order_free order(_Order):mut
+	_let_go order.job
+
+fn _carried_out what(int) size(int)
+	order _ref_mut (_bit_cast<ptr<_Order>, int> what)
+	job order.job
+	order.size = size
+	_atomic_store (_addr order.isDone) 1
+	_wake job
+	_let_go job
+
+// Waits until the system is done with the order; it is called off when the task is cancelled or the timer goes off.
+fn:cut _obey order(_Order):mut file(ptr<u8>) timer(ptr<_Timer>) place(ptr<u8>)
+	worker _ref_mut _my_worker
+	worker.pending += 1
+	isCalledOff false
+	while (_atomic_load (_addr order.isDone)) == 0
+		if !isCalledOff and (_must_leave or (_is_out timer))
+			isCalledOff = true
+			_os_call_off file (_ptr_cast<u8, _Order> (_addr_mut order:mut))
+		_park place
+	worker.pending -= 1
+	_cut_here
+
+fn _is_out timer(ptr<_Timer>) -> bool
+	ret !(_is_null timer) and (_ref timer).index < 0
+
+// Whether nothing but this task has anything to do or to wait for in the whole program.
+fn _is_alone -> bool
+	one _ref _my_worker
+	ret !_has_threads and (_is_null one.first) and one.timers.len == 0 and one.pending == 0
+
+// Runs a call that blocks its thread on a thread made for that, so that other tasks go on meanwhile. The body may ask
+// `_must_leave`: it answers for the task that waits here.
+fn:cut _blocking<T> body(func<T>):take -> T
+	ret _aside<T> body true
+
+// `isCalledOff`: the call to the system that keeps the thread is called off when the task is cancelled. A library that
+// takes such an end for a broken disk has to look at `_must_leave` itself.
+fn:cut _aside<T> body(func<T>):take isCalledOff(bool) -> T
+	drop _here
+	_cut_here
+	if _is_alone
+		ret body
+	slot _new<option<T>> none
+	bill _null<int>
+	if _is_profiled
+		bill = _bill_new
+	run(func<unit>) (fn capture [body:own] => _fill_there slot body bill)
+	core _start_in (_pool _HELPERS 64) run
+	if !(_join core _place false (_null<_Timer>))
+		_cancel core
+		isOver false
+		if !isCalledOff
+			isOver = _join core _place true (_null<_Timer>)
+		// The thread may be about to begin the call that keeps it, so it is told more than once.
+		while !isOver
+			helper (_ref core).worker
+			if !(_is_null helper)
+				_os_thread_call_off (_ref helper).thread
+			timer _timer_after 20000000
+			timer._set
+			isOver = _join_until core _place timer:mut
+	made _load slot
+	_free slot 1
+	_let_go core
+	if _is_profiled
+		_profile_pay bill
+	_cut_here
+	match made:own
+		some value -> ret value:own
+		none -> _trap "a call without a result"
+
+fn:cut _fill_there<T> slot(ptr<option<T>>) body(func<T>):ref bill(ptr<int>)
+	if _is_profiled
+		_counted _bill_open bill
+		_fill slot body
+	else
+		_fill slot body
+
+// A task that somebody owns: it does not outlive its handle.
+struct:pub _Job<T>
+	core(ptr<_Task>)
+	slot(ptr<option<T>>)
+
+fn:cut _spawn<T> body(func<T>):take isParallel(bool) -> _Job<T>
+	slot _new<option<T>> none
+	run(func<unit>) (fn capture [body:own] => _fill slot body)
+	if isParallel
+		ret _Job<T> (_start_parallel run) slot
+	ret _Job<T> (_start run) slot
+
+// A task runs once, so what it has captured by `:own` can leave the closure.
+fn _take_given<T> held(option<T>):mut -> T
+	match held.take
+		some value -> ret value:own
+		none -> _trap "a task has been started twice"
+
+fn:cut _fill<T> slot(ptr<option<T>>) body(func<T>):ref
+	made body
+	_store slot (some made:own)
+
+// The same with a body that may fail: its error is seen by whoever awaits it.
+fn:cut _spawn_safe<T> body(func<result<T, Error>>):take isParallel(bool) -> _Job<result<T, Error>>
+	slot _new<option<result<T, Error>>> none
+	run(func<unit>) (fn capture [body:own] => _fill_safe slot body)
+	if isParallel
+		ret _Job<result<T, Error>> (_start_parallel run) slot
+	ret _Job<result<T, Error>> (_start run) slot
+
+fn:cut _fill_safe<T> slot(ptr<option<result<T, Error>>>) body(func<result<T, Error>>):ref
+	made(result<T, Error>) body
+	match made
+		ok _ -> pass
+		err wrong
+			me _ref_mut _here
+			me.lost = some "{wrong}"
+	_store slot (some made:own)
+
+fn:cold _say_lost core(ptr<_Task>)
+	if (_atomic_load (_ref _here)._cancelled) != 0
+		ret
+	match (_ref core).lost
+		some text
+			line "task failed: {text}\n"
+			_stderr_put line.data line.len
+		none -> pass
+
+impl<T> Drop for _Job<T>
+	fn drop self:mut
+		if (_atomic_load (_ref self.core)._link) != 1
+			_cancel self.core
+			drop (_join self.core (_ref self.core).place true (_null<_Timer>))
+		_say_lost self.core
+		_drop_at self.slot
+		_free self.slot 1
+		_let_go self.core
+
+// What has come of the task; it has ended.
+fn _result_of<T> job(_Job<T>):ref -> result<T, Error>
+	core _ref_mut job.core
+	core.lost = none
+	made _load job.slot
+	_store job.slot none
+	match made:own
+		some value -> ret ok value:own
+		none -> ret err (Error.TaskCancelled "the task is cancelled")
+
+fn:cut:track _await<T> job(_Job<T>):take -> result<T, Error>
+	if !(_join job.core _place false (_null<_Timer>))
+		_raise
+	ret _result_of job
+
+fn:cut:track _await_for<T> job(_Job<T>):take ns(int) -> result<T, Error>
+	timer _timer_after ns
+	timer._set
+	if !(_join job.core _place false (_addr timer))
+		_cut_here
+		ret err (Error.Timeout "the task did not finish within {duration ns}")
+	ret _result_of job
+
+fn _flat<T> made(result<result<T, Error>, Error>):take -> result<T, Error>
+	match made:own
+		ok inner -> ret inner:own
+		err wrong -> ret err wrong:own
+
+fn:track _ms_to_ns ms(int) -> int
+	if ms < 0
+		_trap "negative time"
+	ret (ms min 9000000000000) * 1000000
+
+fn:track _time_to_ns time(duration) -> int
+	if time.ns < 0
+		_trap "negative time"
+	ret time.ns
+
+// Tasks without a handle: they end together with the statement of the function that has started them.
+struct _Children
+	all(list<ptr<_Task>>)
+	// How many there may be before those that have ended are thrown out.
+	limit(int)
+
+fn _children_new -> _Children
+	ret _Children [] 16
+
+fn:cut:track _adopt children(_Children):mut body(func<result<unit, Error>>):take isParallel(bool)
+	place _place
+	run(func<unit>) (fn capture [body:own] => _must_do body place)
+	if children.all.len >= children.limit
+		children._sweep
+	job _null<_Task>
+	if isParallel
+		job = _start_parallel run
+	else
+		job = _start run
+	children.all._push job
+
+fn:cut _must_do body(func<result<unit, Error>>):ref place(ptr<u8>)
+	match body
+		ok _ -> pass
+		err wrong -> _trap_at "task failed: {wrong}" place
+
+impl _Children
+	fn _sweep self:mut
+		kept 0
+		at 0
+		while at < self.all.len
+			job _load (_at self.all.data at)
+			if (_atomic_load (_ref job)._link) == 1
+				_let_go job
+			else
+				_store (_at self.all.data kept) job
+				kept += 1
+			at += 1
+		self.all.len = kept
+		self.limit = kept * 2 + 16
+
+impl Drop for _Children
+	fn drop self:mut
+		at 0
+		while at < self.all.len
+			job _load (_at self.all.data at)
+			if (_atomic_load (_ref job)._link) != 1
+				_cancel job
+			at += 1
+		at = 0
+		while at < self.all.len
+			job _load (_at self.all.data at)
+			drop (_join job (_ref job).place true (_null<_Timer>))
+			_let_go job
+			at += 1
+
+// What may go to another thread. The compiler tells by the fields; those that own memory say it themselves.
+impl Send for str
+impl Sync for str
+impl<T:Send> Send for list<T>
+impl<T:Sync> Sync for list<T>
+impl<T:Send> Send for buf<T>
+impl<T:Sync> Sync for buf<T>
+impl<T:Send> Send for set<T>
+impl<T:Sync> Sync for set<T>
+impl<K:Send, V:Send> Send for map<K, V>
+impl<K:Sync, V:Sync> Sync for map<K, V>
+impl<T:Send> Send for box<T>
+impl<T:Sync> Sync for box<T>

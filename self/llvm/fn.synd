@@ -1,0 +1,362 @@
+// The body of one function: its frame, its statements and the ends of its blocks.
+use diag
+use table
+use wide
+use llvm/call as calls
+use llvm/cuts
+use llvm/intrinsics
+use llvm/layout as lay
+use llvm/module as m
+use llvm/value as v
+use parse/ast
+use sema/defs as d
+use sema/program as p
+use sema/solve
+use sema/types as t
+use sir/glue as g
+use sir/sir as mid
+
+// A parameter that comes in registers is put into its variable first of all.
+struct Entry
+	ll(str)
+	value(str)
+	to(v.Address)
+
+fn:pub emit_fn e(m.Emitter):mut s(p.Program):mut it(m.Instance)
+	sir it.sir clone
+	subst t.subst_of sir.typeParams it.typeArgs
+	module d.module_at s.defs sir.module
+	isChecked it.to.signature.isTracked or !(module.path starts "std/core/")
+	e.code = m.Code (it.to clone) (it.typeArgs clone) subst "" "" [] [] [] 0 isChecked none
+	isMain it.to.symbol == "@syn_main"
+	takes open_frame e:mut s:mut sir
+	for at, block:ref in sir.blocks
+		e.code.lines add "b{at}:\n"
+		e.code.lastCall = none
+		for stmt:ref in block.stmts
+			statement e:mut s:mut stmt
+		terminator e:mut s:mut block.term isMain
+	kind 0
+	if sir.isClosure
+		kind = 1
+	match sir.decl
+		some id
+			markers d.fn_at s.defs id
+			if (d.has_marker markers "cold")
+				kind = 2
+			elif (d.has_marker markers "inline")
+				kind = 1
+		none -> pass
+	linkage "internal "
+	if isMain
+		linkage = ""
+	gives m.return_type (v.layout_of e:mut s it.to.signature.gives)
+	head "define {linkage}{gives} {it.to.symbol}({takes}) #{kind} {{\nentry:\n"
+	head add e.code.allocas
+	before head.bytes
+	marks(list<m.Mark>) []
+	for mark in e.code.marks
+		marks add (m.Mark (mark.from + before) (mark.to + before) mark.site mark.kind)
+	head add e.code.lines
+	head add "}}"
+	e.parts add (m.Part head marks)
+
+// Gives every variable its place; what comes back is how the parameters are declared.
+fn open_frame e(m.Emitter):mut s(p.Program):mut sir(mid.SirFn) -> str
+	takes(list<str>) []
+	entries(list<Entry>) []
+	for id, local:ref in sir.locals
+		type v.mono e local.type
+		layout v.layout_of e:mut s type
+		isParam id > 0 and id <= sir.paramCount
+		if layout.size > 0 and layout.pieces.is_none and (isParam or id == 0)
+			name "%ret"
+			role "sret([{layout.size} x i8]) "
+			if id > 0
+				name = "%a{id}"
+				role = ""
+			takes add "ptr {role}noalias nonnull align {layout.align} dereferenceable({layout.size}) {name}"
+			e.code.places add name:own
+			e.code.types add type:own
+			next
+		name "%l{id}"
+		kind(str) layout.scalar clone or "[{layout.size} x i8]"
+		e.code.allocas add "  {name} = alloca {kind}, align {layout.align}\n"
+		if isParam
+			match layout.pieces
+				some pieces
+					for at, piece:ref in pieces
+						attributes ""
+						if pieces.len == 1
+							attributes = attributes_of e:mut s:mut type
+						takes add "{piece.ll} {attributes}%a{id}.{at}"
+						entries add (Entry (piece.ll clone) "%a{id}.{at}" (v.Address (name clone) piece.offset layout.align))
+				none -> pass
+		e.code.places add name:own
+		e.code.types add type:own
+	if e.code.to.signature.isTracked
+		takes add "ptr %place"
+	for entry:ref in entries
+		v.store e:mut entry.ll entry.value entry.to
+	v.line e:mut "br label %b0"
+	ret takes join ", "
+
+// What the receiver of a reference may count on.
+fn attributes_of e(m.Emitter):mut s(p.Program):mut type(t.Type) -> str
+	match type
+		t.Type.Ref to isMut
+			layout v.layout_of e:mut s to
+			access "noalias readonly "
+			if (solve.is_racy s.facts:mut s.defs to)
+				access = ""
+			elif isMut
+				access = "noalias "
+			size ""
+			if layout.size > 0
+				size = "dereferenceable({layout.size}) "
+			ret "{access}nonnull align {layout.align} {size}"
+		_ -> ret ""
+
+// Statements.
+
+fn statement e(m.Emitter):mut s(p.Program):mut stmt(mid.SirStmt)
+	match stmt.kind
+		mid.StmtKind.Assign dest value
+			to v.place_address e:mut s:mut dest
+			assign e:mut s:mut to (v.mono e dest.type) value stmt.span
+		mid.StmtKind.Call dest callee typeArgs args_ isWhole
+			found m.callee_of e:mut s:mut callee (v.mono_all e typeArgs)
+			site open_call e:mut (node_of found) isWhole
+			match (operation_of found)
+				some name -> intrinsics.emit e:mut s:mut name (types_of found) stmt
+				none -> calls.call e:mut s:mut found args_ dest stmt.span
+			close_call e:mut site
+		mid.StmtKind.Invoke dest callee args_ isWhole
+			node -1
+			if e.hasCuts
+				node = cuts.value_node e.cuts:mut (t.deref_type (v.type_of e callee))
+			site open_call e:mut node isWhole
+			calls.invoke e:mut s:mut callee args_ dest
+			close_call e:mut site
+		mid.StmtKind.Drop place flag -> drop_place e:mut s:mut place flag
+		mid.StmtKind.Unwinding isOver
+			if isOver
+				v.line e:mut "call void @syn_unwinding(i64 1, i64 -1)"
+			else
+				v.line e:mut "call void @syn_unwinding(i64 0, i64 1)"
+		mid.StmtKind.Forget _ -> pass
+		mid.StmtKind.Dead _ -> pass
+
+fn operation_of callee(m.Callee) -> option<str>
+	match callee
+		m.Callee.Intrinsic name _ -> ret some (name clone)
+		_ -> ret none
+
+fn types_of callee(m.Callee) -> list<t.Type>
+	match callee
+		m.Callee.Intrinsic _ types -> ret types clone
+		_ -> ret []
+
+// What the search for cuts knows the callee by.
+fn node_of callee(m.Callee) -> int
+	match callee
+		m.Callee.Symbol to -> ret to.node
+		m.Callee.Virtual _ node _ -> ret node
+		_ -> ret -1
+
+// A mark in front of a call that has to end before the task can be cancelled; its number, if there is one.
+fn open_call e(m.Emitter):mut node(int) isWhole(bool) -> option<int>
+	e.code.lastCall = none
+	if node < 0
+		ret none
+	e.code.lastCall = some node
+	if !isWhole
+		cuts.add_call e.cuts:mut e.code.to.node node
+		ret none
+	site cuts.add_site e.cuts:mut node
+	mark_line e:mut site (m.MarkKind.Whole 1)
+	ret some site
+
+fn close_call e(m.Emitter):mut site(option<int>)
+	match site
+		some at -> mark_line e:mut at (m.MarkKind.Whole -1)
+		none -> pass
+
+// A line whose text is known at the end.
+fn mark_line e(m.Emitter):mut site(int) kind(m.MarkKind)
+	at e.code.lines.bytes
+	match kind
+		m.MarkKind.Whole by -> e.code.lines add "  ;whole {by} {site}"
+		m.MarkKind.Check to unwind -> e.code.lines add "  br label %b{to} ;check {site} b{unwind}"
+	e.code.marks add (m.Mark at e.code.lines.bytes site kind)
+	e.code.lines add "\n"
+
+fn drop_place e(m.Emitter):mut s(p.Program):mut place(mid.Place) flag(option<int>)
+	type v.mono e place.type
+	if !(solve.needs_drop s.facts:mut s.defs type)
+		ret unit
+	after v.label e:mut
+	match flag
+		some local
+			value v.load e:mut "i8" (v.at_base "%l{local}" 1)
+			isFull v.temp e:mut "trunc nuw i8 {value} to i1"
+			full v.label e:mut
+			v.line e:mut "br i1 {isFull}, label %{full}, label %{after}"
+			v.start_block e:mut full
+		none -> pass
+	from v.place_address e:mut s:mut place
+	v.release e:mut s:mut from type
+	if flag.is_some
+		v.line e:mut "br label %{after}"
+		v.start_block e:mut after
+
+fn assign e(m.Emitter):mut s(p.Program):mut dest(v.Address) type(t.Type):own value(mid.Rvalue) span(diag.Span)
+	match value
+		mid.Rvalue.Use arg -> v.put e:mut s:mut dest arg
+		mid.Rvalue.Ref place _
+			from v.place_address e:mut s:mut place
+			v.store e:mut "ptr" (v.pointer e:mut from) dest
+		mid.Rvalue.Make variant fields -> make e:mut s:mut dest type variant fields
+		mid.Rvalue.Tag place
+			from v.place_address e:mut s:mut place
+			v.store e:mut "i32" (v.tag_of e:mut s from (v.mono e place.type)) dest
+		mid.Rvalue.FnValue callee typeArgs
+			code m.shim e:mut s:mut callee (v.mono_all e typeArgs) type span
+			can_be e:mut type code.node
+			put_closure e:mut dest code.symbol "null" "null"
+		mid.Rvalue.Closure body env
+			code m.closure e:mut s.defs body (e.code.typeArgs clone)
+			can_be e:mut type code.node
+			envType v.type_of e env
+			if (t.is_ref envType)
+				put_closure e:mut dest code.symbol (v.value_of e:mut s:mut env) "null"
+			elif (v.layout_of e:mut s envType).size == 0
+				put_closure e:mut dest code.symbol "null" "null"
+			else
+				data box_up e:mut s:mut env
+				put_closure e:mut dest code.symbol data (m.glue e:mut s:mut g.Glue.Release envType).symbol
+		mid.Rvalue.Dyn arg
+			data box_up e:mut s:mut arg
+			v.store e:mut "ptr" data dest
+			match type
+				t.Type.Dyn id args -> v.store e:mut "ptr" (m.table_of e:mut s:mut (v.type_of e arg) id args) (v.further dest 8)
+				_ -> v.lost "{d.show s.defs type} is not a `dyn`"
+		_
+			if (v.layout_of e:mut s type).size > 0
+				made compute e:mut s:mut value type span
+				v.store_value e:mut s made type dest
+
+// Whoever calls a value of this type may come to this code.
+fn can_be e(m.Emitter):mut type(t.Type) node(int)
+	if node >= 0
+		cuts.add_call e.cuts:mut (cuts.value_node e.cuts:mut type) node
+
+fn put_closure e(m.Emitter):mut dest(v.Address) code(str) env(str) release(str)
+	v.store e:mut "ptr" code dest
+	v.store e:mut "ptr" env (v.further dest 8)
+	v.store e:mut "ptr" release (v.further dest 16)
+
+// Moves a value to the heap.
+fn box_up e(m.Emitter):mut s(p.Program):mut arg(mid.Operand) -> str
+	layout v.layout_of e:mut s (v.type_of e arg)
+	data v.temp e:mut "call ptr @syn_alloc(i64 1, i64 {layout.size}, i64 {layout.align})"
+	v.put e:mut s:mut (v.at_base (data clone) layout.align) arg
+	ret data
+
+fn make e(m.Emitter):mut s(p.Program):mut dest(v.Address) type(t.Type) variant(int) fields(list<mid.Operand>)
+	for at, field:ref in fields
+		offset lay.offset_of e.layouts:mut s.defs type variant at
+		v.put e:mut s:mut (v.further dest offset) field
+	match (v.layout_of e:mut s type).tag
+		lay.Tag.Number offset size -> v.store e:mut (lay.int_ll size) "{variant}" (v.further dest offset)
+		lay.Tag.Niche offset empty
+			if variant == empty
+				v.store e:mut "ptr" "null" (v.further dest offset)
+		lay.Tag.None -> pass
+
+fn compute e(m.Emitter):mut s(p.Program):mut value(mid.Rvalue) type(t.Type) span(diag.Span) -> str
+	match value
+		mid.Rvalue.Not arg
+			bit v.value_of e:mut s:mut arg
+			ret v.temp e:mut "xor i1 {bit}, true"
+		mid.Rvalue.Negate arg
+			found v.value_of e:mut s:mut arg
+			if (t.is_float type)
+				ll v.number_of e:mut s type
+				ret v.temp e:mut "fneg {ll} {found}"
+			ret v.math e:mut s ast.BinaryOp.Sub "0" found type false span
+		mid.Rvalue.Math op left right isProved
+			a v.value_of e:mut s:mut left
+			b v.value_of e:mut s:mut right
+			ret v.math e:mut s op a b type isProved span
+		mid.Rvalue.Compare op left right
+			operand v.type_of e left
+			if (v.layout_of e:mut s operand).size == 0
+				ret "{op == ast.BinaryOp.Eq}"
+			a v.value_of e:mut s:mut left
+			b v.value_of e:mut s:mut right
+			ret v.compare e:mut s op a b operand
+		mid.Rvalue.Convert arg
+			found v.value_of e:mut s:mut arg
+			ret v.convert e:mut s found (v.type_of e arg) type
+		mid.Rvalue.Limit arg limit
+			found v.value_of e:mut s:mut arg
+			ret v.limited e:mut s found type limit span
+		_ -> ret v.lost "{d.show s.defs type} is not a single number"
+
+// The ends of blocks.
+
+fn terminator e(m.Emitter):mut s(p.Program):mut term(mid.Term) isMain(bool)
+	match term.kind
+		mid.TermKind.Goto to -> v.line e:mut "br label %b{to}"
+		mid.TermKind.If cond then otherwise
+			bit v.value_of e:mut s:mut cond
+			v.line e:mut "br i1 {bit}, label %b{then}, label %b{otherwise}"
+		mid.TermKind.Switch value cases otherwise
+			ll v.number_of e:mut s (v.type_of e value)
+			arms(list<str>) []
+			for one in cases
+				arms add "{ll} {wide.show one.value}, label %b{one.to}"
+			found v.value_of e:mut s:mut value
+			v.line e:mut "switch {ll} {found}, label %b{otherwise} [{arms join " "}]"
+		mid.TermKind.Check to unwind
+			match e.code.lastCall
+				some node
+					site cuts.add_site e.cuts:mut node
+					mark_line e:mut site (m.MarkKind.Check to unwind)
+				none -> v.line e:mut "br label %b{to}"
+		mid.TermKind.Unwound
+			type m.return_type (v.layout_of e:mut s (e.code.to.signature.gives clone))
+			if type == "void"
+				v.line e:mut "ret void"
+			else
+				v.line e:mut "ret {type} poison"
+		mid.TermKind.Trap reason -> v.trap e:mut s reason term.span
+		mid.TermKind.Unreachable -> v.line e:mut "unreachable"
+		mid.TermKind.Ret -> give_back e:mut s term.span isMain
+
+fn give_back e(m.Emitter):mut s(p.Program) span(diag.Span) isMain(bool)
+	layout v.layout_of e:mut s (e.code.to.signature.gives clone)
+	type m.return_type layout
+	if type == "void"
+		v.line e:mut "ret void"
+		ret unit
+	from v.at_base "%l0" layout.align
+	values(list<str>) []
+	match layout.pieces
+		some pieces
+			for piece:ref in pieces
+				values add (v.load e:mut piece.ll (v.further from piece.offset))
+			if pieces.len == 2
+				whole "poison"
+				for at, piece:ref in pieces
+					whole = v.temp e:mut "insertvalue {type} {whole}, {piece.ll} {table.at values at}, {at}"
+				v.line e:mut "ret {type} {whole}"
+				ret unit
+		none -> pass
+	first table.at values 0
+	// Unsigned: the negative codes are out as well.
+	if isMain
+		isWrong v.temp e:mut "icmp ugt i64 {first}, 255"
+		v.trap_if e:mut s isWrong "exit code out of range 0..255" span
+	v.line e:mut "ret {type} {first}"

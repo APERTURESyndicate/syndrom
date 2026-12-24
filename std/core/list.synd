@@ -1,0 +1,756 @@
+// Lists that grow, arrays of a fixed size and buffers.
+struct:pub list<T>
+	data(ptr<T>)
+	len(int)
+	cap(int)
+
+fn _list_new<T> size(int) -> list<T>
+	if size == 0
+		ret list<T> (_alloc<T> 0) 0 0
+	ret list<T> (_alloc<T> size) 0 size
+
+fn _zeros<T> count(int) -> list<T>
+	made _list_new<T> count
+	_zero_mem made.data count
+	made.len = count
+	ret made
+
+fn:inline _list_put<T> into(list<T>):mut item(T):take
+	into._push item
+
+fn _drop_items<T> data(ptr<T>) count(int)
+	if _needs_drop<T>
+		at 0
+		while at < count
+			_drop_at (_at data at)
+			at += 1
+
+fn _clone_items<T:Clone> to(ptr<T>) from(ptr<T>) count(int)
+	if _is_copy<T>
+		_copy_mem to from count
+		ret
+	at 0
+	while at < count
+		item _ref (_at from at)
+		_store (_at to at) (item clone)
+		at += 1
+
+fn _same_items<T:Eq> a(ptr<T>) b(ptr<T>) count(int) -> bool
+	at 0
+	while at < count
+		if (_ref (_at a at)) != (_ref (_at b at))
+			ret false
+		at += 1
+	ret true
+
+impl<T> Drop for list<T>
+	fn drop self:mut
+		_drop_items self.data self.len
+		if self.cap > 0
+			_free self.data self.cap
+
+impl<T:Clone> Clone for list<T>
+	fn clone self:ref -> list<T>
+		made _list_new<T> self.len
+		_clone_items made.data self.data self.len
+		made.len = self.len
+		ret made
+
+impl<T:Eq> Eq for list<T>
+	fn eq self:ref other(list<T>):ref -> bool
+		ret self.len == other.len and (_same_items self.data other.data self.len)
+
+impl<T:Ord> Ord for list<T>
+	fn cmp self:ref other(list<T>):ref -> int
+		at 0
+		while at < self.len and at < other.len
+			found (_ref (_at self.data at)).cmp (_ref (_at other.data at))
+			if found != 0
+				ret found
+			at += 1
+		ret self.len - other.len
+
+impl<T:Hash> Hash for list<T>
+	fn hash self:ref state(Hasher):mut
+		at 0
+		while at < self.len
+			(_ref (_at self.data at)).hash state:mut
+			at += 1
+		state._mix (_cast<u64, int> self.len)
+
+impl<T:Display> Display for list<T>
+	fn fmt self:ref out(str):mut
+		_put_items out:mut self.data self.len
+
+fn _put_items<T:Display> out(str):mut data(ptr<T>) count(int)
+	out add "["
+	at 0
+	while at < count
+		if at > 0
+			out add ", "
+		(_ref (_at data at)).fmt out:mut
+		at += 1
+	out add "]"
+
+impl<T> Default for list<T>
+	fn default -> list<T>
+		ret _list_new<T> 0
+
+impl<T> list<T>
+	fn:inline _push self:mut item(T):take
+		if self.len == self.cap
+			self._grow (self.len + 1)
+		_store (_at self.data self.len) item
+		self.len += 1
+
+	fn:inline _reserve self:mut more(int)
+		if self.cap - self.len < more
+			self._grow (self.len + more)
+
+	fn:cold _grow self:mut need(int)
+		cap ((self.cap * 2) max need) max 4
+		if self.cap == 0
+			self.data = _alloc<T> cap
+		else
+			self.data = _realloc self.data self.cap cap
+		self.cap = cap
+
+	// Takes the item out and closes the gap.
+	fn _take_at self:mut at(int) -> T
+		place _at self.data at
+		item _load place
+		self.len -= 1
+		_copy_mem place (_at place 1) (self.len - at)
+		ret item
+
+	fn _truncate self:mut size(int)
+		if size < self.len
+			old self.len
+			self.len = size
+			_drop_items (_at self.data size) (old - size)
+
+	fn:pub len self:ref -> int
+		ret self.len
+
+	fn:pub is_empty self:ref -> bool
+		ret self.len == 0
+
+	// Room for so many more items without asking for memory again.
+	fn:pub reserve self:mut more(int)
+		self._reserve more
+
+	fn:pub add self:mut item(T):own
+		self._push item
+
+	fn:pub add self:mut items(list<T>):own
+		if self.cap == 0
+			_swap self:mut items:mut
+			ret
+		self._reserve items.len
+		_copy_mem (_at self.data self.len) items.data items.len
+		self.len += items.len
+		items.len = 0
+
+	fn:pub:safe insert self:mut at(int) item(T):own
+		if at < 0 or at > self.len
+			fail _no_index at self.len
+		self._reserve 1
+		place _at self.data at
+		_copy_mem (_at place 1) place (self.len - at)
+		_store place item
+		self.len += 1
+
+	fn:pub:safe set_at self:mut at(int) item(T):own
+		if at < 0 or at >= self.len
+			fail _no_index at self.len
+		place _ref_mut (_at self.data at)
+		place = item
+
+	// The two items change places.
+	fn:pub:safe swap self:mut a(int) b(int)
+		if a < 0 or a >= self.len
+			fail _no_index a self.len
+		if b < 0 or b >= self.len
+			fail _no_index b self.len
+		first _at self.data a
+		second _at self.data b
+		kept _load first
+		_store first (_load second)
+		_store second kept
+
+	fn:pub:safe remove_at self:mut at(int) -> T
+		if at < 0 or at >= self.len
+			fail _no_index at self.len
+		ret self._take_at at
+
+	fn:pub pop self:mut -> option<T>
+		if self.len == 0
+			ret none
+		self.len -= 1
+		ret some (_load (_at self.data self.len))
+
+	fn:pub clear self:mut
+		self._truncate 0
+
+	fn:pub reverse self:mut
+		_reverse self.data self.len
+
+	fn:inline _iter_len self:ref -> int
+		ret self.len
+
+	fn:inline _iter_at self:ref at(int) -> T:ref<self>
+		ret _ref (_at self.data at)
+
+	// A loop asks where the items lie once: nothing moves them while it looks at the list.
+	fn:inline _iter_data self:ref -> ptr<T>
+		ret self.data
+
+	fn:inline _iter_from self:ref data(ptr<T>) at(int) -> T:ref<self>
+		ret _ref (_at data at)
+
+	fn:inline _iter_from_mut self:mut data(ptr<T>) at(int) -> T:mut<self>
+		ret _ref_mut (_at data at)
+
+	fn:inline _iter_at_mut self:mut at(int) -> T:mut<self>
+		ret _ref_mut (_at self.data at)
+
+	fn _drain self:own -> _Drain<T>
+		all _Drain<T> self.data 0 self.len self.cap
+		_forget self
+		ret all
+
+fn _swap<T> a(T):mut b(T):mut
+	one _addr_mut a:mut
+	two _addr_mut b:mut
+	kept _load one
+	_copy_mem one two 1
+	_store two kept
+
+fn:cold _no_index at(int) size(int) -> Error
+	ret Error.Range "index {at} is out of bounds for a length of {size}"
+
+fn _reverse<T> data(ptr<T>) size(int)
+	at 0
+	to size - 1
+	while at < to
+		kept _load (_at data at)
+		_copy_mem (_at data at) (_at data to) 1
+		_store (_at data to) kept
+		at += 1
+		to -= 1
+
+// The items of a list that is being used up.
+struct _Drain<T>
+	data(ptr<T>)
+	at(int)
+	len(int)
+	cap(int)
+
+impl<T> _Drain<T>
+	fn:inline _next self:mut -> option<T>
+		if self.at == self.len
+			ret none
+		self.at += 1
+		ret some (_load (_at self.data (self.at - 1)))
+
+impl<T> Drop for _Drain<T>
+	fn drop self:mut
+		_drop_items (_at self.data self.at) (self.len - self.at)
+		if self.cap > 0
+			_free self.data self.cap
+
+impl<T:Copy> list<T>
+	fn:pub:inline get self:ref at(int) -> option<T>
+		if at < 0 or at >= self.len
+			ret none
+		ret some (_load (_at self.data at))
+
+	fn:pub:inline first self:ref -> option<T>
+		ret self.get 0
+
+	fn:pub:inline last self:ref -> option<T>
+		ret self.get (self.len - 1)
+
+	fn:pub:cut find self:ref check(func<ref T, bool>) -> option<T>
+		at 0
+		while at < self.len
+			item _ref (_at self.data at)
+			if check item
+				ret some item
+			at += 1
+		ret none
+
+	fn:pub:cut map<U> self:ref change(func<T, U>) -> list<U>
+		made _list_new<U> self.len
+		at 0
+		while at < self.len
+			made._push (change (_load (_at self.data at)))
+			at += 1
+		ret made
+
+	fn:pub:cut fold<A> self:ref start(A):own step(func<A, T, A>) -> A
+		total start:own
+		at 0
+		while at < self.len
+			total = step total:own (_load (_at self.data at))
+			at += 1
+		ret total
+
+impl<T> list<T>
+	fn:pub:inline get self:ref at(int) -> option<ref T>:ref<self>
+		if at < 0 or at >= self.len
+			ret none
+		ret some (_ref (_at self.data at))
+
+	fn:pub:inline first self:ref -> option<ref T>:ref<self>
+		ret self.get 0
+
+	fn:pub:inline last self:ref -> option<ref T>:ref<self>
+		ret self.get (self.len - 1)
+
+	// By what `key` gives for every item: `heroes sort_by (fn one(Hero):ref => one.hp)`. Equal ones keep their order.
+	fn:pub:cut sort_by<K:Ord> self:mut key(func<ref T, K>)
+		self._take_order (self._keys key 1)
+
+	fn:pub:cut sort_by_desc<K:Ord> self:mut key(func<ref T, K>)
+		order self._keys key -1
+		order reverse
+		self._take_order order:own
+
+	// The keys in their order, each with the place of its item; `side` tells which of two equal ones goes first.
+	fn:cut _keys<K:Ord> self:ref key(func<ref T, K>) side(int) -> list<tuple<K, int>>
+		order(list<tuple<K, int>>) _list_new<tuple<K, int>> self.len
+		at 0
+		while at < self.len
+			order._push ((key (_ref (_at self.data at))), at * side)
+			at += 1
+		order sort
+		ret order
+
+	fn _take_order<K> self:mut order(list<tuple<K, int>>):own
+		size self.len
+		made _list_new<T> size
+		at 0
+		while at < size
+			from (_ref (_at order.data at)).1
+			_copy_mem (_at made.data at) (_at self.data (_abs from)) 1
+			at += 1
+		// The items have moved, only their old place is left to be freed.
+		self.len = 0
+		made.len = size
+		self = made:own
+
+	// The item itself, to be changed where it lies.
+	fn:pub:inline get_mut self:mut at(int) -> option<mut T>:mut<self>
+		if at < 0 or at >= self.len
+			ret none
+		ret some (_ref_mut (_at self.data at))
+
+	fn:pub:cut find self:ref check(func<ref T, bool>) -> option<ref T>:ref<self>
+		at 0
+		while at < self.len
+			item _ref (_at self.data at)
+			if check item
+				ret some item
+			at += 1
+		ret none
+
+	// Whether some item is like that; `false` for an empty list.
+	fn:pub:cut any self:ref check(func<ref T, bool>) -> bool
+		at 0
+		while at < self.len
+			if check (_ref (_at self.data at))
+				ret true
+			at += 1
+		ret false
+
+	// Whether every item is like that; `true` for an empty list.
+	fn:pub:cut all self:ref check(func<ref T, bool>) -> bool
+		at 0
+		while at < self.len
+			if !(check (_ref (_at self.data at)))
+				ret false
+			at += 1
+		ret true
+
+	fn:pub:cut map<U> self:own change(func<T, U>) -> list<U>
+		made _list_new<U> self.len
+		for item in self:own
+			made._push (change item:own)
+		ret made
+
+	fn:pub:cut map<U> self:ref change(func<ref T, U>) -> list<U>
+		made _list_new<U> self.len
+		at 0
+		while at < self.len
+			made._push (change (_ref (_at self.data at)))
+			at += 1
+		ret made
+
+	fn:pub:cut fold<A> self:own start(A):own step(func<A, T, A>) -> A
+		total start:own
+		for item in self:own
+			total = step total:own item:own
+		ret total
+
+	fn:pub:cut fold<A> self:ref start(A):own step(func<A, ref T, A>) -> A
+		total start:own
+		at 0
+		while at < self.len
+			total = step total:own (_ref (_at self.data at))
+			at += 1
+		ret total
+
+	fn:pub filter self:own keep(func<ref T, bool>) -> list<T>
+		from 0
+		to 0
+		size self.len
+		// Were `keep` to leave the program, nothing here would be dropped twice.
+		self.len = 0
+		while from < size
+			place _at self.data from
+			if keep (_ref place)
+				if from != to
+					_copy_mem (_at self.data to) place 1
+				to += 1
+			else
+				_drop_at place
+			from += 1
+		self.len = to
+		ret self
+
+	fn:pub take self:own count(int) -> list<T>
+		self._truncate (count max 0)
+		ret self
+
+	fn:pub skip self:own count(int) -> list<T>
+		size (count max 0) min self.len
+		_drop_items self.data size
+		left self.len - size
+		_copy_mem self.data (_at self.data size) left
+		self.len = left
+		ret self
+
+	fn _reverse self:own -> list<T>
+		self reverse
+		ret self
+
+impl<T:Clone> list<T>
+	fn:pub get_clone self:ref at(int) -> option<T>
+		if at < 0 or at >= self.len
+			ret none
+		item _ref (_at self.data at)
+		ret some (item clone)
+
+	// `[0] repeat 8`: a list of eight zeros.
+	fn:pub:track repeat self:ref count(int) -> list<T>
+		if count < 0
+			_trap "repeat: negative count"
+		made _list_new<T> (self.len * count)
+		left count
+		while left > 0
+			_clone_items (_at made.data made.len) self.data self.len
+			made.len += self.len
+			left -= 1
+		ret made
+
+	fn _copy_of self:ref from(int) count(int) -> list<T>
+		made _list_new<T> count
+		_clone_items made.data (_at self.data from) count
+		made.len = count
+		ret made
+
+	// `count` items from the one with the index `start`; none when the list is shorter.
+	fn:pub slice self:ref start(int) count(int) -> option<list<T>>
+		if start < 0 or count < 0 or start > self.len or count > self.len - start
+			ret none
+		ret some (self._copy_of start count)
+
+	// Both ends are included.
+	fn:pub span self:ref from(int) to(int) -> option<list<T>>
+		if to < from
+			ret none
+		ret self.slice from (to - from + 1)
+
+	fn:pub:cut filter self:ref keep(func<ref T, bool>) -> list<T>
+		made _list_new<T> 0
+		at 0
+		while at < self.len
+			item _ref (_at self.data at)
+			if keep item
+				made._push (item clone)
+			at += 1
+		ret made
+
+	fn:pub take self:ref count(int) -> list<T>
+		ret self._copy_of 0 ((count max 0) min self.len)
+
+	fn:pub skip self:ref count(int) -> list<T>
+		size (count max 0) min self.len
+		ret self._copy_of size (self.len - size)
+
+	fn _reverse self:ref -> list<T>
+		made self clone
+		made reverse
+		ret made
+
+impl<T:Eq> list<T>
+	fn _index_of self:ref item(T):ref -> int
+		at 0
+		while at < self.len
+			if (_ref (_at self.data at)) == item
+				ret at
+			at += 1
+		ret -1
+
+	fn:pub has self:ref item(T):ref -> bool
+		ret (self._index_of item) >= 0
+
+	fn:pub index_of self:ref item(T):ref -> option<int>
+		at self._index_of item
+		if at < 0
+			ret none
+		ret some at
+
+	// Takes out the first such item.
+	fn:pub remove self:mut item(T):ref -> bool
+		at self._index_of item
+		if at < 0
+			ret false
+		drop (self._take_at at)
+		ret true
+
+	fn:pub count self:ref item(T):ref -> int
+		total 0
+		at 0
+		while at < self.len
+			if (_ref (_at self.data at)) == item
+				total += 1
+			at += 1
+		ret total
+
+impl<T:Copy+Eq> list<T>
+	fn:pub:cut find self:ref item(T) -> option<T>
+		at self._index_of item
+		if at < 0
+			ret none
+		ret some item
+
+impl<T:Eq> list<T>
+	fn:pub:cut find self:ref item(T):ref -> option<ref T>:ref<self>
+		at self._index_of item
+		if at < 0
+			ret none
+		ret some (_ref (_at self.data at))
+
+impl<T:Eq+Hash+Clone> list<T>
+	// Every value once, where it stood first.
+	fn:pub unique self:ref -> list<T>
+		seen(set<ref T>) []
+		made(list<T>) []
+		at 0
+		while at < self.len
+			item _ref (_at self.data at)
+			if seen add item
+				made._push (item clone)
+			at += 1
+		ret made
+
+impl<T:Ord> list<T>
+	// Equal items keep their order.
+	fn:pub sort self:mut
+		_sort self.data self.len
+
+	fn:pub sort_desc self:mut
+		// Turned around twice, equal items stand as they stood.
+		_reverse self.data self.len
+		_sort self.data self.len
+		_reverse self.data self.len
+
+	fn _sort self:own -> list<T>
+		self sort
+		ret self
+
+	fn _sort_desc self:own -> list<T>
+		self sort_desc
+		ret self
+
+	fn:pub smallest self:ref -> option<ref T>:ref<self>
+		if self.len == 0
+			ret none
+		best 0
+		at 1
+		while at < self.len
+			if (_ref (_at self.data at)) < (_ref (_at self.data best))
+				best = at
+			at += 1
+		ret some (_ref (_at self.data best))
+
+	fn:pub largest self:ref -> option<ref T>:ref<self>
+		if self.len == 0
+			ret none
+		best 0
+		at 1
+		while at < self.len
+			if (_ref (_at self.data at)) > (_ref (_at self.data best))
+				best = at
+			at += 1
+		ret some (_ref (_at self.data best))
+
+impl<T:Ord+Clone> list<T>
+	fn _sort self:ref -> list<T>
+		made self clone
+		made sort
+		ret made
+
+	fn _sort_desc self:ref -> list<T>
+		made self clone
+		made sort_desc
+		ret made
+
+impl<T:_Num> list<T>
+	fn:pub:track sum self:ref -> T
+		total(T) 0
+		at 0
+		while at < self.len
+			total += _load (_at self.data at)
+			at += 1
+		ret total
+
+impl list<str>
+	fn:pub join self:ref separator(str):ref -> str
+		size 0
+		for part in self
+			size += part.len + separator.len
+		out _str_new size
+		for at, part in self
+			if at > 0
+				out add separator
+			out add part
+		ret out
+
+// A stable merge sort. Halves are merged from both ends at once and without a jump on the answer of a comparison: on
+// mixed data the processor guesses it wrong half of the time. The sort of Rust merges its short pieces this way.
+_FEW:const 8
+
+fn _sort<T:Ord> data(ptr<T>) size(int)
+	if size < 2 or (_is_sorted data size)
+		ret
+	spare _alloc<T> size
+	_sort_part data spare size false
+	_free spare size
+
+// Sorts `size` items of `data`. They end up in `spare` when asked, and the other place holds nothing of use then.
+fn _sort_part<T:Ord> data(ptr<T>) spare(ptr<T>) size(int) isMoved(bool)
+	if size <= _FEW
+		_sort_few data spare size
+		if !isMoved
+			_copy_mem data spare size
+		ret
+	half _shr size 1
+	_sort_part data spare half !isMoved
+	_sort_part (_at data half) (_at spare half) (size - half) !isMoved
+	if isMoved
+		_merge data size spare
+	else
+		_merge spare size data
+
+fn _sort_few<T:Ord> data(ptr<T>) out(ptr<T>) size(int)
+	at size min 1
+	if size >= 4
+		_sort_four data out
+		at = 4
+	else
+		_copy_mem out data at
+	while at < size
+		item _load (_at data at)
+		to at
+		while to > 0 and item < (_ref (_at out (to - 1)))
+			_copy_mem (_at out to) (_at out (to - 1)) 1
+			to -= 1
+		_store (_at out to) item
+		at += 1
+
+// Four items by five comparisons.
+fn _sort_four<T:Ord> data(ptr<T>) out(ptr<T>)
+	first _less data 1 0
+	last _less data 3 2
+	a first
+	b 1 - first
+	c 2 + last
+	d 3 - last
+	// `a` is not above `b`, and `c` is not above `d`: one pair holds the least of all, one the greatest.
+	low _less data c a
+	high _less data d b
+	left _pick low a (_pick high c b)
+	right _pick high d (_pick low b c)
+	inner _less data right left
+	_copy_mem out (_at data (_pick low c a)) 1
+	_copy_mem (_at out 1) (_at data (_pick inner right left)) 1
+	_copy_mem (_at out 2) (_at data (_pick inner left right)) 1
+	_copy_mem (_at out 3) (_at data (_pick high b d)) 1
+
+// 1 when the first item is less than the second.
+fn:inline _less<T:Ord> data(ptr<T>) a(int) b(int) -> int
+	ret _cast<int, bool> ((_ref (_at data a)) < (_ref (_at data b)))
+
+// `a` for 1 and `b` for 0, without a jump.
+fn:inline _pick isFirst(int) a(int) b(int) -> int
+	ret _xor b (_and (_xor a b) (0 - isFirst))
+
+// Merges the sorted halves of `data`.
+fn _merge<T:Ord> data(ptr<T>) size(int) out(ptr<T>)
+	half _shr size 1
+	if (_less data half (half - 1)) == 0
+		_copy_mem out data size
+		ret
+	if (_less data (size - 1) 0) == 1
+		_copy_mem out (_at data half) (size - half)
+		_copy_mem (_at out (size - half)) data half
+		ret
+	left 0
+	right half
+	leftEnd half - 1
+	rightEnd size - 1
+	at 0
+	// Half of the steps from each side: neither can run out of its items before that.
+	while at < half
+		isRight _less data right left
+		_copy_mem (_at out at) (_at data (_pick isRight right left)) 1
+		right += isRight
+		left += 1 - isRight
+		isLeft _less data rightEnd leftEnd
+		_copy_mem (_at out (size - 1 - at)) (_at data (_pick isLeft leftEnd rightEnd)) 1
+		leftEnd -= isLeft
+		rightEnd -= 1 - isLeft
+		at += 1
+	if (_and size 1) == 1
+		isRest _cast<int, bool> (left <= leftEnd)
+		_copy_mem (_at out half) (_at data (_pick isRest left right)) 1
+		left += isRest
+		right += 1 - isRest
+	// The ends have not met: the order contradicts itself (a NaN, a `less` with a mistake), and some items were taken
+	// twice. The plain way takes every one once whatever the answers are.
+	if left != leftEnd + 1 or right != rightEnd + 1
+		_merge_plain data half size out
+
+fn _merge_plain<T:Ord> data(ptr<T>) half(int) size(int) out(ptr<T>)
+	left 0
+	right half
+	at 0
+	while left < half and right < size
+		isRight _less data right left
+		_copy_mem (_at out at) (_at data (_pick isRight right left)) 1
+		right += isRight
+		left += 1 - isRight
+		at += 1
+	_copy_mem (_at out at) (_at data left) (half - left)
+	_copy_mem (_at out (at + half - left)) (_at data right) (size - right)
+
+fn _is_sorted<T:Ord> data(ptr<T>) size(int) -> bool
+	at 1
+	while at < size
+		if (_ref (_at data at)) < (_ref (_at data (at - 1)))
+			ret false
+		at += 1
+	ret true

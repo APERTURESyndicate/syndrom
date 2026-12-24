@@ -1,0 +1,510 @@
+use std/zip
+use std/fs
+use std/io
+use std/tar
+use std/time
+use std/proc
+use std/text as strings
+
+// The fixtures below were made by Bun from this text.
+fn sample -> str
+	out "Syndrom std/zip: сжатие и архивы. " repeat 6
+	out add "abcdefghij klmnop qrstuv wxyz 0123456789"
+	ret out
+
+_ZSTD:const "28b52ffd604200050300740553796e64726f6d207374642f7a69703a20d181d0b6d0b0d182d0b8d0b520d0b820d0b0d180d185d0b8d0b2d18b2e206162636465666768696a206b6c6d6e6f7020717273747576207778797a20303132333435363738390100474b4a9501"
+_GZIP:const "1f8b080000000000000a0baecc4b29cacf55282e49d1afca2cb052b8d87861db850d179b2eecb8b055e1c20e850b1b2e365c6cbdb0e3c2a68bdd7a0ac12345b99e426252724a6a5a7a46669642764e6e5e7e814261517149699942794565958281a191b189a999b9852500939bf71942010000"
+_ZLIB:const "789c0baecc4b29cacf55282e49d1afca2cb052b8d87861db850d179b2eecb8b055e1c20e850b1b2e365c6cbdb0e3c2a68bdd7a0ac12345b99e426252724a6a5a7a46669642764e6e5e7e814261517149699942794565958281a191b189a999b9852500bab0a701"
+
+fn bytes text(str):ref -> list<u8>
+	made text.to_buf
+	ret made.to_list
+
+fn hex text(str):ref -> list<u8>
+	made(list<u8>) []
+	match text.from_hex:safe
+		ok got
+			for byte in got
+				made add byte
+		err wrong -> print wrong
+	ret made
+
+// Noise, words and runs, so that every kind of block and table turns up.
+fn mix size(int) -> list<u8>
+	made(list<u8>) []
+	state 12345
+	while made.len < size
+		state = (state * 1103515245 + 12345) % 4294967296
+		kind (state / 65536) % 4
+		count 20 + (state / 1024) % 400
+		at 0
+		while at < count and made.len < size
+			value 97 + (at + kind) % 7
+			if kind == 0
+				state = (state * 1103515245 + 12345) % 4294967296
+				value = (state / 65536) % 256
+			elif kind == 1
+				value = 0
+			elif kind == 2
+				state = (state * 1103515245 + 12345) % 4294967296
+				value = 65 + (state / 65536) % 11
+			made add (to_u8 value or 0)
+			at += 1
+	ret made
+
+fn noise size(int) -> list<u8>
+	made(list<u8>) []
+	state 7
+	while made.len < size
+		state = (state * 1103515245 + 12345) % 4294967296
+		made add (to_u8 (state / 65536 % 256) or 0)
+	ret made
+
+fn back data(list<u8>):ref level(int) -> bool
+	match (zip.compress:safe data level: level)
+		ok packed
+			match zip.decompress:safe packed
+				ok got -> ret got == data
+				err wrong -> print wrong
+		err wrong -> print wrong
+	ret false
+
+test "zstd: there and back at all levels"
+	empty(list<u8>) []
+	one [(to_u8 7 or 0)]
+	same(list<u8>) []
+	while same.len < 300000
+		same add (to_u8 65 or 0)
+	words bytes (sample.repeat 700)
+	mixed mix 400000
+	random noise 150000
+	level 1
+	while level <= 9
+		assert (back empty level)
+		assert (back one level)
+		assert (back same level)
+		assert (back words level)
+		assert (back mixed level)
+		assert (back random level)
+		level += 1
+
+test "zstd: compresses and does not bloat"
+	words bytes (sample.repeat 700)
+	match zip.compress:safe words
+		ok packed -> assert packed.len * 20 < words.len
+		err wrong -> assert false
+	random noise 100000
+	match zip.compress:safe random
+		ok packed -> assert packed.len < random.len + 32
+		err wrong -> assert false
+	assert (zip.compress:safe words level: 0).is_err
+	assert (zip.compress:safe words level: 10).is_err
+	block words.clone.to_buf
+	match zip.compress:safe block 5
+		ok packed
+			match zip.decompress:safe packed
+				ok got -> assert got == block
+				err wrong -> assert false
+		err wrong -> assert false
+
+test "frames of Bun, gzip and zlib are read"
+	want bytes sample
+	empty(list<u8>) []
+	assert (zip.decompress:safe (hex _ZSTD) or empty.clone) == want
+	assert (zip.decompress:safe (hex _GZIP) or empty.clone) == want
+	assert (zip.decompress:safe (hex _ZLIB) or empty.clone) == want
+	assert (zip.gunzip:safe (hex _GZIP) or empty.clone) == want
+	assert (zip.gunzip:safe (hex _ZLIB)).is_err
+	// Two frames with a skippable one between them.
+	two hex _ZSTD
+	two add (hex "5a2a4d1803000000010203")
+	two add (hex _ZSTD)
+	twice want.clone
+	twice add want.clone
+	assert (zip.decompress:safe two or empty.clone) == twice
+	double hex _GZIP
+	double add (hex _GZIP)
+	assert (zip.decompress:safe double or empty.clone) == twice
+	match zip.gzip:safe want
+		ok packed -> assert (zip.gunzip:safe packed or empty.clone) == want
+		err wrong -> assert false
+	assert (zip.crc32 (bytes "123456789")) == 0xCBF43926
+	assert (zip.crc32 empty) == 0
+
+test "size limit"
+	want bytes sample
+	for text:ref in [_ZSTD, _GZIP, _ZLIB]
+		assert (zip.decompress:safe (hex text) want.len).is_ok
+		assert (zip.decompress:safe (hex text) (want.len - 1)).is_err
+		assert (zip.decompress:safe (hex text) 9223372036854775807).is_ok
+
+fn fails data(list<u8>):ref -> bool
+	ret (zip.decompress:safe data).is_err
+
+test "cut off and corrupt is an error, not a trap"
+	empty(list<u8>) []
+	assert (fails empty)
+	assert (fails (bytes "this is not an archive"))
+	for text:ref in [_ZSTD, _GZIP, _ZLIB]
+		whole hex text
+		size 0
+		while size < whole.len
+			assert (fails (whole.take size))
+			size += 1
+	packed(list<u8>) []
+	match (zip.compress:safe (mix 20000) level: 6)
+		ok made -> packed add made:own
+		err wrong -> assert false
+	size 0
+	while size < packed.len
+		assert (fails (packed.take size))
+		size += 97
+	// Any answer will do here, as long as there is one.
+	state 1
+	round 0
+	while round < 1500
+		state = (state * 1103515245 + 12345) % 4294967296
+		broken packed.clone
+		at (state / 256) % broken.len
+		broken set_at:safe at (to_u8 (state % 256) or 0)
+			on_fail wrong
+				assert false
+		drop (zip.decompress:safe broken 100000)
+		round += 1
+	// A frame that asks for a dictionary.
+	match zip.decompress:safe (hex "28b52ffd2101000100000000")
+		ok got -> assert false
+		err wrong -> assert (wrong.message has "dictionar")
+
+// Stored entries built by hand, to try what `pack` would never write.
+fn put out(list<u8>):mut value(int) count(int)
+	left value
+	at 0
+	while at < count
+		out add (to_u8 (left % 256) or 0)
+		left = left / 256
+		at += 1
+
+struct Raw
+	data(list<u8>)
+	directory(list<u8>)
+	count(int)
+
+fn raw_new -> Raw
+	data(list<u8>) []
+	directory(list<u8>) []
+	ret Raw data directory 0
+
+fn entry_of zip_(Raw):mut name(str):ref body(list<u8>):ref method(int) size(int) crc(int) mode(int)
+	offset zip_.data.len
+	text bytes name
+	put zip_.data:mut 0x04034B50 4
+	put zip_.data:mut 20 2
+	put zip_.data:mut 0x800 2
+	put zip_.data:mut method 2
+	put zip_.data:mut 0 4
+	put zip_.data:mut crc 4
+	put zip_.data:mut body.len 4
+	put zip_.data:mut size 4
+	put zip_.data:mut text.len 2
+	put zip_.data:mut 0 2
+	zip_.data add text.clone
+	zip_.data add body.clone
+	put zip_.directory:mut 0x02014B50 4
+	put zip_.directory:mut 0x0314 2
+	put zip_.directory:mut 20 2
+	put zip_.directory:mut 0x800 2
+	put zip_.directory:mut method 2
+	put zip_.directory:mut 0 4
+	put zip_.directory:mut crc 4
+	put zip_.directory:mut body.len 4
+	put zip_.directory:mut size 4
+	put zip_.directory:mut text.len 2
+	put zip_.directory:mut 0 8
+	put zip_.directory:mut (mode * 65536) 4
+	put zip_.directory:mut offset 4
+	zip_.directory add text:own
+	zip_.count += 1
+
+fn entry zip_(Raw):mut name(str):ref content(str):ref
+	body bytes content
+	entry_of zip_:mut name body 0 body.len (zip.crc32 body) 0
+
+fn:safe save zip_(Raw):ref path(str):ref
+	out zip_.data.clone
+	at out.len
+	out add zip_.directory.clone
+	put out:mut 0x06054B50 4
+	put out:mut 0 4
+	put out:mut zip_.count 2
+	put out:mut zip_.count 2
+	put out:mut zip_.directory.len 4
+	put out:mut at 4
+	put out:mut 0 2
+	file io.create:pass path
+	file.write:pass out.clone.to_buf
+	file.close:pass
+
+// The message of the refusal, or "" when the archive was unpacked.
+fn refusal zip_(Raw):ref -> str
+	match save:safe zip_ "bad.zip"
+		ok done -> pass
+		err wrong -> ret ""
+	match zip.unpack:safe "bad.zip" "out/target"
+		ok done -> ret ""
+		err wrong -> ret wrong.message.clone
+
+fn clean -> bool
+	nothing(list<str>) []
+	inside fs.list:safe "out" or nothing
+	ret inside.is_empty
+
+fn stamp directory(list<u8>):mut at(int) date(int)
+	drop (directory set_at:safe at 0)
+	drop (directory set_at:safe (at + 1) 0x60)
+	drop (directory set_at:safe (at + 2) (to_u8 (date % 256) or 0))
+	drop (directory set_at:safe (at + 3) (to_u8 (date / 256) or 0))
+
+test:isolated "unpack: dangerous names"
+	names ["../evil", "a/../../evil", "..\\evil", "/abs", "\\\\srv\\share\\x", "C:/x", "a:stream", "CON", "a/nul.txt", "com1.log", "LPT9", "COM¹", "lpt³.txt", "con .txt", "x.", "x ", "dir./f", "a//b", "a/./b", "q?.txt", ""]
+	for name:ref in names
+		made raw_new
+		entry made:mut "good.txt" "1"
+		entry made:mut name "2"
+		why refusal made
+		assert why != ""
+		assert clean
+	assert !(fs.exists:safe "evil" or true)
+
+test:isolated "unpack: collisions, links, checksums"
+	for pair:ref in ["A.txt|a.txt", "Дом/x|дом/y", "a|a/b", "a/b|A", "d/f|d\\f", "é|e\u{301}", "s|ſ"]
+		made raw_new
+		both pair split "|"
+		entry made:mut (both.0 or "") "1"
+		entry made:mut (both.1 or "") "2"
+		assert (refusal made) has "coincide"
+		assert clean
+	link raw_new
+	body bytes "target"
+	entry_of link:mut "l" body 0 body.len (zip.crc32 body) 0xA1FF
+	assert (refusal link) has "a symbolic link"
+	crc raw_new
+	entry crc:mut "ok.txt" "1"
+	entry_of crc:mut "bad.txt" body 0 body.len 1 0
+	why refusal crc
+	assert why has "bad.txt"
+	assert why has "sum"
+	assert clean
+	broken raw_new
+	entry_of broken:mut "d" body 8 100 0 0
+	assert (refusal broken) has "d"
+	assert clean
+	method raw_new
+	entry_of method:mut "m" body 12 6 0 0
+	assert (refusal method) has "method"
+	bomb raw_new
+	entry_of bomb:mut "bomb" body 8 100000000 0 0
+	assert (refusal bomb) has "bomb"
+	// A small archive whose entries are all the same bytes costs as much to read as a huge one.
+	shared raw_new
+	entry shared:mut "one.txt" "1"
+	shared.directory add shared.directory.clone
+	shared.count = 2
+	assert (refusal shared) has "overlap"
+	junk raw_new
+	entry_of junk:mut "j" (hex "010300fcff61626300") 8 3 (zip.crc32 (bytes "abc")) 0
+	assert (refusal junk) has "extra"
+	assert clean
+
+test:isolated "unpack and open: zstd inside ZIP, limits"
+	text bytes (sample.repeat 20)
+	packed(list<u8>) []
+	match zip.compress:safe text
+		ok made -> packed add made:own
+		err wrong -> assert false
+	made raw_new
+	entry_of made:mut "z/inner.txt" packed 93 text.len (zip.crc32 text) 0
+	entry made:mut "two.txt" "22"
+	assert (save:safe made "z.zip").is_ok
+	assert (zip.unpack:safe "z.zip" "few" (zip.Limits 1 1000000 1000)).is_err
+	assert (zip.unpack:safe "z.zip" "few" (zip.Limits 10 100 1000)).is_err
+	assert !(fs.exists:safe "few" or true)
+	assert (zip.unpack:safe "z.zip" "out").is_ok
+	assert (read_file:safe "out/z/inner.txt" or "") == (sample.repeat 20)
+
+fn:safe make path(str) text(str)
+	write_file:pass:safe path text
+
+// Three files, the last of which may be damaged.
+fn:safe three path(str) isWhole(bool)
+	made raw_new
+	entry made:mut "a.txt" "1"
+	entry made:mut "d/b.txt" "22"
+	body bytes "333"
+	sum zip.crc32 body
+	if !isWhole
+		sum += 1
+	entry_of made:mut "e.txt" body 0 body.len sum 0
+	save:pass:safe made path
+
+test:isolated "unpack: a folder that already exists stays itself"
+	away fs.new_temp_dir:pass:safe "zip-test"
+	defer drop (fs.remove_all:safe away)
+	archive fs.join [away clone, "a.zip"]
+	three:pass:safe archive true
+	// The folder the program stands in.
+	zip.unpack:pass:safe archive "."
+	assert (fs.list:pass:safe ".").len == 3
+	assert (read_file:safe "d/b.txt" or "") == "22"
+	if (fs.join ["a", "b"]) == "a\\b"
+		ret
+	assert (proc.shell:pass:safe "mkdir -m 700 own real; ln -s real link").code == 0
+	zip.unpack:pass:safe archive "own"
+	zip.unpack:pass:safe archive "link"
+	seen proc.shell:pass:safe "ls -ld own | cut -c1-10; ls real; test -L link && echo link"
+	assert seen.out == "drwx------\na.txt\nd\ne.txt\nlink\n"
+
+test:isolated "unpack: after an error nothing is left"
+	three:pass:safe "bad.zip" false
+	assert (zip.unpack:safe "bad.zip" "new/deep/target").is_err
+	assert !(fs.exists:pass:safe "new")
+	fs.mkdir:pass:safe "there"
+	assert (zip.unpack:safe "bad.zip" "there").is_err
+	assert (fs.list:pass:safe "there").is_empty
+	assert (fs.list:pass:safe ".").len == 2
+
+test:isolated "pack, unpack and Archive"
+	fs.mkdir:safe "src/папка/deep"
+		on_fail e
+			assert false
+	fs.mkdir:safe "src/empty"
+		on_fail e
+			assert false
+	long sample.repeat 400
+	make:safe "src/a.txt" long.clone
+		on_fail e
+			assert false
+	make:safe "src/папка/ё.txt" "ёж"
+		on_fail e
+			assert false
+	make:safe "src/папка/deep/нуль" ""
+		on_fail e
+			assert false
+	zip.pack:safe "src" "a.pak"
+		on_fail e
+			print e
+			assert false
+	assert (zip.pack:safe "src" "a.pak").is_err
+	assert (zip.pack_over:safe "src" "a.pak").is_ok
+	assert (zip.pack:safe "no" "b.pak").is_err
+	assert (fs.size:safe "a.pak" or 0) < long.len
+	match zip.open:safe "a.pak"
+		ok arc
+			assert arc.list == ["a.txt", "папка/deep/нуль", "папка/ё.txt"]
+			assert (arc has "папка/ё.txt")
+			assert !(arc has "no")
+			assert (arc size:safe "a.txt" or 0) == long.bytes
+			assert (arc read_text:safe "папка/ё.txt" or "") == "ёж"
+			assert (arc read:safe "папка/deep/нуль").is_ok
+			assert (arc read:safe "no").is_err
+			assert (arc close:safe).is_ok
+			assert (arc close:safe).is_ok
+			assert (arc read:safe "a.txt").is_err
+		err e
+			print e
+			assert false
+	zip.unpack:safe "a.pak" "out/new"
+		on_fail e
+			print e
+			assert false
+	assert (read_file:safe "out/new/a.txt" or "") == long
+	assert (read_file:safe "out/new/папка/ё.txt" or "") == "ёж"
+	assert (fs.is_dir:safe "out/new/empty" or false)
+	assert (fs.size:safe "out/new/папка/deep/нуль" or -1) == 0
+	// Times are kept to two seconds or better.
+	match fs.modified:safe "src/a.txt"
+		ok before
+			match fs.modified:safe "out/new/a.txt"
+				ok after
+					apart (after since before).to_ms
+					assert apart < 2001 and apart > -2001
+				err e -> assert false
+		err e -> assert false
+	assert (zip.unpack:safe "a.pak" "out/new").is_err
+	assert (fs.mkdir:safe "out/void").is_ok
+	assert (zip.unpack:safe "a.pak" "out/void/").is_ok
+	nothing(list<str>) []
+	assert (fs.list:safe "out" or nothing).len == 2
+	// One file alone, and the archive inside the folder it is made of.
+	assert (zip.pack:safe "src/a.txt" "one.zip").is_ok
+	assert (zip.pack:safe "src" "src/self.zip").is_ok
+	assert (zip.pack_over:safe "src" "src/self.zip").is_ok
+	match zip.open:safe "src/self.zip"
+		ok arc -> assert arc.list.len == 3
+		err e -> assert false
+	assert (zip.open:safe "src/a.txt").is_err
+
+test:isolated "what Windows does not have: links, a backslash, upper and lower case"
+	if (fs.join ["a", "b"]) == "a\\b"
+		ret
+	fs.mkdir:pass:safe "src"
+	make:pass "src/A.PAK" "1"
+	// Another file than the archive itself.
+	zip.pack:pass:safe "src" "src/a.pak"
+	zip.pack_over:pass:safe "src" "src/a.pak"
+	assert (zip.open:pass:safe "src/a.pak").list == ["A.PAK"]
+	make:pass "src/x\\y" "2"
+	assert (zip.pack:safe "src" "b.pak").is_err
+	fs.remove:pass:safe "src/x\\y"
+	assert (proc.shell:pass:safe "ln -s A.PAK src/link").code == 0
+	assert (zip.pack:safe "src" "b.pak").is_err
+	assert (fs.list:pass:safe ".") == ["./src"]
+
+fn bytes_of text(str) -> list<u8>
+	ret (text to_buf).to_list
+
+test:isolated "an archive of bytes: the same content gives the same bytes"
+	parts(list<tuple<str, list<u8>>>) []
+	parts add ("a/b.txt", bytes_of ("abc" repeat 100))
+	parts add ("empty", bytes_of "")
+	parts add ("c", bytes_of "xyz")
+	made zip.pack_bytes:pass:safe parts
+	assert made == (zip.pack_bytes:pass:safe parts)
+	file io.create:pass:safe "made.zip"
+	file write:pass:safe ((made clone) to_buf)
+	file close:pass:safe
+	arc zip.open:pass:safe "made.zip"
+	assert arc.list == ["a/b.txt", "empty", "c"]
+	assert (arc read_text:pass:safe "a/b.txt") == ("abc" repeat 100)
+	assert (arc size:pass:safe "empty") == 0
+	assert (arc read_text:pass:safe "c") == "xyz"
+	assert made.len < 400
+	none_of(list<tuple<str, list<u8>>>) []
+	assert (zip.pack_bytes:pass:safe none_of).len == 22
+	parts add ("A/B.txt", bytes_of "")
+	assert (zip.pack_bytes:safe parts).is_err
+	assert (zip.pack_bytes:safe [("../x", bytes_of "")]).is_err
+	assert (zip.pack_bytes:safe [("x/", bytes_of "")]).is_err
+	// What `unpack` refuses is not made either.
+	assert (zip.pack_bytes:safe [("a", bytes_of ""), ("a/b", bytes_of "")]).is_err
+	assert (zip.pack_bytes:safe [("s", bytes_of ""), ("ſ", bytes_of "")]).is_err
+	assert (zip.pack_bytes:safe [("é", bytes_of ""), ("e\u{301}", bytes_of "")]).is_err
+
+test:isolated "the time of an entry is by the local clock of that day, not of today"
+	made raw_new
+	entry made:mut "january.txt" "1"
+	july made.directory.len
+	entry made:mut "july.txt" "2"
+	// Noon of the 5th of January and of the 1st of July 2026: the clock, then the date.
+	stamp made.directory:mut 12 0x5C25
+	stamp made.directory:mut (july + 12) 0x5CE1
+	save:pass:safe made "times.zip"
+	zip.unpack:pass:safe "times.zip" "out"
+	for name:ref in ["january.txt", "july.txt"]
+		written fs.modified:pass:safe "out/{name}"
+		assert (written local).hour == 12
+
+test "a tar archive inside gzip"
+	files(list<tuple<str, list<u8>>>) [("src/пример.synd", bytes "main\n\tpass\n"), ("empty", bytes "")]
+	packed zip.gzip:pass:safe (tar.pack:pass:safe files)
+	assert (tar.read:pass:safe (zip.gunzip:pass:safe packed)) == files

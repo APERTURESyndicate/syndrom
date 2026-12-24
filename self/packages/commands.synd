@@ -1,0 +1,308 @@
+// `synd add`, `remove`, `install` and `lock`: which packages a project uses and which versions of them.
+use std/fs
+use driver/project
+use packages/edit
+use packages/home
+use packages/registry
+use packages/resolve
+use packages/spec
+use packages/store
+use packages/version as ver
+use table
+use voice
+
+struct Settled
+	before(project.Lock)
+	fixed(list<spec.Fixed>)
+	folders(map<str, project.Folder>)
+
+// What the lock names and the cache does not have. Without the network when everything is there.
+fn:pub:safe fetch_locked root(str)
+	missing(list<spec.Fixed>) []
+	locked project.read_lock:pass:safe root
+	for _, one:ref in locked.fixed
+		if !(store.is_here:pass:safe one.name one.version one.integrity)
+			missing add (one clone)
+	if missing.is_empty
+		ret
+	from registry.open_registry:pass:safe
+	for one:ref in missing
+		bring:pass from one
+
+// The manifest in the archive has the last word about a package, so it must say what the registry says.
+fn:safe bring from(registry.Registry) one(spec.Fixed)
+	if store.is_here:pass:safe one.name one.version one.integrity
+		ret
+	room store.download:pass:safe from one.name one.version one.integrity
+	title "{one.name} {one.version}"
+	manifest project.read_package:pass:safe room.path title
+	// Not shown before they have the form of a name and a version: a stranger has written them.
+	if !(spec.is_package_name manifest.name) or (ver.parse manifest.version).is_none
+		fail voice.wrong "{title}: project.synx in the archive has a name or a version that no package can have"
+	if manifest.name != one.name or manifest.version != one.version
+		fail voice.wrong "{title}: project.synx in the archive says {manifest.name} {manifest.version}"
+	store.keep:pass:safe room one.name one.version one.integrity
+
+// What the project and the packages on the disk that it uses want from the registry.
+fn:safe add_asked all(list<resolve.Asked>):mut from(project.Manifest) seen(set<str>):mut
+	if !(seen add (from.title clone))
+		ret
+	for dep:ref in from.deps
+		match dep.need
+			some need -> all add (resolve.Asked (need clone) (from.title clone))
+			none
+				inner project.folder_at:pass:safe from.root dep.dir
+				// One that is not there is named when the packages are put together.
+				if fs.exists:pass:safe (fs.join [inner clone, project.MANIFEST])
+					manifest project.read_manifest:pass:safe inner
+					add_asked:pass all:mut manifest seen:mut
+
+fn:safe needs_of name(str) version(str) -> list<spec.Need>
+	place home.folder_of:pass:safe name version
+	manifest project.read_package:pass:safe place "{name} {version}"
+	needs(list<spec.Need>) []
+	for dep:ref in manifest.deps
+		match dep.need
+			some need -> needs add (need clone)
+			none -> pass
+	ret needs
+
+fn suits version(str) range(ver.Range) -> bool
+	match ver.parse version
+		some read -> ret ver.is_in_range read range
+		none -> ret false
+
+// Whether the lock still suits everybody. It brings the packages on the way: only their manifests tell what they need.
+fn:safe follow_lock asked(list<resolve.Asked>) locked(project.Lock) from(registry.Registry) -> option<map<str, spec.Fixed>>
+	used(map<str, spec.Fixed>)
+	waiting asked clone
+	at 0
+	while at < waiting.len
+		one (table.at waiting at) clone
+		at += 1
+		match locked.fixed get one.need.name
+			some known
+				if !(suits known.version one.need.range)
+					ret none
+				if used has one.need.name
+					next
+				used set (known.name clone) (known clone)
+				bring:pass from known
+				project.expect_same:pass:safe known
+				for need:ref in needs_of:pass known.name known.version
+					waiting add (resolve.Asked (need clone) "{known.name} {known.version}")
+			none -> ret none
+	ret some used
+
+fn needs_text needs(list<spec.Need>) -> str
+	lines needs map (fn need(ref spec.Need) => spec.show_need need)
+	lines sort
+	if lines.is_empty
+		ret "nothing"
+	ret lines join ", "
+
+fn:safe bring_chosen choice(map<str, shared<registry.Release>>) locked(project.Lock) from(registry.Registry) -> map<str, spec.Fixed>
+	fixed(map<str, spec.Fixed>)
+	names choice.keys
+	names sort
+	for name:ref in names
+		match choice get name
+			some release
+				version release.version.text clone
+				title "{name} {version}"
+				one spec.Fixed (name clone) (version clone) (release.integrity clone) ""
+				isKept false
+				match locked.fixed get name
+					some known
+						isKept = known.version == version
+						if isKept and known.integrity != one.integrity
+							fail voice.wrong "{title}: the registry has another archive now than the one in {project.LOCK}"
+					none -> pass
+				bring:pass from one
+				said needs_text (needs_of:pass name version)
+				promised needs_text release.needs
+				if said != promised
+					fail voice.wrong "{title}: project.synx in the archive asks for {said}, and the registry says {promised}"
+				match locked.fixed get name
+					some known
+						if isKept
+							project.expect_same:pass:safe known
+					none -> pass
+				one.digest = project.digest_of:pass:safe (home.folder_of:pass:safe name version)
+				fixed set (name clone) one:own
+			none -> pass
+	ret fixed
+
+// Finds versions for what the manifest asks and brings them. Nothing of the project is written yet.
+fn:safe settle root(str) manifest(project.Manifest) s(resolve.Search):mut -> Settled
+	before project.read_lock:pass:safe root
+	asked(list<resolve.Asked>) []
+	seen(set<str>)
+	add_asked:pass asked:mut manifest seen:mut
+	chosen(map<str, spec.Fixed>)
+	match follow_lock:pass asked before s.from
+		some found -> chosen = found
+		none
+			for name, one:ref in before.fixed
+				s.kept set (name clone) (one.version clone)
+			chosen = bring_chosen:pass (resolve.choose:pass:safe s:mut asked) before s.from
+	made project.link:pass:safe manifest chosen
+	folders project.folders_of:pass:safe made
+	ret Settled before:own (made.fixed clone) folders:own
+
+fn:safe new_search -> resolve.Search
+	nothing(map<str, str>)
+	ret resolve.new_search (registry.open_registry:pass:safe) project.LANGUAGE nothing:own
+
+fn show_changes it(Settled)
+	now(map<str, str>)
+	names it.before.fixed.keys
+	for one:ref in it.fixed
+		now set (one.name clone) (one.version clone)
+		names add (one.name clone)
+	names = names.unique
+	names sort
+	for name:ref in names
+		old ""
+		match it.before.fixed get name
+			some one -> old = one.version clone
+			none -> pass
+		fresh now get_clone name or ""
+		if old == fresh
+			next
+		if old.is_empty
+			voice.say "+ {name} {fresh}"
+		elif fresh.is_empty
+			voice.say "- {name} {old}"
+		else
+			voice.say "~ {name} {old} -> {fresh}"
+
+fn:pub:safe lock root(str)
+	manifest project.read_manifest:pass:safe root
+	search new_search:pass
+	settled settle:pass root manifest search:mut
+	voice.say (project.write_lock:pass:safe root settled.fixed settled.folders)
+
+// The packages on the disk stay in the lock as they were: only `synd lock` agrees to a change there.
+fn:pub:safe install root(str)
+	manifest project.read_manifest:pass:safe root
+	search new_search:pass
+	settled settle:pass root manifest search:mut
+	count settled.fixed.len
+	if settled.before.isThere or count > 0
+		drop (project.write_lock:pass:safe root settled.fixed settled.before.folders)
+	show_changes settled
+	match count
+		0 -> voice.say "the project uses no packages of the registry"
+		1 -> voice.say "1 package is in place"
+		_ -> voice.say "{count} packages are in place"
+
+fn values_of from(project.Manifest) -> map<str, str>
+	values(map<str, str>)
+	for dep:ref in from.deps
+		value "path:{dep.dir}"
+		match dep.need
+			some need -> value = spec.show_need need
+			none -> pass
+		values set (dep.alias clone) value:own
+	ret values
+
+fn is_same a(map<str, str>) b(map<str, str>) -> bool
+	if a.len != b.len
+		ret false
+	for key, value:ref in a
+		if (b get_clone key or "") != value
+			ret false
+	ret true
+
+// The new text must say exactly what was wanted: SYNX has ways to write a file that the edit does not know.
+fn:safe read_edited root(str) source(str) wanted(map<str, str>) -> project.Manifest
+	match project.read_text:safe root source
+		ok manifest
+			if is_same (values_of manifest) wanted
+				ret manifest
+		err _ -> pass
+	fail voice.wrong "cannot change deps in {project.MANIFEST}: edit the file by hand and run synd install"
+
+fn is_named dep(project.Dep) name(str) -> bool
+	match dep.need
+		some need -> ret need.name == name
+		none -> ret false
+
+struct:pub Addition
+	name(str):pub
+	range(option<str>):pub
+	alias(option<str>):pub
+
+fn:pub:safe add root(str) wanted(Addition)
+	manifest project.read_manifest:pass:safe root
+	name wanted.name clone
+	old ""
+	for dep:ref in manifest.deps
+		if is_named dep name
+			old = dep.alias clone
+			break
+	own wanted.alias clone or (old clone)
+	if own.is_empty and wanted.alias.is_none
+		own = spec.alias_of name
+	if !old.is_empty and own != old
+		fail voice.wrong "{name} is in deps already, as {old}"
+	match spec.why_no_alias own
+		some why -> fail voice.wrong "{why}: choose another one with --as"
+		none -> pass
+	values values_of manifest
+	if old.is_empty and values has own
+		fail voice.wrong "deps has another {own} already: choose a name with --as"
+	search new_search:pass
+	known resolve.releases_of:pass:safe search:mut name
+	range wanted.range clone or ""
+	if range.is_empty
+		range = newest_of:pass name known
+	value "{name} {range}"
+	source edit.set_dep (read_file:pass:safe (fs.join [root clone, project.MANIFEST])) own value
+	values set (own clone) (value clone)
+	settled settle:pass root (read_edited:pass root source values) search:mut
+	write_file:pass:safe (fs.join [root clone, project.MANIFEST]) source
+	drop (project.write_lock:pass:safe root settled.fixed settled.before.folders)
+	show_changes settled
+	voice.say "added {value}: use pkg/{own}"
+
+// Unfinished versions are taken only when there is nothing else.
+fn:safe newest_of name(str) known(list<shared<registry.Release>>) -> str
+	unfinished ""
+	for one:ref in known
+		if one.language == project.LANGUAGE and !one.isYanked
+			if one.version.tag.is_empty
+				ret "^{one.version.text}"
+			if unfinished.is_empty
+				unfinished = "^{one.version.text}"
+	if unfinished.is_empty
+		fail voice.wrong "{name} has no version that could be used: all of them are yanked or not for Syndrom {project.LANGUAGE}"
+	ret unfinished
+
+fn:pub:safe remove root(str) name(str)
+	manifest project.read_manifest:pass:safe root
+	gone ""
+	aliases(list<str>) []
+	for dep:ref in manifest.deps
+		aliases add (dep.alias clone)
+		if gone.is_empty and (dep.alias == name or (is_named dep name))
+			gone = dep.alias clone
+	if gone.is_empty
+		if aliases.is_empty
+			aliases add "nothing"
+		fail voice.wrong "deps has no {name}; it has {aliases join ", "}"
+	source edit.drop_dep (read_file:pass:safe (fs.join [root clone, project.MANIFEST])) gone
+	values values_of manifest
+	values del gone
+	search new_search:pass
+	settled settle:pass root (read_edited:pass root source values) search:mut
+	write_file:pass:safe (fs.join [root clone, project.MANIFEST]) source
+	if settled.before.isThere
+		folders(map<str, project.Folder>)
+		for key, one:ref in settled.before.folders
+			if key != gone and !(key starts "{gone}/")
+				folders set (key clone) (one clone)
+		drop (project.write_lock:pass:safe root settled.fixed folders)
+	show_changes settled
+	voice.say "removed {gone} from deps"

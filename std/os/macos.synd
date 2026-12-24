@@ -1,0 +1,399 @@
+// What differs between the systems with the calls of POSIX: numbers and the shapes of structures. This one is macOS on
+// Apple silicon. Functions that take arguments of any number, `open` and the like, are known to the compiler by name.
+
+// CLOCK_UPTIME_RAW: counts in nanoseconds and stands still while the computer sleeps, as the clock of Linux does.
+_sys_CLOCK_MONOTONIC(i32):const 8
+// _SC_NPROCESSORS_ONLN.
+_sys_PROCESSORS(i32):const 58
+
+// Flags of `open`: O_CREAT, O_EXCL, O_TRUNC, O_APPEND, O_CLOEXEC, O_NONBLOCK.
+_sys_CREATE:const 0x200
+_sys_EXCLUSIVE:const 0x800
+_sys_TRUNCATE:const 0x400
+_sys_APPEND:const 8
+_sys_CLOSE_ON_EXEC:const 0x1000000
+_sys_NOT_WAITING:const 4
+
+// Codes of errors: EAGAIN, EACCES.
+_sys_AGAIN(i32):const 35
+_sys_FORBIDDEN(i32):const 13
+// ELOOP: where no link may be there is one.
+_sys_IS_LINK(u32):const 62
+
+extern "c" "libc"
+	fn __error -> ptr<i32>
+	fn strerror_r code(i32) to(ptr<u8>) size(int) -> i32
+	fn open path(ptr<u8>) flags(i32) mode(u32) -> i32
+	fn fcntl file(i32) what(i32) value(i32) -> i32
+	fn fstat file(i32) to(ptr<int>) -> i32
+	fn fstatat folder(i32) path(ptr<u8>) to(ptr<int>) flags(i32) -> i32
+
+fn:inline _sys_errno -> i32
+	ret _load __error
+
+fn:inline _sys_set_errno code(i32)
+	_store __error code
+
+// The text of an error.
+fn _sys_strerror code(i32) to(ptr<u8>) size(int) -> ptr<u8>
+	strerror_r code to size
+	ret to
+
+fn:inline _sys_open path(ptr<u8>) flags(i32) mode(u32) -> i32
+	ret open path flags mode
+
+// Reads and writes do not wait any more; what cannot be done at once is said so. F_GETFL, F_SETFL, O_NONBLOCK.
+fn _sys_never_wait file(i32)
+	flags fcntl file 3 0
+	fcntl file 4 (_or<i32> flags 4)
+
+// The file does not go to other programs: F_SETFD, FD_CLOEXEC.
+fn:inline _sys_keep_here file(i32)
+	fcntl file 2 1
+
+// What the system knows about a file.
+struct:copy _sys_Stat
+	// The kind of the file and its permissions; zero when there is no answer.
+	mode(int)
+	size(int)
+	// When the bytes and when anything about the file changed last: nanoseconds since 1970.
+	modified(int)
+	changed(int)
+	// When it was made.
+	born(int)
+	// These two together tell it from every other file.
+	device(int)
+	number(int)
+	// Whose it is.
+	owner(u32)
+	group(u32)
+
+// AT_FDCWD, in place of an open folder: paths start from the current one.
+_sys_HERE(i32):const -2
+
+// `path` starts from an open folder. A link at its end is asked about itself unless `isFollowing`: AT_SYMLINK_NOFOLLOW.
+fn _sys_stat folder(i32) path(ptr<u8>) isFollowing(bool) -> _sys_Stat
+	flags(i32) 0x20
+	if isFollowing
+		flags = 0
+	words(array<int, 18>)
+	ret _sys_stat_of (fstatat folder path words._first flags) words._first
+
+fn _sys_stat_file file(i32) -> _sys_Stat
+	words(array<int, 18>)
+	ret _sys_stat_of (fstat file words._first) words._first
+
+// `struct stat` in words: st_dev with st_mode and st_nlink, st_ino, st_uid with st_gid, st_rdev, then two words for each of
+// st_atimespec, st_mtimespec, st_ctimespec and st_birthtimespec, and st_size.
+fn _sys_stat_of code(i32) from(ptr<int>) -> _sys_Stat
+	if code != 0
+		ret _sys_Stat 0 0 0 0 0 0 0 0 0
+	first _load from
+	owners _ptr_cast<u32, int> (_at from 2)
+	ret _sys_Stat (_and (_shr<int> first 32) 0xFFFF) (_load (_at from 12)) (_sys_moment (_at from 6)) (_sys_moment (_at from 8)) (_sys_moment (_at from 10)) (_and first 0xFFFFFFFF) (_load (_at from 1)) (_load owners) (_load (_at owners 1))
+
+fn _sys_moment from(ptr<int>) -> int
+	ret (_load from) * 1000000000 + (_load (_at from 1))
+
+// Private memory that is not backed by a file and is counted only when it is touched: MAP_ANON, MAP_PRIVATE,
+// MAP_NORESERVE.
+_sys_STACK_FLAGS(i32):const 0x1042
+_sys_PAGES_FLAGS(i32):const 0x1042
+// SIGURG, the signal that ends a call to the system: usually nobody wants anything of it.
+_sys_NUDGE(i32):const 16
+
+extern "c" "libc"
+	fn sigaction signal(i32) action(ptr<ptr<u8>>) before(ptr<ptr<u8>>) -> i32
+
+// Pages are guarded by `mprotect`; the system has no other way.
+fn:inline _sys_guard _address(ptr<u8>) _size(int) -> bool
+	ret false
+
+// Null brings back what the system does itself. `struct sigaction`: the handler, the signals it holds back, the flags;
+// SA_ONSTACK - on the stack that is kept for such things.
+fn _sys_on_signal signal(i32) handler(ptr<u8>)
+	_sys_catch signal handler 0x100000000
+
+// The same, but the calls to the system that the signal cuts short go on after it.
+fn _sys_note_signal signal(i32) handler(ptr<u8>)
+	_sys_catch signal handler 0x300000000
+
+fn _sys_catch signal(i32) handler(ptr<u8>) flags(int)
+	action(array<int, 2>)
+	place _ptr_cast<ptr<u8>, int> action._first
+	_store place handler
+	_store (_at action._first 1) flags
+	sigaction signal place (_null<ptr<u8>>)
+
+// Whoever has started this program may have made it deaf to the signal: SIG_IGN.
+fn _sys_is_ignored signal(i32) -> bool
+	action(array<int, 2>)
+	sigaction signal (_null<ptr<u8>>) (_ptr_cast<ptr<u8>, int> action._first)
+	ret (_load action._first) == 1
+
+// The clocks of the profiler: they go only while the processor works for the thread or for the program.
+// CLOCK_PROCESS_CPUTIME_ID.
+_sys_CLOCK_PROGRAM(i32):const 12
+
+extern "c" "libpthread"
+	fn pthread_self -> ptr<u8>
+	fn pthread_mach_thread_np thread(ptr<u8>) -> u32
+	fn thread_info thread(u32) kind(i32) to(ptr<int>) size(u32):mut -> i32
+
+// The name of this thread for the kernel, by which others may ask about it; never zero.
+fn _sys_thread_clock -> int
+	ret _cast<int, u32> (pthread_mach_thread_np pthread_self)
+
+fn _sys_thread_time thread(int) -> int
+	if thread == _sys_thread_clock
+		// CLOCK_THREAD_CPUTIME_ID.
+		ret _os_time_of 16
+	// THREAD_EXTENDED_INFO, 28 words of 32 bits: it begins with the time of the thread itself and that of the system for it.
+	found(array<int, 14>)
+	size(u32) 28
+	if (thread_info (_cast<u32, int> thread) 5 found._first size:mut) != 0
+		ret 0
+	ret (_load found._first) + (_load (_at found._first 1))
+
+// Sockets. Levels and names of options: SOL_SOCKET, SO_REUSEADDR, SO_ERROR, IPV6_V6ONLY.
+_sys_SOCKET(i32):const 0xFFFF
+_sys_REUSE(i32):const 4
+_sys_ERROR(i32):const 0x1007
+_sys_ONLY_V6:const 27
+// Every socket is told once that writing to a connection that is gone must not end the program.
+_sys_NO_SIGNAL(i32):const 0
+// EADDRINUSE, ECONNABORTED, EINPROGRESS.
+_sys_IN_USE(i32):const 48
+_sys_ABORTED(i32):const 53
+_sys_IN_PROGRESS(i32):const 36
+// EAI_SYSTEM: the search for an address has failed in the system itself.
+_sys_ASK_THE_CODE(i32):const 11
+// Where a found address stands among the words of its record: ai_addr comes after the name here.
+_sys_ADDRESS_WORD:const 4
+// AF_INET6.
+_sys_V6:const 30
+
+// An address begins with its length, and the family has one byte.
+fn:inline _sys_family address(ptr<u8>) -> int
+	ret _cast<int, u8> (_load (_at address 1))
+
+extern "c" "libc"
+	fn socket family(i32) kind(i32) protocol(i32) -> i32
+	fn accept socket(i32) address(ptr<u8>) size(u32):mut -> i32
+	fn setsockopt socket(i32) level(i32) name(i32) value(ptr<i32>) size(u32) -> i32
+	fn pipe ends(ptr<i32>) -> i32
+
+// Sockets do not wait and are not for child processes.
+fn _sys_socket family(int) isDatagram(bool) -> i32
+	kind(i32) 1
+	if isDatagram
+		kind = 2
+	made socket (_cast<i32, int> family) kind 0
+	if made >= 0
+		_sys_tame made
+	if made >= 0 and isDatagram
+		// SO_SNDBUF: without this no datagram may be longer than 9216 bytes.
+		size(i32) 65536
+		setsockopt made _sys_SOCKET 0x1001 (_addr size) 4
+	ret made
+
+// SO_NOSIGPIPE.
+fn _sys_tame socket(i32)
+	_sys_keep_here socket
+	_sys_never_wait socket
+	one(i32) 1
+	setsockopt socket _sys_SOCKET 0x1022 (_addr one) 4
+
+fn _sys_accept listener(i32) address(ptr<u8>) size(u32):mut -> i32
+	made accept listener address size:mut
+	if made >= 0
+		_sys_tame made
+	ret made
+
+// The end to read from and the end to write to.
+fn _sys_pipe_open pair(ptr<i32>) -> bool
+	if (pipe pair) != 0
+		ret false
+	_sys_keep_here (_load pair)
+	_sys_keep_here (_load (_at pair 1))
+	ret true
+
+// The same; writing does not wait.
+fn _sys_pipe -> tuple<i32, i32>
+	ends(array<i32, 2>)
+	if !(_sys_pipe_open ends._first)
+		_trap "too many open files"
+	_sys_never_wait (_load (_at ends._first 1))
+	ret (_load ends._first, _load (_at ends._first 1))
+
+// Libraries that a program can do without; the names are those of compiler/src/system.ts. SQLite is a part of the system.
+_sys_LIBCRYPTO:const "/opt/homebrew/lib/libcrypto.3.dylib or /opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib or /usr/local/lib/libcrypto.3.dylib or /opt/local/lib/libcrypto.3.dylib"
+_sys_LIBSSL:const "/opt/homebrew/lib/libssl.3.dylib or /opt/homebrew/opt/openssl@3/lib/libssl.3.dylib or /usr/local/lib/libssl.3.dylib or /opt/local/lib/libssl.3.dylib"
+_sys_LIBSQLITE:const "/usr/lib/libsqlite3.dylib"
+
+extern "c" "libc"
+	fn memset_s data(ptr<u8>) room(int) value(i32) size(int) -> i32
+	fn fsync file(i32) -> i32
+
+// The optimiser cannot drop it as a dead store before a free.
+fn _sys_wipe data(ptr<u8>) size(int)
+	memset_s data size 0 size
+
+// Puts what has been written on the disk. False after a failure; a pipe and a terminal have nothing to be written out.
+fn _sys_sync file(i32) -> bool
+	// F_FULLFSYNC: `fsync` alone leaves the bytes in the memory of the disk itself. Not every disk knows it.
+	loop
+		if (fcntl file 51 0) == 0 or (fsync file) == 0
+			ret true
+		// EINVAL, ENOTSUP.
+		if _sys_errno == 22 or _sys_errno == 45
+			ret true
+		if _sys_errno != 4
+			ret false
+
+// Files and folders for std/fs: O_DIRECTORY, O_NOFOLLOW.
+_sys_FOLDER:const 0x100000
+_sys_NO_FOLLOW:const 0x100
+// AT_REMOVEDIR, among the flags of `unlinkat`: the name is that of a folder.
+_sys_AS_FOLDER(i32):const 0x80
+// Where the kind and the name stand in what `readdir` gives: d_type, d_name.
+_sys_ENTRY_KIND:const 20
+_sys_ENTRY_NAME:const 21
+// UTIME_OMIT, in place of the nanoseconds of a moment: leave that moment as it is.
+_sys_OMIT:const -2
+// ENOTSUP: the disk does not know such a call.
+_sys_UNKNOWN(i32):const 45
+
+extern "c" "libc"
+	fn openat folder(i32) path(ptr<u8>) flags(i32) mode(u32) -> i32
+	fn fchmodat folder(i32) path(ptr<u8>) mode(u32) flags(i32) -> i32
+	fn renamex_np from(ptr<u8>) to(ptr<u8>) flags(u32) -> i32
+
+fn:inline _sys_open_at folder(i32) path(ptr<u8>) flags(i32) -> i32
+	ret openat folder path flags 0
+
+// `mode` are the permissions of a file that this call makes.
+fn:inline _sys_open_new folder(i32) path(ptr<u8>) flags(i32) mode(u32) -> i32
+	ret openat folder path flags mode
+
+// Opens a folder that does not let its owner in, after it has been told to. Never through a link: neither of the calls
+// follows one, AT_SYMLINK_NOFOLLOW and O_NOFOLLOW. Below zero after a failure.
+fn _sys_open_up folder(i32) path(ptr<u8>) -> i32
+	found _sys_stat folder path false
+	if (_and found.mode 0xF000) != 0x4000
+		_sys_set_errno _sys_FORBIDDEN
+		ret -1
+	if (fchmodat folder path (_cast<u32, int> (_or (_and found.mode 0xFFF) 0x1C0)) 0x20) != 0
+		ret -1
+	ret openat folder path (_cast<i32, int> (_sys_FOLDER + _sys_NO_FOLLOW + _sys_CLOSE_ON_EXEC)) 0
+
+// Gives a file another name unless that name is taken: RENAME_EXCL.
+fn:inline _sys_rename_new from(ptr<u8>) to(ptr<u8>) -> i32
+	ret renamex_np from to 4
+
+// The system copies whole files only, and nobody could call that off: the bytes are read and written instead.
+fn:inline _sys_copy_part _from(i32) _to(i32) _size(int) -> int
+	ret 0
+
+_sys_SYSTEM:const "macos-arm64"
+
+// Other programs for std/proc. Signals: SIGSTOP, SIGCHLD.
+_sys_STOP(i32):const 17
+_sys_CHILD_ENDED(i32):const 20
+// Where the answer has the kind of the end and the code of it: si_code, si_status.
+_sys_END_KIND:const 2
+_sys_END_CODE:const 5
+// POSIX_SPAWN_SETSIGDEF, POSIX_SPAWN_SETSIGMASK and POSIX_SPAWN_CLOEXEC_DEFAULT: no file goes to the program but those that
+// it is given, whoever has opened the others.
+_sys_SPAWN_FLAGS(i16):const 0x400C
+
+extern "c" "libc"
+	fn signal which(i32) handler(ptr<u8>) -> ptr<u8>
+	fn waitid kind(i32) id(u32) answer(ptr<i32>) how(i32) -> i32
+	fn posix_spawn_file_actions_addinherit_np actions(ptr<u64>) file(i32) -> i32
+	fn posix_spawn id(ptr<i32>) path(ptr<u8>) actions(ptr<u64>) settings(ptr<u64>) args(ptr<ptr<u8>>) environment(ptr<ptr<u8>>) -> i32
+	fn _NSGetEnviron -> ptr<ptr<ptr<u8>>>
+	fn _NSGetExecutablePath to(ptr<u8>) size(ptr<u32>) -> i32
+	fn strlen text(ptr<u8>) -> int
+	fn proc_listallpids to(ptr<i32>) size(i32) -> i32
+	fn proc_pidinfo id(i32) what(i32) more(u64) to(ptr<u32>) size(i32) -> i32
+
+// Zero, or the code of the error.
+fn:inline _sys_spawn id(ptr<i32>) path(ptr<u8>) actions(ptr<u64>) settings(ptr<u64>) args(ptr<ptr<u8>>) environment(ptr<ptr<u8>>) -> i32
+	ret posix_spawn id path actions settings args environment
+
+// Of the first three files the program gets those from this one on as they are here.
+fn _sys_spawn_rest actions(ptr<u64>) from(int)
+	at from
+	while at < 3
+		posix_spawn_file_actions_addinherit_np actions (_cast<i32, int> at)
+		at += 1
+
+// The start of a program sees to that itself: `_sys_SPAWN_FLAGS`.
+fn:inline _sys_keep_files
+	pass
+
+// The variables of this process, a null after the last one.
+fn:inline _sys_environment -> ptr<ptr<u8>>
+	ret _load _NSGetEnviron
+
+// The path of the file of this program: its size without the zero at its end, or below zero.
+fn _sys_own_path to(ptr<u8>) size(int) -> int
+	room(u32) _cast<u32, int> size
+	if (_NSGetExecutablePath to (_addr room)) != 0
+		ret -1
+	ret strlen to
+
+// A file that can be read when the process has ended; below zero after a failure.
+fn _sys_process_file id(int) -> i32
+	made _sys_events_new
+	if made < 0
+		ret -1
+	// EVFILT_PROC, NOTE_EXIT.
+	if (_sys_event_set made id (-5) _sys_EVENT_ADD 0x80000000 0) == 0
+		ret made
+	// It is over already, and nobody can ask about its end any more: a sign of our own is there from the start. EVFILT_USER,
+	// NOTE_TRIGGER.
+	_sys_event_set made 0 (-10) _sys_EVENT_ADD 0 0
+	_sys_event_set made 0 (-10) 0 0x1000000 0
+	ret made
+
+// Whether the process has ended, and the system does not forget it after the answer. `file` is what `_sys_process_file`
+// has given. Below zero after a failure. P_PID; WNOHANG, WEXITED, WNOWAIT.
+fn _sys_ask_end id(int) file(i32) answer(ptr<i32>) -> i32
+	code waitid 1 (_cast<u32, int> id) answer 0x25
+	// The news of an end comes a moment before the end itself, so there is something to wait for, and not for long.
+	if code == 0 and (_load answer) == 0 and (_os_poll file false 0)
+		code = waitid 1 (_cast<u32, int> id) answer 0x24
+	// Older systems answer about a program that is only halted too: CLD_EXITED, CLD_KILLED and CLD_DUMPED are the ends.
+	kind _load (_at answer _sys_END_KIND)
+	if code == 0 and (kind < 1 or kind > 3)
+		_store answer 0
+	// The system keeps more of the code than others ever see.
+	place _at answer _sys_END_CODE
+	_store place (_and<i32> (_load place) 0xFF)
+	ret code
+
+// Whoever has started this program may have told the system to forget the ends of processes at once.
+fn _sys_keep_ends
+	before signal _sys_CHILD_ENDED (_null<u8>)
+	if (_bit_cast<int, ptr<u8>> before) != 1
+		signal _sys_CHILD_ENDED before
+
+// All processes: the number of each and of the one that has started it.
+fn _sys_processes -> list<int>
+	found(list<int>) []
+	// More may start while they are counted.
+	room (_cast<int, i32> (proc_listallpids (_null<i32>) 0)) + 256
+	ids _alloc<i32> room
+	count _cast<int, i32> (proc_listallpids ids (_cast<i32, int> (room * 4)))
+	// `struct proc_bsdshortinfo` begins with the two numbers: PROC_PIDT_SHORTBSDINFO.
+	about(array<u32, 16>)
+	at 0
+	while at < count and at < room
+		if (proc_pidinfo (_load (_at ids at)) 13 0 about._first 64) == 64
+			found._push (_cast<int, u32> (_load about._first))
+			found._push (_cast<int, u32> (_load (_at about._first 1)))
+		at += 1
+	_free ids room
+	ret found

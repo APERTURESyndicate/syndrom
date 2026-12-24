@@ -1,0 +1,362 @@
+// `i18n.t lang.ui.welcome name "Arthur"` and `i18n.get:safe "ui.play"`.
+use diag
+use locales/catalog as book
+use locales/embed
+use locales/file
+use locales/text as pieces
+use parse/ast
+use sema/closest
+use sema/defs as d
+use sema/hir
+use sema/program as p
+use sema/types as t
+use check/calls
+use check/cx
+use check/values
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+fn:pub is_call s(p.Program) module(int) name(str) -> bool
+	ret (d.module_at s.defs module).path == embed.PATH and (name == "t" or name == "get")
+
+struct Given
+	tag(ast.Ident)
+	value(calls.CallArg)
+
+// The value of a parameter in a variable of its own.
+struct Kept
+	local(int)
+	init(hir.Hir)
+
+// The key and its parameters are checked here, the library gets their values.
+fn:pub translate s(p.Program):mut library(int) args(list<ast.Arg>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	match (args get_clone 0)
+		some first
+			at first.value.span
+			key key_of:pass s:mut first.value
+			params params_of:pass key.catalog key.name at
+			given pairs_of:pass (args skip 1)
+			expect_params:pass params given key.name span
+			kept(list<Kept>) []
+			for one:ref in given
+				kept add (arg_of:pass s:mut one (param_named params one.tag.name))
+			locals(list<int>) []
+			for param:ref in params
+				for number, one:ref in given
+					if one.tag.name == param.name
+						match (kept get number)
+							some found -> locals add found.local
+							none -> pass
+			message s.messages.numbers get (book.number_key key.catalog key.name) or 0
+			both [(calls.given (cx.int_at message span)), (calls.given (list_of:pass s:mut library locals span))]
+			call calls.call_std:pass s:mut embed.PATH "_i18n_t" "i18n.t" both:own span
+			ret ok (with_locals kept:own call:own)
+		none -> ret err (wrong "E2101" span "`i18n.t` is followed by a translation key: i18n.t lang.ui.play")
+
+// Everything but the shape is checked when the program runs.
+fn:pub look_up s(p.Program):mut library(int) args(list<ast.Arg>) isSafe(bool) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	match (args get_clone 0)
+		some first
+			if first.tag.is_none
+				ret look_for s:mut library first (args skip 1) isSafe span
+		none -> pass
+	ret err (wrong "E2101" span "`i18n.get` is followed by a key string: i18n.get:safe \"ui.play\"")
+
+fn look_for s(p.Program):mut library(int) first(ast.Arg) rest(list<ast.Arg>) isSafe(bool) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	at first.value.span
+	match (path_of s:mut first.value)
+		some path
+			if !path.keys.is_empty and (catalog_of s path.module).is_some
+				ret err (wrong "E2101" at "`i18n.get` takes the key as a string: `i18n.get:safe \"{path.keys join "."}\"`; for a key from the file that is known at build time use `i18n.t`")
+		none -> pass
+	key p.expr:pass s:mut first.value none
+	type t.deref_type key.type
+	if !(t.is_str type)
+		ret err (wrong "E2101" at "the key of `i18n.get` is a string, but this is `{cx.show s type}`")
+	given pairs_of:pass rest
+	expect_once:pass given
+	kept(list<Kept>) []
+	for one:ref in given
+		kept add (arg_of:pass s:mut one none)
+	texts(list<hir.Hir>) []
+	for one:ref in given
+		texts add (cx.str_at s one.tag.name one.tag.span)
+	names values.collection:pass s:mut "list" (cx.str_type s) texts:own span
+	locals(list<int>) []
+	for one:ref in kept
+		locals add one.local
+	list_ list_of:pass s:mut library locals span
+	all calls.std_fns s embed.PATH "_i18n_get"
+	site calls.plain_site "i18n.get" [(typed first.value key:own), (calls.given names:own), (calls.given list_:own)] span
+	site.isSafe = isSafe
+	call calls.call_fns:pass s:mut all site:own
+	ret ok (with_locals kept:own call:own)
+
+fn typed value(shared<ast.Expr>) it(hir.Hir):own -> calls.CallArg
+	ret calls.CallArg (value clone) none none (some it:own) false
+
+// The key.
+
+struct Path
+	module(int)
+	keys(list<str>)
+
+// The keys written after the name of a file: `lang.ui."sign-in"`.
+fn path_of s(p.Program):mut it(ast.Expr) -> option<Path>
+	match it.kind
+		ast.ExprKind.Name name
+			if (cx.lookup s name).is_some
+				ret none
+			match (cx.find s:mut name)
+				some id
+					match (d.def_at s.defs id).kind
+						d.DefKind.Module module
+							if (d.module_at s.defs module).data.is_some
+								cx.note_def s:mut id it.span
+								ret some (Path module [])
+						_ -> pass
+				none -> pass
+			ret none
+		ast.ExprKind.Field base name -> ret longer s:mut base (some (name.name clone))
+		ast.ExprKind.Index base at -> ret longer s:mut base (some "{at}")
+		ast.ExprKind.At base key -> ret longer s:mut base (text_of key)
+		_ -> ret none
+
+fn longer s(p.Program):mut base(ast.Expr) key(option<str>) -> option<Path>
+	found path_of s:mut base
+	match found:own
+		some path
+			match key
+				some name
+					path.keys add (name clone)
+					ret some path:own
+				none -> pass
+		none -> pass
+	ret none
+
+fn text_of it(ast.Expr) -> option<str>
+	match it.kind
+		ast.ExprKind.Str parts _ -> ret values.plain_text parts
+		_ -> ret none
+
+fn catalog_of s(p.Program) module(int) -> option<shared<book.Catalog>>
+	match (d.module_at s.defs module).data
+		some data
+			match data.locales
+				some locales
+					for one:ref in s.messages.catalogs
+						if one.folder == locales.folder
+							ret some (one clone)
+				none -> pass
+		none -> pass
+	ret none
+
+struct Key
+	catalog(shared<book.Catalog>)
+	name(str)
+
+fn key_of s(p.Program):mut it(ast.Expr) -> result<Key, diag.Wrong>
+	match (path_of s:mut it)
+		some path
+			if !path.keys.is_empty
+				match (catalog_of s path.module)
+					some catalog -> ret ok (Key catalog:own (path.keys join "."))
+					none -> ret err (wrong "E2101" it.span "{(d.module_at s.defs path.module).path} is not a locale file: translations live in the `locales` folder, one file per language")
+		none -> pass
+	ret err (wrong "E2101" it.span "`i18n.t` takes a key from a locale file: `i18n.t lang.ui.play`{why_no_key s:mut it}")
+
+// The name that a path of fields begins with; none when there is no path.
+fn root_of it(ast.Expr) isPath(bool) -> option<str>
+	match it.kind
+		ast.ExprKind.Field base _ -> ret root_of base true
+		ast.ExprKind.Index base _ -> ret root_of base true
+		ast.ExprKind.At base _ -> ret root_of base true
+		ast.ExprKind.Name name
+			if isPath
+				ret some (name clone)
+			ret none
+		_ -> ret none
+
+fn why_no_key s(p.Program):mut it(ast.Expr) -> str
+	match (root_of it false)
+		some name
+			if (cx.lookup s name).is_some
+				ret ", but `{name}` is a variable here: rename it"
+			if (cx.find s:mut name).is_none
+				ret "; `use locales/ru.synx as {name}` brings the file in"
+		none -> pass
+	ret "; for a key that is only known when the program runs use `i18n.get:safe key`"
+
+fn main_of catalog(book.Catalog) -> file.LocaleFile:ref<catalog>
+	match (catalog.files get catalog.main_)
+		some main_ -> ret main_
+		none -> exit (no_main catalog.folder)
+
+fn no_main folder(str) -> int
+	print "bug in the compiler: the translations from {folder} have no main language"
+	ret 70
+
+fn params_of catalog(book.Catalog) key(str) span(diag.Span) -> result<list<book.Param>, diag.Wrong>
+	match (catalog.params get_clone key)
+		some found -> ret ok found:own
+		none -> pass
+	main_ main_of catalog
+	if main_.isRefused or main_.broken has key
+		ret err (diag.quiet span)
+	names catalog.params.keys
+	if main_.sections has key
+		inside(list<str>) []
+		for name:ref in names
+			if name starts "{key}."
+				inside add (name clone)
+		what (inside take 5) join ", "
+		if what == ""
+			what = "it is empty"
+		ret err (wrong "E2101" span "`{key}` is a section, not a message; it has: {what}")
+	ret err (wrong "E2001" span "{main_.name} has no key `{key}`{perhaps key names ""}")
+
+fn perhaps name(str) names(list<str>) otherwise(str) -> str
+	match (closest.closest_name name names)
+		some near -> ret "; did you mean `{near}`?"
+		none -> ret otherwise clone
+
+// The parameters.
+
+// `name "Arthur"` or `name: "Arthur"`.
+fn pairs_of args(list<ast.Arg>) -> result<list<Given>, diag.Wrong>
+	given(list<Given>) []
+	at 0
+	while at < args.len
+		match (args get_clone at)
+			some arg
+				match arg.tag
+					some tag -> given add (Given (tag clone) (calls.split_mark (ast.Arg none (arg.value clone))))
+					none
+						at += 1
+						given add (pair_of:pass arg.value (args get at))
+			none -> pass
+		at += 1
+	ret ok given:own
+
+fn pair_of name(ast.Expr) next_(option<ref ast.Arg>) -> result<Given, diag.Wrong>
+	match name.kind
+		ast.ExprKind.Name word
+			match next_
+				some value
+					if value.tag.is_none
+						ret ok (Given (ast.Ident (word clone) name.span) (calls.split_mark value))
+				none -> pass
+			ret err (wrong "E2101" name.span "a value is expected after the parameter name `{word}`")
+		_ -> ret err (wrong "E2101" name.span "a value follows the parameter name: i18n.t lang.ui.welcome name \"Arthur\"")
+
+fn expect_once given(list<Given>) -> result<unit, diag.Wrong>
+	seen(set<str>)
+	for one:ref in given
+		if !(seen add (one.tag.name clone))
+			ret err (wrong "E2101" one.tag.span "parameter `{one.tag.name}` is given twice")
+	ret ok
+
+fn param_named params(list<book.Param>) name(str) -> option<book.Param>
+	for param:ref in params
+		if param.name == name
+			ret some (param clone)
+	ret none
+
+fn example_of type(pieces.ParamType) -> str
+	match type
+		pieces.ParamType.Number -> ret "5"
+		pieces.ParamType.Date -> ret "time.now"
+		pieces.ParamType.Bool -> ret "true"
+		_ -> ret "\"…\""
+
+fn expect_params params(list<book.Param>) given(list<Given>) key(str) span(diag.Span) -> result<unit, diag.Wrong>
+	written(set<str>)
+	for one:ref in given
+		written add (one.tag.name clone)
+	names(list<str>) []
+	left(list<str>) []
+	lacking(list<str>) []
+	for param:ref in params
+		names add (param.name clone)
+		if !(written has param.name)
+			left add (param.name clone)
+			lacking add "{param.name} {example_of param.type}"
+	for one:ref in given
+		if names has one.tag.name
+			next
+		known ": it has no parameters"
+		if !names.is_empty
+			known = "; there are: {names join ", "}"
+		ret err (wrong "E2101" one.tag.span "message `{key}` has no parameter `{one.tag.name}`{perhaps one.tag.name left known}")
+	expect_once:pass given
+	if lacking.is_empty
+		ret ok
+	what "is missing a parameter"
+	if lacking.len > 1
+		what = "is missing parameters"
+	ret err (wrong "E2101" span "message `{key}` {what}: add `{lacking join " "}`")
+
+fn is_date s(p.Program) type(t.Type) -> bool
+	match (d.adt_of s.defs type)
+		some adt -> ret adt.name == "DateTime" and (d.module_at s.defs adt.module).path == "std/time"
+		none -> ret false
+
+fn fits s(p.Program) type(t.Type) param(pieces.ParamType) -> bool
+	match param
+		pieces.ParamType.Any -> ret true
+		pieces.ParamType.Number -> ret t.is_number type
+		pieces.ParamType.Bool -> ret t.is_bool type
+		pieces.ParamType.Date -> ret is_date s type
+		pieces.ParamType.Word -> ret !(is_date s type)
+
+fn needs param(pieces.ParamType) -> str
+	match param
+		pieces.ParamType.Number -> ret "a number"
+		pieces.ParamType.Date -> ret "a date, time.DateTime"
+		pieces.ParamType.Bool -> ret "bool"
+		_ -> ret "a string or a number"
+
+// The value goes into a variable: the arguments are computed in the order in which they are written.
+fn arg_of s(p.Program):mut one(Given) param(option<book.Param>) -> result<Kept, diag.Wrong>
+	name(ref str) one.tag.name
+	at one.value.value.span
+	it p.expr:pass s:mut one.value.value none
+	type t.deref_type it.type
+	if (t.is_error type)
+		ret err (diag.quiet at)
+	cx.reject_wrapped:pass s it "parameter `{name}` needs the value itself"
+	match param
+		some wanted
+			if !(fits s type wanted.type)
+				ret err (wrong "E2101" at "parameter `{name}` is {needs wanted.type}, but this is `{cx.show s type}`")
+		none -> pass
+	if !(cx.has s:mut type "display")
+		ret err (wrong "E2101" at "parameter `{name}` is `{cx.show s type}`: this type does not implement Display")
+	arg typed one.value.value it:own
+	arg.mark = one.value.mark clone
+	init calls.call_std:pass s:mut embed.PATH "_i18n_arg" name [arg:own] at
+	ret ok (Kept (cx.hidden s:mut name (init.type clone) at) init:own)
+
+fn list_of s(p.Program):mut library(int) locals(list<int>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	type t.Type.Error
+	match ((d.module_at s.defs library).scope.("_I18nArg"))
+		some id
+			match (d.def_at s.defs id).kind
+				d.DefKind.Adt adt -> type = d.adt_type (d.adt_at s.defs adt) []
+				_ -> pass
+		none -> pass
+	items(list<hir.Hir>) []
+	for local in locals
+		items add (cx.take:pass s:mut (cx.read_local s:mut local span))
+	ret values.collection s:mut "list" type items:own span
+
+fn with_locals kept(list<Kept>):own call(hir.Hir):own -> hir.Hir
+	if kept.is_empty
+		ret call:own
+	span call.span
+	body(list<hir.Hir>) []
+	for one:own in kept:own
+		match one:own
+			Kept local init -> body add (cx.let_of local init:own span)
+	ret cx.block_of body:own (some call:own) span

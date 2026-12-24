@@ -1,0 +1,132 @@
+// The way into the closed parts of std/audio for test/audio.test.ts, which adds this module to the library.
+use std/audio
+
+fn:pub:safe ogg path(str):ref out(str):ref -> str
+	data _os_read_file:pass:safe path
+	whole _audio_whole:pass (_audio_bytes data.to_list)
+	_os_write_file:pass out (_ptr_cast<u8, f32> whole.samples.data) (whole.samples.len * 4)
+	ret "{whole.channels} {whole.rate} {whole.samples.len / whole.channels}"
+
+// Spoils a file in every way: changes bytes, cuts, repeats and removes pieces. Pages of Ogg get right sums again, so that
+// the damage reaches the decoder. Returns how many files were still sound.
+fn:pub:safe fuzz path(str):ref from(int) count(int) -> str
+	source _os_read_file:pass:safe path
+	whole source.to_list
+	fine 0
+	wrong 0
+	frames 0
+	seed from
+	while seed < from + count
+		state seed * 7919 + 17
+		data whole.clone
+		times 1 + (_spoil_next state:mut) % 6
+		while times > 0
+			_spoil data:mut state:mut
+			times -= 1
+		_mend data:mut
+		match _audio_whole:safe (_audio_bytes data:own)
+			ok sound
+				fine += 1
+				frames += sound.samples.len
+			err e
+				if e.code != "Decode"
+					fail e:own
+				wrong += 1
+		seed += 1
+	ret "{fine} {wrong} {frames}"
+
+fn _spoil_next state(int):mut -> int
+	state = _and (_wrap_add (_wrap_mul state 6364136223846793005) 1442695040888963407) 0x7FFFFFFFFFFFFFFF
+	ret _shr state 33
+
+fn _spoil data(list<u8>):mut state(int):mut
+	if data.len < 2
+		ret
+	at (_spoil_next state:mut) % data.len
+	match (_spoil_next state:mut) % 8
+		0
+			data.len = at + 1
+		1
+			// The same bytes once more.
+			size ((_spoil_next state:mut) % 300) min (data.len - at)
+			more(list<u8>) []
+			one 0
+			while one < size
+				more add (_load (_at data.data (at + one)))
+				one += 1
+			for byte in more
+				data add byte
+		2
+			_store (_at data.data at) (_cast<u8, int> 255)
+		3
+			_store (_at data.data at) (_cast<u8, int> 0)
+		_
+			bit _shl 1 ((_spoil_next state:mut) % 8)
+			_store (_at data.data at) (_cast<u8, int> (_xor (_cast<int, u8> (_load (_at data.data at))) bit))
+
+fn _mend data(list<u8>):mut
+	sums _ogg_sums
+	at 0
+	while at + 27 <= data.len
+		head _at data.data at
+		if !(_audio_is head "OggS")
+			ret
+		pieces _cast<int, u8> (_load (_at head 26))
+		if at + 27 + pieces > data.len
+			ret
+		size 27 + pieces
+		one 0
+		while one < pieces
+			size += _cast<int, u8> (_load (_at head (27 + one)))
+			one += 1
+		if at + size > data.len
+			ret
+		sum _ogg_sum sums head size
+		one = 0
+		while one < 4
+			_store (_at head (22 + one)) (_cast<u8, int> (_and (_shr sum (one * 8)) 255))
+			one += 1
+		at += size
+
+// From here on the time of the mixer goes only when `render` is called.
+fn:pub by_hand rate(int)
+	one _ref_mut audio._audio
+	one.mode = audio._AUDIO_BY_HAND
+	mixer _ref_mut one.mixer
+	mixer.rate = rate
+
+// From here on there is no sound device.
+fn:pub no_device
+	one _ref_mut audio._audio
+	one.mode = audio._AUDIO_ABSENT
+
+fn:pub tend
+	one _ref audio._audio
+	mixer _ref_mut one.mixer
+	drop (audio._audio_tend one mixer:mut)
+
+// Mixes the next frames: two samples each.
+fn:pub mix frames(int) -> list<f32>
+	mixer _ref_mut (_ref audio._audio).mixer
+	made _audio_zeros<f32> (frames * 2)
+	mixer._render made.data frames
+	ret made:own
+
+// The same with the streams looked after between the blocks.
+fn:pub render frames(int) -> list<f32>
+	made(list<f32>) []
+	while made.len < frames * 2
+		tend
+		part mix ((frames - made.len / 2) min 480)
+		for sample in part
+			made._push sample
+	tend
+	ret made:own
+
+fn:pub:safe write path(str):ref samples(list<f32>):ref
+	_os_write_file:pass path (_ptr_cast<u8, f32> samples.data) (samples.len * 4)
+
+// What the module thinks of the device: 1 - open, 2 - not to be opened; its rate; whether it is let go.
+fn:pub about -> str
+	one _ref audio._audio
+	ret "{one.output} {(_ref one.mixer).rate} {one.isAsleep}"

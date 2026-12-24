@@ -1,0 +1,141 @@
+// The canonical form of a SYNX file, the same as `Synx.format`: keys in their order, two spaces a level, no comments.
+use std/synx
+use std/text as letters
+use driver/trouble
+use table
+use voice
+
+// Deeper blocks are dropped, and then the value is another one and the file stays as it is.
+DEEPEST:const 128
+
+struct Node
+	header(str)
+	children(list<Node>)
+	items(list<str>)
+
+struct Reader
+	lines(list<str>)
+	at(int)
+
+fn is_directive line(str) -> bool
+	ret ["!active", "!lock", "!tool", "!schema", "!llm", "#!mode:active"] has line
+
+fn is_note line(str) -> bool
+	ret line starts "#" or line starts "//"
+
+fn indent_of line(str) -> int
+	ret line.bytes - (line trim_start).bytes
+
+fn read_nodes s(Reader):mut base(int) depth(int) -> list<Node>
+	nodes(list<Node>) []
+	while s.at < s.lines.len
+		line(str) (table.at s.lines s.at) clone
+		text line trim
+		indent indent_of line
+		if text == ""
+			s.at += 1
+			next
+		if indent < base
+			break
+		s.at += 1
+		if depth > DEEPEST or indent > base or text starts "- " or (is_note text)
+			next
+		nodes add (read_node s:mut text base depth)
+	ret nodes
+
+fn read_node s(Reader):mut header(str) base(int) depth(int) -> Node
+	keepsIndent header ends " |+" or header == "|+"
+	isText keepsIndent or header ends " |" or header == "|"
+	made Node (header clone) [] []
+	blockBase -1
+	while s.at < s.lines.len
+		line(str) (table.at s.lines s.at) clone
+		text line trim
+		indent indent_of line
+		if text == ""
+			s.at += 1
+			next
+		if indent <= base
+			break
+		if keepsIndent
+			if blockBase < 0
+				blockBase = indent
+			made.items add ((line.cut (indent min blockBase) line.bytes or text) trim_end)
+			s.at += 1
+		elif isText or text starts "- "
+			made.items add text:own
+			s.at += 1
+		elif is_note text
+			s.at += 1
+		else
+			for child:own in (read_nodes s:mut indent (depth + 1))
+				made.children add child:own
+	ret made
+
+fn key_of node(Node) -> str
+	key ""
+	for sign in node.header
+		if (sign trim) == "" or sign == "[" or sign == ":" or sign == "("
+			break
+		key add sign
+	ret key lower
+
+fn put out(str):mut nodes(list<Node>) indent(int)
+	keys(list<tuple<str, int>>) []
+	for at, node:ref in nodes
+		keys add ((key_of node), at)
+	keys sort
+	before " " repeat indent
+	for key:ref in keys
+		node(ref Node) table.at nodes key.1
+		out add "{before}{node.header}\n"
+		put out:mut node.children (indent + 2)
+		for item:ref in node.items
+			out add "{before}  {item}\n"
+		if indent == 0 and node.children.len + node.items.len > 0
+			out add "\n"
+
+fn canonical source(str) -> str
+	s Reader (source split "\n") 0
+	for line:mut in s.lines
+		if line ends "\r"
+			line = line.cut 0 (line.bytes - 1) or ""
+	directives(list<str>) []
+	while s.at < s.lines.len
+		text (table.at s.lines s.at) trim
+		if is_directive text
+			directives add text:own
+		elif text != "" and !(is_note text)
+			break
+		s.at += 1
+	out ""
+	if !directives.is_empty
+		out = "{directives join "\n"}\n\n"
+	body ""
+	put body:mut (read_nodes s:mut 0 0) 0
+	out add (body trim_end)
+	out add "\n"
+	ret out
+
+fn has_comment source(str) -> bool
+	for line in (source split "\n")
+		text line trim_start
+		if text starts "//" or (text starts "#" and !(text starts "#!mode:"))
+			ret true
+	ret false
+
+fn:safe value_of source(str) -> str
+	ret synx.to_json (synx.parse:pass:safe source)
+
+// A file with comments is left alone, for they would be gone; and so is one that would mean something else.
+fn:pub format file(str) source(str) -> result<str, trouble.Trouble>
+	reason "Synx.format would remove the comments"
+	if !(has_comment source)
+		made canonical source
+		before trouble.kept:pass (value_of:safe source)
+		after trouble.kept:pass (value_of:safe made)
+		if before == after
+			ret ok made
+		reason = "Synx.format would change the value"
+	voice.complain "synd: {file} is left as it is: {reason}"
+	ret ok (source clone)

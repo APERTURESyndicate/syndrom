@@ -1,0 +1,463 @@
+// Lays a function of the middle form out as operations of the machine. The frame of a call holds the variables one
+// after another, then a few places of 64 bits for what is computed on the way, then constants; the frame of the next
+// call begins behind them.
+use diag
+use table
+use wide
+use parse/ast
+use interp/calls
+use interp/code as vm
+use interp/instances
+use interp/machine as m
+use interp/memory as ram
+use interp/places as pl
+use interp/intrinsics
+use llvm/layout as lay
+use sema/defs as d
+use sema/program as p
+use sema/solve
+use sema/types as t
+use sir/glue as g
+use sir/resolve
+use sir/sir as mid
+
+// Bytes for values on the way; a function that needs more is laid out anew.
+SCRATCH:const 128
+
+// Makes the code of an instance.
+fn:pub prepare s(p.Program):mut number(int)
+	scratch SCRATCH
+	loop
+		start s.machine.code.ops.len
+		c maker_of s:mut number scratch
+		lay_out s:mut c:mut
+		if c.most <= scratch
+			one table.edit s.machine.instances:mut number
+			one.entry = start
+			one.room = c.base + c.passed
+			one.places = c.offsets take (c.sir.paramCount + 1)
+			s.machine.parts add (m.Part start number)
+			ret
+		scratch = c.most
+		while s.machine.code.ops.len > start
+			_ s.machine.code.ops pop
+			_ s.machine.code.spans pop
+
+fn maker_of s(p.Program):mut number(int) scratch(int) -> pl.Maker
+	one table.at s.machine.instances number
+	sir one.sir clone
+	isChecked one.isChecked
+	subst t.subst_of sir.typeParams one.typeArgs
+	types(list<t.Type>) []
+	for local:ref in sir.locals
+		types add (t.substitute local.type subst)
+	offsets, size pl.arrange s:mut types
+	from lay.round_up size 8
+	constsTo from + scratch
+	base lay.round_up (constsTo + 8 * pl.CONSTS_MOST) 16
+	ret pl.Maker number sir:own subst types offsets isChecked (diag.Span -1 0 0 0) from scratch 0 0 [] constsTo base 16 [] [] []
+
+fn lay_out s(p.Program):mut c(pl.Maker):mut
+	sir c.sir clone
+	gives pl.size_of s:mut (table.at c.types 0)
+	from 0
+	till 0
+	if sir.paramCount + 1 < c.offsets.len
+		from = table.at c.offsets (sir.paramCount + 1)
+		last c.types.len - 1
+		till = (table.at c.offsets last) + (pl.size_of s:mut (table.at c.types last))
+	which s.machine.code.shapes.len
+	pl.emit s:mut c (vm.Op.Enter which)
+	for at, block:ref in sir.blocks
+		c.firsts add s.machine.code.ops.len
+		steps s.machine.code.ops.len
+		pl.emit s:mut c (vm.Op.Steps 1)
+		count 1
+		for stmt:ref in block.stmts
+			c.span = stmt.span
+			c.used = 0
+			if (statement s:mut c:mut stmt)
+				count += 1
+		pl.change s:mut steps (vm.Op.Steps count)
+		c.span = block.term.span
+		c.used = 0
+		terminator s:mut c:mut block.term at
+	for at in c.jumps
+		settle_jump s:mut at c.firsts
+	for at in c.ways
+		settle_switch s:mut at c.firsts
+	constsFrom 0
+	if !c.consts.is_empty
+		constsFrom = ram.alloc s.machine.memory:mut (8 * c.consts.len) 8
+		for at, value in c.consts
+			ram.put_int s.machine.memory:mut (constsFrom + 8 * at) value
+	s.machine.code.shapes add (vm.Shape (c.base + c.passed) gives from till c.constsTo constsFrom (8 * c.consts.len))
+
+fn settle_jump s(p.Program):mut at(int) firsts(list<int>)
+	match (table.edit s.machine.code.ops:mut at):mut
+		vm.Op.Jump to -> to = table.at firsts to
+		vm.Op.JumpIf _ to -> to = table.at firsts to
+		vm.Op.JumpIfNot _ to -> to = table.at firsts to
+		_ -> pass
+
+fn settle_switch s(p.Program):mut at(int) firsts(list<int>)
+	ways table.edit s.machine.code.switches:mut at
+	for to:mut in ways.row
+		to = table.at firsts to
+	for _, to:mut in ways.far
+		to = table.at firsts to
+	ways.otherwise = table.at firsts ways.otherwise
+
+fn terminator s(p.Program):mut c(pl.Maker):mut term(mid.Term) at(int)
+	match term.kind
+		mid.TermKind.Goto to -> jump s:mut c:mut to at
+		mid.TermKind.Check to _ -> jump s:mut c:mut to at
+		mid.TermKind.If cond then otherwise
+			flag pl.byte_of s:mut c:mut cond
+			c.jumps add s.machine.code.ops.len
+			if then == at + 1
+				pl.emit s:mut c (vm.Op.JumpIfNot flag otherwise)
+			else
+				pl.emit s:mut c (vm.Op.JumpIf flag then)
+				jump s:mut c:mut otherwise at
+		mid.TermKind.Switch value cases otherwise
+			from pl.slot_of s:mut c:mut value
+			which s.machine.code.switches.len
+			pl.emit s:mut c (vm.Op.Switch from which)
+			s.machine.code.switches add (switch_of cases otherwise)
+			c.ways add which
+		mid.TermKind.Ret -> pl.emit s:mut c vm.Op.Ret
+		mid.TermKind.Trap reason -> pl.stop s:mut c (reason clone)
+		_ -> pl.stop s:mut c "the program does not reach this point"
+
+// `at` is the block that ends here: the next one follows it.
+fn jump s(p.Program):mut c(pl.Maker):mut to(int) at(int)
+	if to == at + 1
+		ret
+	c.jumps add s.machine.code.ops.len
+	pl.emit s:mut c (vm.Op.Jump to)
+
+fn switch_of cases(list<mid.Case>) otherwise(int) -> vm.Switch
+	far(map<int, int>)
+	row(list<int>) []
+	if cases.is_empty
+		ret vm.Switch 0 row far otherwise
+	least wide.low_int (table.at cases 0).value
+	most least
+	for one in cases
+		value wide.low_int one.value
+		least = least min value
+		most = most max value
+	width most wrapping_sub least
+	if width >= 0 and width < cases.len * 4 + 16
+		for _ in least..most
+			row add otherwise
+		for one in cases
+			table.put row:mut ((wide.low_int one.value) - least) one.to
+	else
+		for one in cases
+			far set (wide.low_int one.value) one.to
+	ret vm.Switch least row far otherwise
+
+// Statements. The answer is whether it counts as a step.
+fn statement s(p.Program):mut c(pl.Maker):mut stmt(mid.SirStmt) -> bool
+	match stmt.kind
+		mid.StmtKind.Assign dest value -> assign s:mut c:mut dest value
+		mid.StmtKind.Call dest callee typeArgs args _
+			types(list<t.Type>) []
+			for type:ref in typeArgs
+				types add (pl.mono c type)
+			call s:mut c:mut dest callee types args
+		mid.StmtKind.Invoke dest callee args _ -> calls.invoke s:mut c:mut dest callee args
+		mid.StmtKind.Drop place flag
+			type pl.mono c place.type
+			if !(solve.needs_drop s.facts:mut s.defs type)
+				ret false
+			match flag
+				some local
+					check s.machine.code.ops.len
+					state table.at c.offsets local
+					pl.emit s:mut c (vm.Op.JumpIfNot state 0)
+					calls.release s:mut c:mut (pl.place_at s:mut c:mut place) type
+					pl.change s:mut check (vm.Op.JumpIfNot state s.machine.code.ops.len)
+				none -> calls.release s:mut c:mut (pl.place_at s:mut c:mut place) type
+		_ -> ret false
+	ret true
+
+fn call s(p.Program):mut c(pl.Maker):mut dest(mid.Place) callee(int) typeArgs(list<t.Type>) args(list<mid.Operand>)
+	found resolve.resolve_call s:mut callee typeArgs
+	match found
+		resolve.Resolved.Intrinsic name -> intrinsics.lay_out s:mut c:mut name typeArgs args dest
+		resolve.Resolved.Foreign
+			target d.fn_of s.defs callee
+			library "of the system"
+			match target.foreign
+				some known -> library = known.library clone
+				none -> pass
+			pl.stop s:mut c "the call of `{target.name}` from {library}: the system is not available at build time"
+		resolve.Resolved.Fn id types -> calls.direct s:mut c:mut dest (vm.Target.Fn id (types clone)) args
+		resolve.Resolved.Virtual index -> calls.virtual s:mut c:mut dest index args
+		resolve.Resolved.Glue what type
+			number instances.glue_of s:mut what type
+			calls.direct s:mut c:mut dest (vm.Target.Instance number) args
+
+fn assign s(p.Program):mut c(pl.Maker):mut dest(mid.Place) value(mid.Rvalue)
+	type pl.mono c dest.type
+	to pl.place_at s:mut c:mut dest
+	match value
+		mid.Rvalue.Use arg -> pl.put s:mut c:mut arg to
+		mid.Rvalue.Ref place _ -> write_address s:mut c:mut to (pl.place_at s:mut c:mut place)
+		mid.Rvalue.Make variant fields -> make s:mut c:mut dest to type variant fields
+		mid.Rvalue.Tag place -> write_tag s:mut c:mut to place
+		mid.Rvalue.FnValue callee typeArgs
+			types(list<t.Type>) []
+			for one:ref in typeArgs
+				types add (pl.mono c one)
+			number instances.shim_of s:mut callee types:own type c.span
+			nothing pl.const_slot s:mut c:mut 0
+			write_closure s:mut c:mut to number nothing nothing
+		mid.Rvalue.Closure body env -> close_over s:mut c:mut to body env
+		mid.Rvalue.Dyn arg
+			match type
+				t.Type.Dyn id args
+					data box_up s:mut c:mut arg
+					operations pl.scratch c:mut 8
+					pl.emit s:mut c (vm.Op.Table operations s.machine.code.tables.len)
+					s.machine.code.tables add (vm.Table (pl.mono c arg.type) (t.TraitRef id (t.list_of args)))
+					pl.move s:mut c:mut to (pl.Spot.Frame data) 8
+					pl.move s:mut c:mut (pl.moved to 8) (pl.Spot.Frame operations) 8
+				_ -> exit (pl.broken "a dyn without a contract")
+		_
+			if (pl.size_of s:mut type) > 0
+				compute s:mut c:mut to value type
+
+fn write_address s(p.Program):mut c(pl.Maker):mut to(pl.Spot) from(pl.Spot)
+	slot pl.open c:mut to pl.Kind.U8
+	match from
+		pl.Spot.Frame at -> pl.emit s:mut c (vm.Op.Place slot at)
+		pl.Spot.Via via by -> pl.emit s:mut c (vm.Op.Shift slot via by)
+	pl.close s:mut c:mut to pl.Kind.U8 slot
+
+fn write_closure s(p.Program):mut c(pl.Maker):mut to(pl.Spot) number(int) env(int) release(int)
+	body pl.const_slot s:mut c:mut (instances.code_of number)
+	pl.move s:mut c:mut to (pl.Spot.Frame body) 8
+	pl.move s:mut c:mut (pl.moved to 8) (pl.Spot.Frame env) 8
+	pl.move s:mut c:mut (pl.moved to 16) (pl.Spot.Frame release) 8
+
+fn close_over s(p.Program):mut c(pl.Maker):mut to(pl.Spot) body(shared<mid.SirFn>) env(mid.Operand)
+	typeArgs (table.at s.machine.instances c.instance).typeArgs clone
+	number instances.instance_of s:mut (body clone) typeArgs:own
+	type pl.mono c env.type
+	nothing pl.const_slot s:mut c:mut 0
+	if (t.is_ref type)
+		captured pl.slot_of s:mut c:mut env
+		write_closure s:mut c:mut to number captured nothing
+	elif (pl.size_of s:mut type) == 0
+		write_closure s:mut c:mut to number nothing nothing
+	else
+		captured box_up s:mut c:mut env
+		glue instances.glue_of s:mut g.Glue.Release type
+		release pl.const_slot s:mut c:mut (instances.code_of glue)
+		write_closure s:mut c:mut to number captured release
+
+// Moves a value to the heap; the answer is the place in the frame with its address.
+fn box_up s(p.Program):mut c(pl.Maker):mut arg(mid.Operand) -> int
+	layout pl.layout_of s:mut (pl.mono c arg.type)
+	at pl.scratch c:mut 8
+	pl.emit s:mut c (vm.Op.Alloc at layout.size layout.align)
+	pl.put s:mut c:mut arg (pl.Spot.Via at 0)
+	ret at
+
+// The fields are gathered first when they may come from the very place that is written.
+fn make s(p.Program):mut c(pl.Maker):mut dest(mid.Place) to(pl.Spot) type(t.Type) variant(int) fields(list<mid.Operand>)
+	layout pl.layout_of s:mut type
+	at to
+	isGathered fields.len > 1 and (may_meet dest fields)
+	if isGathered
+		at = pl.Spot.Frame (pl.scratch c:mut layout.size)
+	for index, field:ref in fields
+		offset lay.offset_of s.machine.layouts:mut s.defs type variant index
+		pl.put s:mut c:mut field (pl.moved at offset)
+	match layout.tag
+		lay.Tag.Number offset size
+			number pl.const_slot s:mut c:mut variant
+			pl.move s:mut c:mut (pl.moved at offset) (pl.Spot.Frame number) size
+		lay.Tag.Niche offset empty
+			if variant == empty
+				nothing pl.const_slot s:mut c:mut 0
+				pl.move s:mut c:mut (pl.moved at offset) (pl.Spot.Frame nothing) 8
+		lay.Tag.None -> pass
+	if isGathered
+		pl.move s:mut c:mut to at layout.size
+
+// Whether a field may lie in the place `dest`: not when it is a constant or a part of another variable.
+fn may_meet dest(mid.Place) fields(list<mid.Operand>) -> bool
+	for field:ref in fields
+		match (mid.place_of field)
+			some place
+				if place.local == dest.local or (has_deref place)
+					ret true
+			none -> pass
+	ret false
+
+fn has_deref place(mid.Place) -> bool
+	for step:ref in place.proj
+		match step
+			mid.Proj.Deref _ -> ret true
+			_ -> pass
+	ret false
+
+fn write_tag s(p.Program):mut c(pl.Maker):mut to(pl.Spot) place(mid.Place)
+	layout pl.layout_of s:mut (pl.mono c place.type)
+	from pl.place_at s:mut c:mut place
+	slot 0
+	match layout.tag
+		lay.Tag.None -> slot = pl.const_slot s:mut c:mut 0
+		lay.Tag.Number offset size -> slot = pl.widened s:mut c:mut (pl.moved from offset) (pl.unsigned_kind size)
+		lay.Tag.Niche offset empty
+			address pl.widened s:mut c:mut (pl.moved from offset) pl.Kind.U8
+			slot = pl.scratch c:mut 8
+			pl.emit s:mut c (vm.Op.NicheTag slot address empty)
+	pl.move s:mut c:mut to (pl.Spot.Frame slot) 4
+
+// Numbers.
+
+fn compute s(p.Program):mut c(pl.Maker):mut to(pl.Spot) value(mid.Rvalue) type(t.Type)
+	kind pl.number_kind s:mut type
+	match value
+		mid.Rvalue.Not arg
+			from pl.byte_of s:mut c:mut arg
+			slot pl.open_byte c:mut to
+			pl.emit s:mut c (vm.Op.Not slot from)
+			pl.close_byte s:mut c:mut to slot
+		mid.Rvalue.Negate arg
+			from pl.slot_of s:mut c:mut arg
+			if (pl.is_fraction kind)
+				slot pl.open c:mut to kind
+				pl.emit s:mut c (vm.Op.NegateF slot from)
+				pl.close s:mut c:mut to kind slot
+			else
+				math s:mut c:mut to ast.BinaryOp.Sub (pl.const_slot s:mut c:mut 0) from kind
+		mid.Rvalue.Math op left right _
+			a pl.slot_of s:mut c:mut left
+			b pl.slot_of s:mut c:mut right
+			math s:mut c:mut to op a b kind
+		mid.Rvalue.Compare op left right -> compare s:mut c:mut to op left right
+		mid.Rvalue.Convert arg
+			from pl.slot_of s:mut c:mut arg
+			intrinsics.convert s:mut c:mut to from (pl.number_kind s:mut (pl.mono c arg.type)) kind
+		mid.Rvalue.Limit arg limit
+			from pl.slot_of s:mut c:mut arg
+			slot pl.open c:mut to kind
+			pl.emit s:mut c (vm.Op.Limit slot from s.machine.code.limits.len)
+			s.machine.code.limits add (limit_of limit kind)
+			pl.close s:mut c:mut to kind slot
+		_ -> exit (pl.broken "the value is not a number")
+
+fn math s(p.Program):mut c(pl.Maker):mut to(pl.Spot) op(ast.BinaryOp) a(int) b(int) kind(pl.Kind)
+	slot pl.open c:mut to kind
+	pl.emit s:mut c (math_op op slot a b kind c.isChecked)
+	isExact op == ast.BinaryOp.Div or op == ast.BinaryOp.Rem or (pl.is_fraction kind)
+	if c.isChecked and !isExact and (pl.size_in kind) < 8
+		min, max pl.range_in kind
+		pl.emit s:mut c (vm.Op.Fit slot min max)
+	pl.close s:mut c:mut to kind slot
+
+// Shorter numbers are computed in 64 bits; only their lowest bytes are stored, so what wraps around needs nothing more.
+fn math_op op(ast.BinaryOp) to(int) a(int) b(int) kind(pl.Kind) isChecked(bool) -> vm.Op
+	if (pl.is_fraction kind)
+		match op
+			ast.BinaryOp.Add -> ret vm.Op.AddF to a b
+			ast.BinaryOp.Sub -> ret vm.Op.SubF to a b
+			ast.BinaryOp.Mul -> ret vm.Op.MulF to a b
+			ast.BinaryOp.Div -> ret vm.Op.DivF to a b
+			_ -> ret vm.Op.RemF to a b
+	isBig kind == pl.Kind.U8
+	least, _ pl.range_in kind
+	match op
+		ast.BinaryOp.Add
+			if !isChecked
+				ret vm.Op.AddW to a b
+			if isBig
+				ret vm.Op.AddU to a b
+			ret vm.Op.AddI to a b
+		ast.BinaryOp.Sub
+			if !isChecked
+				ret vm.Op.SubW to a b
+			if isBig
+				ret vm.Op.SubU to a b
+			ret vm.Op.SubI to a b
+		ast.BinaryOp.Mul
+			if !isChecked
+				ret vm.Op.MulW to a b
+			if isBig
+				ret vm.Op.MulU to a b
+			ret vm.Op.MulI to a b
+		ast.BinaryOp.Div
+			if (pl.is_signed kind)
+				ret vm.Op.DivI to a b least
+			ret vm.Op.DivU to a b
+		_
+			if (pl.is_signed kind)
+				ret vm.Op.RemI to a b least
+			ret vm.Op.RemU to a b
+
+fn compare s(p.Program):mut c(pl.Maker):mut to(pl.Spot) op(ast.BinaryOp) left(mid.Operand) right(mid.Operand)
+	type pl.mono c left.type
+	if (pl.size_of s:mut type) == 0
+		answer 0
+		if op == ast.BinaryOp.Eq
+			answer = 1
+		pl.close_byte s:mut c:mut to (pl.const_slot s:mut c:mut answer)
+		ret
+	kind pl.number_kind s:mut type
+	a pl.slot_of s:mut c:mut left
+	b pl.slot_of s:mut c:mut right
+	slot pl.open_byte c:mut to
+	match op
+		ast.BinaryOp.Gt -> pl.emit s:mut c (less_op slot b a kind)
+		ast.BinaryOp.Ge -> pl.emit s:mut c (most_op slot b a kind)
+		ast.BinaryOp.Lt -> pl.emit s:mut c (less_op slot a b kind)
+		ast.BinaryOp.Le -> pl.emit s:mut c (most_op slot a b kind)
+		ast.BinaryOp.Eq
+			if (pl.is_fraction kind)
+				pl.emit s:mut c (vm.Op.SameF slot a b)
+			else
+				pl.emit s:mut c (vm.Op.Same slot a b)
+		_
+			if (pl.is_fraction kind)
+				pl.emit s:mut c (vm.Op.OtherF slot a b)
+			else
+				pl.emit s:mut c (vm.Op.Other slot a b)
+	pl.close_byte s:mut c:mut to slot
+
+fn less_op to(int) a(int) b(int) kind(pl.Kind) -> vm.Op
+	if (pl.is_fraction kind)
+		ret vm.Op.LessF to a b
+	if kind == pl.Kind.U8
+		ret vm.Op.LessU to a b
+	ret vm.Op.LessI to a b
+
+fn most_op to(int) a(int) b(int) kind(pl.Kind) -> vm.Op
+	if (pl.is_fraction kind)
+		ret vm.Op.MostF to a b
+	if kind == pl.Kind.U8
+		ret vm.Op.MostU to a b
+	ret vm.Op.MostI to a b
+
+fn limit_of limit(shared<t.Limit>) kind(pl.Kind) -> vm.Limit
+	if (pl.is_fraction kind)
+		ret vm.Limit vm.LimitKind.Float (limit clone) 0 0
+	if kind == pl.Kind.U8
+		ret vm.Limit vm.LimitKind.Unsigned (limit clone) 0 0
+	// A border that `int` cannot hold leaves the question to the slow way.
+	min, max pl.range_in pl.Kind.I8
+	ret vm.Limit vm.LimitKind.Signed (limit clone) (border_of limit.min min max) (border_of limit.max max min)
+
+fn border_of border(option<t.Scalar>) free(int) closed(int) -> int
+	match border
+		some value
+			match value
+				t.Scalar.Int whole -> ret wide.to_int whole or closed
+				_ -> ret closed
+		none -> ret free

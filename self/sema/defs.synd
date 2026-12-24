@@ -1,0 +1,483 @@
+// What the declarations of a program turn into. Everything lies in tables and is named by its number there, so nothing
+// points back at what holds it. Once collected the tables never change: what is found out later has places of its own.
+use diag
+use table
+use parse/ast
+use sema/types as t
+
+// The text of a `.synx` file, the keys on the way to the record that the module stands for, whether the names are known by
+// now and whether the file had a mistake, so that there are none.
+struct:pub:json DataFile
+	text(str):pub
+	keys(list<str>):pub
+	state(DataState):pub
+	locales(option<Locales>):pub
+
+enum:pub:copy:json DataState
+	Waiting
+	Read
+	Broken
+
+// The module belongs to a package of the registry: its path begins with the name of that package, `@ann/colors/src/lib`.
+// What is odd or tested in there is the business of its author.
+fn:pub is_from_registry module(Module) -> bool
+	ret (module.path starts "@") and ((module.path split "/").len > 2)
+
+// The files of a folder `locales`, one for a language: the program takes in one of them, `i18n.t` needs them all.
+struct:pub:json Locales
+	folder(str):pub
+	isPackage(bool):pub
+	files(list<LocaleFile>):pub
+
+struct:pub:json LocaleFile
+	tag(str):pub
+	file(str):pub
+	text(str):pub
+
+// Names of `std/gpu` that a file with `use std/gpu` says without `gpu.`; `use` is the definition of that line.
+struct:pub:json SharedNames
+	names(map<str, int>):pub
+	by(option<int>):pub
+
+struct:pub:json Module
+	id(int):pub
+	// The path in `use`, without the extension; the entry file has the name of the file.
+	path(str):pub
+	// A number in `diag.Files`.
+	file(int):pub
+	isStd(bool):pub
+	// Numbers in `Defs.defs`.
+	scope(map<str, int>):pub
+	allowsUnsafe(bool):pub
+	// Whether the file speaks of tasks, channels and the like at all.
+	usesTasks(bool):pub
+	// Whether a file of the program has the word `exit` in it.
+	usesExit(bool):pub
+	// The file for whose types this one was written by the compiler: it sees their closed fields.
+	writtenFor(option<int>):pub
+	data(option<shared<DataFile>>):pub
+	// The structures named in `query<PlayerRow>`: they are read from rows without a marker.
+	rows(list<str>):pub
+	isScript(bool):pub
+	shared(option<SharedNames>):pub
+
+enum:pub:json DefKind
+	// A number in `Defs.overloads`.
+	Fns set(int)
+	Adt id(int)
+	// The type of a field in derived code; `params` are those of the type that has the field.
+	Alias type(t.Type) params(list<int>)
+	// The default of a field in derived code.
+	Default adt(int) variant(int) index(int)
+	Trait id(int)
+	Const id(int)
+	// A key of a `.synx` file whose value a program cannot take by name.
+	Closed why(str)
+	Module id(int)
+
+struct:pub:json Def
+	kind(DefKind):pub
+	span(diag.Span):pub
+	isPub(bool):pub
+
+// A module that no `use` has named: the name is free for a declaration.
+fn:pub is_implied def(Def) -> bool
+	match def.kind
+		DefKind.Module _ -> ret def.span.line == 0
+		_ -> ret false
+
+struct:pub:json ConstDef
+	id(int):pub
+	// Its definition, a number in `Defs.defs`.
+	def(int):pub
+	name(str):pub
+	module(int):pub
+	decl(option<shared<ast.Stmt>>):pub
+	span(diag.Span):pub
+
+struct:pub:json FieldDef
+	name(str):pub
+	type(t.Type):pub
+	limit(option<shared<t.Limit>>):pub
+	default(option<shared<ast.Expr>>):pub
+	isPub(bool):pub
+	isConst(bool):pub
+	isSecret(bool):pub
+	isRequired(bool):pub
+	span(diag.Span):pub
+
+struct:pub:json Variant
+	name(str):pub
+	fields(list<FieldDef>):pub
+	span(diag.Span):pub
+
+struct:pub:json Adt
+	id(int):pub
+	name(str):pub
+	isEnum(bool):pub
+	module(int):pub
+	isStd(bool):pub
+	params(list<int>):pub
+	// A structure has one variant with its own name.
+	variants(list<Variant>):pub
+	markers(list<str>):pub
+	align(option<int>):pub
+	// The name by which the compiler itself knows a type of the standard library; empty for others.
+	lang(str):pub
+	kind(t.Lang):pub
+	span(diag.Span):pub
+
+struct:pub:json Method
+	name(str):pub
+	fn_id(int):pub
+
+struct:pub:json Trait
+	id(int):pub
+	name(str):pub
+	module(int):pub
+	// `Self`, a number in `Defs.params`.
+	param(int):pub
+	params(list<int>):pub
+	methods(list<Method>):pub
+	lang(str):pub
+	span(diag.Span):pub
+
+struct:pub:json Methods
+	name(str):pub
+	fns(list<int>):pub
+
+struct:pub:json Impl
+	id(int):pub
+	module(int):pub
+	params(list<int>):pub
+	contract(option<t.TraitRef>):pub
+	type(t.Type):pub
+	methods(list<Methods>):pub
+	span(diag.Span):pub
+
+struct:pub:json TypeParam
+	name(str):pub
+	bounds(list<t.TraitRef>):pub
+
+enum:pub:copy:json Passing
+	Own
+	Ref
+	Mut
+
+struct:pub:json ParamDef
+	name(str):pub
+	// The declared type and the one that is really passed: `ref T` for a borrowed parameter.
+	type(t.Type):pub
+	passed(t.Type):pub
+	passing(Passing):pub
+	// Whether `:own` or `:mut` was written, so that a call has to repeat it.
+	isMarked(bool):pub
+	limit(option<shared<t.Limit>>):pub
+	default(option<shared<ast.Expr>>):pub
+	// A field that is left out gets the zero value of its type.
+	hasZero(bool):pub
+	span(diag.Span):pub
+
+enum:pub:copy:json Owner
+	None
+	Trait id(int)
+	Impl id(int)
+
+// A constructor of a structure or of one variant.
+struct:pub:json:copy Maker
+	adt(int):pub
+	variant(int):pub
+
+// `slot`: an operation of a COM object, by its number in the table of the object.
+struct:pub:json Foreign
+	abi(str):pub
+	library(str):pub
+	slot(option<int>):pub
+
+struct:pub:json Fn
+	id(int):pub
+	name(str):pub
+	module(int):pub
+	isStd(bool):pub
+	// The parameters of the owner (`Self` and those of a trait, those of an `impl`) come before its own.
+	typeParams(list<int>):pub
+	ownParams(int):pub
+	params(list<ParamDef>):pub
+	hasSelf(bool):pub
+	// `result<ok, Error>` for `fn:safe`.
+	gives(t.Type):pub
+	okType(t.Type):pub
+	isSafe(bool):pub
+	limit(option<shared<t.Limit>>):pub
+	// Numbers of the parameters that a returned reference may point into.
+	origins(option<list<int>>):pub
+	markers(list<str>):pub
+	owner(Owner):pub
+	decl(option<shared<ast.FnDecl>>):pub
+	hasBody(bool):pub
+	makes(option<Maker>):pub
+	foreign(option<Foreign>):pub
+	// The name of an operation that the compiler does itself; empty for others.
+	intrinsic(str):pub
+	span(diag.Span):pub
+
+// A function without anything but a name.
+fn:pub no_fn name(str):own module(int) span(diag.Span) -> Fn
+	ret Fn -1 name:own module false [] 0 [] false t.Type.Unit t.Type.Unit false none none [] Owner.None none false none none "" span
+
+struct:pub:json Defs
+	// Those that were loaded come first, each after everything it uses and the entry last; behind them stand the ones
+	// that the compiler makes itself: the code of markers and the records of `.synx` files.
+	modules(list<Module>):pub
+	// How many were loaded.
+	loaded(int):pub
+	defs(list<Def>):pub
+	overloads(list<list<int>>):pub
+	adts(list<Adt>):pub
+	traits(list<Trait>):pub
+	impls(list<Impl>):pub
+	fns(list<shared<Fn>>):pub
+	consts(list<ConstDef>):pub
+	params(list<TypeParam>):pub
+	prelude(map<str, int>):pub
+	// Types and contracts of the standard library by their names in small letters.
+	langTypes(map<str, int>):pub
+	langTraits(map<str, int>):pub
+	// Whether the program has tasks at all: one without them has no scheduler and pays nothing for it.
+	hasTasks(bool):pub
+	// Whether `exit` lets the functions in progress release what they have. The versions of a function `:hot` come from
+	// outside and cannot take part in that.
+	canQuit(bool):pub
+	// `synd profile`: only then the program has probes in it.
+	isProfiled(bool):pub
+	// Some implementation lacks a function, which is reported already: nothing can be computed while building.
+	hasGaps(bool):pub
+
+fn:pub no_defs -> Defs
+	ret Defs [] 0 [] [] [] [] [] [] [] [] (names) (names) (names) false false false false
+
+fn names -> map<str, int>
+	made(map<str, int>)
+	ret made
+
+// Access by number.
+
+fn:pub entry_of defs(Defs) -> int
+	ret defs.loaded - 1
+
+fn:pub module_at defs(Defs) id(int) -> Module:ref<defs>
+	ret table.at defs.modules id
+
+fn:pub def_at defs(Defs) id(int) -> Def:ref<defs>
+	ret table.at defs.defs id
+
+fn:pub adt_at defs(Defs) id(int) -> Adt:ref<defs>
+	ret table.at defs.adts id
+
+fn:pub trait_at defs(Defs) id(int) -> Trait:ref<defs>
+	ret table.at defs.traits id
+
+fn:pub impl_at defs(Defs) id(int) -> Impl:ref<defs>
+	ret table.at defs.impls id
+
+fn:pub fn_at defs(Defs) id(int) -> Fn:ref<defs>
+	ret table.at defs.fns id
+
+// The same as a value of its own, for as long as it is needed.
+fn:pub fn_of defs(Defs) id(int) -> shared<Fn>
+	one(ref shared<Fn>) table.at defs.fns id
+	ret one clone
+
+fn:pub const_at defs(Defs) id(int) -> ConstDef:ref<defs>
+	ret table.at defs.consts id
+
+fn:pub param_at defs(Defs) id(int) -> TypeParam:ref<defs>
+	ret table.at defs.params id
+
+// The declaration of a structure or an enumeration.
+fn:pub adt_of defs(Defs) type(t.Type) -> option<ref Adt>:ref<defs>
+	match type
+		t.Type.Adt id _ _ -> ret some (adt_at defs id)
+		_ -> ret none
+
+// The declaration of a field of a value of this type.
+fn:pub field_def defs(Defs) type(t.Type) variant(int) index(int) -> option<ref FieldDef>:ref<defs>
+	match (adt_of defs type)
+		some adt
+			match adt.variants.(variant)
+				some one -> ret one.fields.(index)
+				none -> ret none
+		none -> ret none
+
+fn:pub adt_type adt(Adt) args(list<t.Type>):own -> t.Type
+	ret t.Type.Adt adt.id adt.kind (shared args:own)
+
+// The type with its own parameters in their places.
+fn:pub self_type adt(Adt) -> t.Type
+	ret adt_type adt (params_of adt.params):own
+
+fn:pub params_of params(list<int>) -> list<t.Type>
+	made(list<t.Type>) []
+	for param in params
+		made add (t.Type.Param param)
+	ret made
+
+fn:pub lang_type defs(Defs) lang(str) args(list<t.Type>):own -> t.Type
+	id defs.langTypes.(lang) or (no_such "types" lang)
+	ret adt_type (adt_at defs id) args:own
+
+fn:pub lang_trait defs(Defs) lang(str) -> int
+	ret defs.langTraits.(lang) or (no_such "a contract" lang)
+
+// A function of the prelude that the compiler calls by its name.
+fn:pub lang_fn defs(Defs) name(str) -> int
+	match defs.prelude.(name)
+		some id
+			match (first_fn defs id)
+				some found -> ret found
+				none -> pass
+		none -> pass
+	ret no_such "functions" name
+
+// A function hidden in a module that the loader has taken in because the program needs it.
+fn:pub std_fn defs(Defs) path(str) name(str) -> int
+	for module:ref in defs.modules
+		if module.isStd and module.path == path
+			match module.scope.(name)
+				some id
+					match (first_fn defs id)
+						some found -> ret found
+						none -> pass
+				none -> pass
+	ret no_such "functions" "{path}.{name}"
+
+fn first_fn defs(Defs) id(int) -> option<int>
+	match (def_at defs id).kind
+		DefKind.Fns set -> ret (table.at defs.overloads set) get_clone 0
+		_ -> ret none
+
+fn no_such what(str) name(str) -> int
+	print "bug in the compiler: the library has no {what} {name}"
+	ret exit 70
+
+fn:pub trait_method it(Trait) name(str) -> option<int>
+	for method:ref in it.methods
+		if method.name == name
+			ret some method.fn_id
+	ret none
+
+fn:pub trait_index it(Trait) name(str) -> int
+	for at, method:ref in it.methods
+		if method.name == name
+			ret at
+	ret -1
+
+fn:pub impl_method it(Impl) name(str) -> option<int>
+	for one:ref in it.methods
+		if one.name == name
+			ret one.fns get_clone 0
+	ret none
+
+// The operation of a contract that the compiler calls itself.
+fn:pub lang_method defs(Defs) lang(str) name(str) -> int
+	ret trait_method (trait_at defs (lang_trait defs lang)) name or (no_such "an operation" "{lang}.{name}")
+
+fn:pub has_marker it(Fn) name(str) -> bool
+	ret it.markers has name
+
+// Gets the place of the call as a last hidden argument.
+fn:pub is_tracked it(Fn) -> bool
+	ret it.markers has "track"
+
+fn:pub show_fn defs(Defs) it(Fn) -> str
+	match it.owner
+		Owner.Trait id -> ret "{(trait_at defs id).name}.{it.name}"
+		_ -> ret it.name clone
+
+// Whether the code of one file may touch what is closed in the other.
+fn:pub sees_inside defs(Defs) from(int) owner(int) -> bool
+	if from == owner
+		ret true
+	module module_at defs from
+	if module.writtenFor == (some owner)
+		ret true
+	ret module.isStd and (module_at defs owner).isStd
+
+// Types that need the tables.
+
+// The type of a part of a value: of a field, or of an element of a tuple.
+fn:pub part_type defs(Defs) type(t.Type) variant(int) index(int) -> t.Type
+	match type
+		t.Type.Tuple items -> ret items get_clone index or (no_part defs type variant index)
+		t.Type.Adt id _ args
+			adt adt_at defs id
+			field table.at (table.at adt.variants variant).fields index
+			if args.len == 0
+				ret field.type clone
+			ret t.substitute field.type (t.subst_of adt.params args)
+		_ -> ret no_part defs type variant index
+
+fn no_part defs(Defs) type(t.Type) variant(int) index(int) -> t.Type
+	print "bug in the compiler: {show defs type} has no part {variant}.{index}"
+	ret exit 70
+
+// The types of the fields of one variant; a tuple has the only variant 0.
+fn:pub variant_types defs(Defs) type(t.Type) variant(int) -> list<t.Type>
+	match type
+		t.Type.Tuple items -> ret t.list_of items
+		t.Type.Adt id _ args
+			adt adt_at defs id
+			made(list<t.Type>) []
+			match adt.variants.(variant)
+				some one
+					subst t.subst_of adt.params args
+					for field:ref in one.fields
+						made add (t.substitute field.type subst)
+				none -> pass
+			ret made
+		_ -> ret []
+
+fn:pub show defs(Defs) type(t.Type) -> str
+	match type
+		t.Type.Int bits isSigned
+			if bits == 64 and isSigned
+				ret "int"
+			ret t.number_name type
+		t.Type.Float bits
+			if bits == 64
+				ret "float"
+			ret "f32"
+		t.Type.Bool -> ret "bool"
+		t.Type.Unit -> ret "unit"
+		t.Type.Never -> ret "nothing"
+		t.Type.Error -> ret "?"
+		t.Type.Tuple items -> ret "tuple<{show_all defs items}>"
+		t.Type.Array item size -> ret "array<{show defs item}, {show defs size}>"
+		t.Type.Count value -> ret "{value}"
+		t.Type.Ref to isMut
+			if isMut
+				ret "mut {show defs to}"
+			ret "ref {show defs to}"
+		t.Type.Ptr to -> ret "ptr<{show defs to}>"
+		t.Type.Adt id _ args
+			ret "{(adt_at defs id).name}{show_args defs args}"
+		t.Type.Fn params gives
+			all t.list_of params
+			all add (t.copy gives)
+			ret "func<{show_all defs all}>"
+		t.Type.Dyn id args -> ret "dyn<{(trait_at defs id).name}{show_args defs args}>"
+		t.Type.Param id -> ret (param_at defs id).name clone
+
+fn show_args defs(Defs) args(list<t.Type>) -> str
+	if args.len == 0
+		ret ""
+	ret "<{show_all defs args}>"
+
+fn:pub show_trait defs(Defs) it(t.TraitRef) -> str
+	ret "{(trait_at defs it.id).name}{show_args defs it.args}"
+
+fn:pub show_all defs(Defs) types(list<t.Type>) -> str
+	texts(list<str>) []
+	for type:ref in types
+		texts add (show defs type)
+	ret texts join ", "

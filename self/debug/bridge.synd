@@ -1,0 +1,206 @@
+// The parts of the compiler that are not written in Syndrom yet, answered by the one in TypeScript: `synd debug cli …` is
+// the whole command line on top of them. `SYNDROM_BRIDGE` is the path of tools/self-bridge.ts.
+use std/io
+use std/json
+use std/proc
+use check/analyze
+use diag
+use driver/inspect
+use driver/library as lib
+use driver/tests
+use driver/trouble
+use llvm/output as made
+use parts
+use sema/defs as d
+use sema/loaded
+use sema/program as p
+use sema/solve
+use system as sys
+use table
+
+struct:json Request
+	what(str)
+	file(str)
+	system(str)
+	purpose(str)
+	name(str)
+	line(option<int>)
+	source(str)
+	isKnown(bool)
+
+struct:json Found
+	code(str)
+	message(str)
+	file(str)
+	line(int)
+	col(int)
+	len(int)
+
+struct:json Place
+	name(str)
+	isFn(bool)
+	file(str)
+	line(int)
+
+struct:json Reply
+	refused(option<str>)
+	diags(list<Found>)
+	warnings(list<Found>)
+	tests(list<tests.Case>)
+	places(list<Place>)
+	output(option<made.Output>)
+	build(option<made.HotBuild>)
+	answers(list<inspect.Answer>)
+	// What the compiler has said on the way.
+	said(str)
+	text(option<str>)
+
+fn new_request what(str) file(str) -> Request
+	ret Request (what clone) (file clone) "" "" "" none "" false
+
+fn number_of files(diag.Files):mut name(str) -> int
+	match files.names index_of name
+		some at -> ret at
+		none -> ret diag.add_file files:mut name
+
+fn diags_of found(list<Found>) files(diag.Files):mut -> list<diag.Diag>
+	diags(list<diag.Diag>) []
+	for one:ref in found
+		span diag.Span (number_of files:mut one.file) one.line one.col one.len
+		diags add (diag.Diag (one.code clone) span (one.message clone))
+	ret diags
+
+fn:safe send request(Request) -> Reply
+	how proc.options
+	how.max_out = 1000000000
+	how.input = (to_json:pass:safe request) to_buf
+	done proc.run:pass:safe "bun" [(env "SYNDROM_BRIDGE" or "")] how
+	done.require_success:pass:safe
+	ret Reply:from_json:pass:safe done.out
+
+fn ask request(Request) files(diag.Files) -> result<Reply, trouble.Trouble>
+	reply trouble.kept:pass (send:safe request)
+	if !reply.said.is_empty
+		io.print_err reply.said
+	match reply.refused
+		some message -> ret err (trouble.refused (message clone))
+		none -> pass
+	if !reply.diags.is_empty
+		all files clone
+		diags diags_of reply.diags all:mut
+		ret err (trouble.Trouble.Mistakes diags:own all:own)
+	ret ok reply:own
+
+fn check all(loaded.Loaded):own system(sys.System) why(analyze.Purpose) -> result<parts.Checked, trouble.Trouble>
+	files all.files clone
+	defs d.no_defs
+	defs.modules = all.modules clone
+	defs.loaded = all.modules.len
+	defs.isProfiled = why.isProfiled
+	request new_request "check" (table.at files.names (d.module_at defs (d.entry_of defs)).file)
+	request.system = system.name clone
+	request.purpose = "{why.isTest} {why.isProfiled} {why.isHot}"
+	reply ask:pass request files
+	warnings diags_of reply.warnings files:mut
+	places(list<p.ProfilePlace>) []
+	for one:ref in reply.places
+		places add (p.ProfilePlace (one.name clone) one.isFn (diag.Span (number_of files:mut one.file) one.line 1 1))
+	state p.new_program (shared defs:own) solve.no_facts files:own [] p.no_late
+	state.warnings = warnings:own
+	state.profilePlaces = places:own
+	ret ok (parts.Checked state:own none (reply.tests clone) [])
+
+// About a program that has been checked: it is read once more there.
+fn about what(str) it(parts.Checked) system(str) -> Request
+	defs it.state.defs clone
+	request new_request what (table.at it.state.files.names (d.module_at defs (d.entry_of defs)).file)
+	request.system = system clone
+	request.purpose = "{what == "tests"} {defs.isProfiled} {what == "hot"}"
+	ret request
+
+fn missing<T> -> result<T, trouble.Trouble>
+	ret err (trouble.refused "the bridge did not answer")
+
+fn output_of what(str) it(parts.Checked) system(sys.System) -> result<made.Output, trouble.Trouble>
+	reply ask:pass (about what it system.name) it.state.files
+	match reply.output
+		some output -> ret ok (output clone)
+		none -> ret missing<made.Output>
+
+fn emit_hot it(parts.Checked):mut system(sys.System) _library(lib.Library) -> result<made.HotBuild, trouble.Trouble>
+	reply ask:pass (about "hot" it system.name) it.state.files
+	match reply.build
+		some build -> ret ok (build clone)
+		none -> ret missing<made.HotBuild>
+
+fn inspect_it it(parts.Checked):mut asked(inspect.Question) -> result<list<inspect.Answer>, trouble.Trouble>
+	request about "inspect" it ""
+	request.name = asked.name clone
+	request.line = asked.line
+	reply ask:pass request it.state.files
+	ret ok (reply.answers clone)
+
+fn text_of request(Request) -> result<option<str>, trouble.Trouble>
+	reply ask:pass request (diag.Files [])
+	ret ok (reply.text clone)
+
+fn needed request(Request) -> result<str, trouble.Trouble>
+	match text_of:pass request
+		some text -> ret ok text
+		none -> ret missing<str>
+
+fn format file(str) source(str) -> result<str, trouble.Trouble>
+	request new_request "format" file
+	request.source = source clone
+	ret needed request
+
+fn lint all(option<parts.Checked>) one(parts.Suspect) -> result<list<diag.Diag>, trouble.Trouble>
+	name table.at one.files.names one.file
+	request new_request "lint" name
+	request.isKnown = one.module.is_some
+	request.source = one.source clone
+	match all
+		some it
+			defs it.state.defs clone
+			request.name = (table.at it.state.files.names (d.module_at defs (d.entry_of defs)).file) clone
+		none -> pass
+	reply ask:pass request one.files
+	files one.files clone
+	ret ok (diags_of reply.warnings files:mut)
+
+fn program_page it(parts.Checked) title(str) -> result<str, trouble.Trouble>
+	request about "page" it ""
+	request.name = title clone
+	ret needed request
+
+fn library_page _library(lib.Library) title(str) -> result<str, trouble.Trouble>
+	request new_request "library" ""
+	request.name = title clone
+	ret needed request
+
+fn show_library _library(lib.Library) -> result<str, trouble.Trouble>
+	ret needed (new_request "modules" "")
+
+fn show_named _library(lib.Library) name(str) -> result<option<str>, trouble.Trouble>
+	request new_request "named" ""
+	request.name = name clone
+	ret text_of request
+
+fn show_file file(str) -> result<str, trouble.Trouble>
+	ret needed (new_request "file" file)
+
+fn:pub all_parts -> parts.Parts
+	all parts.Parts
+		check check
+		emit fn it(mut parts.Checked) system(ref sys.System) => output_of "program" it system
+		emit_tests fn it(mut parts.Checked) system(ref sys.System) => output_of "tests" it system
+		emit_hot emit_hot
+		inspect inspect_it
+		format format
+		lint lint
+		program_page program_page
+		library_page library_page
+		show_library show_library
+		show_named show_named
+		show_file show_file
+	ret all

@@ -1,0 +1,396 @@
+// What the name under the cursor means, where it is declared and where else it stands.
+use diag
+use table
+use doc/collect as docs
+use lsp/desk
+use lsp/positions
+use parse/ast
+use sema/defs as d
+use sema/notes
+use sema/program as p
+use sema/types as t
+
+// How many fields or variants of a type are shown.
+SHOWN(int):const 30
+
+struct:pub Meaning
+	what(notes.What):pub
+	type(option<t.Type>):pub
+	span(diag.Span):pub
+
+fn covers span(diag.Span) file(int) spot(positions.Spot) -> bool
+	ret span.file == file and span.line == spot.line and span.col <= spot.col and spot.col <= span.col + span.len
+
+fn member_place adt(d.Adt) file(int) spot(positions.Spot) -> option<Meaning>
+	for at, variant:ref in adt.variants
+		if adt.isEnum and (covers variant.span file spot)
+			ret some (Meaning (notes.What.Variant adt.id at) none variant.span)
+		for index, field:ref in variant.fields
+			if (covers field.span file spot)
+				ret some (Meaning (notes.What.Field adt.id at index) (some (field.type clone)) field.span)
+	ret none
+
+// The names of declarations: the checker does not read those as uses.
+fn declared_at defs(d.Defs) file(int) spot(positions.Spot) -> option<Meaning>
+	for def:ref in defs.defs
+		if (covers def.span file spot) and !(is_silent defs def)
+			match def.kind
+				d.DefKind.Adt id -> ret some (Meaning (notes.What.Adt id) none def.span)
+				d.DefKind.Trait id -> ret some (Meaning (notes.What.Trait id) none def.span)
+				d.DefKind.Const id -> ret some (Meaning (notes.What.Const id) none def.span)
+				d.DefKind.Module id -> ret some (Meaning (notes.What.Module id) none def.span)
+				_ -> pass
+	for it:ref in defs.fns
+		if it.span.file != file or it.makes.is_some
+			next
+		if (covers it.span file spot)
+			ret some (Meaning (notes.What.Fn it.id) none it.span)
+		for param:ref in it.params
+			if (covers param.span file spot)
+				ret some (Meaning (notes.What.Local param.span) (some (param.type clone)) param.span)
+	for adt:ref in defs.adts
+		if adt.span.file == file
+			found member_place adt file spot
+			if found.is_some
+				ret found
+	// There is nothing but one path in a line with `use`, and its other name.
+	for def:ref in defs.defs
+		if def.span.file == file and def.span.line == spot.line and !(is_silent defs def)
+			match def.kind
+				d.DefKind.Module id -> ret some (Meaning (notes.What.Module id) none def.span)
+				_ -> pass
+	ret none
+
+// `log` is known without a line `use`, so its place is nobody's.
+fn is_silent defs(d.Defs) def(d.Def) -> bool
+	match def.kind
+		d.DefKind.Module id -> ret def.span.len == 1 and def.span.line == 1 and (d.module_at defs id).path == "std/log"
+		_ -> ret false
+
+fn:pub meaning_at good(desk.Good):mut file(int) spot(positions.Spot) -> option<Meaning>
+	found(option<Meaning>) none
+	for number in (desk.notes_in good:mut file spot.line)
+		one(ref notes.Note) table.at good.checked.state.notes.all number
+		if (covers one.span file spot)
+			found = some (Meaning (one.what clone) (one.type clone) one.span)
+	match found
+		some one
+			match (const_of good.checked.state.defs one.what)
+				some id -> ret some (Meaning (notes.What.Const id) (one.type clone) one.span)
+				none -> ret found
+		none -> ret declared_at good.checked.state.defs file spot
+
+// In a script a constant is a variable of the main code too.
+fn const_of defs(d.Defs) what(notes.What) -> option<int>
+	match what
+		notes.What.Local at
+			for one:ref in defs.consts
+				if one.span == at
+					ret some one.id
+		_ -> pass
+	ret none
+
+// The place of the cursor in the text that was checked.
+fn:pub meaning_under good(desk.Good):mut doc(desk.Document) offset(int) -> option<Meaning>
+	match (desk.number_of good doc)
+		some file
+			shift desk.shift_of good:mut file doc
+			match (positions.to_old shift offset)
+				some old
+					text desk.text_of good:mut file
+					ret meaning_at good:mut file (positions.spot_at text old)
+				none -> pass
+		none -> pass
+	ret none
+
+fn:pub declaration_of good(desk.Good) what(notes.What) -> option<diag.Span>
+	defs(ref d.Defs) good.checked.state.defs
+	match what
+		notes.What.Local at -> ret some at
+		notes.What.Fn id
+			it(ref d.Fn) d.fn_at defs id
+			match it.makes
+				some maker -> ret some (d.adt_at defs maker.adt).span
+				none -> ret some it.span
+		notes.What.Adt id -> ret some (d.adt_at defs id).span
+		notes.What.Variant adt variant -> ret some (table.at (d.adt_at defs adt).variants variant).span
+		notes.What.Field adt variant index -> ret some (table.at (table.at (d.adt_at defs adt).variants variant).fields index).span
+		notes.What.Trait id -> ret some (d.trait_at defs id).span
+		notes.What.Const id -> ret some (d.const_at defs id).span
+		notes.What.Module id -> ret some (diag.Span (d.module_at defs id).file 1 1 0)
+		notes.What.TypeParam id
+			// The declaration is read before any use.
+			for one:ref in good.checked.state.notes.all
+				if one.what == what
+					ret some one.span
+			ret none
+
+fn:pub definition s(desk.Desk) good(desk.Good):mut found(Meaning) -> str
+	match (declaration_of good found.what)
+		some span
+			match desk.locate s good:mut span
+				some place -> ret to_json:safe place or "null"
+				none -> pass
+		none -> pass
+	ret "null"
+
+// ---- What is told about a name ----
+
+fn heads_of good(desk.Good) spans(list<diag.Span>) -> list<docs.Member>
+	first spans.0 or (diag.Span 0 1 1 0)
+	for module:ref in good.checked.state.defs.modules
+		if module.file == first.file and module.writtenFor.is_none and module.data.is_none
+			tree(ref ast.Program) table.at good.checked.state.trees module.id
+			ret docs.members_at tree.code.src tree module.isStd spans
+	ret []
+
+fn:pub show_signature defs(d.Defs) it(d.Fn) -> str
+	parts(list<str>) [it.name clone]
+	for param:ref in it.params
+		parts add (show_param defs param)
+	gives ""
+	if !(t.is_unit it.okType)
+		gives = " -> {d.show defs it.okType}"
+	safe ""
+	if it.isSafe
+		safe = ":safe"
+	ret "fn{safe} {parts join " "}{gives}"
+
+fn:pub show_param defs(d.Defs) param(d.ParamDef) -> str
+	marker ""
+	if param.isMarked and param.passing == d.Passing.Mut
+		marker = ":mut"
+	elif param.isMarked and param.passing == d.Passing.Own
+		marker = ":own"
+	ret "{param.name}({d.show defs param.type}){marker}"
+
+// The comment above the declaration.
+fn:pub note_at good(desk.Good) span(diag.Span) -> str
+	for one:ref in (heads_of good [span])
+		ret one.note clone
+	ret ""
+
+struct Card
+	code(list<str>)
+	notes(list<str>)
+
+fn put_heads card(Card):mut good(desk.Good) span(diag.Span)
+	for one:own in (heads_of good [span])
+		card.code add (one.head clone)
+		if !one.note.is_empty
+			card.notes add (one.note clone)
+
+fn put_members card(Card):mut good(desk.Good) spans(list<diag.Span>)
+	for at, one:ref in (heads_of good spans)
+		if at == SHOWN
+			card.code add "\t…"
+			break
+		card.code add "\t{one.head}"
+
+fn put_adt card(Card):mut good(desk.Good) adt(d.Adt)
+	put_heads card:mut good adt.span
+	spans(list<diag.Span>) []
+	for variant:ref in adt.variants
+		if adt.isEnum
+			spans add variant.span
+			next
+		for field:ref in variant.fields
+			if field.isPub or !adt.isStd
+				spans add field.span
+	if !spans.is_empty
+		put_members card:mut good spans
+
+fn put_module card(Card):mut good(desk.Good) id(int)
+	module d.module_at good.checked.state.defs id
+	card.code add "use {module.path}"
+	if module.data.is_none
+		tree(ref ast.Program) table.at good.checked.state.trees id
+		about docs.about_module tree.code.src tree module.isStd
+		if !about.is_empty
+			card.notes add about:own
+
+fn put_fn card(Card):mut good(desk.Good) id(int) type(option<t.Type>)
+	defs(ref d.Defs) good.checked.state.defs
+	it(ref d.Fn) d.fn_at defs id
+	match it.makes
+		some maker
+			put_adt card:mut good (d.adt_at defs maker.adt)
+			ret
+		none -> pass
+	put_heads card:mut good it.span
+	if card.code.is_empty
+		card.code add (show_signature defs it)
+	match it.owner
+		d.Owner.Trait trait_ -> card.notes add "from the contract {(d.trait_at defs trait_).name}"
+		_ -> pass
+	if (t.is_generic it.okType)
+		match type
+			some known -> card.notes add "moves `{d.show defs known}` here"
+			none -> pass
+
+fn put_const card(Card):mut good(desk.Good) one(d.ConstDef)
+	put_heads card:mut good one.span
+	match (table.at good.checked.state.consts one.id)
+		p.ConstState.Known value
+			type d.show good.checked.state.defs value.type
+			// A value in a file of data has no declaration in the language.
+			if card.code.is_empty
+				card.code add "{one.name}({type})"
+			else
+				card.notes add "type `{type}`"
+		_ -> pass
+
+fn card_of good(desk.Good) found(Meaning) name(str) -> Card
+	defs(ref d.Defs) good.checked.state.defs
+	card Card [] []
+	match found.what
+		notes.What.Local _
+			type "?"
+			match found.type
+				some known -> type = d.show defs known
+				none -> pass
+			card.code add "{name}({type})"
+		notes.What.Fn id -> put_fn card:mut good id found.type
+		notes.What.Adt id -> put_adt card:mut good (d.adt_at defs id)
+		notes.What.Variant id variant
+			adt d.adt_at defs id
+			put_heads card:mut good (table.at adt.variants variant).span
+			card.notes add "a variant of {adt.name}"
+		notes.What.Field id variant index
+			adt d.adt_at defs id
+			put_heads card:mut good (table.at (table.at adt.variants variant).fields index).span
+			card.notes add "a field of {adt.name}"
+		notes.What.Trait id
+			one d.trait_at defs id
+			put_heads card:mut good one.span
+			spans(list<diag.Span>) []
+			for method:ref in one.methods
+				spans add (d.fn_at defs method.fn_id).span
+			if !spans.is_empty
+				put_members card:mut good spans
+		notes.What.Const id -> put_const card:mut good (d.const_at defs id)
+		notes.What.Module id -> put_module card:mut good id
+		notes.What.TypeParam id
+			bounds(list<str>) []
+			for bound:ref in (d.param_at defs id).bounds
+				bounds add ((d.trait_at defs bound.id).name clone)
+			if bounds.is_empty
+				card.code add (name clone)
+			else
+				card.code add "{name}:{bounds join " + "}"
+	ret card
+
+fn:pub markdown_of good(desk.Good) found(Meaning) name(str) -> str
+	card card_of good found name
+	parts(list<str>) []
+	if !card.code.is_empty
+		parts add "```syndrom\n{card.code join "\n"}\n```"
+	for one:ref in card.notes
+		parts add (one clone)
+	ret parts join "\n\n"
+
+struct:json Markup
+	kind(str)
+	value(str)
+
+struct:json Hover
+	contents(Markup)
+	range(positions.Range)
+
+fn:pub hover s(desk.Desk) good(desk.Good):mut found(Meaning) doc(desk.Document) offset(int) -> str
+	text desk.text_of good:mut found.span.file
+	value markdown_of good found (positions.text_at text found.span)
+	if value.is_empty
+		ret "null"
+	source(ref str) doc.text.source
+	range positions.range_between doc.text (positions.name_start source offset) (positions.name_end source offset) s.encoding
+	ret to_json:safe (Hover (Markup "markdown" value:own) range) or "null"
+
+// ---- Everywhere in the program ----
+
+// All functions that are one for who calls: an operation of a contract and its implementations.
+fn:pub family_of defs(d.Defs) id(int) -> set<int>
+	made(set<int>)
+	made add id
+	it d.fn_at defs id
+	contract -1
+	match it.owner
+		d.Owner.Trait trait_ -> contract = trait_
+		d.Owner.Impl by
+			match (d.impl_at defs by).contract
+				some wanted -> contract = wanted.id
+				none -> pass
+		d.Owner.None -> pass
+	if contract < 0
+		ret made
+	match (d.trait_method (d.trait_at defs contract) it.name)
+		some first -> made add first
+		none -> pass
+	for one:ref in defs.impls
+		match one.contract
+			some wanted
+				if wanted.id != contract
+					next
+				for method:ref in one.methods
+					if method.name == it.name
+						for other in method.fns
+							made add other
+			none -> pass
+	ret made
+
+fn is_meant what(notes.What) wanted(notes.What) family(set<int>) declared(set<diag.Span>) -> bool
+	match what
+		notes.What.Fn id -> ret family has id
+		notes.What.Local at -> ret declared has at
+		_ -> ret what == wanted
+
+// Places in the files of the program itself, by files and lines. A place may have been read twice, and only the last
+// reading counts.
+fn:pub uses_of good(desk.Good) what(notes.What) hasDeclaration(bool) -> list<diag.Span>
+	state(ref p.Program) good.checked.state
+	family(set<int>)
+	match what
+		notes.What.Fn id -> family = family_of state.defs id
+		_ -> pass
+	declared(set<diag.Span>)
+	for id in family.to_list
+		declared add (d.fn_at state.defs id).span
+	match (declaration_of good what)
+		some span -> declared add span
+		none -> pass
+	places(map<diag.Span, bool>)
+	for one:ref in state.notes.all
+		if (is_meant one.what what family declared)
+			places set one.span true
+	for one:ref in state.notes.all
+		if places has one.span
+			places set one.span (is_meant one.what what family declared)
+	for span in declared.to_list
+		places set span hasDeclaration
+	own(set<int>)
+	for module:ref in state.defs.modules
+		if !module.isStd and module.writtenFor.is_none
+			own add module.file
+	made(list<diag.Span>) []
+	for span, isUse in places
+		if isUse and span.len > 0 and own has span.file
+			made add span
+	ret in_order made
+
+fn in_order spans(list<diag.Span>) -> list<diag.Span>
+	keys(list<tuple<int, int, int, int>>) []
+	for span in spans
+		keys add (span.file, span.line, span.col, span.len)
+	keys sort
+	made(list<diag.Span>) []
+	for key in keys
+		made add (diag.Span key.0 key.1 key.2 key.3)
+	ret made
+
+fn:pub references s(desk.Desk) good(desk.Good):mut found(Meaning) hasDeclaration(bool) -> str
+	made(list<positions.Location>) []
+	for span in (uses_of good found.what hasDeclaration)
+		match desk.locate s good:mut span
+			some place -> made add place:own
+			none -> pass
+	ret to_json:safe made or "[]"

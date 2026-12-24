@@ -1,0 +1,213 @@
+use std/gpu
+
+fn seen pixels(buf<u8>):ref width(int) x(int) y(int) -> color
+	at (y * width + x) * 4
+	ret color ((pixels get at) or 0) ((pixels get (at + 1)) or 0) ((pixels get (at + 2)) or 0) ((pixels get (at + 3)) or 0)
+
+fn far a(u8) b(u8) -> int
+	first(int) a
+	second(int) b
+	ret (first - second) abs
+
+fn near a(color) b(color) by(int) -> bool
+	ret (far a.r b.r) <= by and (far a.g b.g) <= by and (far a.b b.b) <= by and (far a.a b.a) <= by
+
+black(color):const color 0 0 0 255
+white(color):const color 255 255 255 255
+
+struct:repr_c Wave
+	height(f32)
+	speed(f32)
+	tone(color_linear)
+
+fn:shader tint_pixel uv(vec2) picture(Texture) paint(color_linear) amount(f32) -> color_linear
+	ret mix (picture sample uv) paint amount
+
+fn:shader flat _uv(vec2) paint(color_linear) -> color_linear
+	ret paint
+
+test "a picture with shader parameters"
+	win gpu.window:pass "Shader" 200 100 hidden true
+	gpu.clear black
+	tex gpu.texture:pass 1 1 [255, 0, 0, 255] smooth false
+	blue (color 0 0 255 255) to_linear
+	gpu.draw_sprite tex (vec2 0.0 0.0) size (vec2 50.0 50.0) shader (tint_pixel blue 0.0)
+	gpu.draw_sprite tex (vec2 50.0 0.0) size (vec2 50.0 50.0) shader (tint_pixel blue 1.0)
+	gpu.draw_sprite tex (vec2 100.0 0.0) size (vec2 50.0 50.0) shader (tint_pixel blue 0.5)
+	gpu.draw_sprite tex (vec2 150.0 0.0) size (vec2 50.0 50.0)
+	pixels gpu.read_pixels:pass win
+	assert (seen pixels:ref 200 25 25) == (color 255 0 0 255)
+	assert (seen pixels:ref 200 75 25) == (color 0 0 255 255)
+	// Half of the light is 188 out of 255.
+	assert near (seen pixels:ref 200 125 25) (color 188 0 188 255) 1
+	assert (seen pixels:ref 200 175 25) == (color 255 0 0 255)
+
+fn:shader ripple at(vec2) wave(Wave) time(f32) -> f32
+	sum(f32) 0.0
+	for i in 1..4
+		n to_f32 i
+		sum += (sin (at.x * n * wave.speed + time)) * wave.height / n
+	ret sum
+
+fn:shader water uv(vec2) wave(Wave) time(f32) -> color_linear
+	if uv.y > 0.5 + (ripple uv wave time)
+		ret wave.tone
+	ret color_linear 0.0 0.0 0.0 0.0
+
+test "a rectangle: a struct, a helper, transparency"
+	win gpu.window:pass "Water" 100 100 hidden true
+	gpu.clear white
+	wave Wave 0.0 6.0 (color_linear 0.0 0.0 1.0 1.0)
+	gpu.draw_rect (vec2 10.0 10.0) (vec2 80.0 80.0) white shader (water wave 0.0)
+	pixels gpu.read_pixels:pass win
+	assert (seen pixels:ref 100 50 45) == white
+	assert (seen pixels:ref 100 50 55) == (color 0 0 255 255)
+	assert (seen pixels:ref 100 5 55) == white
+	// Rounding, rotation and color work with a shader too.
+	gpu.clear black
+	gpu.draw_rect (vec2 10.0 10.0) (vec2 80.0 80.0) (color 255 0 0 255) radius 40.0 shader (flat (color_linear 1.0 1.0 1.0 1.0))
+	round gpu.read_pixels:pass win
+	assert (seen round:ref 100 12 12) == black
+	assert (seen round:ref 100 50 50) == (color 255 0 0 255)
+
+// Nested loops with break, next and ret inside; counts the same as the processor.
+fn:shader count_shader limit(i32)<0..20> -> i32
+	total(i32) 0
+	for i in 0..limit
+		if i % 3 == 0
+			next
+		for j in 0..9
+			if j == i
+				break
+			if i == 7 and j == 5
+				ret total + 1000
+			total += 1
+		if i == 9
+			break
+	ret total
+
+fn count_plain limit(int) -> int
+	total 0
+	for i in 0..limit
+		if i % 3 == 0
+			next
+		for j in 0..9
+			if j == i
+				break
+			if i == 7 and j == 5
+				ret total + 1000
+			total += 1
+		if i == 9
+			break
+	ret total
+
+fn:shader near_ten x(i32) -> bool
+	some(i32)<0..10>:clamp x
+	part(f32)<-1.0..1.0>:clamp (to_f32 x)
+	ret (count_shader some) == 1017 and part == 1.0
+
+fn:shader is_equal uv(vec2) limit(i32)<0..20> wanted(i32) -> color_linear
+	if wanted == -1
+		if near_ten (limit * 100)
+			ret color_linear 0.0 1.0 0.0 1.0
+		ret color_linear 1.0 0.0 0.0 1.0
+	if uv.x >= 0.0 and !((count_shader limit) != wanted)
+		ret color_linear 0.0 1.0 0.0 1.0
+	ret color_linear 1.0 0.0 0.0 1.0
+
+test "loops, break, next, ret"
+	win gpu.window:pass "Loops" 200 20 hidden true
+	gpu.clear black
+	for limit in 0..9
+		small(i32) (limit to_i32) or 0
+		wanted(i32) ((count_plain limit) to_i32) or 0
+		x (limit to_float) to_f32
+		gpu.draw_rect (vec2 (x * 20.0) 0.0) (vec2 20.0 20.0) white shader (is_equal small wanted)
+	// A bound with :clamp presses the value to the edge there too.
+	gpu.draw_rect (vec2 0.0 0.0) (vec2 5.0 20.0) white shader (is_equal 1 -1)
+	pixels gpu.read_pixels:pass win
+	assert (seen pixels:ref 200 2 10) == (color 0 255 0 255)
+	for limit in 0..9
+		assert (seen pixels:ref 200 (limit * 20 + 10) 10) == (color 0 255 0 255)
+
+// Every check of the math gives a stripe of its own.
+fn:shader close a(f32) b(f32) -> bool
+	ret (abs (a - b)) < 0.001
+
+fn:shader swap_parts v(vec4):mut
+	old v.x
+	v.x = v.w
+	v.w = old
+
+fn:shader maths uv(vec2) flag(bool) half(vec2) deep(vec3) big(u32) small(i32) -> color_linear
+	line (floor (uv.x * 16.0)) to_i32
+	good false
+	if line == 0
+		good = close (length (vec2 3.0 4.0)) 5.0
+	elif line == 1
+		good = close (dot (vec3 1.0 2.0 3.0) (vec3 4.0 5.0 6.0)) 32.0
+	elif line == 2
+		good = (close ((normalize (vec2 0.0 9.0)).y) 1.0) and (close ((normalize (vec2 0.0 0.0)).x) 0.0)
+	elif line == 3
+		good = (close (mix 2.0 4.0 0.25) 2.5) and (close (fract 1.75) 0.75)
+	elif line == 4
+		good = (close (clamp 7.0 0.0 1.0) 1.0) and (close (step 0.5 0.6) 1.0) and (close (smoothstep 0.0 1.0 0.5) 0.5)
+	elif line == 5
+		good = (close (atan2 1.0 0.0) 1.5708) and (close (exp 0.0) 1.0) and (close (ln 1.0) 0.0) and (close (pow 2.0 10.0) 1024.0)
+	elif line == 6
+		good = flag and (close half.x 0.5) and (close half.y 0.25)
+	elif line == 7
+		good = close (cross deep (vec3 0.0 1.0 0.0)).z 1.0
+	elif line == 8
+		good = big == 4000000000 and small == -7
+	elif line == 9
+		good = (small % 4) == -3 and (small / 2) == -3
+	elif line == 10
+		v vec4 1.0 2.0 3.0 4.0
+		swap_parts v:mut
+		good = (close v.x 4.0) and (close v.w 1.0)
+	elif line == 11
+		v (vec2 1.0 2.0) * 3.0 - half / 0.5 + (vec2 1.0 1.0)
+		good = (close v.x 3.0) and (close v.y 6.5)
+	elif line == 12
+		good = (close (-half).x -0.5) and (small abs) == 7 and (small max 3) == 3 and (max small 3) == 3
+	elif line == 13
+		good = (close (reflect (vec2 1.0 -1.0) (vec2 0.0 1.0)).y 1.0) and (close (sign -2.0) -1.0)
+	elif line == 14
+		good = (close (distance half (vec2 0.5 1.25)) 1.0) and (close (sqrt 16.0) 4.0) and (close (round 1.6) 2.0)
+	else
+		good = (close (min (vec2 1.0 5.0) (vec2 2.0 3.0)).y 3.0) and (close (abs (vec2 -1.0 2.0)).x 1.0)
+	if good
+		ret color_linear 0.0 1.0 0.0 1.0
+	ret color_linear 1.0 0.0 0.0 1.0
+
+test "shader math"
+	win gpu.window:pass "Math" 320 20 hidden true
+	gpu.clear black
+	gpu.draw_rect (vec2 0.0 0.0) (vec2 320.0 20.0) white shader (maths true (vec2 0.5 0.25) (vec3 1.0 0.0 0.0) 4000000000 -7)
+	pixels gpu.read_pixels:pass win
+	for line in 0..15
+		assert (seen pixels:ref 320 (line * 20 + 10) 10) == (color 0 255 0 255)
+
+fn:shader two uv(vec2) picture(Texture) other(Texture) side(f32) -> color_linear
+	if uv.x < side
+		ret picture sample uv
+	ret (other sample uv) * 1.0
+
+test "a second texture, a cutout and a shader in a variable"
+	win gpu.window:pass "Two" 100 50 hidden true
+	gpu.clear black
+	red gpu.texture:pass 1 1 [255, 0, 0, 255]
+	half gpu.texture:pass 2 1 [0, 255, 0, 255, 0, 0, 255, 128] smooth false
+	split two half 0.5
+	gpu.draw_sprite red (vec2 0.0 0.0) size (vec2 100.0 50.0) shader split
+	pixels gpu.read_pixels:pass win
+	assert (seen pixels:ref 100 25 25) == (color 255 0 0 255)
+	assert near (seen pixels:ref 100 75 25) (color 0 0 188 255) 1
+	// The second texture is gone, but the shader still holds its picture.
+	drop half
+	gpu.clear white
+	gpu.draw_sprite red (vec2 0.0 0.0) size (vec2 100.0 50.0) shader split
+	again gpu.read_pixels:pass win
+	assert (seen again:ref 100 25 25) == (color 255 0 0 255)
+	assert near (seen again:ref 100 75 25) (color 188 188 255 255) 1

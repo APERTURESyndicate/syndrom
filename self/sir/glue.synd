@@ -1,0 +1,502 @@
+// The operations that every type has by itself: they go through its parts one by one.
+use diag
+use table
+use parse/ast
+use sema/defs as d
+use sema/program as p
+use sema/solve
+use sema/types as t
+use sir/sir as mid
+
+enum:pub:copy:json Glue
+	Drop
+	// Releases a value on the heap together with its memory.
+	Release
+	Clone
+	Eq
+	Hash
+	Cmp
+	Default
+	Fmt
+
+fn:pub glue_name what(Glue) -> str
+	match what
+		Glue.Drop -> ret "drop"
+		Glue.Release -> ret "release"
+		Glue.Clone -> ret "clone"
+		Glue.Eq -> ret "eq"
+		Glue.Hash -> ret "hash"
+		Glue.Cmp -> ret "cmp"
+		Glue.Default -> ret "default"
+		Glue.Fmt -> ret "fmt"
+
+// By the name of the operation in its contract.
+fn:pub glue_of name(str) -> option<Glue>
+	for what in [Glue.Drop, Glue.Release, Glue.Clone, Glue.Eq, Glue.Hash, Glue.Cmp, Glue.Default, Glue.Fmt]
+		if (glue_name what) == name
+			ret some what
+	ret none
+
+fn:pub make_glue s(p.Program):mut what(Glue) type(t.Type) -> mid.SirFn
+	span diag.Span -1 0 0 0
+	match (d.adt_of s.defs type)
+		some adt -> span = adt.span
+		none -> pass
+	self t.ref_of (type clone) false
+	b begin s:mut (glue_name what) (params_of s what type self) (result_of what type) span
+	match what
+		Glue.Drop -> add_drop s:mut b:mut type
+		Glue.Release -> add_release s:mut b:mut type
+		Glue.Clone -> add_clone s:mut b:mut type
+		Glue.Eq -> add_eq s:mut b:mut type
+		Glue.Hash -> add_hash s:mut b:mut type
+		Glue.Cmp
+			give b:mut (mid.Rvalue.Use (whole 0))
+			add_pairs s:mut b:mut type "ord" "cmp"
+		Glue.Default -> add_default s:mut b:mut type
+		Glue.Fmt -> add_fmt s:mut b:mut type
+	ret done b:own
+
+fn params_of s(p.Program) what(Glue) type(t.Type) self(t.Type) -> list<t.Type>
+	match what
+		Glue.Drop -> ret [(t.ref_of (type clone) true)]
+		Glue.Release -> ret [(t.ref_of (type clone) true)]
+		Glue.Clone -> ret [(self clone)]
+		Glue.Eq -> ret [(self clone), (self clone)]
+		Glue.Cmp -> ret [(self clone), (self clone)]
+		Glue.Hash -> ret [(self clone), (t.ref_of (d.lang_type s.defs "hasher" []) true)]
+		Glue.Default -> ret []
+		Glue.Fmt -> ret [(self clone), (t.ref_of (d.lang_type s.defs "str" []) true)]
+
+fn result_of what(Glue) type(t.Type) -> t.Type
+	match what
+		Glue.Clone -> ret type clone
+		Glue.Default -> ret type clone
+		Glue.Eq -> ret t.Type.Bool
+		Glue.Cmp -> ret t.int_type
+		_ -> ret t.Type.Unit
+
+// A function that calls another one, for a place where a value of a function type is wanted.
+fn:pub make_shim s(p.Program):mut callee(int) typeArgs(list<t.Type>) params(list<t.Type>) gives(t.Type) span(diag.Span) -> mid.SirFn
+	all [(t.ref_of t.Type.Unit true)]
+	all add (params clone)
+	name "{(d.fn_at s.defs callee).name}.shim"
+	b begin s:mut name all:own (gives clone) span
+	b.sir.isClosure = true
+	args(list<mid.Operand>) []
+	for at, type:ref in params
+		args add (mid.move_of (mid.local_place (at + 2) (type clone)))
+	push b:mut (mid.StmtKind.Call (mid.local_place 0 (gives clone)) callee (typeArgs clone) args false)
+	ret done b:own
+
+// Writes a function statement by statement.
+struct:pub Builder
+	sir(mid.SirFn):pub
+	// The block that is being filled.
+	current(int)
+	span(diag.Span)
+
+fn:pub begin s(p.Program):mut name(str) params(list<t.Type>):own gives(t.Type):own span(diag.Span) -> Builder
+	count params.len
+	locals [(mid.SirLocal gives:own span none none false none)]
+	for type:own in params:own
+		locals add (mid.SirLocal type:own span none none false none)
+	id s.sirCount
+	s.sirCount += 1
+	ret Builder (mid.SirFn id (name clone) (library s.defs) true [] locals:own count [(open_block span)] span none false) 0 span
+
+// The code of the compiler counts as a part of the first module of the library.
+fn library defs(d.Defs) -> int
+	for module:ref in defs.modules
+		if module.isStd
+			ret module.id
+	print "bug in the compiler: there is no standard library"
+	ret exit 70
+
+fn open_block span(diag.Span) -> mid.Block
+	ret mid.Block [] (mid.Term span mid.TermKind.Ret)
+
+fn:pub done b(Builder):own -> mid.SirFn
+	match b:own
+		Builder sir _ _ -> ret sir
+
+fn:pub add_block b(Builder):mut -> int
+	b.sir.blocks add (open_block b.span)
+	ret b.sir.blocks.len - 1
+
+fn:pub add_local b(Builder):mut type(t.Type) -> mid.Place
+	b.sir.locals add (mid.SirLocal (type clone) b.span none none false none)
+	ret mid.local_place (b.sir.locals.len - 1) (type clone)
+
+fn:pub push b(Builder):mut kind(mid.StmtKind):own
+	block table.edit b.sir.blocks:mut b.current
+	block.stmts add (mid.SirStmt b.span kind:own)
+
+// A part that is dropped or copied is never left half-done.
+fn:pub call b(Builder):mut dest(mid.Place):own callee(int) typeArgs(list<t.Type>):own args(list<mid.Operand>):own
+	push b:mut (mid.StmtKind.Call dest:own callee typeArgs:own args:own true)
+
+fn:pub set b(Builder):mut dest(mid.Place) value(mid.Rvalue):own
+	push b:mut (mid.StmtKind.Assign (dest clone) value:own)
+
+// Ends the block and goes on in the block `after`.
+fn:pub end b(Builder):mut kind(mid.TermKind):own after(int)
+	block table.edit b.sir.blocks:mut b.current
+	block.term = mid.Term b.span kind:own
+	b.current = after
+
+fn:pub ref_to b(Builder):mut place(mid.Place) isMut(bool) -> mid.Operand
+	to add_local b:mut (t.ref_of (place.type clone) isMut)
+	set b:mut to (mid.Rvalue.Ref (place clone) isMut)
+	ret mid.move_of to:own
+
+fn read place(mid.Place) -> mid.Operand
+	ret mid.copy_of (place clone)
+
+fn whole value(int) -> mid.Operand
+	ret mid.const_int value t.int_type
+
+fn give b(Builder):mut value(mid.Rvalue):own
+	set b:mut (answer_of b) value:own
+
+fn answer_of b(Builder) -> mid.Place
+	ret mid.local_place 0 ((table.at b.sir.locals 0).type clone)
+
+// What a parameter stands for: the value behind it when it is a reference.
+fn param b(Builder) at(int) -> mid.Place
+	type (table.at b.sir.locals at).type clone
+	place mid.local_place at (type clone)
+	match (t.target type)
+		some to -> ret mid.deref_place place to:own
+		none -> ret place
+
+fn method s(p.Program) contract(str) name(str) -> int
+	ret d.lang_method s.defs contract name
+
+fn nothing b(Builder):mut -> mid.Place
+	ret add_local b:mut t.Type.Unit
+
+// The parts of one variant of the value at `place`.
+fn parts_of s(p.Program) place(mid.Place) variant(int) -> list<mid.Place>
+	parts(list<mid.Place>) []
+	for index, type:ref in (d.variant_types s.defs place.type variant)
+		parts add (mid.field_place place variant index (type clone))
+	ret parts
+
+fn is_enum defs(d.Defs) type(t.Type) -> bool
+	match (d.adt_of defs type)
+		some adt -> ret adt.isEnum
+		none -> ret false
+
+fn array_size type(t.Type) -> option<int>
+	match type
+		t.Type.Array _ size
+			match (t.copy size)
+				t.Type.Count count -> ret some count
+				_ -> ret some 0
+		_ -> ret none
+
+// The variants that have parts; each one gets a branch of its own.
+struct Arms
+	all(list<Arm>)
+	// Where the number of the variant is; a structure has one arm and no branches.
+	tag(option<mid.Place>)
+	last(int)
+
+struct Arm
+	variant(int)
+	parts(list<mid.Place>)
+
+fn open_arms s(p.Program) b(Builder):mut place(mid.Place) -> Arms
+	all(list<Arm>) []
+	match (d.adt_of s.defs place.type)
+		some adt
+			if adt.isEnum
+				for at, variant:ref in adt.variants
+					if !variant.fields.is_empty
+						all add (Arm at (parts_of s place at))
+				tag tag_in b:mut place
+				last add_block b:mut
+				ret Arms all (some tag:own) last
+		none -> pass
+	all add (Arm 0 (parts_of s place 0))
+	ret Arms all none 0
+
+// Gives the block where the next arm starts.
+fn enter b(Builder):mut arms(Arms) arm(Arm) -> int
+	match arms.tag
+		some tag
+			mine add_block b:mut
+			after add_block b:mut
+			branch b:mut (is_equal tag arm.variant) mine after mine
+			ret after
+		none -> ret arms.last
+
+fn leave b(Builder):mut arms(Arms) after(int)
+	if arms.tag.is_some
+		end b:mut (mid.TermKind.Goto arms.last) after
+
+fn close_arms b(Builder):mut arms(Arms)
+	if arms.tag.is_some
+		end b:mut (mid.TermKind.Goto arms.last) arms.last
+
+fn tag_in b(Builder):mut place(mid.Place) -> mid.Place
+	tag add_local b:mut (mid.tag_type)
+	set b:mut tag (mid.Rvalue.Tag (place clone))
+	ret tag
+
+// Whether the place holds this number.
+fn is_equal place(mid.Place) number(int) -> mid.Rvalue
+	ret mid.Rvalue.Compare ast.BinaryOp.Eq (read place) (mid.const_int number (place.type clone))
+
+fn branch b(Builder):mut test_(mid.Rvalue):own yes(int) no(int) after(int)
+	answer add_local b:mut t.Type.Bool
+	set b:mut answer test_:own
+	end b:mut (mid.TermKind.If (read answer) yes no) after
+
+// Goes over the elements of an array.
+struct Loop
+	at(mid.Place)
+	top(int)
+	after(int)
+
+fn open_loop b(Builder):mut count(int) -> Loop
+	at add_local b:mut (t.int_type)
+	set b:mut at (mid.Rvalue.Use (whole 0))
+	top add_block b:mut
+	body add_block b:mut
+	after add_block b:mut
+	end b:mut (mid.TermKind.Goto top) top
+	branch b:mut (mid.Rvalue.Compare ast.BinaryOp.Lt (read at) (whole count)) body after body
+	ret Loop at top after
+
+fn close_loop b(Builder):mut all(Loop)
+	set b:mut all.at (mid.Rvalue.Math ast.BinaryOp.Add (read all.at) (whole 1) true)
+	end b:mut (mid.TermKind.Goto all.top) all.after
+
+fn item_of place(mid.Place) all(Loop) -> mid.Place
+	match place.type
+		t.Type.Array item _ -> ret mid.step place (mid.Proj.Item (shared (read all.at)) (t.copy item)) (t.copy item)
+		_ -> ret place clone
+
+fn add_drop s(p.Program):mut b(Builder):mut type(t.Type)
+	value param b 1
+	if !(solve.impls_of s.facts (d.lang_trait s.defs "drop") type).is_empty
+		given [(ref_to b:mut value true)]
+		call b:mut (nothing b:mut) (method s "drop" "drop") [(type clone)] given:own
+	match (array_size type)
+		some count
+			all open_loop b:mut count
+			release s:mut b:mut (item_of value all)
+			close_loop b:mut all
+		none
+			arms open_arms s b:mut value
+			for arm:ref in arms.all
+				after enter b:mut arms arm
+				release_all s:mut b:mut arm.parts
+				leave b:mut arms after
+			close_arms b:mut arms
+
+fn release_all s(p.Program):mut b(Builder):mut places(list<mid.Place>)
+	for place:ref in places
+		release s:mut b:mut place
+
+fn release s(p.Program):mut b(Builder):mut place(mid.Place)
+	if (solve.needs_drop s.facts:mut s.defs place.type)
+		push b:mut (mid.StmtKind.Drop (place clone) none)
+
+fn add_release s(p.Program):mut b(Builder):mut type(t.Type)
+	value param b 1
+	release s:mut b:mut value
+	pointer add_local b:mut (t.ptr_of (type clone))
+	call b:mut (pointer clone) (d.lang_fn s.defs "_addr_mut") [(type clone)] [(ref_to b:mut value true)]
+	call b:mut (nothing b:mut) (d.lang_fn s.defs "_free") [(type clone)] [(read pointer), (whole 1)]
+
+fn copy_to s(p.Program) b(Builder):mut from(mid.Place) to(mid.Place)
+	given [(ref_to b:mut from false)]
+	call b:mut (to clone) (method s "clone" "clone") [(from.type clone)] given:own
+
+fn add_clone s(p.Program):mut b(Builder):mut type(t.Type)
+	value param b 1
+	dest answer_of b
+	if (solve.is_copy s.facts:mut s.defs type)
+		set b:mut dest (mid.Rvalue.Use (read value))
+		ret unit
+	match (array_size type)
+		some count
+			all open_loop b:mut count
+			copy_to s b:mut (item_of value all) (item_of dest all)
+			close_loop b:mut all
+			ret unit
+		none -> pass
+	arms open_arms s b:mut value
+	for arm:ref in arms.all
+		after enter b:mut arms arm
+		copy_variant s b:mut dest arm.variant arm.parts
+		leave b:mut arms after
+	close_arms b:mut arms
+	copy_bare s b:mut value dest
+
+fn copy_variant s(p.Program) b(Builder):mut dest(mid.Place) variant(int) parts(list<mid.Place>)
+	fields(list<mid.Operand>) []
+	for part:ref in parts
+		to add_local b:mut part.type
+		copy_to s b:mut part to
+		fields add (mid.move_of to:own)
+	set b:mut dest (mid.Rvalue.Make variant fields)
+
+// The variants without parts are copied as they are.
+fn copy_bare s(p.Program) b(Builder):mut value(mid.Place) dest(mid.Place)
+	bare(list<int>) []
+	match (d.adt_of s.defs value.type)
+		some adt
+			if adt.isEnum
+				for at, variant:ref in adt.variants
+					if variant.fields.is_empty
+						bare add at
+		none -> pass
+	if bare.is_empty
+		ret unit
+	tag add_local b:mut (mid.tag_type)
+	set b:mut tag (mid.Rvalue.Tag (value clone))
+	for variant in bare
+		mine add_block b:mut
+		after add_block b:mut
+		branch b:mut (is_equal tag variant) mine after mine
+		set b:mut dest (mid.Rvalue.Make variant [])
+		end b:mut (mid.TermKind.Goto after) after
+
+// Goes on when the call gives `true` (or 0 for a comparison), otherwise returns the answer.
+fn chain b(Builder):mut callee(int) left(mid.Place) right(mid.Place)
+	answer answer_of b
+	given [(ref_to b:mut left false), (ref_to b:mut right false)]
+	call b:mut (answer clone) callee [(left.type clone)] given:own
+	after add_block b:mut
+	out add_block b:mut
+	if answer.type == t.Type.Bool
+		end b:mut (mid.TermKind.If (read answer) after out) after
+	else
+		branch b:mut (is_equal answer 0) after out after
+
+fn add_pairs s(p.Program):mut b(Builder):mut type(t.Type) contract(str) name(str)
+	left param b 1
+	right param b 2
+	callee method s contract name
+	match (array_size type)
+		some count
+			all open_loop b:mut count
+			chain b:mut callee (item_of left all) (item_of right all)
+			close_loop b:mut all
+			ret unit
+		none -> pass
+	match type
+		t.Type.Ref to _
+			chain b:mut callee (mid.deref_place left (t.copy to)) (mid.deref_place right (t.copy to))
+			ret unit
+		_ -> pass
+	arms open_arms s b:mut left
+	for arm:ref in arms.all
+		after enter b:mut arms arm
+		chain_all b:mut callee arm.parts right arm.variant
+		leave b:mut arms after
+	close_arms b:mut arms
+
+fn chain_all b(Builder):mut callee(int) parts(list<mid.Place>) right(mid.Place) variant(int)
+	for index, part:ref in parts
+		chain b:mut callee part (mid.field_place right variant index (part.type clone))
+
+fn add_eq s(p.Program):mut b(Builder):mut type(t.Type)
+	left param b 1
+	right param b 2
+	if (t.is_number type) or (t.is_bool type) or (t.is_unit type)
+		give b:mut (mid.Rvalue.Compare ast.BinaryOp.Eq (read left) (read right))
+		ret unit
+	if (is_enum s.defs type)
+		first add_local b:mut (mid.tag_type)
+		second add_local b:mut (mid.tag_type)
+		set b:mut first (mid.Rvalue.Tag left:own)
+		set b:mut second (mid.Rvalue.Tag right:own)
+		answer answer_of b
+		set b:mut answer (mid.Rvalue.Compare ast.BinaryOp.Eq (read first) (read second))
+		after add_block b:mut
+		out add_block b:mut
+		end b:mut (mid.TermKind.If (read answer) after out) after
+	else
+		give b:mut (mid.Rvalue.Use (mid.const_bool true))
+	add_pairs s:mut b:mut type "eq" "eq"
+
+fn add_hash s(p.Program):mut b(Builder):mut type(t.Type)
+	value param b 1
+	state param b 2
+	match type
+		t.Type.Int _ _
+			mix s:mut b:mut state (read value)
+			ret unit
+		t.Type.Bool
+			mix s:mut b:mut state (read value)
+			ret unit
+		t.Type.Ref to _
+			hash_part s b:mut state (mid.deref_place value (t.copy to))
+			ret unit
+		_ -> pass
+	match (array_size type)
+		some count
+			all open_loop b:mut count
+			hash_part s b:mut state (item_of value all)
+			close_loop b:mut all
+			ret unit
+		none -> pass
+	if (is_enum s.defs type)
+		tag add_local b:mut (mid.tag_type)
+		set b:mut tag (mid.Rvalue.Tag (value clone))
+		mix s:mut b:mut state (read tag)
+	arms open_arms s b:mut value
+	for arm:ref in arms.all
+		after enter b:mut arms arm
+		hash_all s b:mut state arm.parts
+		leave b:mut arms after
+	close_arms b:mut arms
+
+fn hash_all s(p.Program) b(Builder):mut state(mid.Place) parts(list<mid.Place>)
+	for part:ref in parts
+		hash_part s b:mut state part
+
+fn hash_part s(p.Program) b(Builder):mut state(mid.Place) part(mid.Place)
+	given [(ref_to b:mut part false), (ref_to b:mut state true)]
+	call b:mut (nothing b:mut) (method s "hash" "hash") [(part.type clone)] given:own
+
+fn mix s(p.Program):mut b(Builder):mut state(mid.Place) arg(mid.Operand):own
+	found solve.methods_of s.facts:mut s.defs state.type "_mix"
+	number add_local b:mut (t.u64_type)
+	set b:mut number (mid.Rvalue.Convert arg:own)
+	given [(ref_to b:mut state true), (read number)]
+	call b:mut (nothing b:mut) (table.at found 0).fn_id [] given:own
+
+fn add_default s(p.Program):mut b(Builder):mut type(t.Type)
+	dest answer_of b
+	match (array_size type)
+		some count
+			all open_loop b:mut count
+			put_default s b:mut (item_of dest all)
+			close_loop b:mut all
+			ret unit
+		none -> pass
+	match type
+		t.Type.Tuple _
+			for part:ref in (parts_of s dest 0)
+				put_default s b:mut part
+		t.Type.Bool -> give b:mut (mid.Rvalue.Use (mid.const_bool false))
+		t.Type.Int _ _ -> give b:mut (mid.Rvalue.Use (mid.const_int 0 (type clone)))
+		t.Type.Float _ -> give b:mut (mid.Rvalue.Use (mid.Operand (type clone) (mid.OperandKind.Const (t.Scalar.Float 0.0))))
+		_ -> pass
+
+fn put_default s(p.Program) b(Builder):mut to(mid.Place)
+	call b:mut (to clone) (method s "default" "default") [(to.type clone)] []
+
+// Only references are shown through.
+fn add_fmt s(p.Program):mut b(Builder):mut type(t.Type)
+	match (t.target type)
+		some to
+			given [(ref_to b:mut (mid.deref_place (param b 1) (to clone)) false), (ref_to b:mut (param b 2) true)]
+			call b:mut (nothing b:mut) (method s "display" "fmt") [to:own] given:own
+		none -> pass

@@ -1,0 +1,162 @@
+// Randomness of the system, and OpenSSL where it is installed: it knows the special instructions of every processor.
+// Hashes work without it, only slower; encryption does not.
+extern "c" "libcrypto"
+	fn EVP_sha1 -> ptr<u8>
+	fn EVP_sha256 -> ptr<u8>
+	fn EVP_sha512 -> ptr<u8>
+	fn EVP_MD_CTX_new -> ptr<u8>
+	fn EVP_MD_CTX_free context(ptr<u8>)
+	fn EVP_DigestInit_ex context(ptr<u8>) kind(ptr<u8>) engine(ptr<u8>) -> i32
+	fn EVP_DigestUpdate context(ptr<u8>) data(ptr<u8>) size(int) -> i32
+	fn EVP_DigestFinal_ex context(ptr<u8>) to(ptr<u8>) size(ptr<u32>) -> i32
+	fn HMAC_CTX_new -> ptr<u8>
+	fn HMAC_CTX_free context(ptr<u8>)
+	fn HMAC_Init_ex context(ptr<u8>) key(ptr<u8>) size(i32) kind(ptr<u8>) engine(ptr<u8>) -> i32
+	fn HMAC_Update context(ptr<u8>) data(ptr<u8>) size(int) -> i32
+	fn HMAC_Final context(ptr<u8>) to(ptr<u8>) size(ptr<u32>) -> i32
+	fn EVP_aes_256_gcm -> ptr<u8>
+	fn EVP_CIPHER_CTX_new -> ptr<u8>
+	fn EVP_CIPHER_CTX_free context(ptr<u8>)
+	fn EVP_CIPHER_CTX_ctrl context(ptr<u8>) what(i32) size(i32) data(ptr<u8>) -> i32
+	fn EVP_CipherInit_ex context(ptr<u8>) kind(ptr<u8>) engine(ptr<u8>) key(ptr<u8>) nonce(ptr<u8>) isSealing(i32) -> i32
+	fn EVP_CipherUpdate context(ptr<u8>) to(ptr<u8>) got(ptr<i32>) from(ptr<u8>) size(i32) -> i32
+	fn EVP_CipherFinal_ex context(ptr<u8>) to(ptr<u8>) got(ptr<i32>) -> i32
+
+extern "c" "libc"
+	fn getentropy to(ptr<u8>) size(int) -> i32
+
+_os_crypto_SHA1(u64):const 1
+_os_crypto_SHA256(u64):const 256
+_os_crypto_SHA512(u64):const 512
+_os_crypto_HMAC_SHA256(u64):const 1256
+
+fn _os_crypto_wipe data(ptr<u8>) size(int)
+	_sys_wipe data size
+
+// Whether OpenSSL is there; asked once.
+fn _os_crypto_has_library -> bool
+	place _word _CRYPTO_LIBRARY
+	known _atomic_load place
+	if known == 0
+		known = 2
+		if _os_has_library _sys_LIBCRYPTO
+			known = 1
+		_atomic_store place known
+	ret known == 1
+
+fn:safe _os_crypto_random to(ptr<u8>) size(int)
+	done 0
+	while done < size
+		// It gives no more than that at once.
+		part (size - done) min 256
+		if (getentropy (_at to done) part) != 0
+			fail _os_error "random bytes" _os_code
+		done += part
+
+struct _os_crypto_Hash
+	context(ptr<u8>)
+	isMac(bool)
+
+fn:inline _os_crypto_hash hash(u64) -> ptr<_os_crypto_Hash>
+	ret _bit_cast<ptr<_os_crypto_Hash>, u64> hash
+
+fn:inline _os_crypto_own hash(u64) -> ptr<_Sha>
+	ret _bit_cast<ptr<_Sha>, u64> hash
+
+fn:cold _os_crypto_error -> Error
+	ret Error.IO "OpenSSL failed"
+
+fn:safe _os_crypto_done code(i32)
+	if code != 1
+		fail _os_crypto_error
+
+fn:safe _os_crypto_hash_open algorithm(u64) secret(ptr<u8>) size(int) -> u64
+	if size > 1073741824
+		fail Error.Range "the key is longer than 1 GiB"
+	isMac algorithm == _os_crypto_HMAC_SHA256
+	if !_os_crypto_has_library
+		if isMac
+			ret _bit_cast<u64, ptr<_Sha>> (_sha_mac secret size)
+		ret _bit_cast<u64, ptr<_Sha>> (_sha_new (_cast<int, u64> algorithm))
+	context _null<u8>
+	code(i32) 0
+	if isMac
+		context = HMAC_CTX_new
+		// Without an address it would go on with the key it had before.
+		key secret
+		nothing(u8) 0
+		if _is_null key
+			key = _addr nothing
+		code = HMAC_Init_ex context key (_cast<i32, int> size) EVP_sha256 (_null<u8>)
+	else
+		context = EVP_MD_CTX_new
+		kind EVP_sha256
+		if algorithm == _os_crypto_SHA1
+			kind = EVP_sha1
+		elif algorithm == _os_crypto_SHA512
+			kind = EVP_sha512
+		code = EVP_DigestInit_ex context kind (_null<u8>)
+	made _bit_cast<u64, ptr<_os_crypto_Hash>> (_new (_os_crypto_Hash context isMac))
+	if code != 1
+		_os_crypto_hash_close made
+		fail _os_crypto_error
+	ret made
+
+fn:safe _os_crypto_hash_add hash(u64) data(ptr<u8>) size(int)
+	if !_os_crypto_has_library
+		_sha_add (_os_crypto_own hash) data size
+		ret
+	one _ref (_os_crypto_hash hash)
+	if one.isMac
+		_os_crypto_done:pass (HMAC_Update one.context data size)
+	else
+		_os_crypto_done:pass (EVP_DigestUpdate one.context data size)
+
+fn:safe _os_crypto_hash_finish hash(u64) to(ptr<u8>) size(int)
+	if !_os_crypto_has_library
+		_sha_finish (_os_crypto_own hash) to size
+		ret
+	one _ref (_os_crypto_hash hash)
+	if one.isMac
+		_os_crypto_done:pass (HMAC_Final one.context to (_null<u32>))
+	else
+		_os_crypto_done:pass (EVP_DigestFinal_ex one.context to (_null<u32>))
+
+fn _os_crypto_hash_close hash(u64)
+	if !_os_crypto_has_library
+		_sha_free (_os_crypto_own hash)
+		ret
+	one _os_crypto_hash hash
+	if (_ref one).isMac
+		HMAC_CTX_free (_ref one).context
+	else
+		EVP_MD_CTX_free (_ref one).context
+	_free one 1
+
+// AES-256-GCM with a 12-byte nonce and a 16-byte tag. False when opening finds the tag wrong.
+fn:safe _os_crypto_gcm isSealing(bool) secret(ptr<u8>) nonce(ptr<u8>) extra(ptr<u8>) extraSize(int) from(ptr<u8>) size(int) to(ptr<u8>) tag(ptr<u8>) -> bool
+	if !_os_crypto_has_library
+		ret _aes_gcm isSealing secret nonce extra extraSize from size to tag
+	context EVP_CIPHER_CTX_new
+	isDone _os_crypto_gcm_in context isSealing secret nonce extra extraSize from size to tag
+	EVP_CIPHER_CTX_free context
+	if !isDone and isSealing
+		fail _os_crypto_error
+	ret isDone
+
+fn _os_crypto_gcm_in context(ptr<u8>) isSealing(bool) secret(ptr<u8>) nonce(ptr<u8>) extra(ptr<u8>) extraSize(int) from(ptr<u8>) size(int) to(ptr<u8>) tag(ptr<u8>) -> bool
+	way(i32) 0
+	if isSealing
+		way = 1
+	got(i32) 0
+	if (EVP_CipherInit_ex context EVP_aes_256_gcm (_null<u8>) secret nonce way) != 1
+		ret false
+	if extraSize > 0 and (EVP_CipherUpdate context (_null<u8>) (_addr got) extra (_cast<i32, int> extraSize)) != 1
+		ret false
+	if size > 0 and (EVP_CipherUpdate context to (_addr got) from (_cast<i32, int> size)) != 1
+		ret false
+	if !isSealing and (EVP_CIPHER_CTX_ctrl context 17 16 tag) != 1
+		ret false
+	if (EVP_CipherFinal_ex context (_at to size) (_addr got)) != 1
+		ret false
+	ret !isSealing or (EVP_CIPHER_CTX_ctrl context 16 16 tag) == 1

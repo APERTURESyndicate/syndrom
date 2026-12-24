@@ -1,0 +1,168 @@
+// Carries a computation through: prepares what the loop of the machine meets for the first time and says why and where
+// a computation cannot go on. A function that nobody has checked yet is checked here, and that may start a computation
+// of its own: it takes the frames above those that are in use.
+use diag
+use table
+use interp/code as vm
+use interp/instances
+use interp/machine as m
+use interp/memory as ram
+use interp/prepare as pr
+use llvm/layout as lay
+use sema/defs as d
+use sema/program as p
+use sema/types as t
+use sir/glue as g
+use sir/resolve
+use sir/sir as mid
+
+enum:pub Failure
+	// The computation cannot go on; the place in the program is not always known.
+	Halt reason(str) at(option<diag.Span>)
+	// Something in the program is wrong by itself.
+	Mistake why(diag.Wrong)
+
+// Runs a function without parameters and gives the address of its result, which lives until the next run.
+fn:pub run s(p.Program):mut sir(shared<mid.SirFn>):own -> result<int, Failure>
+	ram.wake s.machine.memory:mut
+	top s.machine.top
+	base s.machine.callers.len
+	// The computation around this one may have gone wrong a moment ago without having noticed it yet.
+	wasLost s.machine.memory.isLost
+	wasFull s.machine.memory.isFull
+	s.machine.memory.isLost = false
+	s.machine.memory.isFull = false
+	number instances.instance_of s:mut sir:own []
+	one m.Run 0 top m.STEP_LIMIT base
+	made(result<int, Failure>) carry s:mut one:mut number
+	while s.machine.callers.len > base
+		_ s.machine.callers pop
+	s.machine.top = top
+	s.machine.memory.isLost = wasLost
+	s.machine.memory.isFull = wasFull
+	ret made
+
+fn carry s(p.Program):mut one(m.Run):mut number(int) -> result<int, Failure>
+	one.pc = entry_of s:mut number
+	loop
+		why m.go s.machine.code s.machine.instances s.machine.memory:mut s.machine.callers:mut one:mut
+		match why
+			m.Stop.Done -> ret ok one.fp
+			m.Stop.Site which
+				back_up s:mut one:mut
+				link:pass s:mut one.pc which
+			m.Stop.Instance fresh
+				back_up s:mut one:mut
+				entry_of s:mut fresh
+			m.Stop.Table which
+				back_up s:mut one:mut
+				wanted table.at s.machine.code.tables which
+				type wanted.type clone
+				contract wanted.contract clone
+				at table_of:pass s:mut type contract
+				match (table.at s.machine.code.ops one.pc)
+					vm.Op.Table to _ -> table.put s.machine.code.ops:mut one.pc (vm.Op.Const to at)
+					_ -> pass
+			_ -> ret err (halted s:mut one why)
+
+// Goes back to the operation that something was missing for, and keeps the frames below out of the way of others.
+fn back_up s(p.Program):mut one(m.Run):mut
+	one.pc -= 1
+	room (table.at s.machine.instances (owner_of s one.pc)).room
+	s.machine.top = lay.round_up (one.fp + room) 16
+
+fn entry_of s(p.Program):mut number(int) -> int
+	known (table.at s.machine.instances number).entry
+	if known >= 0
+		ret known
+	pr.prepare s:mut number
+	ret (table.at s.machine.instances number).entry
+
+fn link s(p.Program):mut pc(int) which(int) -> result<unit, Failure>
+	number -1
+	match (table.at s.machine.code.sites which).target
+		vm.Target.Instance known -> number = known
+		vm.Target.Fn callee typeArgs
+			types t.list_of typeArgs
+			number = fn_instance:pass s:mut callee types:own
+	entry entry_of s:mut number
+	if (table.at s.machine.instances number).places != (table.at s.machine.code.sites which).places
+		print "bug in the compiler: evaluation at build time: `{(table.at s.machine.instances number).sir.name}` expects arguments in other places"
+		exit 70
+	match (table.at s.machine.code.ops pc)
+		vm.Op.CallNew _ base -> table.put s.machine.code.ops:mut pc (vm.Op.Call entry base)
+		_ -> pass
+	ret ok unit
+
+fn fn_instance s(p.Program):mut callee(int) typeArgs(list<t.Type>):own -> result<int, Failure>
+	if (table.at s.fnStates callee) == p.FnState.Busy
+		target d.fn_of s.defs callee
+		ret err (Failure.Halt "`{target.name}` depends on itself" (some target.span))
+	match (p.sir_of s:mut callee):own
+		ok sir -> ret ok (instances.instance_of s:mut sir:own typeArgs:own)
+		err why -> ret err (Failure.Mistake why:own)
+
+// The operations of a type behind `dyn<Trait>`: its release first, then those of the contract.
+fn table_of s(p.Program):mut type(t.Type) contract(t.TraitRef) -> result<int, Failure>
+	types [(type clone)]
+	types add (contract.args clone)
+	key m.MadeKey "dyn" contract.id (types clone)
+	match s.machine.made get key
+		some known -> ret ok known
+		none -> pass
+	entries [(instances.glue_of s:mut g.Glue.Release type)]
+	for method:ref in (d.trait_at s.defs contract.id).methods clone
+		found resolve.resolve_call s:mut method.fn_id types
+		match found
+			resolve.Resolved.Fn callee typeArgs -> entries add (fn_instance:pass s:mut callee (typeArgs clone))
+			resolve.Resolved.Glue what own -> entries add (instances.glue_of s:mut what own)
+			_ -> entries add -1
+	at ram.alloc s.machine.memory:mut (8 * entries.len) 8
+	for index, number in entries
+		if number >= 0
+			ram.put_int s.machine.memory:mut (at + 8 * index) (instances.code_of number)
+	s.machine.made set key:own at
+	ret ok at
+
+fn halted s(p.Program):mut one(m.Run) why(m.Stop) -> Failure
+	reason ""
+	match why
+		m.Stop.Overflow -> reason = "integer overflow"
+		m.Stop.DivideByZero -> reason = "division by zero"
+		m.Stop.Reason which -> reason = (table.at s.machine.code.reasons which) clone
+		m.Stop.Text at -> reason = ram.text_of s.machine.memory:mut at
+		m.Stop.Limit which -> reason = "value out of {t.show_limit (table.at s.machine.code.limits which).limit}"
+		m.Stop.TooManySteps -> ret Failure.Halt "more than {m.STEP_LIMIT / 1000000} million steps" none
+		m.Stop.TooDeep -> ret Failure.Halt "recursion is too deep" none
+		m.Stop.NoMemory -> ret Failure.Halt "more than 256 MB of memory in use" none
+		m.Stop.NoCode -> ret Failure.Halt "a call to a wrong address" none
+		_ -> ret Failure.Halt "memory access out of bounds" none
+	ret Failure.Halt reason (some (place_of s one))
+
+// Where the computation stands. A function with `:track` speaks for its caller, if it has been called by its name.
+fn place_of s(p.Program) one(m.Run) -> diag.Span
+	at one.pc - 1
+	depth s.machine.callers.len
+	loop
+		span table.at s.machine.code.spans at
+		if depth <= one.base or !(table.at s.machine.instances (owner_of s at)).isTracked
+			ret span
+		before (table.at s.machine.callers (depth - 1)).pc - 1
+		match (table.at s.machine.code.ops before)
+			vm.Op.Call _ _ -> pass
+			_ -> ret span
+		at = before
+		depth -= 1
+
+// Whose operation it is.
+fn owner_of s(p.Program) at(int) -> int
+	parts(ref list<m.Part>) s.machine.parts
+	low 0
+	high parts.len - 1
+	while low < high
+		middle (low + high + 1) / 2
+		if (table.at parts middle).start <= at
+			low = middle
+		else
+			high = middle - 1
+	ret (table.at parts low).instance

@@ -1,0 +1,157 @@
+// Checks a program whole: its own functions always, those of the standard library when something calls them.
+use std/mem
+use diag
+use table
+use locales/embed
+use parse/ast
+use sema/collect
+use sema/defs as d
+use sema/hir
+use sema/loaded
+use sema/program as p
+use sema/types as t
+use shader/program as card
+use check/data_files
+use check/expr as reading
+use check/externs
+use check/functions
+use check/stmt as steps
+use sir/export
+
+struct:pub Test
+	title(str):pub
+	isIsolated(bool):pub
+	module(int):pub
+	span(diag.Span):pub
+	body(shared<hir.Body>):pub
+
+// `state.diags` has all the mistakes in the order in which people read the files; there may be none.
+struct:pub Analysis
+	state(p.Program):pub
+	main_(option<shared<hir.Body>>):pub
+	tests(list<Test>):pub
+
+struct:pub:copy Purpose
+	isTest(bool):pub
+	isProfiled(bool):pub
+	isHot(bool):pub
+
+// `lower` has the parts that work on what has been checked: `sir_of` and `evaluate`.
+fn:pub late_of lower(p.Late):own -> p.Late
+	expr fn s(mut p.Program) it(ref ast.Expr) want(ref option<t.Type>) => reading.check s:mut it want
+	block fn s(mut p.Program) stmts(ref list<ast.Stmt>) span(diag.Span) => steps.block s:mut stmts span
+	body fn s(mut p.Program) stmts(ref list<ast.Stmt>) gives(ref t.Type) span(diag.Span) => steps.body s:mut stmts gives span
+	check_fn fn s(mut p.Program) id(int) => functions.check_fn s:mut id
+	value fn s(mut p.Program) id(int) => functions.const_value s:mut id
+	match lower:own
+		p.Late _ _ _ _ _ sir_of evaluate -> ret p.Late expr:own block:own body:own check_fn:own value:own sir_of:own evaluate:own
+
+fn:pub analyze from(loaded.Loaded):own why(Purpose) late(p.Late):own -> Analysis
+	s collect.program_of (collect.collect from:own why.isProfiled why.isHot) late:own
+	data_files.open_all s:mut
+	embed.embed s:mut
+	last s.defs.loaded - 1
+	for module in 0..last
+		if (is_own s module)
+			check_names s:mut module
+	for id in 0..(s.defs.fns.len - 1)
+		it d.fn_of s.defs id
+		if !it.isStd and it.owner != d.Owner.None
+			functions.check_fn s:mut id
+	tests(list<Test>) []
+	for module in 0..last
+		one d.module_at s.defs module
+		if !one.isStd and !(d.is_from_registry one)
+			tests add (tests_of s:mut module)
+	externs.check_externs s:mut
+	export.check_exports s:mut
+	main_(option<shared<hir.Body>>) none
+	if (has_main s)
+		main_ = functions.check_main s:mut last
+	elif !why.isTest and tests.is_empty and !(has_export s)
+		span diag.Span (d.module_at s.defs last).file 1 1 1
+		p.report s:mut (diag.wrong "E2001" span "the program has no `main` block")
+	inspect_shaders s:mut
+	// Computing at build time looks for mistakes of ownership too: some may be known already here.
+	if s.diags.is_empty
+		s.diags = s.sirDiags clone
+	diags mem.take s.diags:mut
+	s.diags = in_order s.defs diags:own
+	foreign(set<int>)
+	for one:ref in s.defs.modules
+		if one.id < s.defs.loaded and (d.is_from_registry one)
+			foreign add one.file
+	warnings mem.take s.warnings:mut
+	if !foreign.is_empty
+		warnings = warnings filter (fn capture [foreign:ref] one(ref diag.Diag) => !(foreign has one.span.file))
+	s.warnings = in_order s.defs warnings:own
+	ret Analysis s:own main_:own tests:own
+
+fn is_own s(p.Program) id(int) -> bool
+	module d.module_at s.defs id
+	ret !module.isStd and module.data.is_none
+
+// The functions and the constants of a module, in the order in which their names stand in it.
+fn check_names s(p.Program):mut module(int)
+	defs(list<int>) []
+	for _, def in (d.module_at s.defs module).scope
+		defs add def
+	for def in defs
+		kind (d.def_at s.defs def).kind clone
+		match kind
+			d.DefKind.Fns set
+				for id in ((table.at s.defs.overloads set) clone)
+					functions.check_fn s:mut id
+			d.DefKind.Adt id
+				adt (d.adt_at s.defs id) clone
+				if adt.module == module
+					functions.check_fields s:mut adt
+			d.DefKind.Const id
+				// A constant is computed whether or not anything uses it. In a script it is a line of the program like the others.
+				if (d.const_at s.defs id).module == module and !(table.at s.trees module).isScript
+					got(result<shared<hir.Hir>, diag.Wrong>) functions.const_value s:mut id
+					drop (p.keep s:mut got:own)
+			_ -> pass
+
+fn tests_of s(p.Program):mut module(int) -> list<Test>
+	tree(shared<ast.Program>) (table.at s.trees module) clone
+	tests(list<Test>) []
+	for item:ref in tree.items
+		match item
+			ast.Item.Test it
+				match (functions.check_test s:mut module it)
+					some body -> tests add (Test (it.title clone) it.isIsolated module it.span body:own)
+					_ -> pass
+			_ -> pass
+	ret tests
+
+fn has_main s(p.Program) -> bool
+	tree(shared<ast.Program>) (table.at s.trees (s.defs.loaded - 1)) clone
+	ret tree.startSpan.is_some or !tree.start.is_empty or tree.isScript
+
+// One with a mistake in its head counts too: the program does not have it, but it is what the file is for.
+fn has_export s(p.Program) -> bool
+	for module in 0..(s.defs.loaded - 1)
+		if !(d.module_at s.defs module).isStd
+			tree(shared<ast.Program>) (table.at s.trees module) clone
+			for item:ref in tree.items
+				match item
+					ast.Item.Fn it
+						for marker:ref in it.markers
+							if marker.name == "export"
+								ret true
+					_ -> pass
+	ret false
+
+fn inspect_shaders s(p.Program):mut
+	for id in 0..(s.defs.fns.len - 1)
+		if s.shaders has id
+			card.inspect s:mut id
+
+// Functions are checked before main, but people read from the top of a file to its end.
+fn:pub in_order defs(d.Defs) diags(list<diag.Diag>):own -> list<diag.Diag>
+	files(list<int>) []
+	for module:ref in defs.modules
+		if module.id < defs.loaded
+			files add module.file
+	ret diag.in_order files diags:own

@@ -1,0 +1,246 @@
+// SQLite of the system for std/db.
+extern "c" "sqlite"
+	fn sqlite3_open_v2 name(ptr<u8>) db(ptr<u8>):mut flags(i32) vfs(ptr<u8>) -> i32
+	fn sqlite3_close_v2 db(ptr<u8>) -> i32
+	fn sqlite3_busy_handler db(ptr<u8>) call(ptr<u8>) given(ptr<u8>) -> i32
+	fn sqlite3_progress_handler db(ptr<u8>) steps(i32) call(ptr<u8>) given(ptr<u8>)
+	fn sqlite3_errmsg db(ptr<u8>) -> ptr<u8>
+	fn sqlite3_prepare_v2 db(ptr<u8>) text(ptr<u8>) size(i32) statement(ptr<u8>):mut tail(ptr<u8>):mut -> i32
+	fn sqlite3_step statement(ptr<u8>) -> i32
+	fn sqlite3_stmt_busy statement(ptr<u8>) -> i32
+	fn sqlite3_stmt_readonly statement(ptr<u8>) -> i32
+	fn sqlite3_finalize statement(ptr<u8>) -> i32
+	fn sqlite3_bind_parameter_count statement(ptr<u8>) -> i32
+	fn sqlite3_bind_null statement(ptr<u8>) at(i32) -> i32
+	fn sqlite3_bind_int64 statement(ptr<u8>) at(i32) value(int) -> i32
+	fn sqlite3_bind_double statement(ptr<u8>) at(i32) value(float) -> i32
+	fn sqlite3_bind_text statement(ptr<u8>) at(i32) data(ptr<u8>) size(i32) free(ptr<u8>) -> i32
+	fn sqlite3_bind_blob statement(ptr<u8>) at(i32) data(ptr<u8>) size(i32) free(ptr<u8>) -> i32
+	fn sqlite3_column_count statement(ptr<u8>) -> i32
+	fn sqlite3_column_name statement(ptr<u8>) at(i32) -> ptr<u8>
+	fn sqlite3_column_type statement(ptr<u8>) at(i32) -> i32
+	fn sqlite3_column_int64 statement(ptr<u8>) at(i32) -> int
+	fn sqlite3_column_double statement(ptr<u8>) at(i32) -> float
+	fn sqlite3_column_text statement(ptr<u8>) at(i32) -> ptr<u8>
+	fn sqlite3_column_blob statement(ptr<u8>) at(i32) -> ptr<u8>
+	fn sqlite3_column_bytes statement(ptr<u8>) at(i32) -> i32
+	fn sqlite3_total_changes db(ptr<u8>) -> i32
+	fn sqlite3_changes db(ptr<u8>) -> i32
+	fn sqlite3_last_insert_rowid db(ptr<u8>) -> int
+	fn sqlite3_get_autocommit db(ptr<u8>) -> i32
+
+// How long a statement without a limit waits for a database that is locked.
+_SQLITE_PATIENCE:const 5000000000
+// How long a statement that only reads may keep the thread of the other tasks before it is moved to a thread apart.
+_SQLITE_TRY:const 1000000
+
+// SQLite asks `onStep` between the steps of its machine whether to stop, and `onLock` whether to wait on for somebody
+// else's lock. It cannot be left in the middle, so both look at the clock and at `_must_leave` themselves.
+struct _Sqlite
+	db(ptr<u8>)
+	// When the statement has to be over, zero for no limit, and when it gives up a lock.
+	until(int)
+	patience(int)
+	// How long it sleeps before it looks at the lock again.
+	pause(int)
+	onStep(ptr<func<int>>)
+	onLock(ptr<func<int>>)
+	// While it is only tried, when that ends, otherwise zero; `isTooLong`: it has to be done again without haste.
+	tryUntil(int)
+	isTooLong(bool)
+
+fn _sqlite_on_step from(ptr<_Sqlite>) -> int
+	one _ref from
+	now _os_now
+	if _must_leave or (one.until != 0 and now >= one.until) or (one.tryUntil != 0 and now >= one.tryUntil)
+		ret 1
+	ret 0
+
+fn _sqlite_on_lock from(ptr<_Sqlite>) -> int
+	one _ref_mut from
+	if _must_leave or one.tryUntil != 0 or _os_now >= one.patience
+		ret 0
+	_os_sleep_ns one.pause
+	one.pause = (one.pause * 2) min 20000000
+	ret 1
+
+fn:safe _sqlite_open path(str):ref -> ptr<_Sqlite>
+	_os_db_ready:pass
+	name _buf_new<u8> (path.len + 1)
+	_copy_mem name.items.data path.data path.len
+	_store (_at name.items.data path.len) 0
+	db _null<u8>
+	// Read, write, create, and a lock of its own inside the library.
+	code sqlite3_open_v2 name.items.data db:mut 0x10006 (_null<u8>)
+	if code != 0
+		why _sqlite_why db
+		drop (sqlite3_close_v2 db)
+		fail Error.IO "{path}: {why}"
+	made _new (_Sqlite db 0 0 0 (_null<func<int>>) (_null<func<int>>) 0 false)
+	one _ref_mut made
+	one.onStep = _new<func<int>> (fn => _sqlite_on_step made)
+	one.onLock = _new<func<int>> (fn => _sqlite_on_lock made)
+	sqlite3_progress_handler db 1000 _ask_proc (_ptr_cast<u8, func<int>> one.onStep)
+	drop (sqlite3_busy_handler db _ask_proc (_ptr_cast<u8, func<int>> one.onLock))
+	ret made
+
+fn _sqlite_close from(ptr<_Sqlite>)
+	one _ref from
+	drop (sqlite3_close_v2 one.db)
+	for call in [one.onStep, one.onLock]
+		_drop_at call
+		_free call 1
+	_free from 1
+
+// The time of the next statement begins now; `ns` is all that it has, zero for no limit.
+fn _sqlite_start from(ptr<_Sqlite>) ns(int)
+	one _ref_mut from
+	one.until = 0
+	one.patience = _os_now + _SQLITE_PATIENCE
+	one.pause = 1000000
+	if ns > 0
+		one.until = _sat_add _os_now ns
+		one.patience = one.until
+
+// Tries to do with the statement right here. What only reads can be left at any step and done again; a change would take
+// its whole transaction with it.
+fn _sqlite_try from(ptr<_Sqlite>)
+	one _ref_mut from
+	one.tryUntil = _os_now + _SQLITE_TRY
+	one.isTooLong = false
+
+// Whether what has come of it is the answer.
+fn _sqlite_tried from(ptr<_Sqlite>) -> bool
+	one _ref_mut from
+	one.tryUntil = 0
+	ret !one.isTooLong
+
+fn _sqlite_why db(ptr<u8>) -> str
+	if _is_null db
+		ret "out of memory"
+	ret _os_db_cstr (sqlite3_errmsg db)
+
+fn:cold _sqlite_error from(ptr<_Sqlite>) code(i32) -> Error
+	one _ref_mut from
+	if code == 5 or code == 9
+		one.isTooLong = true
+		if _must_leave
+			ret Error.TaskCancelled "the task is cancelled"
+		if one.until != 0 and _os_now >= one.until
+			ret Error.Timeout "SQL: the query did not finish in time: {_sqlite_why one.db}"
+	ret Error.IO "SQLite: {_sqlite_why one.db}"
+
+// A size as SQLite takes it. What does not fit is far over its own limit, and it says so; cut off, the number would
+// store a part of the value or, being negative, send it past the end of the text.
+fn _sqlite_size size(int) -> i32
+	ret _cast<i32, int> (size min 2147483647)
+
+// The first statement of the text; `tail` is how many bytes of the text it took.
+fn:safe _sqlite_prepare from(ptr<_Sqlite>) text(str):ref tail(int):mut -> ptr<u8>
+	statement _null<u8>
+	end _null<u8>
+	code sqlite3_prepare_v2 (_ref from).db text.data (_sqlite_size text.len) statement:mut end:mut
+	if code != 0
+		fail _sqlite_error from code
+	tail = text.len
+	if !(_is_null end)
+		tail = _ptr_diff text.data end
+	ret statement
+
+// SQLite copies what it is given: the address -1 says so.
+fn _sqlite_copied -> ptr<u8>
+	ret _bit_cast<ptr<u8>, int> (-1)
+
+fn:safe _sqlite_bind from(ptr<_Sqlite>) statement(ptr<u8>) at(int) value(SynxValue):ref
+	place _cast<i32, int> at
+	code(i32) 0
+	match value
+		SynxValue.Null -> code = sqlite3_bind_null statement place
+		SynxValue.Bool flag
+			number 0
+			if flag
+				number = 1
+			code = sqlite3_bind_int64 statement place number
+		SynxValue.Integer number -> code = sqlite3_bind_int64 statement place number
+		SynxValue.Float number
+			// SQLite would quietly turn it into NULL.
+			if number != number
+				fail Error.Convert "parameter {at}: NaN cannot be written to the database"
+			code = sqlite3_bind_double statement place number
+		SynxValue.Text text -> code = sqlite3_bind_text statement place text.data (_sqlite_size text.len) _sqlite_copied
+		SynxValue.List items
+			bytes _list_new<u8> items.len
+			for item:ref in items
+				byte item.as_int or -1
+				if byte < 0 or byte > 255
+					fail Error.Convert "parameter {at}: a list may only hold bytes 0..255"
+				bytes._push (_cast<u8, int> byte)
+			code = sqlite3_bind_blob statement place bytes.data (_sqlite_size bytes.len) _sqlite_copied
+		SynxValue.Record _ -> fail Error.Convert "parameter {at}: a record cannot be an SQL value"
+	if code != 0
+		fail _sqlite_error from code
+
+// True while there is a row to read.
+fn:safe _sqlite_step from(ptr<_Sqlite>) statement(ptr<u8>) -> bool
+	one _ref_mut from
+	isFirst (sqlite3_stmt_busy statement) == 0
+	if one.tryUntil != 0 and isFirst and ((sqlite3_stmt_readonly statement) == 0 or (sqlite3_column_count statement) == 0)
+		one.isTooLong = true
+		fail Error.IO "SQL: the query does not only read"
+	code sqlite3_step statement
+	// Not every lock is told to `onLock`. Outside a transaction nothing has been done yet when the answer to the first
+	// step is «busy», so the statement simply begins again.
+	while code == 5 and isFirst and one.tryUntil == 0 and !(_sqlite_in_transaction from) and !_must_leave and _os_now < one.patience
+		_nap 5000000
+		code = sqlite3_step statement
+	if code == 100
+		ret true
+	if code != 101
+		fail _sqlite_error from code
+	ret false
+
+fn _sqlite_finalize statement(ptr<u8>)
+	drop (sqlite3_finalize statement)
+
+fn _sqlite_params statement(ptr<u8>) -> int
+	ret _cast<int, i32> (sqlite3_bind_parameter_count statement)
+
+fn _sqlite_columns statement(ptr<u8>) -> int
+	ret _cast<int, i32> (sqlite3_column_count statement)
+
+fn _sqlite_column statement(ptr<u8>) at(int) -> str
+	ret _os_db_cstr (sqlite3_column_name statement (_cast<i32, int> at))
+
+fn:safe _sqlite_value statement(ptr<u8>) at(int) -> SynxValue
+	place _cast<i32, int> at
+	kind sqlite3_column_type statement place
+	if kind == 1
+		ret SynxValue.Integer (sqlite3_column_int64 statement place)
+	if kind == 2
+		ret SynxValue.Float (sqlite3_column_double statement place)
+	if kind == 5
+		ret SynxValue.Null
+	if kind == 3
+		data sqlite3_column_text statement place
+		size _cast<int, i32> (sqlite3_column_bytes statement place)
+		if (_utf8_until data size) < size
+			fail Error.Decode "column {at + 1}: the text is not UTF-8"
+		ret SynxValue.Text (_str_of data size)
+	data sqlite3_column_blob statement place
+	size _cast<int, i32> (sqlite3_column_bytes statement place)
+	items _list_new<SynxValue> size
+	while items.len < size
+		items._push (SynxValue.Integer (_cast<int, u8> (_load (_at data items.len))))
+	ret SynxValue.List items
+
+fn _sqlite_total from(ptr<_Sqlite>) -> int
+	ret _cast<int, i32> (sqlite3_total_changes (_ref from).db)
+
+fn _sqlite_changes from(ptr<_Sqlite>) -> int
+	ret _cast<int, i32> (sqlite3_changes (_ref from).db)
+
+fn _sqlite_last_id from(ptr<_Sqlite>) -> int
+	ret sqlite3_last_insert_rowid (_ref from).db
+
+fn _sqlite_in_transaction from(ptr<_Sqlite>) -> bool
+	ret (sqlite3_get_autocommit (_ref from).db) == 0

@@ -1,0 +1,502 @@
+// A folder with a `project.synx`: what to build and which packages it uses.
+use std/crypto
+use std/fs
+use std/io
+use std/json
+use std/synx
+use std/text
+use driver/load
+use driver/systems
+use packages/home
+use packages/spec
+use packages/store
+use packages/version as ver
+use system as sys
+use table
+use voice
+
+MANIFEST:const:pub "project.synx"
+LOCK:const:pub "synd.lock.synx"
+LANGUAGE:const:pub "1.0"
+// What may follow the numbers of a version: `1.0.0-beta.2`.
+TAIL:const "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_.+-"
+// What a plugin may be allowed; std/plugin.synd has the same list for the packages that others have made.
+RIGHTS:const "fs_read, fs_write, net, proc, ui"
+
+// What goes into the package of a plugin besides its code.
+struct:pub Plugin
+	needs(list<str>):pub
+	files(list<str>):pub
+
+// What `deps` names: a package of the registry or, without `need`, a folder on this computer.
+struct:pub Dep
+	alias(str):pub
+	dir(str):pub
+	need(option<spec.Need>):pub
+
+// What `project.synx` says, before anybody looks at the packages.
+struct:pub Manifest
+	root(str):pub
+	// How the messages call it.
+	title(str):pub
+	name(str):pub
+	version(str):pub
+	// Empty when the file does not say.
+	language(str):pub
+	entry(str):pub
+	isRelease(bool):pub
+	// `synd run` replaces functions `:hot` while the program runs.
+	isHot(bool):pub
+	system(sys.System):pub
+	deps(list<Dep>):pub
+	plugin(Plugin):pub
+
+struct:pub Project
+	root(str):pub
+	name(str):pub
+	version(str):pub
+	entry(str):pub
+	isRelease(bool):pub
+	isHot(bool):pub
+	system(sys.System):pub
+	packages(shared<map<str, load.Package>>):pub
+	// Those of them that came from the registry, in the order of their names.
+	fixed(list<spec.Fixed>):pub
+	plugin(Plugin):pub
+
+// The project that a file or a folder belongs to: the nearest manifest on the way up.
+fn:pub:safe find_root from(str) -> option<str>
+	dir fs.absolute:pass:safe from
+	loop
+		if fs.exists:pass:safe (fs.join [dir clone, MANIFEST])
+			ret some dir
+		above fs.parent dir
+		if above.is_empty
+			ret none
+		dir = above
+
+// It never goes to the network: what is not in the cache yet, `synd install` brings.
+fn:pub:safe read root(str) ignoresLock(bool) -> Project
+	lock read_lock:pass root
+	project link:pass (read_manifest:pass root) lock.fixed
+	if !ignoresLock
+		check_lock:pass project lock
+	ret project
+
+fn slashed path(str) -> str
+	ret path replace "\\" "/"
+
+fn title_of root(str) -> str
+	file fs.join [root clone, MANIFEST]
+	ret slashed (fs.relative:safe file "." or (file clone))
+
+fn wrong title(str) message(str):own -> Error
+	ret voice.wrong "{title}: {message}"
+
+fn:safe expect_keys title(str) data(fields<SynxValue>):ref known(str) prefix(str)
+	names known split ", "
+	for one in data
+		if !(names has one.key)
+			fail wrong title "unknown key {prefix}{one.key}; there are: {known}"
+
+fn:safe record title(str) value(option<ref SynxValue>) key(str) -> option<fields<SynxValue>>
+	match value
+		some found
+			match found.as_record
+				some inside -> ret some (inside clone)
+				none -> fail wrong title "{key} is a section with keys inside"
+		none -> ret none
+
+// `version 1.5` without quotes is a number for SYNX.
+fn:safe words title(str) value(SynxValue):ref key(str) -> str
+	match value
+		SynxValue.Text found
+			// Names, versions and paths end up in messages, in the lock and on the disk. Only a description may take several lines.
+			whole "{key}{found}"
+			if (voice.clean whole) != whole and key != "project.description"
+				fail wrong title "{key}: the end of a line and other control characters cannot stand here"
+			ret found clone
+		SynxValue.Integer found -> ret "{found}"
+		SynxValue.Float found
+			said "{found}"
+			if said ends ".0"
+				ret said cut 0 (said.bytes - 2) or ""
+			ret said
+		_ -> fail wrong title "{key} is a string"
+
+fn:safe text_of title(str) value(option<ref SynxValue>) key(str) -> option<str>
+	match value
+		some found -> ret some (words:pass title found key)
+		none -> ret none
+
+fn:safe texts_of title(str) value(option<ref SynxValue>) key(str) -> list<str>
+	all(list<str>) []
+	match value
+		some found
+			match found.as_list
+				some items
+					for item:ref in items
+						all add (words:pass title item key)
+				none -> fail wrong title "{key} is a list: every line starts with `- `"
+		none -> pass
+	ret all
+
+fn:safe plugin_of title(str) value(option<ref SynxValue>) -> Plugin
+	made Plugin [] []
+	match record:pass title value "plugin"
+		some data
+			expect_keys:pass title data "needs, files" "plugin."
+			made.needs = texts_of:pass title (data get "needs") "plugin.needs"
+			for one:ref in made.needs
+				if !((RIGHTS split ", ") has one)
+					fail wrong title "plugin.needs: there is no permission {one}; there are: {RIGHTS}"
+			made.files = texts_of:pass title (data get "files") "plugin.files"
+		none -> pass
+	ret made
+
+struct Level
+	indent(int)
+	keys(set<str>)
+
+// SYNX keeps the last of two equal keys, so the first line of a manifest would be lost without a word.
+fn repeated_key source(str) -> option<str>
+	open(list<Level>) []
+	for line in (source split "\n")
+		body line trim
+		if body.is_empty or (body starts "#") or (body starts "//") or (body starts "!")
+			next
+		indent line.len - (line trim_start).len
+		while !open.is_empty and (table.at open (open.len - 1)).indent > indent
+			drop open.pop
+		if body starts "-"
+			next
+		if open.is_empty or (table.at open (open.len - 1)).indent != indent
+			open add (Level indent (set<str>))
+		key ""
+		for sign in body
+			if sign == " " or sign == "\t" or sign == ":" or sign == "["
+				break
+			key add sign
+		level table.edit open:mut (open.len - 1)
+		if !(level.keys add (key clone))
+			ret some key
+	ret none
+
+fn is_version text(str) -> bool
+	plain ""
+	tail ""
+	isTail false
+	for sign in text
+		if !isTail and (sign == "-" or sign == "+")
+			isTail = true
+		elif isTail
+			tail add sign
+		else
+			plain add sign
+	if isTail and tail.is_empty
+		ret false
+	for sign in tail
+		if !(TAIL has sign)
+			ret false
+	parts plain split "."
+	if parts.len > 3
+		ret false
+	for part:ref in parts
+		if part.is_empty
+			ret false
+		for sign in part
+			if !("0123456789" has sign)
+				ret false
+	ret true
+
+fn:pub:safe read_manifest root(str) -> Manifest
+	ret parse_manifest:pass root (title_of root) (read_file:pass:safe (fs.join [root clone, MANIFEST]))
+
+// The manifest of a package that came from the registry goes by the name of the package.
+fn:pub:safe read_package root(str) title(str) -> Manifest
+	ret parse_manifest:pass root title (read_file:pass:safe (fs.join [root clone, MANIFEST]))
+
+// A manifest that may be not written yet.
+fn:pub:safe read_text root(str) source(str) -> Manifest
+	ret parse_manifest:pass root (title_of root) source
+
+fn:safe parse_manifest root(str) title(str) source(str) -> Manifest
+	match repeated_key source
+		some key -> fail wrong title "key {key} is written twice"
+		none -> pass
+	whole SynxValue.Null
+	match synx.parse_static:safe source
+		ok found -> whole = found
+		err why -> fail wrong title (why.message clone)
+	nothing(fields<SynxValue>) fields.new
+	data record:pass title (some whole) "project" or nothing
+	expect_keys:pass title data "project, deps, build, plugin" ""
+	project(fields<SynxValue>) fields.new
+	match record:pass title (data get "project") "project"
+		some found -> project = found
+		none -> fail wrong title "there is no `project` section"
+	expect_keys:pass title project "name, version, language, entry, target, hot_reload, description, license, repository, keywords" "project."
+	language text_of:pass title (project get "language") "project.language" or ""
+	// `language 1.0` without quotes is the number 1 for SYNX.
+	if language == "1"
+		language = "1.0"
+	if !language.is_empty and language != LANGUAGE
+		fail wrong title "the project is written in Syndrom {language}, but this compiler knows {LANGUAGE}"
+	isHot(bool) false
+	match project get "hot_reload"
+		some value
+			match value.as_bool
+				some said -> isHot = said
+				none -> fail wrong title "project.hot_reload is true or false"
+		none -> pass
+	// For the registry; here only their form is looked at.
+	for key in ["description", "license", "repository"]
+		drop (text_of:pass title (project get key) "project.{key}")
+	drop (texts_of:pass title (project get "keywords") "project.keywords")
+	optimize "debug"
+	match record:pass title (data get "build") "build"
+		some build
+			if (build get "features").is_some
+				fail wrong title "build.features: parts of packages cannot be turned on yet, remove this key"
+			expect_keys:pass title build "optimize" "build."
+			optimize = text_of:pass title (build get "optimize") "build.optimize" or optimize
+		none -> pass
+	if optimize != "debug" and optimize != "release"
+		fail wrong title "build.optimize is debug or release, not {optimize}"
+	name ""
+	match text_of:pass title (project get "name") "project.name"
+		some found -> name = found
+		none -> fail wrong title "there is no project.name"
+	version text_of:pass title (project get "version") "project.version" or "0.0.0"
+	if !(is_version version)
+		fail wrong title "project.version is numbers separated by dots, such as \"1.0.0\", not `{version}`"
+	entry text_of:pass title (project get "entry") "project.entry" or "src/main.synd"
+	target text_of:pass title (project get "target") "project.target" or "native"
+	system systems.host
+	match systems.find_system target
+		ok found -> system = found
+		err why -> fail wrong title why:own
+	deps deps_of:pass title (data get "deps")
+	plugin plugin_of:pass title (data get "plugin")
+	ret Manifest (root clone) (title clone) name:own version:own language:own entry:own (optimize == "release") isHot system:own deps:own plugin:own
+
+fn:safe deps_of title(str) value(option<ref SynxValue>) -> list<Dep>
+	all(list<Dep>) []
+	match record:pass title value "deps"
+		some deps
+			for dep in deps
+				place words:pass title dep.value "deps.{dep.key}"
+				if place starts "path:"
+					all add (Dep (dep.key clone) (place cut 5 place.bytes or "").trim none)
+					next
+				match spec.parse_need place
+					some need
+						match spec.why_no_alias dep.key
+							some why -> fail wrong title "deps.{dep.key}: {why}"
+							none -> pass
+						all add (Dep (dep.key clone) "" (some need))
+					none -> fail wrong title "deps.{dep.key}: write \"@scope/name ^1.0.0\" for a package of the registry or \"path:../{dep.key}\" for a folder, not \"{place}\""
+		none -> pass
+	ret all
+
+// ---- The packages of a project: folders on the disk and what the cache has of the registry ----
+
+struct Linker
+	lock(map<str, spec.Fixed>)
+	made(map<str, load.Package>)
+	fixed(list<spec.Fixed>)
+
+fn:pub:safe folder_at root(str) dir(str) -> str
+	if fs.is_absolute dir
+		ret fs.absolute:pass:safe dir
+	ret fs.tidy (fs.join [root clone, dir clone])
+
+fn:pub:safe link from(Manifest) lock(map<str, spec.Fixed>) -> Project
+	linker Linker
+		lock lock clone
+	packages linker_link:pass linker:mut from [] false
+	fixed linker.fixed clone
+	fixed sort_by (fn one(ref spec.Fixed) => one.name clone)
+	ret Project (from.root clone) (from.name clone) (from.version clone) (from.entry clone) from.isRelease from.isHot (from.system clone) (shared packages:own) fixed:own (from.plugin clone)
+
+// `parents` are the packages on the way here: two that use each other would never end.
+fn:safe linker_link s(Linker):mut from(Manifest) parents(list<str>) isFixed(bool) -> map<str, load.Package>
+	packages(map<str, load.Package>)
+	longer parents clone
+	longer add (from.title clone)
+	for dep:ref in from.deps
+		match dep.need
+			some need
+				packages set (dep.alias clone) (link_need:pass s:mut from dep.alias need longer)
+				next
+			none -> pass
+		if isFixed
+			fail wrong from.title "deps.{dep.alias}: a package of the registry cannot use a folder on the disk"
+		inner folder_at:pass from.root dep.dir
+		if !(fs.exists:pass:safe (fs.join [inner clone, MANIFEST]))
+			fail wrong from.title "deps.{dep.alias}: there is no {MANIFEST} in the folder {dep.dir}"
+		own title_of inner
+		if longer has own
+			fail wrong own "packages use each other in a cycle"
+		manifest read_manifest:pass inner
+		inside linker_link:pass s:mut manifest longer false
+		packages set (dep.alias clone) (load.Package inner:own (manifest.entry clone) (shared inside:own) "")
+	ret packages
+
+fn:safe link_need s(Linker):mut from(Manifest) alias(str) need(spec.Need) parents(list<str>) -> load.Package
+	one(option<spec.Fixed>) s.lock get_clone need.name
+	match one
+		some known
+			isGood false
+			match ver.parse known.version
+				some version -> isGood = ver.is_in_range version need.range
+				none -> pass
+			if !isGood
+				fail wrong from.title "deps.{alias} asks for {spec.show_need need}, and {LOCK} has {known.version}: run synd install"
+			ret link_fixed:pass s:mut known parents
+		none -> fail wrong from.title "deps.{alias}: {need.name} is not in {LOCK}: run synd install"
+
+fn:safe link_fixed s(Linker):mut one(spec.Fixed) parents(list<str>) -> load.Package
+	title "{one.name} {one.version}"
+	match parents.index_of title
+		some at
+			circle(list<str>) []
+			for parent:ref in parents skip at
+				circle add ((parent split " ") get_clone 0 or "")
+			circle add (one.name clone)
+			fail voice.wrong "packages use each other in a circle: {circle join " -> "}"
+		none -> pass
+	match s.made get one.name
+		some made -> ret made clone
+		none -> pass
+	if !(store.is_here:pass one.name one.version one.integrity)
+		fail voice.wrong "{title} is not downloaded: run synd install"
+	s.fixed add (one clone)
+	root home.folder_of:pass one.name one.version
+	manifest read_package:pass root title
+	inside linker_link:pass s:mut manifest parents true
+	found load.Package root:own (manifest.entry clone) (shared inside:own) (one.name clone)
+	s.made set (one.name clone) (found clone)
+	ret found
+
+// ---- synd.lock.synx: which sources the project is built from ----
+
+// `folders` are packages on the disk by their place among the packages, `geo/core`: only `synd lock` fixes those.
+struct:pub Lock
+	isThere(bool):pub
+	fixed(map<str, spec.Fixed>):pub
+	folders(map<str, Folder>):pub
+
+struct:pub Folder
+	path(str):pub
+	digest(str):pub
+
+// Every package on the disk with a digest of its sources, the packages of packages included.
+fn:pub:safe folders_of project(Project) -> map<str, Folder>
+	all(map<str, Folder>)
+	add_folders:pass all:mut project.root project.packages ""
+	ret all
+
+fn:safe add_folders all(map<str, Folder>):mut root(str) packages(map<str, load.Package>) prefix(str)
+	for name, one:ref in packages
+		if one.name.is_empty
+			key "{prefix}{name}"
+			all set (key clone) (Folder (slashed (fs.relative:pass:safe one.root root)) (digest_of:pass one.root))
+			add_folders:pass all:mut root one.packages "{key}/"
+
+fn:pub:safe digest_of root(str) -> str
+	hash crypto.hasher:pass:safe
+	add_sources:pass hash:mut root ""
+	ret hash:own.finish
+
+fn:safe add_sources hash(crypto.Hasher):mut root(str) dir(str)
+	for full:ref in (fs.list:pass:safe (fs.join [root clone, dir clone]))
+		name fs.file_name full
+		path name clone
+		if !dir.is_empty
+			path = "{dir}/{name}"
+		if fs.is_dir:pass:safe full
+			if !(name starts ".") and name != "out" and !(fs.is_link:pass:safe full)
+				add_sources:pass hash:mut root path
+		elif ((name ends ".synd") or (name ends ".synx")) and name != LOCK
+			file io.open:pass:safe full
+			hash add "{path}\u{0}"
+			hash add file.read_all:pass:safe
+			hash add "\u{0}"
+
+fn text_at from(fields<SynxValue>) key(str) -> str
+	match from get key
+		some said -> ret (said.as_text or "") clone
+		none -> ret ""
+
+fn:pub:safe read_lock root(str) -> Lock
+	lock Lock
+	file fs.join [root clone, LOCK]
+	if !(fs.exists:pass:safe file)
+		ret lock
+	lock.isThere = true
+	whole SynxValue.Null
+	match synx.parse_static:safe (read_file:pass:safe file)
+		ok found -> whole = found
+		err why -> fail voice.wrong "{LOCK}: {why.message}"
+	nothing(fields<SynxValue>) fields.new
+	listed nothing clone
+	match whole get "packages"
+		some found -> listed = (found.as_record or nothing) clone
+		none -> pass
+	for entry in listed
+		said (entry.value.as_record or nothing) clone
+		if !(said has "integrity")
+			lock.folders set (entry.key clone) (Folder (text_at said "path") (text_at said "sha256"))
+			next
+		one spec.Fixed (text_at said "name") (text_at said "version") (text_at said "integrity") (text_at said "sha256")
+		// The name and the version become a path on the disk.
+		if one.name != entry.key or !(spec.is_package_name one.name) or (ver.parse one.version).is_none or !(spec.is_integrity one.integrity)
+			fail voice.wrong "{LOCK}: the entry {entry.key} is broken: remove the file and run synd install"
+		lock.fixed set (entry.key clone) one:own
+	ret lock
+
+fn:pub:safe write_lock root(str) fixed(list<spec.Fixed>) folders(map<str, Folder>) -> str
+	lines "# Written by synd lock; do not edit by hand.\nversion 1\n"
+	if !fixed.is_empty or !folders.is_empty
+		lines add "packages\n"
+	for name, one:ref in folders
+		lines add "  {name}\n    path {to_json:pass:safe one.path}\n    sha256 {to_json:pass:safe one.digest}\n"
+	for one:ref in fixed
+		lines add "  {one.name}\n    name \"{one.name}\"\n    version \"{one.version}\"\n    integrity \"{one.integrity}\"\n    sha256 \"{one.digest}\"\n"
+	file fs.join [root clone, LOCK]
+	write_file:pass:safe file lines
+	ret file
+
+// A build never changes the lock by itself: sources that are not the locked ones are an error.
+fn:safe check_lock project(Project) lock(Lock)
+	now(map<str, Folder>)
+	if !lock.folders.is_empty
+		now = folders_of:pass project
+	changed(list<str>) []
+	for name, one:ref in now
+		digest ""
+		match lock.folders get name
+			some old -> digest = old.digest clone
+			none -> pass
+		if digest != one.digest
+			changed add (name clone)
+	for name in lock.folders.keys
+		if !(now has name)
+			changed add (name clone)
+	if !changed.is_empty
+		fail voice.wrong "{LOCK}: the packages have changed ({changed join ", "}); if that is intended, run `synd lock`"
+	extra(list<str>) []
+	for name in lock.fixed.keys
+		if !(project.fixed any (fn one(ref spec.Fixed) => one.name == name))
+			extra add (name clone)
+	if !extra.is_empty
+		fail voice.wrong "{LOCK}: nobody uses {extra join ", "} any more: run synd install"
+	for one:ref in project.fixed
+		expect_same:pass one
+
+// The cache is one for all projects, and a file that somebody has changed there would go into every one of them.
+fn:pub:safe expect_same one(spec.Fixed)
+	place home.folder_of:pass one.name one.version
+	if (digest_of:pass place) != one.digest
+		fail voice.wrong "{one.name} {one.version}: files in {slashed place} have been changed: remove that folder and run synd install"

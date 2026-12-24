@@ -1,0 +1,871 @@
+// Values whose shape is known only when the program runs: what JSON and SYNX are read into.
+struct:pub field<V>
+	key(str):pub
+	value(V):pub
+	// Where the key stands in the text it was read from: a line of SYNX, a byte of JSON; 0 when nowhere.
+	place(u32)
+	isSecret(bool)
+
+// Named values in the order in which they were put in. One block of memory holds the entries, then a table of
+// slots (the same as in `map`; up to _FEW entries are searched one by one without it), then the texts of the
+// keys that came together with the record. Such a key has `cap` -1: it is copied when it leaves the block.
+struct:pub fields<V>
+	data(ptr<field<V>>)
+	len(int)
+	cap(u32)
+	// Eights of bytes under the keys.
+	text(u32)
+
+_FEW:const 16
+_FIELDS_MAX:const 1073741824
+
+fn:inline _fields_slots cap(int) -> int
+	if cap <= _FEW
+		ret 0
+	ret _shl 1 (65 - (_leading_zeros (_cast<u64, int> (cap - 1))))
+
+fn:inline _fields_table<V> data(ptr<field<V>>) cap(int) -> ptr<u64>
+	ret _ptr_cast<u64, field<V>> (_at data cap)
+
+fn:inline _fields_text<V> data(ptr<field<V>>) cap(int) -> ptr<u8>
+	ret _ptr_cast<u8, u64> (_at (_fields_table data cap) (_fields_slots cap))
+
+fn:inline _fields_words<V> cap(int) text(int) -> int
+	ret cap * _size_of<field<V>> / 8 + (_fields_slots cap) + text
+
+// Room for `cap` entries and `text` bytes of keys.
+fn _fields_new<V> cap(int) text(int) -> fields<V>
+	if cap > _FIELDS_MAX
+		_trap "fields: too many entries"
+	words (text + 7) / 8
+	data _ptr_cast<field<V>, u64> (_alloc<u64> (_fields_words<V> cap words))
+	if cap > _FEW
+		_zero_mem (_fields_table data cap) (_fields_slots cap)
+	ret fields<V> data 0 (_cast<u32, int> cap) (_cast<u32, int> words)
+
+fn _fields_free<V> data(ptr<field<V>>) cap(u32) text(u32)
+	if cap > 0
+		_free (_ptr_cast<u64, field<V>> data) (_fields_words<V> (_cast<int, u32> cap) (_cast<int, u32> text))
+
+// Puts the text of a key into its place in the block.
+fn:inline _key_in to(ptr<u8>) key(str):ref -> str
+	_copy_mem to key.data key.len
+	ret str to key.len -1
+
+fn _key_out key(str):take -> str
+	if key.cap < 0
+		ret _str_of key.data key.len
+	ret key
+
+// Puts the number of the entry into the first free slot.
+fn _fields_link table(ptr<u64>) slots(int) hash(u64) at(int)
+	part _shr hash 32
+	mask slots - 1
+	slot _and (_cast<int, u64> part) mask
+	while (_load (_at table slot)) != 0
+		slot = _and (slot + 1) mask
+	_store (_at table slot) (_or (_shl part 32) (_cast<u64, int> (at + 1)))
+
+impl<V> Drop for fields<V>
+	fn drop self:mut
+		_drop_items self.data self.len
+		_fields_free self.data self.cap self.text
+
+impl<V:Clone> Clone for fields<V>
+	fn clone self:ref -> fields<V>
+		size 0
+		at 0
+		while at < self.len
+			size += (_ref (_at self.data at)).key.len
+			at += 1
+		made _fields_new<V> self.len size
+		text _fields_text made.data self.len
+		at = 0
+		while at < self.len
+			from _ref (_at self.data at)
+			_store (_at made.data at) (field<V> (_key_in text from.key) (from.value clone) from.place from.isSecret)
+			text = _at text from.key.len
+			at += 1
+			made.len = at
+		made._link_all
+		ret made
+
+// The order does not matter: records are the same when every key has the same value.
+impl<V:Eq> Eq for fields<V>
+	fn eq self:ref other(fields<V>):ref -> bool
+		if self.len != other.len
+			ret false
+		at 0
+		while at < self.len
+			mine _ref (_at self.data at)
+			there at
+			if (_ref (_at other.data at)).key != mine.key
+				there = other._index_of mine.key
+			if there < 0 or (_ref (_at other.data there)).value != mine.value
+				ret false
+			at += 1
+		ret true
+
+impl<V> Default for fields<V>
+	fn default -> fields<V>
+		ret _fields_new<V> 0 0
+
+impl<V> fields<V>
+	fn:pub new -> fields<V>
+		ret _fields_new<V> 0 0
+
+	fn:pub len self:ref -> int
+		ret self.len
+
+	fn:pub is_empty self:ref -> bool
+		ret self.len == 0
+
+	fn:inline _iter_len self:ref -> int
+		ret self.len
+
+	fn:inline _iter_at self:ref at(int) -> field<V>:ref<self>
+		ret _ref (_at self.data at)
+
+	fn _drain self:own -> _FieldsDrain<V>
+		all _FieldsDrain<V> self.data 0 self.len self.cap self.text
+		_forget self
+		ret all
+
+	fn:inline _room self:ref -> int
+		ret _cast<int, u32> self.cap
+
+	// Fills the empty table for the entries that are there.
+	fn _link_all self:mut
+		cap self._room
+		if cap <= _FEW
+			ret
+		table _fields_table self.data cap
+		slots _fields_slots cap
+		at 0
+		while at < self.len
+			_fields_link table slots (_hash_of (_ref (_at self.data at)).key) at
+			at += 1
+
+	fn:cold _resize self:mut cap(int)
+		made _fields_new<V> cap 0
+		at 0
+		while at < self.len
+			entry _load (_at self.data at)
+			match entry:own
+				field key value place isSecret
+					_store (_at made.data at) (field<V> (_key_out key) value place isSecret)
+			at += 1
+		made.len = self.len
+		self.len = 0
+		_swap self:mut made:mut
+		self._link_all
+
+	// The number of the entry with this key, or -1.
+	fn _index_of self:ref key(str):ref -> int
+		cap self._room
+		if cap <= _FEW
+			at 0
+			while at < self.len
+				entry _ref (_at self.data at)
+				if entry.key == key
+					ret at
+				at += 1
+			ret -1
+		table _fields_table self.data cap
+		part _shr (_hash_of key) 32
+		mask (_fields_slots cap) - 1
+		slot _and (_cast<int, u64> part) mask
+		loop
+			word _load (_at table slot)
+			if word == 0
+				ret -1
+			if (_shr word 32) == part
+				at _entry_in word
+				entry _ref (_at self.data at)
+				if entry.key == key
+					ret at
+			slot = _and (slot + 1) mask
+
+	// The caller knows that there is no such key.
+	fn _push self:mut entry(field<V>):take
+		if self.len == self._room
+			self._resize ((self.len * 2) max 4)
+		cap self._room
+		if cap > _FEW
+			_fields_link (_fields_table self.data cap) (_fields_slots cap) (_hash_of entry.key) self.len
+		_store (_at self.data self.len) entry
+		self.len += 1
+
+	fn _put self:mut key(str):take value(V):take place(u32) isSecret(bool)
+		at self._index_of key
+		if at < 0
+			self._push (field<V> key value place isSecret)
+			ret
+		old _ref_mut (_at self.data at)
+		old.value = value
+		old.place = place
+		old.isSecret = isSecret
+
+	fn:pub has self:ref key(str):ref -> bool
+		ret (self._index_of key) >= 0
+
+	fn:pub get self:ref key(str):ref -> option<ref V>:ref<self>
+		at self._index_of key
+		if at < 0
+			ret none
+		ret some (_ref (_at self.data at)).value
+
+	fn:pub get_mut self:mut key(str):ref -> option<mut V>:mut<self>
+		at self._index_of key
+		if at < 0
+			ret none
+		ret some (_field_mut (_at self.data at))
+
+	// A new key goes to the end, a known one keeps its place, and a secret one stays a secret.
+	fn:pub set self:mut key(str):own value(V):own
+		at self._index_of key
+		isSecret at >= 0 and (_ref (_at self.data at)).isSecret
+		self._put key value 0 isSecret
+
+	fn:pub remove self:mut key(str):ref -> option<V>
+		at self._index_of key
+		if at < 0
+			ret none
+		place _at self.data at
+		entry _load place
+		self.len -= 1
+		_copy_mem place (_at place 1) (self.len - at)
+		cap self._room
+		if cap > _FEW
+			_zero_mem (_fields_table self.data cap) (_fields_slots cap)
+			self._link_all
+		match entry:own
+			field _ value _ _ -> ret some value
+
+	fn:pub del self:mut key(str):ref -> bool
+		ret (self remove key).is_some
+
+	fn:pub keys self:ref -> list<str>
+		made _list_new<str> self.len
+		at 0
+		while at < self.len
+			made._push ((_ref (_at self.data at)).key clone)
+			at += 1
+		ret made
+
+// The same record in a block of its exact size that owns the texts of all its keys.
+fn _fields_packed<V> from(fields<V>):own -> fields<V>
+	if from.len == 0
+		ret _fields_new<V> 0 0
+	size 0
+	at 0
+	while at < from.len
+		size += (_ref (_at from.data at)).key.len
+		at += 1
+	made _fields_new<V> from.len size
+	text _fields_text made.data from.len
+	at = 0
+	while at < from.len
+		entry _load (_at from.data at)
+		match entry:own
+			field key value place isSecret
+				_store (_at made.data at) (field<V> (_key_in text key) value place isSecret)
+				text = _at text key.len
+		at += 1
+	made.len = from.len
+	from.len = 0
+	made._link_all
+	ret made
+
+fn:inline _field_mut<V> from(ptr<field<V>>) -> V:mut<from>
+	entry _ref_mut from
+	ret _ref_mut (_addr_mut entry.value:mut)
+
+struct _FieldsDrain<V>
+	data(ptr<field<V>>)
+	at(int)
+	len(int)
+	cap(u32)
+	text(u32)
+
+impl<V> _FieldsDrain<V>
+	fn _next self:mut -> option<field<V>>
+		if self.at == self.len
+			ret none
+		self.at += 1
+		entry _load (_at self.data (self.at - 1))
+		match entry:own
+			field key value place isSecret -> ret some (field<V> (_key_out key) value place isSecret)
+
+	// The entry as it lies in the block: its key can be read only while the block is there.
+	fn _raw_next self:mut -> option<field<V>>
+		if self.at == self.len
+			ret none
+		self.at += 1
+		ret some (_load (_at self.data (self.at - 1)))
+
+impl<V> Drop for _FieldsDrain<V>
+	fn drop self:mut
+		_drop_items (_at self.data self.at) (self.len - self.at)
+		_fields_free self.data self.cap self.text
+
+enum:pub JsonValue
+	Null
+	Bool value(bool)
+	Integer value(int)
+	Number value(float)
+	Text text(str)
+	Array items(list<JsonValue>)
+	Object all(fields<JsonValue>)
+
+impl Default for JsonValue
+	fn default -> JsonValue
+		ret JsonValue.Null
+
+impl Clone for JsonValue
+	fn clone self:ref -> JsonValue
+		match self
+			JsonValue.Null -> ret JsonValue.Null
+			JsonValue.Bool value -> ret JsonValue.Bool value
+			JsonValue.Integer value -> ret JsonValue.Integer value
+			JsonValue.Number value -> ret JsonValue.Number value
+			JsonValue.Text text -> ret JsonValue.Text (text clone)
+			JsonValue.Array items -> ret JsonValue.Array (items clone)
+			JsonValue.Object all -> ret JsonValue.Object (all clone)
+
+// The order of the keys does not matter; a whole number and a fractional one are never the same.
+impl Eq for JsonValue
+	fn eq self:ref other(JsonValue):ref -> bool
+		match self
+			JsonValue.Null -> ret other is_null
+			JsonValue.Bool value
+				match other
+					JsonValue.Bool there -> ret value == there
+					_ -> ret false
+			JsonValue.Integer value
+				match other
+					JsonValue.Integer there -> ret value == there
+					_ -> ret false
+			JsonValue.Number value
+				match other
+					JsonValue.Number there -> ret value == there
+					_ -> ret false
+			JsonValue.Text text
+				match other
+					JsonValue.Text there -> ret text == there
+					_ -> ret false
+			JsonValue.Array items
+				match other
+					JsonValue.Array there -> ret items == there
+					_ -> ret false
+			JsonValue.Object all
+				match other
+					JsonValue.Object there -> ret all == there
+					_ -> ret false
+
+impl JsonValue
+	fn:pub is_null self:ref -> bool
+		match self
+			JsonValue.Null -> ret true
+			_ -> ret false
+
+	// What the value is, in words for a person.
+	fn:pub kind self:ref -> str
+		match self
+			JsonValue.Null -> ret "null"
+			JsonValue.Bool _ -> ret "bool"
+			JsonValue.Integer _ -> ret "an integer"
+			JsonValue.Number _ -> ret "a float"
+			JsonValue.Text _ -> ret "text"
+			JsonValue.Array _ -> ret "a list"
+			JsonValue.Object _ -> ret "a record"
+
+	fn:pub as_bool self:ref -> option<bool>
+		match self
+			JsonValue.Bool value -> ret some value
+			_ -> ret none
+
+	fn:pub as_int self:ref -> option<int>
+		match self
+			JsonValue.Integer value -> ret some value
+			_ -> ret none
+
+	// A whole number is good as a fractional one too.
+	fn:pub as_float self:ref -> option<float>
+		match self
+			JsonValue.Number value -> ret some value
+			JsonValue.Integer value -> ret some (_cast<float, int> value)
+			_ -> ret none
+
+	fn:pub as_text self:ref -> option<ref str>:ref<self>
+		match self
+			JsonValue.Text text -> ret some text
+			_ -> ret none
+
+	fn:pub as_list self:ref -> option<ref list<JsonValue>>:ref<self>
+		match self
+			JsonValue.Array items -> ret some items
+			_ -> ret none
+
+	fn:pub as_record self:ref -> option<ref fields<JsonValue>>:ref<self>
+		match self
+			JsonValue.Object all -> ret some all
+			_ -> ret none
+
+	// How many items a list or a record has; 0 for all the rest.
+	fn:pub len self:ref -> int
+		match self
+			JsonValue.Array items -> ret items.len
+			JsonValue.Object all -> ret all.len
+			_ -> ret 0
+
+	fn:pub has self:ref key(str):ref -> bool
+		ret (self get key).is_some
+
+	fn:pub get self:ref key(str):ref -> option<ref JsonValue>:ref<self>
+		match self
+			JsonValue.Object all
+				at all._index_of key
+				if at < 0
+					ret none
+				ret some (_ref (_at all.data at)).value
+			_ -> ret none
+
+	fn:pub get self:ref at(int) -> option<ref JsonValue>:ref<self>
+		match self
+			JsonValue.Array items -> ret items get at
+			_ -> ret none
+
+	// Goes down by the keys between the dots; in a list the part is the number of the item.
+	fn:pub at self:ref path(str):ref -> option<ref JsonValue>:ref<self>
+		here self
+		from 0
+		loop
+			to from
+			while to < path.len and (path._byte to) != 46
+				to += 1
+			part _view (_at path.data from) (to - from)
+			match here
+				JsonValue.Object all
+					at all._index_of part
+					if at < 0
+						ret none
+					here = (_ref (_at all.data at)).value
+				JsonValue.Array items
+					at _path_number part
+					if at < 0 or at >= items.len
+						ret none
+					here = _ref (_at items.data at)
+				_ -> ret none
+			if to == path.len
+				ret some here
+			from = to + 1
+
+	// Puts the value under the key; false when this is no record.
+	fn:pub set self:mut key(str):own value(JsonValue):own -> bool
+		match self:mut
+			JsonValue.Object all
+				all set key:own value:own
+				ret true
+			_ -> ret false
+
+	fn:pub add self:mut item(JsonValue):own -> bool
+		match self:mut
+			JsonValue.Array items
+				items add item:own
+				ret true
+			_ -> ret false
+
+impl Display for JsonValue
+	fn fmt self:ref out(str):mut
+		drop (_json_put out:mut self -1 0)
+
+enum:pub SynxValue
+	Null
+	Bool value(bool)
+	Integer value(int)
+	Float value(float)
+	Text text(str)
+	List items(list<SynxValue>)
+	Record all(fields<SynxValue>)
+
+impl Default for SynxValue
+	fn default -> SynxValue
+		ret SynxValue.Null
+
+impl Clone for SynxValue
+	fn clone self:ref -> SynxValue
+		match self
+			SynxValue.Null -> ret SynxValue.Null
+			SynxValue.Bool value -> ret SynxValue.Bool value
+			SynxValue.Integer value -> ret SynxValue.Integer value
+			SynxValue.Float value -> ret SynxValue.Float value
+			SynxValue.Text text -> ret SynxValue.Text (text clone)
+			SynxValue.List items -> ret SynxValue.List (items clone)
+			SynxValue.Record all -> ret SynxValue.Record (all clone)
+
+// The order of the keys does not matter; a whole number and a fractional one are never the same.
+impl Eq for SynxValue
+	fn eq self:ref other(SynxValue):ref -> bool
+		match self
+			SynxValue.Null -> ret other is_null
+			SynxValue.Bool value
+				match other
+					SynxValue.Bool there -> ret value == there
+					_ -> ret false
+			SynxValue.Integer value
+				match other
+					SynxValue.Integer there -> ret value == there
+					_ -> ret false
+			SynxValue.Float value
+				match other
+					SynxValue.Float there -> ret value == there
+					_ -> ret false
+			SynxValue.Text text
+				match other
+					SynxValue.Text there -> ret text == there
+					_ -> ret false
+			SynxValue.List items
+				match other
+					SynxValue.List there -> ret items == there
+					_ -> ret false
+			SynxValue.Record all
+				match other
+					SynxValue.Record there -> ret all == there
+					_ -> ret false
+
+impl SynxValue
+	fn:pub is_null self:ref -> bool
+		match self
+			SynxValue.Null -> ret true
+			_ -> ret false
+
+	// What the value is, in words for a person.
+	fn:pub kind self:ref -> str
+		match self
+			SynxValue.Null -> ret "null"
+			SynxValue.Bool _ -> ret "bool"
+			SynxValue.Integer _ -> ret "an integer"
+			SynxValue.Float _ -> ret "a float"
+			SynxValue.Text _ -> ret "text"
+			SynxValue.List _ -> ret "a list"
+			SynxValue.Record _ -> ret "a record"
+
+	fn:pub as_bool self:ref -> option<bool>
+		match self
+			SynxValue.Bool value -> ret some value
+			_ -> ret none
+
+	fn:pub as_int self:ref -> option<int>
+		match self
+			SynxValue.Integer value -> ret some value
+			_ -> ret none
+
+	// A whole number is good as a fractional one too.
+	fn:pub as_float self:ref -> option<float>
+		match self
+			SynxValue.Float value -> ret some value
+			SynxValue.Integer value -> ret some (_cast<float, int> value)
+			_ -> ret none
+
+	fn:pub as_text self:ref -> option<ref str>:ref<self>
+		match self
+			SynxValue.Text text -> ret some text
+			_ -> ret none
+
+	fn:pub as_list self:ref -> option<ref list<SynxValue>>:ref<self>
+		match self
+			SynxValue.List items -> ret some items
+			_ -> ret none
+
+	fn:pub as_record self:ref -> option<ref fields<SynxValue>>:ref<self>
+		match self
+			SynxValue.Record all -> ret some all
+			_ -> ret none
+
+	// How many items a list or a record has; 0 for all the rest.
+	fn:pub len self:ref -> int
+		match self
+			SynxValue.List items -> ret items.len
+			SynxValue.Record all -> ret all.len
+			_ -> ret 0
+
+	fn:pub has self:ref key(str):ref -> bool
+		ret (self get key).is_some
+
+	fn:pub get self:ref key(str):ref -> option<ref SynxValue>:ref<self>
+		match self
+			SynxValue.Record all
+				at all._index_of key
+				if at < 0
+					ret none
+				ret some (_ref (_at all.data at)).value
+			_ -> ret none
+
+	fn:pub get self:ref at(int) -> option<ref SynxValue>:ref<self>
+		match self
+			SynxValue.List items -> ret items get at
+			_ -> ret none
+
+	// Goes down by the keys between the dots; in a list the part is the number of the item.
+	fn:pub at self:ref path(str):ref -> option<ref SynxValue>:ref<self>
+		here self
+		from 0
+		loop
+			to from
+			while to < path.len and (path._byte to) != 46
+				to += 1
+			part _view (_at path.data from) (to - from)
+			match here
+				SynxValue.Record all
+					at all._index_of part
+					if at < 0
+						ret none
+					here = (_ref (_at all.data at)).value
+				SynxValue.List items
+					at _path_number part
+					if at < 0 or at >= items.len
+						ret none
+					here = _ref (_at items.data at)
+				_ -> ret none
+			if to == path.len
+				ret some here
+			from = to + 1
+
+	// Puts the value under the key; false when this is no record.
+	fn:pub set self:mut key(str):own value(SynxValue):own -> bool
+		match self:mut
+			SynxValue.Record all
+				all set key:own value:own
+				ret true
+			_ -> ret false
+
+	fn:pub add self:mut item(SynxValue):own -> bool
+		match self:mut
+			SynxValue.List items
+				items add item:own
+				ret true
+			_ -> ret false
+
+impl Display for SynxValue
+	fn fmt self:ref out(str):mut
+		drop (_synx_put_json out:mut self false -1 0)
+
+// The number of an item in a path; -1 when it is no number.
+fn _path_number part(str) -> int
+	if part.len == 0 or part.len > 18
+		ret -1
+	number 0
+	at 0
+	while at < part.len
+		digit _wrap_sub (part._byte at) 48
+		if digit > 9
+			ret -1
+		number = number * 10 + (_cast<int, u8> digit)
+		at += 1
+	ret number
+
+impl Error
+	fn:pub Encode message(str):take -> Error
+		ret Error "Encode" message none
+
+// How deep values may lie in one another: writing, comparing and dropping them goes down as deep.
+_DATA_DEPTH:const 512
+
+// Marks with 0x80 the bytes of the word that a string of JSON cannot hold as they are: the quote, the
+// backslash and everything below the space. Only the lowest mark is exact.
+fn:inline _json_marks word(u64) -> u64
+	ones(u64) 0x0101010101010101
+	quote _xor word 0x2222222222222222
+	slash _xor word 0x5C5C5C5C5C5C5C5C
+	found _or (_and (_wrap_sub quote ones) (_xor quote 0xFFFFFFFFFFFFFFFF)) (_and (_wrap_sub slash ones) (_xor slash 0xFFFFFFFFFFFFFFFF))
+	low _and (_wrap_sub word 0x2020202020202020) (_xor word 0xFFFFFFFFFFFFFFFF)
+	ret _and (_or found low) 0x8080808080808080
+
+// The first such byte at or after `from`, or `size`.
+fn:inline _json_plain data(ptr<u8>) from(int) size(int) -> int
+	at from
+	while size - at >= 8
+		marks _json_marks (_load64 (_at data at))
+		if marks != 0
+			ret at + (_shr (_trailing_zeros marks) 3)
+		at += 8
+	while at < size
+		byte _load (_at data at)
+		if byte < 32 or byte == 34 or byte == 92
+			ret at
+		at += 1
+	ret size
+
+_HEX:const "0123456789abcdef"
+
+// Copies what needs no escape and looks at it on the way, eight bytes at a time.
+fn _json_put_text out(str):mut text(str):ref
+	size text.len
+	out._reserve (size + 10)
+	to _at out.data out.len
+	from text.data
+	_store to 34
+	to = _at to 1
+	at 0
+	while size - at >= 8
+		_copy_mem (_at to at) (_at from at) 8
+		marks _json_marks (_load64 (_at from at))
+		if marks != 0
+			_json_put_escaped out:mut text (at + (_shr (_trailing_zeros marks) 3))
+			ret
+		at += 8
+	while at < size
+		byte _load (_at from at)
+		if byte < 32 or byte == 34 or byte == 92
+			_json_put_escaped out:mut text at
+			ret
+		_store (_at to at) byte
+		at += 1
+	_store (_at to size) 34
+	out.len += size + 2
+
+// The first `done` bytes stand in the text already, behind the quote.
+fn _json_put_escaped out(str):mut text(str):ref done(int)
+	size text.len
+	out.len += done + 1
+	at done
+	loop
+		byte text._byte at
+		out._put_byte 92
+		match byte
+			10 -> out._put_byte 110
+			13 -> out._put_byte 114
+			9 -> out._put_byte 116
+			_
+				if byte >= 32
+					out._put_byte byte
+				else
+					out add "u00"
+					out._put_byte (_HEX._byte (_cast<int, u8> (byte / 16)))
+					out._put_byte (_HEX._byte (_cast<int, u8> (byte % 16)))
+		at += 1
+		to _json_plain text.data at size
+		out._put (_at text.data at) (to - at)
+		if to == size
+			break
+		at = to
+	out._put_byte 34
+
+fn _json_line out(str):mut step(int) depth(int)
+	if step >= 0
+		out._put_byte 10
+		left step * depth
+		while left > 0
+			out._put_byte 32
+			left -= 1
+
+// Writes the value; with `step` -1 without spaces and line breaks. False when JSON has no such value.
+fn _json_put out(str):mut value(JsonValue):ref step(int) depth(int) -> bool
+	match value
+		JsonValue.Null -> out add "null"
+		JsonValue.Bool flag -> flag.fmt out:mut
+		JsonValue.Integer number -> number.fmt out:mut
+		JsonValue.Number number
+			_put_float out:mut number false
+			ret number - number == 0.0
+		JsonValue.Text text -> _json_put_text out:mut text
+		JsonValue.Array items
+			if depth >= _DATA_DEPTH
+				out add "…"
+				ret false
+			isGood true
+			out._put_byte 91
+			at 0
+			while at < items.len
+				if at > 0
+					out._put_byte 44
+				_json_line out:mut step (depth + 1)
+				isGood = (_json_put out:mut (_ref (_at items.data at)) step (depth + 1)) and isGood
+				at += 1
+			if at > 0
+				_json_line out:mut step depth
+			out._put_byte 93
+			ret isGood
+		JsonValue.Object all
+			if depth >= _DATA_DEPTH
+				out add "…"
+				ret false
+			isGood true
+			out._put_byte 123
+			at 0
+			while at < all.len
+				if at > 0
+					out._put_byte 44
+				_json_line out:mut step (depth + 1)
+				entry _ref (_at all.data at)
+				_json_put_text out:mut entry.key
+				out._put_byte 58
+				if step >= 0
+					out._put_byte 32
+				isGood = (_json_put out:mut entry.value step (depth + 1)) and isGood
+				at += 1
+			if at > 0
+				_json_line out:mut step depth
+			out._put_byte 125
+			ret isGood
+	ret true
+
+// The same for a value of SYNX. Of a secret only the mask gets into the text.
+fn _synx_put_json out(str):mut value(SynxValue):ref isSecret(bool) step(int) depth(int) -> bool
+	if isSecret
+		match value
+			SynxValue.Null -> pass
+			SynxValue.List _ -> pass
+			SynxValue.Record _ -> pass
+			_
+				out add "\"[SECRET]\""
+				ret true
+	match value
+		SynxValue.Null -> out add "null"
+		SynxValue.Bool flag -> flag.fmt out:mut
+		SynxValue.Integer number -> number.fmt out:mut
+		SynxValue.Float number
+			_put_float out:mut number false
+			ret number - number == 0.0
+		SynxValue.Text text -> _json_put_text out:mut text
+		SynxValue.List items
+			if depth >= _DATA_DEPTH
+				out add "…"
+				ret false
+			isGood true
+			out._put_byte 91
+			at 0
+			while at < items.len
+				if at > 0
+					out._put_byte 44
+				_json_line out:mut step (depth + 1)
+				isGood = (_synx_put_json out:mut (_ref (_at items.data at)) isSecret step (depth + 1)) and isGood
+				at += 1
+			if at > 0
+				_json_line out:mut step depth
+			out._put_byte 93
+			ret isGood
+		SynxValue.Record all
+			if depth >= _DATA_DEPTH
+				out add "…"
+				ret false
+			isGood true
+			out._put_byte 123
+			at 0
+			while at < all.len
+				if at > 0
+					out._put_byte 44
+				_json_line out:mut step (depth + 1)
+				entry _ref (_at all.data at)
+				_json_put_text out:mut entry.key
+				out._put_byte 58
+				if step >= 0
+					out._put_byte 32
+				isGood = (_synx_put_json out:mut entry.value (isSecret or entry.isSecret) step (depth + 1)) and isGood
+				at += 1
+			if at > 0
+				_json_line out:mut step depth
+			out._put_byte 125
+			ret isGood
+	ret true

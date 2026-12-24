@@ -1,0 +1,374 @@
+// The profiler. Only `synd profile` puts it into a program: `if _is_profiled` is decided while the program is built.
+//
+// The counters lie in a file that the program shares with `synd profile`, so they outlive any end of the program; the
+// names of the places and the report are its business. Time is counted in cycles of the processor.
+
+// The head of the file; compiler/src/driver/profile.ts reads the same.
+_HEAD_STAGE:const 0
+_HEAD_PLACES:const 1
+_HEAD_FROM:const 2
+_HEAD_TO:const 3
+_HEAD_FROM_NS:const 4
+_HEAD_TO_NS:const 5
+_HEAD_CPU:const 6
+_HEAD_ALLOCS:const 7
+_HEAD_BYTES:const 8
+_HEAD_PROBE:const 9
+_HEAD_SPIN:const 10
+_HEAD_SPIN_CPU:const 11
+_HEAD_CLOCK:const 12
+_HEAD_CLOCK_NS:const 13
+_HEAD_LAG:const 14
+_HEAD:const 16
+
+// Then the words of every place, the times of its calls sorted into baskets at the end. Four words that go together,
+// time, processor, allocations and bytes, are a sum with everything inside it and the part of the place alone.
+_AT_CALLS:const 0
+_AT_ENDED:const 1
+_AT_LONGEST:const 2
+_AT_ALL:const 4
+_AT_OWN:const 8
+_AT_BASKETS:const 12
+_PLACE_SIZE:const 1900
+
+_RUNS:const 1
+_ENDS:const 2
+_OVER:const 3
+
+// What the thread or the task has spent so far.
+struct:copy _Spent
+	cycles(int)
+	allocs(int)
+	bytes(int)
+
+// What one task is doing. Only the task itself changes it; the end of the program reads those of all.
+struct:racy _Profile
+	following(ptr<_Profile>)
+	before(ptr<_Profile>)
+	// The place it is in, below zero outside of all.
+	top(int)
+	// When the own part of the place began to count, and what had been spent by then.
+	since(int)
+	then(_Spent)
+	// Spent before the last time the task was given the thread, and what the thread had spent at that moment.
+	spent(_Spent)
+	from(_Spent)
+	// The words of the thread that runs it, or null while the task waits.
+	thread(ptr<int>)
+	// For every place: how many times the task is inside, and the moment and the spendings when it got there first.
+	inside(ptr<int>)
+
+// A profiled block or function. It is released on every way out.
+struct _Probe
+	place(int)
+	outer(int)
+	since(int)
+
+fn:inline _profile_head -> ptr<int>
+	ret _bit_cast<ptr<int>, int> (_load (_word _PROFILE))
+
+fn:inline _profile_runs -> bool
+	head _profile_head
+	ret !(_is_null head) and (_load head) == _RUNS
+
+fn:inline _profile_word place(int) at(int) -> ptr<int>
+	ret _at _profile_head (_HEAD + place * _PLACE_SIZE + at)
+
+fn:inline _profile_add to(ptr<int>) by(int)
+	if _has_threads
+		drop (_atomic_add to by)
+	else
+		_store to ((_load to) + by)
+
+fn _profile_add_four place(int) at(int) time(int) by(_Spent)
+	to _profile_word place at
+	_profile_add to time
+	_profile_add (_at to 1) by.cycles
+	_profile_add (_at to 2) by.allocs
+	_profile_add (_at to 3) by.bytes
+
+impl _Spent
+	fn:inline _minus self other(_Spent) -> _Spent
+		ret _Spent (self.cycles - other.cycles) (self.allocs - other.allocs) (self.bytes - other.bytes)
+
+	fn:inline _plus self other(_Spent) -> _Spent
+		ret _Spent (self.cycles + other.cycles) (self.allocs + other.allocs) (self.bytes + other.bytes)
+
+fn:inline _spent_by thread(ptr<int>) -> _Spent
+	ret _Spent (_os_profile_thread_cycles (_load (_at thread 2))) (_load thread) (_load (_at thread 1))
+
+// The words of this thread: what it has taken from the heap, and what others may ask the system about it by.
+fn _profile_thread -> ptr<int>
+	words _noted
+	if (_load (_at words 2)) == 0
+		_store (_at words 2) _os_profile_thread
+	ret words
+
+fn _profile_new -> ptr<_Profile>
+	words _profile_thread
+	allocs _load words
+	bytes _load (_at words 1)
+	places _load (_at _profile_head _HEAD_PLACES)
+	inside _alloc<int> (places * 5)
+	_zero_mem inside (places * 5)
+	nobody _null<_Profile>
+	nothing _Spent 0 0 0
+	made _new (_Profile nobody nobody (-1) 0 nothing nothing nothing words inside)
+	// What the profiler takes for itself does not count.
+	_noted_drop ((_load words) - allocs) ((_load (_at words 1)) - bytes)
+	one _ref_mut made
+	one.from = _spent_by words
+	_lock (_word _PROFILE_LOCK)
+	first _bit_cast<ptr<_Profile>, int> (_load (_word _PROFILE_ALL))
+	one.following = first
+	if !(_is_null first)
+		next_one _ref_mut first
+		next_one.before = made
+	_store (_word _PROFILE_ALL) (_bit_cast<int, ptr<_Profile>> made)
+	_unlock (_word _PROFILE_LOCK)
+	ret made
+
+fn _noted_drop allocs(int) bytes(int)
+	words _noted
+	_store words ((_load words) - allocs)
+	_store (_at words 1) ((_load (_at words 1)) - bytes)
+	drop (_atomic_add _noted_all (-allocs))
+	drop (_atomic_add (_at _noted_all 1) (-bytes))
+
+fn _profile_free made(ptr<_Profile>)
+	if _is_null made
+		ret
+	one _ref made
+	_lock (_word _PROFILE_LOCK)
+	if _is_null one.before
+		_store (_word _PROFILE_ALL) (_bit_cast<int, ptr<_Profile>> one.following)
+	else
+		left _ref_mut one.before
+		left.following = one.following
+	if !(_is_null one.following)
+		right _ref_mut one.following
+		right.before = one.before
+	_unlock (_word _PROFILE_LOCK)
+	_free one.inside ((_load (_at _profile_head _HEAD_PLACES)) * 5)
+	_free made 1
+
+// That of the task that runs now, or of the whole program when it has no tasks.
+fn _profile_mine -> ptr<_Profile>
+	if _has_tasks
+		job _ref_mut _here
+		if _is_null job.profile
+			job.profile = _profile_new
+		ret job.profile
+	place _word _PROFILE_ONE
+	if (_load place) == 0
+		_store place (_bit_cast<int, ptr<_Profile>> _profile_new)
+	ret _bit_cast<ptr<_Profile>, int> (_load place)
+
+// The work of the profiler itself between two moments. More than usual means that the thread was stopped meanwhile.
+fn:inline _own_work from(int) to(int) -> int
+	ret (to - from) min (_load (_at _profile_head _HEAD_PROBE))
+
+impl _Profile
+	// The same at an earlier moment `now`: asking the system takes longer than many a block.
+	fn _spent_at self:ref now(int) -> _Spent
+		spent self._now
+		ret _Spent (spent.cycles - (_own_work now _cycles) - (_load (_at _profile_head _HEAD_LAG))) spent.allocs spent.bytes
+
+	fn _now self:ref -> _Spent
+		if _is_null self.thread
+			ret self.spent
+		ret self.spent._plus ((_spent_by self.thread)._minus self.from)
+
+	// The task gives the thread away.
+	fn _pause self:mut
+		self.spent = self._now
+		self.thread = _null<int>
+
+	fn _resume self:mut
+		words _profile_thread
+		self.from = _spent_by words
+		self.thread = words
+
+	// The own part of the place it is in counts up to this moment.
+	fn _end_part self:ref now(int) spent(_Spent)
+		if self.top >= 0
+			_profile_add_four self.top _AT_OWN (now - self.since) (spent._minus self.then)
+
+	// Goes on in the place. What the profiler itself has done since the moment `now` belongs to nobody.
+	fn _begin_part self:mut place(int) spent(_Spent) now(int)
+		self.top = place
+		self.since = _cycles
+		late (_own_work now self.since) + (_load (_at _profile_head _HEAD_LAG))
+		self.then = _Spent (spent.cycles + late) spent.allocs spent.bytes
+
+	fn _enter self:mut place(int) spent(_Spent) now(int)
+		_profile_add (_profile_word place _AT_CALLS) 1
+		mine _at self.inside (place * 5)
+		count _load mine
+		_store mine (count + 1)
+		self._begin_part place spent now
+		if count == 0
+			_store (_at mine 1) self.since
+			_store (_at mine 2) self.then.cycles
+			_store (_at mine 3) spent.allocs
+			_store (_at mine 4) spent.bytes
+
+	// Calls of itself inside are a part of the first one.
+	fn _add_whole self:ref place(int) now(int) spent(_Spent)
+		mine _at self.inside (place * 5)
+		at_first _Spent (_load (_at mine 2)) (_load (_at mine 3)) (_load (_at mine 4))
+		_profile_add_four place _AT_ALL (now - (_load (_at mine 1))) (spent._minus at_first)
+
+	fn _leave self:mut place(int) now(int) spent(_Spent)
+		mine _at self.inside (place * 5)
+		_store mine ((_load mine) - 1)
+		if (_load mine) == 0
+			self._add_whole place now spent
+
+fn _profile_open place(int) -> _Probe
+	if _at_build or !_profile_runs
+		ret _Probe (-1) 0 0
+	now _cycles
+	one _ref_mut _profile_mine
+	spent one._spent_at now
+	one._end_part now spent
+	outer one.top
+	one._enter place spent now
+	ret _Probe place outer one.since
+
+impl Drop for _Probe
+	fn drop self:mut
+		if self.place < 0 or !_profile_runs
+			ret
+		now _cycles
+		one _ref_mut _profile_mine
+		spent one._spent_at now
+		one._end_part now spent
+		one._leave self.place now spent
+		_profile_add (_profile_word self.place _AT_ENDED) 1
+		_profile_add (_profile_word self.place (_AT_BASKETS + (_basket_of (now - self.since)))) 1
+		_profile_longest (_profile_word self.place _AT_LONGEST) (now - self.since)
+		one._begin_part self.outer spent now
+
+// Thirty-two baskets for every doubling: the error is below two percent.
+fn _basket_of time(int) -> int
+	if time < 32
+		ret time max 0
+	shift 58 - (_leading_zeros (_cast<u64, int> time))
+	ret (shift + 1) * 32 + (_cast<int, u64> (_shr<u64> (_cast<u64, int> time) (_cast<u64, int> shift))) - 32
+
+fn _profile_longest to(ptr<int>) time(int)
+	loop
+		known _atomic_load to
+		if known >= time or (_atomic_swap to known time)
+			ret
+
+// What a call on another thread spends for the task that waits for it (`_blocking`).
+struct _Bill
+	to(ptr<int>)
+	from(_Spent)
+
+fn _bill_new -> ptr<int>
+	made _alloc<int> 3
+	_zero_mem made 3
+	_noted_drop 1 24
+	ret made
+
+fn _bill_open to(ptr<int>) -> _Bill
+	ret _Bill to (_spent_by _profile_thread)
+
+impl Drop for _Bill
+	fn drop self:mut
+		spent (_spent_by _profile_thread)._minus self.from
+		_store self.to spent.cycles
+		_store (_at self.to 1) spent.allocs
+		_store (_at self.to 2) spent.bytes
+
+fn _profile_pay bill(ptr<int>)
+	made (_ref _here).profile
+	if !(_is_null made)
+		one _ref_mut made
+		one.spent = one.spent._plus (_Spent (_load bill) (_load (_at bill 1)) (_load (_at bill 2)))
+	_free bill 3
+
+fn _profile_start
+	head _os_profile_open
+	if _is_null head
+		ret
+	_store (_word _PROFILE) (_bit_cast<int, ptr<int>> head)
+	_store head _RUNS
+	_profile_measure head
+	_os_profile_on_break _profile_breaker
+	_store (_at head _HEAD_CPU) _os_profile_cycles
+	_store _noted 0
+	_store (_at _noted 1) 0
+	_store _noted_all 0
+	_store (_at _noted_all 1) 0
+	_store (_at head _HEAD_FROM_NS) _os_now
+	_store (_at head _HEAD_FROM) _cycles
+
+// A probe around nothing, two hundred times. The last place is for this alone.
+fn _profile_empty -> int
+	spare (_load (_at _profile_head _HEAD_PLACES)) - 1
+	_zero_mem (_profile_word spare 0) _PLACE_SIZE
+	from _cycles
+	at 0
+	while at < 200
+		drop (_profile_open spare)
+		at += 1
+	ret _cycles - from
+
+// What a probe costs, how much of it still gets into the time of the processor, and how the cycles of a thread go with
+// those of the clock.
+fn _profile_measure head(ptr<int>)
+	drop _profile_empty
+	_store (_at head _HEAD_PROBE) (_profile_empty / 200)
+	drop _profile_empty
+	own _profile_word ((_load (_at head _HEAD_PLACES)) - 1) _AT_OWN
+	_store (_at head _HEAD_LAG) (((_load (_at own 1)) - (_load own)) / 200)
+	thread _load (_at _profile_thread 2)
+	at 0
+	startNs _os_now
+	start _cycles
+	while at < 5
+		began _cycles
+		cpu _os_profile_thread_cycles thread
+		while _cycles - began < 100000
+			pass
+		took _cycles - began
+		cpu = (_os_profile_thread_cycles thread) - cpu
+		// The thread may have been stopped meanwhile: the round with the largest share is the true one.
+		best _load (_at head _HEAD_SPIN_CPU)
+		if best == 0 or cpu * (_load (_at head _HEAD_SPIN)) > best * took
+			_store (_at head _HEAD_SPIN) took
+			_store (_at head _HEAD_SPIN_CPU) cpu
+		at += 1
+	// For a program that is killed: it has no end to measure up to.
+	_store (_at head _HEAD_CLOCK) (_cycles - start)
+	_store (_at head _HEAD_CLOCK_NS) (_os_now - startNs)
+
+// Every end of the program comes here, whatever thread it is on. What is not over yet counts up to this moment.
+fn _profile_end
+	head _profile_head
+	if _is_null head or !(_atomic_swap head _RUNS _ENDS)
+		ret
+	now _cycles
+	_store (_at head _HEAD_TO) now
+	_store (_at head _HEAD_TO_NS) _os_now
+	_store (_at head _HEAD_CPU) (_os_profile_cycles - (_load (_at head _HEAD_CPU)))
+	_store (_at head _HEAD_ALLOCS) (_load _noted_all)
+	_store (_at head _HEAD_BYTES) (_load (_at _noted_all 1))
+	if _os_profile_lock (_word _PROFILE_LOCK)
+		places _load (_at head _HEAD_PLACES)
+		at _bit_cast<ptr<_Profile>, int> (_load (_word _PROFILE_ALL))
+		while !(_is_null at)
+			one _ref at
+			spent one._now
+			one._end_part now spent
+			place 0
+			while place < places
+				if (_load (_at one.inside (place * 5))) > 0
+					one._add_whole place now spent
+				place += 1
+			at = one.following
+	_atomic_store head _OVER

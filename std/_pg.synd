@@ -1,0 +1,1116 @@
+// PostgreSQL for std/db: its protocol, version 3, spoken over std/net. The server is not trusted: every length and the
+// order of its messages are checked, and an answer that breaks the rules ends the connection.
+use std/net
+use std/crypto
+use std/text as texts
+
+// ---- The address ----
+
+// How the connection is hidden.
+_PG_BY_PLACE:const 0
+_PG_OPEN:const 1
+_PG_CIPHER:const 2
+_PG_FULL:const 3
+
+struct _PgAddress
+	host(str)
+	port(int)
+	user(str)
+	password(option<str>)
+	base(str)
+	mode(int)
+	// The certificates to believe as the text of a .pem file; empty for those of the system.
+	root(str)
+	application(str)
+	options(str)
+	// How long the way to the server and the login may take.
+	patienceNs(int)
+
+// Nothing of the address is ever repeated: with a sign in the wrong place any part of it may be the password.
+fn:cold _pg_wrong_address why(str):ref -> Error
+	ret Error.Decode "PostgreSQL address: {why}; it is written postgres://user:password@host:port/database?parameter=value"
+
+fn:safe _pg_decode text(str):ref what(str):ref -> str
+	match _http_decode text false
+		some made
+			if !(made has "\u{0}")
+				ret made
+		none -> pass
+	fail _pg_wrong_address "{what}: `%` is followed by two hexadecimal digits, and together they are UTF-8 text"
+
+fn:safe _pg_address text(str):ref ns(int) -> _PgAddress
+	from (_http_find text 58 0 text.len) + 3
+	end from
+	while end < text.len and !(_http_among "/?#" (text._byte end))
+		end += 1
+	// An `@` that has not been written as %40 belongs to the password.
+	at end - 1
+	while at >= from and (text._byte at) != 64
+		at -= 1
+	if at < from
+		fail _pg_wrong_address "no user is named; `/`, `?`, `#`, `%` and `@` in a password are written as %2F, %3F, %23, %25 and %40"
+	made _PgAddress "" 5432 "" none "" _PG_BY_PLACE "" "" "" ns
+	colon _http_find text 58 from at
+	made.user = _pg_decode:pass (_http_cut text from colon) "user"
+	if made.user.len == 0
+		fail _pg_wrong_address "no user is named"
+	if colon < at
+		made.password = some (_pg_decode:pass (_http_cut text (colon + 1) at) "password")
+	else
+		made.password = env "PGPASSWORD"
+	_pg_place:pass made:mut text (at + 1) end
+	last _http_find text 63 end text.len
+	if (_http_find text 35 end text.len) < text.len
+		fail _pg_wrong_address "`#` has no place in it"
+	made.base = made.user clone
+	if last > end + 1
+		made.base = _pg_decode:pass (_http_cut text (end + 1) last) "database"
+	if last < text.len
+		_pg_settings:pass made:mut (_http_cut text (last + 1) text.len)
+	ret made
+
+// `host`, `host:5432` or `[::1]:5432`.
+fn:safe _pg_place address(_PgAddress):mut text(str):ref from(int) end(int)
+	if (_http_find text 44 from end) < end
+		fail _pg_wrong_address "there can only be one host"
+	last _http_find text 58 from end
+	start from
+	if from < end and (text._byte from) == 91
+		start += 1
+		last = _http_find text 93 from end
+		if last == end or !(_http_is_v6 text start last)
+			fail _pg_wrong_address "an IPv6 address goes in square brackets"
+	address.host = _pg_decode:pass (_http_cut text start last) "host"
+	if address.host.len == 0 or (address.host.starts "/")
+		fail _pg_wrong_address "no host is named, and the library does not connect through a Unix socket"
+	if start > from
+		last += 1
+	if last < end
+		address.port = _http_number text (last + 1) end 65535
+		if (text._byte last) != 58 or address.port < 1
+			fail _pg_wrong_address "a port is a number from 1 to 65535"
+
+fn:safe _pg_settings address(_PgAddress):mut text(str):ref
+	root ""
+	for part:ref in text split "&"
+		if part.len == 0
+			next
+		end _http_find part 61 0 part.len
+		value _pg_decode:pass (_http_cut part ((end + 1) min part.len) part.len) "parameter"
+		match _http_cut part 0 end
+			"sslmode" -> address.mode = _pg_mode:pass value
+			"sslrootcert" -> root = value:own
+			"application_name" -> address.application = value:own
+			"options" -> address.options = value:own
+			"connect_timeout"
+				seconds _http_number value 0 value.len 1000000
+				if seconds < 0
+					fail _pg_wrong_address "connect_timeout is a whole number of seconds"
+				address.patienceNs = seconds * 1000000000
+			"channel_binding"
+				if value == "require"
+					fail _pg_wrong_address "channel_binding=require is not supported: remove it, sslmode=verify-full recognizes the server by its certificate"
+			_ -> fail _pg_wrong_address "there is an unknown parameter; the known ones are sslmode, sslrootcert, application_name, connect_timeout and options"
+	if root.len == 0
+		ret
+	if address.mode == _PG_BY_PLACE
+		address.mode = _PG_FULL
+	if address.mode != _PG_FULL
+		fail _pg_wrong_address "sslrootcert is only needed with sslmode=verify-full"
+	if root != "system"
+		address.root = read_file:pass root
+
+fn:safe _pg_mode text(str):ref -> int
+	match text
+		"disable" -> ret _PG_OPEN
+		"require" -> ret _PG_CIPHER
+		"verify-full" -> ret _PG_FULL
+		_ -> fail _pg_wrong_address "sslmode is disable, require or verify-full"
+
+// ---- Messages ----
+
+fn _pg_int32 to(list<u8>):mut value(int)
+	for shift in [24, 16, 8, 0]
+		to._push (_cast<u8, int> (_and (_shr value shift) 255))
+
+fn _pg_int16 to(list<u8>):mut value(int)
+	to._push (_cast<u8, int> (_and (_shr value 8) 255))
+	to._push (_cast<u8, int> (_and value 255))
+
+// Whoever calls this has made sure that there is no zero byte in the text.
+fn _pg_text to(list<u8>):mut text(str):ref
+	net._ws_append to:mut text.data text.len
+	to._push 0
+
+fn _pg_setting to(list<u8>):mut name(str):ref value(str):ref
+	if value.len > 0
+		_pg_text to:mut name
+		_pg_text to:mut value
+
+// A message begins with its kind and its size, which is known only at the end.
+fn _pg_begin to(list<u8>):mut kind(int) -> int
+	if kind > 0
+		to._push (_cast<u8, int> kind)
+	place to.len
+	_pg_int32 to:mut 0
+	ret place
+
+fn _pg_end to(list<u8>):mut place(int)
+	size to.len - place
+	for at in 0..3
+		_store (_at to.data (place + at)) (_cast<u8, int> (_and (_shr size (24 - at * 8)) 255))
+
+fn _pg_get32 from(ptr<u8>) -> int
+	made 0
+	for at in 0..3
+		made = made * 256 + (_cast<int, u8> (_load (_at from at)))
+	// Sizes have a sign: -1 stands for NULL.
+	if made > 2147483647
+		ret made - 4294967296
+	ret made
+
+// Signs that a terminal would obey become spaces.
+fn _pg_printed text(str):ref -> str
+	made _str_new text.len
+	for at in 0..(text.len - 1)
+		byte text._byte at
+		if byte < 32 or byte == 127
+			byte = 32
+		made._put_byte byte
+	ret made
+
+fn:cold _pg_strange -> Error
+	ret Error.Decode "PostgreSQL: the server answered outside the protocol"
+
+// The body of a message, read from its beginning; nothing is read past its end.
+struct _PgBody
+	data(ptr<u8>)
+	size(int)
+	at(int)
+
+impl _PgBody
+	fn:safe _take self:mut size(int) -> ptr<u8>
+		if size < 0 or size > self.size - self.at
+			fail _pg_strange
+		self.at += size
+		ret _at self.data (self.at - size)
+
+	fn:safe _byte self:mut -> int
+		place self._take:pass 1
+		ret _cast<int, u8> (_load place)
+
+	fn:safe _int16 self:mut -> int
+		place self._take:pass 2
+		ret (_cast<int, u8> (_load place)) * 256 + (_cast<int, u8> (_load (_at place 1)))
+
+	fn:safe _int32 self:mut -> int
+		place self._take:pass 4
+		ret _pg_get32 place
+
+	// A text up to a zero byte. What is not UTF-8 in it is replaced: before the login a server speaks as it likes.
+	fn:safe _text self:mut -> str
+		end self.at
+		while end < self.size and (_load (_at self.data end)) != 0
+			end += 1
+		if end == self.size
+			fail _pg_strange
+		text _clean_text (_at self.data self.at) (end - self.at)
+		self.at = end + 1
+		ret text
+
+// ---- The login ----
+
+_PG_MD5_TURNS(list<int>):const [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21]
+
+_PG_MD5_ADDS(list<u32>):const [
+	0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+	0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+	0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+	0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+	0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+	0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+	0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+	0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391
+]
+
+// MD5 (RFC 1321) in hex. It is good for nothing but the old login of PostgreSQL, so std/crypto does not have it.
+fn _pg_md5 text(str):ref more(ptr<u8>) moreSize(int) -> str
+	block(list<u8>) []
+	net._ws_append block:mut text.data text.len
+	net._ws_append block:mut more moreSize
+	bits block.len * 8
+	block._push 128
+	while block.len % 64 != 56
+		block._push 0
+	for at in 0..7
+		block._push (_cast<u8, int> (_and (_shr bits (at * 8)) 255))
+	state(list<u32>) [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476]
+	from 0
+	while from < block.len
+		_pg_md5_take state:mut (_at block.data from)
+		from += 64
+	made _buf_new<u8> 16
+	for at in 0..15
+		word _cast<int, u32> (_load (_at state.data (at / 4)))
+		made.items._push (_cast<u8, int> (_and (_shr word (at % 4 * 8)) 255))
+	ret crypto._crypto_hex made
+
+fn _pg_md5_take state(list<u32>):mut from(ptr<u8>)
+	a _load state.data
+	b _load (_at state.data 1)
+	c _load (_at state.data 2)
+	d _load (_at state.data 3)
+	for at in 0..63
+		mixed(u32) 0
+		place at
+		if at < 16
+			mixed = _xor d (_and b (_xor c d))
+		elif at < 32
+			mixed = _xor c (_and d (_xor b c))
+			place = (at * 5 + 1) % 16
+		elif at < 48
+			mixed = _xor (_xor b c) d
+			place = (at * 3 + 5) % 16
+		else
+			mixed = _xor c (_or b (_xor d 0xFFFFFFFF))
+			place = at * 7 % 16
+		word(u32) 0
+		for one in 0..3
+			byte _cast<u32, u8> (_load (_at from (place * 4 + one)))
+			word = _or word (_shl byte (_cast<u32, int> (one * 8)))
+		sum _wrap_add (_wrap_add a mixed) (_wrap_add word (_load (_at _PG_MD5_ADDS.data at)))
+		turn _cast<u32, int> (_load (_at _PG_MD5_TURNS.data (at / 16 * 4 + at % 4)))
+		a = d
+		d = c
+		c = b
+		b = _wrap_add b (_or (_shl sum turn) (_shr sum (_wrap_sub 32 turn)))
+	_store state.data (_wrap_add (_load state.data) a)
+	_store (_at state.data 1) (_wrap_add (_load (_at state.data 1)) b)
+	_store (_at state.data 2) (_wrap_add (_load (_at state.data 2)) c)
+	_store (_at state.data 3) (_wrap_add (_load (_at state.data 3)) d)
+
+// One block of PBKDF2 with HMAC-SHA-256 (RFC 8018). The server names the number of rounds, so between them the clock is
+// looked at and whether anybody still waits for this.
+fn:safe _pg_stretch password(str):ref salt(buf<u8>):ref rounds(int) until(int) -> buf<u8>
+	first(list<u8>) []
+	net._ws_append first:mut salt.items.data salt.items.len
+	_pg_int32 first:mut 1
+	made crypto._crypto_hmac password.data password.len first.data first.len
+	// The key is taken in once, and every round goes on from there.
+	keyed _sha_mac password.data password.len
+	inner _ptr_cast<u32, u64> (_ref_mut keyed).state._first
+	outer _ptr_cast<u32, u64> (_ref_mut (_ref keyed).outer).state._first
+	block crypto._crypto_zeroed 64
+	data block.items.data
+	_copy_mem data made.items.data 32
+	_store (_at data 32) 128
+	// 768 bits: a key of 64 bytes and 32 bytes after it.
+	_store (_at data 62) 3
+	room(array<u32, 8>)
+	state room._first
+	isLate false
+	round 1
+	while round < rounds and !isLate
+		_pg_mac_part state inner data
+		_pg_mac_part state outer data
+		at 0
+		while at < 32
+			place _at made.items.data at
+			_store place (_xor (_load place) (_load (_at data at)))
+			at += 1
+		round += 1
+		if round % 1024 == 0
+			isLate = _must_leave or (until != 0 and _os_now >= until)
+	_sha_free keyed
+	if isLate
+		fail Error.Timeout "PostgreSQL: signing in did not finish in time"
+	ret made
+
+// Hashes the 32 bytes at the start of the block after the 64 bytes of the key, and puts the result in their place.
+fn _pg_mac_part state(ptr<u32>) from(ptr<u32>) data(ptr<u8>)
+	_copy_mem (_ptr_cast<u8, u32> state) (_ptr_cast<u8, u32> from) 32
+	_sha256_take state data
+	at 0
+	while at < 32
+		_store (_at data at) (_sha_byte<u32> state at 4)
+		at += 1
+
+_PG_CLIENT_KEY:const "Client Key"
+_PG_SERVER_KEY:const "Server Key"
+// The talk is not tied to the certificate; `biws` below is the same in base64.
+_PG_NO_BINDING:const "n,,"
+
+// SCRAM-SHA-256 (RFC 5802, 7677): both sides prove that they know the password, and nobody says it.
+struct _PgScram
+	nonce(str)
+	// Everything that both have said so far.
+	said(str)
+	// What the server has to answer if it knows the password; empty until the client has shown its proof.
+	proof(buf<u8>)
+	isProved(bool)
+
+fn:safe _pg_scram_new -> _PgScram
+	nonce crypto.base64 (crypto.random_bytes:pass 18)
+	said "n=,r={nonce}"
+	ret _PgScram nonce said (_buf_new<u8> 0) false
+
+impl _PgScram
+	// `r=…,s=…,i=…` becomes the last message of the client.
+	fn:safe:cut _answer self:mut text(str):ref password(str):ref until(int) -> str
+		parts text split ","
+		if self.proof.items.len > 0 or parts.len < 3 or !((parts.0 or "").starts "r={self.nonce}") or !((parts.1 or "").starts "s=") or !((parts.2 or "").starts "i=")
+			fail _pg_strange
+		nonce parts.0 or ""
+		third parts.2 or ""
+		rounds _http_number third 2 third.len 2147483647
+		// Otherwise it has added nothing of its own, and this talk may be a repetition of another one.
+		if rounds < 1 or nonce.len <= self.nonce.len + 2
+			fail _pg_strange
+		salt _pg_unbase64:pass (parts.1 or "")
+		// So many rounds would keep the thread for a while.
+		salted _aside<result<buf<u8>, Error>>:pass (fn => _pg_stretch:safe password salt rounds until) false
+		last "c=biws,{nonce}"
+		self.said = "{self.said},{text},{last}"
+		client crypto._crypto_hmac salted.items.data 32 _PG_CLIENT_KEY.data _PG_CLIENT_KEY.len
+		stored crypto._crypto_sha256 client.items.data 32
+		signed crypto._crypto_hmac stored.items.data 32 self.said.data self.said.len
+		for at in 0..31
+			place _at client.items.data at
+			_store place (_xor (_load place) (_load (_at signed.items.data at)))
+		server crypto._crypto_hmac salted.items.data 32 _PG_SERVER_KEY.data _PG_SERVER_KEY.len
+		self.proof = crypto._crypto_hmac server.items.data 32 self.said.data self.said.len
+		crypto._crypto_wipe_buf salted:mut
+		ret "{last},p={crypto.base64 client}"
+
+	// `v=…`: whoever does not know the password cannot say this.
+	fn:safe _check self:mut text(str):ref
+		if self.proof.items.len == 0 or !(text.starts "v=")
+			fail _pg_strange
+		found _pg_unbase64:pass text
+		if !(crypto.same found self.proof)
+			fail Error.IO "PostgreSQL: the server did not prove that it knows the password: this is not the right server"
+		self.isProved = true
+
+// What follows `s=` or `v=`.
+fn:safe _pg_unbase64 text(str):ref -> buf<u8>
+	match crypto.base64_decode:safe (_http_cut text 2 text.len)
+		ok made -> ret made:own
+		err _ -> fail _pg_strange
+
+// ---- The connection ----
+
+// Messages of a server that has not proved anything yet, other messages, a row, and all rows of one answer.
+_PG_MOST_EARLY:const 65536
+_PG_MOST_OTHER:const 16777216
+_PG_MOST_ROW:const 67108864
+_PG_MOST_ANSWER:const 268435456
+// A row out of which bytes are read; they come in hex.
+_PG_MOST_BYTES:const 16777300
+
+// What comes next in the answer to a statement.
+_PG_PARSED:const 0
+_PG_BOUND:const 1
+_PG_ABOUT:const 2
+_PG_ROWS:const 3
+_PG_NO_ROWS:const 4
+_PG_OVER:const 5
+// The server waits for the data of COPY.
+_PG_COPIES:const 6
+
+struct _PgColumn
+	name(str)
+	type(int)
+
+struct _Pg
+	conn(net.Conn)
+	address(_PgAddress)
+	// Whom to call off, for a message on another connection.
+	key(list<u8>)
+	isIn(bool)
+	// 73 'I' - no transaction, 84 'T' - there is one, 69 'E' - there is one that has failed.
+	status(int)
+	// Whether the message that has been read last still lies in `conn`, and its size.
+	body(int)
+	stage(int)
+	// A statement has been given and the server is not ready for the next one yet.
+	isBusy(bool)
+	// It has been given only in part: nobody knows where the server is.
+	isHalf(bool)
+	columns(list<_PgColumn>)
+	// Where every value of the current row begins in the body and its size, -1 for NULL.
+	cells(list<int>)
+	// Bytes of the current answer.
+	taken(int)
+	// How many rows the last statement has changed.
+	changed(int)
+	// The code of the last error.
+	code(str)
+	// The thread that hears about the socket.
+	home(ptr<_Worker>)
+
+// The way to the server up to the cipher.
+fn:safe:cut _pg_dial address(_PgAddress):ref until(int) -> net.Conn
+	left 1000000000000
+	if until > 0
+		left = (until - _os_now) max 1
+	conn net.connect:pass:safe address.host address.port (duration left)
+	mode address.mode
+	if mode == _PG_BY_PLACE
+		mode = _PG_FULL
+		if _pg_is_near conn
+			mode = _PG_OPEN
+	if mode == _PG_OPEN
+		ret conn
+	hello(list<u8>) []
+	_pg_int32 hello:mut 8
+	_pg_int32 hello:mut 80877103
+	conn._send:pass:safe hello.data hello.len until
+	if !(conn._fill:pass:safe until)
+		fail Error.IO "PostgreSQL: {conn.peer}: the server closed the connection"
+	answer _load conn._start
+	conn.from += 1
+	if answer != 83
+		fail Error.IO "PostgreSQL: {conn.peer}: the server cannot do TLS, and without it the password and data would travel in the open; in a network of your own sslmode=disable allows this"
+	if mode == _PG_CIPHER
+		conn._secure_blind:pass:safe address.host until
+	else
+		conn._secure:pass:safe address.host address.root until
+	ret conn
+
+// Whether the other side is this very computer.
+fn _pg_is_near conn(net.Conn):ref -> bool
+	ret (conn.peer.starts "127.") or (conn.peer.starts "[::1]:")
+
+// The address may give less time than `limit` does, or more; whatever comes first ends the waiting.
+fn:safe:cut _pg_open text(str):ref limit(int) -> ptr<_Pg>
+	address _pg_address:pass text 10000000000
+	until net._net_until address.patienceNs
+	if limit > 0 and (until == 0 or limit < until)
+		until = limit
+	conn _pg_dial:pass:safe address until
+	pg _Pg conn:own address:own [] false 73 -1 _PG_OVER false false [] [] 0 0 "" _my_worker
+	pg._log_in:pass:safe until
+	pg.isIn = true
+	pg.address.password = none
+	ret _new pg:own
+
+fn _pg_close from(ptr<_Pg>)
+	pg _ref_mut from
+	if !pg._is_lost and !pg.isBusy
+		out(list<u8>) []
+		_pg_end out:mut (_pg_begin out:mut 88)
+		drop (pg.conn._send:safe out.data out.len (net._net_until 100000000))
+	_drop_at from
+	_free from 1
+
+impl _Pg
+	fn:inline _is_lost self:ref -> bool
+		ret _is_null self.conn.socket
+
+	// Nothing more can be said over this connection.
+	fn _lose self:mut
+		self.isBusy = false
+		self.body = -1
+		self.conn.close
+
+	fn:safe:cut _need self:mut size(int) until(int)
+		while self.conn._ready < size
+			match self.conn._fill:safe until
+				ok isMore
+					if !isMore
+						self._lose
+						fail Error.IO "PostgreSQL: {self.conn.peer}: the server closed the connection"
+				err wrong
+					// Somebody else may still be able to wait for it.
+					if wrong.code != "Timeout"
+						self._lose
+					fail wrong
+
+	fn:safe _strange self:mut
+		self._lose
+		fail _pg_strange
+
+	fn _skip self:mut
+		if self.body >= 0
+			self.conn.from += self.body + 5
+			self.body = -1
+
+	// The kind of the next message; its body stays in `conn` until the next call. News that the server may tell at any
+	// time are passed over.
+	fn:safe:cut _next self:mut until(int) -> int
+		loop
+			self._skip
+			self._need:pass:safe 5 until
+			kind _cast<int, u8> (_load self.conn._start)
+			size (_pg_get32 (_at self.conn._start 1)) - 4
+			most _PG_MOST_OTHER
+			if !self.isIn
+				most = _PG_MOST_EARLY
+			elif kind == 68
+				most = _PG_MOST_ROW
+			if size < 0 or size > most
+				peer self.conn.peer clone
+				self._lose
+				if size > most and self.isIn
+					fail Error.Range "PostgreSQL: a message of {size} bytes is more than is reasonable, the connection is closed; ask for large rows in parts"
+				fail Error.Decode "{peer}: this is not PostgreSQL, or it does not speak the protocol"
+			self._need:pass:safe (size + 5) until
+			self.body = size
+			self.taken += size + 5
+			if kind != 78 and kind != 83 and kind != 65
+				ret kind
+
+	fn:inline _body self:ref -> _PgBody
+		ret _PgBody (_at self.conn._start 5) (self.body max 0) 0
+
+	// What the server says about an error. Its details may hold data of others, so they are left out.
+	fn _refusal self:mut -> Error
+		body self._body
+		text ""
+		self.code = ""
+		loop
+			kind body._byte:safe or 0
+			if kind == 0
+				break
+			part body._text:safe or ""
+			if kind == 77
+				text = _pg_printed part
+			elif kind == 67
+				self.code = _pg_printed part
+		if self.code.len == 0
+			ret _pg_strange
+		if self.code == "42P18" or self.code == "42P08"
+			text = "{text}; name the type of the parameter next to it: {{x}}::text"
+		ret Error.IO "PostgreSQL: {text} (SQLSTATE {self.code})"
+
+	fn:safe:cut _say self:mut data(list<u8>):ref until(int)
+		self.isHalf = true
+		match self.conn._send:safe data.data data.len until
+			ok _ -> self.isHalf = false
+			err wrong
+				if wrong.code != "Timeout"
+					self._lose
+				fail wrong
+
+	fn:safe:cut _log_in self:mut until(int)
+		out(list<u8>) []
+		place _pg_begin out:mut 0
+		_pg_int32 out:mut 196608
+		_pg_setting out:mut "user" self.address.user
+		_pg_setting out:mut "database" self.address.base
+		_pg_setting out:mut "client_encoding" "UTF8"
+		_pg_setting out:mut "DateStyle" "ISO, MDY"
+		_pg_setting out:mut "standard_conforming_strings" "on"
+		_pg_setting out:mut "application_name" self.address.application
+		_pg_setting out:mut "options" self.address.options
+		out._push 0
+		_pg_end out:mut place
+		self._say:pass:safe out until
+		self._prove:pass:safe until
+		loop
+			kind self._next:pass:safe until
+			if kind == 75
+				body self._body
+				key body.data
+				self.key = []
+				net._ws_append self.key:mut key body.size
+			elif kind == 90
+				self._ready:pass
+				ret
+			elif kind == 69
+				fail self._refusal
+			else
+				self._strange:pass
+
+	// Answers whatever the server asks for until it lets us in.
+	fn:safe:cut _prove self:mut until(int)
+		scram(option<_PgScram>) none
+		loop
+			kind self._next:pass:safe until
+			if kind == 69
+				fail self._refusal
+			if kind != 82
+				self._strange:pass
+			body self._body
+			asked body._int32:pass
+			rest _clean_text (_at body.data 4) (body.size - 4)
+			out(list<u8>) []
+			place _pg_begin out:mut 112
+			if asked == 0
+				isDone true
+				match scram
+					some one -> isDone = one.isProved
+					none -> pass
+				if !isDone
+					self._strange:pass
+				ret
+			elif asked == 3
+				self._may_tell:pass
+				password self._password:pass
+				_pg_text out:mut password
+			elif asked == 5
+				self._may_tell:pass
+				salt body._take:pass 4
+				password self._password:pass
+				inner _pg_md5 "{password}{self.address.user}" salt 0
+				_pg_text out:mut "md5{_pg_md5 inner salt 4}"
+			elif asked == 10 and scram.is_none
+				if !((rest split "\u{0}") has "SCRAM-SHA-256")
+					fail Error.IO "PostgreSQL: the library knows none of the sign-in methods of the server"
+				one _pg_scram_new:pass
+				_pg_text out:mut "SCRAM-SHA-256"
+				_pg_int32 out:mut (_PG_NO_BINDING.len + one.said.len)
+				net._ws_append out:mut _PG_NO_BINDING.data _PG_NO_BINDING.len
+				net._ws_append out:mut one.said.data one.said.len
+				scram = some one:own
+			elif asked == 11 or asked == 12
+				password self._password:pass
+				match scram:mut
+					none -> self._strange:pass
+					some one
+						if asked == 12
+							one._check:pass rest
+							next
+						answer one._answer:pass:safe rest password until
+						net._ws_append out:mut answer.data answer.len
+			else
+				fail Error.IO "PostgreSQL: the server demands a sign-in method that the library does not know (number {asked}); the known ones are trust, password, md5 and scram-sha-256"
+			_pg_end out:mut place
+			self._say:pass:safe out until
+
+	// Neither the password nor what could be used instead of it goes over somebody else's wires for all to read.
+	fn:safe _may_tell self:ref
+		if self.conn.tls.is_none and !(_pg_is_near self.conn)
+			fail Error.IO "PostgreSQL: {self.conn.peer}: the server asks for the password in the open, and the connection is not encrypted; sslmode=verify-full or scram-sha-256 sign-in is needed"
+
+	fn:safe _password self:ref -> str
+		match self.address.password
+			some text
+				if text has "\u{0}"
+					fail Error.Decode "PostgreSQL: there is a zero character in the password"
+				// The server has hashed it in its canonical form.
+				ret text.normalize
+			none -> fail Error.IO "PostgreSQL: the server needs a password, and there is none in the address or in PGPASSWORD"
+
+	// The server waits for the next statement.
+	fn:safe _ready self:mut
+		body self._body
+		status body._byte:pass
+		if status != 73 and status != 84 and status != 69
+			self._strange:pass
+		self.status = status
+		self.isBusy = false
+		self.stage = _PG_OVER
+		self._skip
+		// After a big answer the room for it is given back.
+		if self.conn.data.cap > 1048576 and self.conn._ready == 0
+			self.conn.data = []
+			self.conn.from = 0
+
+	// ---- Statements ----
+
+	// Sends a statement whose places are `$1`, `$2` and so on. No more than `most` rows are asked for, zero for all.
+	fn:safe:cut _ask self:mut text(str):ref params(list<SynxValue>):ref most(int) until(int)
+		if self._is_lost
+			fail Error.IO "PostgreSQL: the connection is lost, open a new one"
+		out(list<u8>) []
+		_pg_put_query:pass out:mut text params most
+		self.columns = []
+		self.cells = []
+		self.taken = 0
+		self.changed = 0
+		self.stage = _PG_PARSED
+		self.isBusy = true
+		self._say:pass:safe out until
+
+	// Reads on to the next row; false when there are no more, and then the connection is free again.
+	fn:safe:cut _row self:mut until(int) -> bool
+		loop
+			kind self._next:pass:safe until
+			if kind == 69
+				wrong self._refusal
+				self.stage = _PG_OVER
+				drop (self._finish:safe until)
+				fail wrong
+			if kind == 49 and self.stage == _PG_PARSED
+				self.stage = _PG_BOUND
+			elif kind == 50 and self.stage == _PG_BOUND
+				self.stage = _PG_ABOUT
+			elif kind == 84 and self.stage == _PG_ABOUT
+				self._read_columns:pass
+				self.stage = _PG_ROWS
+			elif kind == 110 and self.stage == _PG_ABOUT
+				self.stage = _PG_NO_ROWS
+			elif kind == 68 and self.stage == _PG_ROWS
+				if self.taken > _PG_MOST_ANSWER
+					fail Error.Range "PostgreSQL: the answer is larger than 256 MiB: take it in parts, with LIMIT"
+				self._read_cells:pass
+				ret true
+			elif self.stage != _PG_ROWS and self.stage != _PG_NO_ROWS
+				self._strange:pass
+			elif kind == 67 or kind == 115 or kind == 73
+				if kind == 67
+					self._read_tag:pass
+				self.stage = _PG_OVER
+				self._finish:pass:safe until
+				ret false
+			elif kind == 71 or kind == 87
+				self.stage = _PG_COPIES
+				fail Error.IO "PostgreSQL: COPY … FROM STDIN is not supported"
+			elif kind == 72
+				fail Error.IO "PostgreSQL: COPY … TO STDOUT is not supported"
+			else
+				self._strange:pass
+
+	// After the last word about a statement there can still be an error: what is checked at the end of a transaction.
+	fn:safe:cut _finish self:mut until(int)
+		wrong(option<Error>) none
+		loop
+			kind self._next:pass:safe until
+			if kind == 90
+				self._ready:pass
+				match wrong:own
+					some why -> fail why
+					none -> ret
+			if kind != 69
+				self._strange:pass
+			wrong = some self._refusal
+
+	fn:safe _read_columns self:mut
+		body self._body
+		count body._int16:pass
+		for _ in 1..count
+			name body._text:pass
+			body._take:pass 6
+			type body._int32:pass
+			body._take:pass 8
+			self.columns add (_PgColumn name:own type)
+
+	fn:safe _read_cells self:mut
+		body self._body
+		count body._int16:pass
+		if count != self.columns.len
+			self._strange:pass
+		self.cells.len = 0
+		for _ in 1..count
+			size body._int32:pass
+			self.cells._push body.at
+			self.cells._push size
+			if size != -1
+				body._take:pass size
+		if body.at != body.size
+			self._strange:pass
+
+	// `INSERT 0 5`, `UPDATE 5`, `CREATE TABLE`: the number at the end counts rows.
+	fn:safe _read_tag self:mut
+		body self._body
+		text body._text:pass
+		words text split " "
+		last words.(words.len - 1) or ""
+		count _http_number last 0 last.len 9000000000000000000
+		if count > 0 and !(" SELECT FETCH MOVE " has " {words.0 or ""} ")
+			self.changed = count
+
+	// Whoever has given a statement and goes away before the end of the answer comes here, a cancelled task as well.
+	fn:cut _settle self:mut
+		if !self.isBusy or self._is_lost
+			ret
+		match self._calm:safe (_os_now + 2000000000)
+			ok _ -> pass
+			err _ -> self._lose
+
+	fn:safe:cut _calm self:mut until(int)
+		if self.isHalf
+			fail _pg_strange
+		// The end may be here already, or nearly so.
+		if self.stage >= _PG_ROWS and self.stage != _PG_COPIES
+			match self._drain:safe (_os_now + 20000000)
+				ok _ -> ret
+				err wrong
+					if wrong.code != "Timeout"
+						fail wrong
+		out(list<u8>) []
+		if self.stage == _PG_COPIES
+			place _pg_begin out:mut 102
+			_pg_text out:mut "COPY is not supported"
+			_pg_end out:mut place
+			_pg_end out:mut (_pg_begin out:mut 83)
+			self._say:pass:safe out until
+			self._drain:pass:safe until
+			ret
+		self._call_off:pass:safe until
+		if self._drain:pass:safe until
+			ret
+		// The server had finished before it heard that. One more round, so that what comes next is not called off instead.
+		_pg_end out:mut (_pg_begin out:mut 83)
+		self.isBusy = true
+		self._say:pass:safe out until
+		self._drain:pass:safe until
+
+	// Reads the rest of an answer and forgets it; true when the server says that it has been called off.
+	fn:safe:cut _drain self:mut until(int) -> bool
+		isHeard false
+		loop
+			kind self._next:pass:safe until
+			if kind == 90
+				self._ready:pass
+				ret isHeard
+			if kind == 69
+				drop self._refusal
+				isHeard = isHeard or self.code == "57014"
+
+	// A server listens to one statement at a time, so a second connection tells it to stop the first one. It answers
+	// nothing and hangs up as soon as it has passed that on.
+	fn:safe:cut _call_off self:ref until(int)
+		conn _pg_dial:pass:safe self.address until
+		out(list<u8>) []
+		place _pg_begin out:mut 0
+		_pg_int32 out:mut 80877102
+		net._ws_append out:mut self.key.data self.key.len
+		_pg_end out:mut place
+		conn._send:pass:safe out.data out.len until
+		loop
+			match conn._fill:safe until
+				ok isMore
+					if !isMore
+						ret
+					conn.data.len = 0
+				// A server on Windows hangs up without a goodbye.
+				err wrong
+					if wrong.code == "Timeout"
+						fail wrong
+					ret
+
+	// ---- In a pool ----
+
+	// Whoever gets the connection next must find nothing of what its last user has left: settings, temporary tables, locks.
+	// Nobody waits for the answer now.
+	fn:safe:cut _clean self:mut until(int)
+		out(list<u8>) []
+		place _pg_begin out:mut 81
+		_pg_text out:mut "DISCARD ALL"
+		_pg_end out:mut place
+		self.isBusy = true
+		self.stage = _PG_OVER
+		self._say:pass:safe out until
+
+	// Whether the connection has been cleaned and still lives.
+	fn:cut _is_fit self:mut until(int) -> bool
+		if self._is_lost
+			ret false
+		if !(_is_same self.home _my_worker)
+			if !(_os_net_move self.conn.socket)
+				ret false
+			self.home = _my_worker
+		self.code = ""
+		if self.isBusy
+			match self._drain:safe until
+				ok _ -> pass
+				err _ -> ret false
+		ret self.code.len == 0 and self.conn._ready == 0 and (_os_net_is_fresh self.conn.socket)
+
+	// ---- Values ----
+
+	// A value of the current row; what is not a number, a flag or bytes is the text that the server writes.
+	fn:safe _cell self:ref at(int) wanted(str):ref -> SynxValue
+		from _load (_at self.cells.data (at * 2))
+		size _load (_at self.cells.data (at * 2 + 1))
+		if size < 0
+			ret SynxValue.Null
+		column _ref (_at self.columns.data at)
+		data _at self.conn._start (from + 5)
+		if (_utf8_until data size) < size
+			fail Error.Decode "column {at + 1}: the text is not UTF-8"
+		text _view data size
+		type column.type
+		if type == 16
+			ret SynxValue.Bool (text == "t")
+		if type == 20 or type == 21 or type == 23 or type == 26
+			ret SynxValue.Integer (int.parse:pass text)
+		if type == 700 or type == 701 or (type == 1700 and wanted == "a number")
+			ret SynxValue.Float (_pg_float:pass text)
+		if type == 17
+			// Every byte becomes a value of 32 bytes on its way.
+			if self.body > _PG_MOST_BYTES
+				fail Error.Range "PostgreSQL: there are more than 8 MiB of bytes in a row: read them in parts, with substring"
+			ret _pg_bytes:pass text
+		if type == 1700 and wanted == "an integer"
+			match int.parse:safe (_pg_whole text)
+				ok number -> ret SynxValue.Integer number
+				err _ -> pass
+		ret SynxValue.Text (_str_of data size)
+
+	// The rest of an answer that is nearly over.
+	fn:safe:cut _rest self:mut until(int)
+		while self._row:pass:safe until
+			pass
+
+// Brings the connection to order when the function around it ends, however that happens.
+struct _PgTurn
+	pg(ptr<_Pg>)
+
+impl Drop for _PgTurn
+	fn drop self:mut
+		(_ref_mut self.pg)._settle
+
+fn:safe _pg_float text(str):ref -> float
+	match text
+		"NaN" -> ret 0.0 / 0.0
+		"Infinity" -> ret 1.0 / 0.0
+		"-Infinity" -> ret -1.0 / 0.0
+		_ -> ret float.parse:pass text
+
+// `12.00` is a whole number too: sums of `numeric` look like that.
+fn _pg_whole text(str):ref -> str
+	point _http_find text 46 0 text.len
+	end text.len
+	while end > point + 1 and (text._byte (end - 1)) == 48
+		end -= 1
+	if end == point + 1
+		end = point
+	ret _http_cut text 0 end
+
+// `\x0fa0`, or, as the server may be told to write, letters as they are and other bytes as `\ooo`.
+fn:safe _pg_bytes text(str):ref -> SynxValue
+	made _list_new<SynxValue> 0
+	at 0
+	if text.starts "\\x"
+		at = 2
+		made._reserve (text.len / 2)
+		while at < text.len
+			high _http_hex (text._byte at)
+			low _http_hex (text._byte ((at + 1) min (text.len - 1)))
+			if high < 0 or low < 0 or at + 1 == text.len
+				fail _pg_strange
+			made._push (SynxValue.Integer (high * 16 + low))
+			at += 2
+		ret SynxValue.List made
+	while at < text.len
+		byte _cast<int, u8> (text._byte at)
+		at += 1
+		if byte == 92
+			if at < text.len and (text._byte at) == 92
+				at += 1
+			else
+				byte = _pg_octal text at
+				at += 3
+				if byte < 0
+					fail _pg_strange
+		made._push (SynxValue.Integer byte)
+	ret SynxValue.List made
+
+fn _pg_octal text(str):ref from(int) -> int
+	made 0
+	for at in from..(from + 2)
+		if at >= text.len or (text._byte at) < 48 or (text._byte at) > 55
+			ret -1
+		made = made * 8 + (_cast<int, u8> (text._byte at)) - 48
+	if made > 255
+		ret -1
+	ret made
+
+// ---- Parameters ----
+
+// The most that the server takes in one message.
+_PG_MOST_ASKED:const 1073741823
+
+// A parameter is of the same type as the same thing written in the text of a query would be: a whole number is `int4`
+// or `int8`, one with a point is `numeric`, and a text gets its type from the place where it stands.
+fn _pg_type_of value(SynxValue):ref -> int
+	match value
+		SynxValue.Bool _ -> ret 16
+		SynxValue.Integer number
+			if number < -2147483648 or number > 2147483647
+				ret 20
+			ret 23
+		SynxValue.Float number
+			if number - number != 0.0
+				ret 701
+			ret 1700
+		SynxValue.List _ -> ret 17
+		_ -> ret 0
+
+fn:safe _pg_put_value to(list<u8>):mut value(SynxValue):ref at(int)
+	text ""
+	match value
+		SynxValue.Null
+			_pg_int32 to:mut -1
+			ret
+		SynxValue.Bool flag
+			text = "f"
+			if flag
+				text = "t"
+		SynxValue.Integer number -> text = "{number}"
+		SynxValue.Float number
+			text = "{number}"
+			if number != number
+				text = "NaN"
+			elif number - number != 0.0
+				text = "Infinity"
+				if number < 0.0
+					text = "-Infinity"
+		SynxValue.Text given
+			if given has "\u{0}"
+				fail Error.Convert "parameter {at}: PostgreSQL does not store a zero character in text"
+			if given.len > _PG_MOST_ASKED
+				fail _pg_too_big
+			_pg_int32 to:mut given.len
+			net._ws_append to:mut given.data given.len
+			ret
+		SynxValue.List items
+			if items.len > _PG_MOST_ASKED
+				fail _pg_too_big
+			_pg_int32 to:mut items.len
+			to._reserve items.len
+			for item:ref in items
+				byte item.as_int or -1
+				if byte < 0 or byte > 255
+					fail Error.Convert "parameter {at}: a list may only hold bytes 0..255"
+				to._push (_cast<u8, int> byte)
+			ret
+		SynxValue.Record _ -> fail Error.Convert "parameter {at}: a record cannot be an SQL value"
+	_pg_int32 to:mut text.len
+	net._ws_append to:mut text.data text.len
+
+fn:cold _pg_too_big -> Error
+	ret Error.Range "PostgreSQL: the query with its parameters is larger than 1 GiB"
+
+// The whole statement goes out at once: its text, its values, a question about the columns, a request to run it.
+fn:safe _pg_put_query to(list<u8>):mut text(str):ref params(list<SynxValue>):ref most(int)
+	if params.len > 65535
+		fail Error.Range "PostgreSQL: there can be no more than 65535 parameters"
+	place _pg_begin to:mut 80
+	to._push 0
+	_pg_text to:mut text
+	_pg_int16 to:mut params.len
+	for value:ref in params
+		_pg_int32 to:mut (_pg_type_of value)
+	_pg_end to:mut place
+	place = _pg_begin to:mut 66
+	to._push 0
+	to._push 0
+	_pg_int16 to:mut params.len
+	for value:ref in params
+		format 0
+		if (_pg_type_of value) == 17
+			format = 1
+		_pg_int16 to:mut format
+	_pg_int16 to:mut params.len
+	at 0
+	for value:ref in params
+		at += 1
+		_pg_put_value:pass to:mut value at
+	// All the columns as text.
+	_pg_int16 to:mut 0
+	if to.len > _PG_MOST_ASKED
+		fail _pg_too_big
+	_pg_end to:mut place
+	place = _pg_begin to:mut 68
+	to._push 80
+	to._push 0
+	_pg_end to:mut place
+	place = _pg_begin to:mut 69
+	to._push 0
+	_pg_int32 to:mut most
+	_pg_end to:mut place
+	_pg_end to:mut (_pg_begin to:mut 83)

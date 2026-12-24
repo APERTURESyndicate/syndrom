@@ -1,0 +1,187 @@
+// The literals of `:regex` and `:sql`. The library that will use them reads them while the program is built.
+use std/text
+use diag
+use table
+use parse/ast
+use parse/literal_place as spots
+use sema/defs as d
+use sema/hir
+use sema/program as p
+use sema/types as t
+use check/calls
+use check/cx
+use check/values
+
+// What stands for `{…}` in the text of a query while it is looked through: a value and a quoted name.
+VALUE_MARK:const "\u{0}"
+NAME_MARK:const "\u{1}"
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+COLON:const 58
+
+// Where the byte stands for the first time; the end of the text when it does not.
+fn byte_place where(str) wanted(int) -> int
+	at 0
+	while at < where.bytes and (where.byte at or 0) != wanted
+		at += 1
+	ret at
+
+fn ask_text s(p.Program):mut path(str) name(str) about(hir.Hir):own -> result<str, diag.Wrong>
+	span about.span
+	call values.call_in s path name [] [(cx.look s:mut about:own)] span
+	answer p.evaluate:pass s:mut call s.cx.types.module
+	match answer.kind
+		hir.HirKind.Str said -> ret ok (said clone)
+		_ -> ret err (wrong "E4001" span "bug in the compiler: {name} returned no text")
+
+// The ready-made automaton lies in the program; at run time it is only copied.
+fn:pub regex_of s(p.Program):mut init(option<shared<ast.Expr>>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	match init
+		some it -> ret regex_from s:mut it span
+		none -> ret err (wrong "E1101" span "the `:regex` marker needs a pattern: num_re:regex raw \"\\d+\"")
+
+// `raw "a{2}"` without `raw`: the number would be a value put into the text.
+fn count_in it(ast.Expr) -> option<diag.Span>
+	match it.kind
+		ast.ExprKind.Str parts _
+			for part:ref in parts
+				match part
+					ast.StrPart.Code inner place
+						match inner.kind
+							ast.ExprKind.Int _ -> ret some place
+							_ -> pass
+					_ -> pass
+		_ -> pass
+	ret none
+
+fn regex_from s(p.Program):mut it(ast.Expr) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	match (count_in it)
+		some place -> ret err (wrong "E4001" place "a repeat count reads as interpolation here: write `raw \"a{{2}}\"` or `\"a{{{{2}}}}\"`")
+		none -> pass
+	module s.cx.types.module
+	written calls.value_for:pass s:mut it (cx.str_type s) "a `:regex` pattern" none
+	pattern p.evaluate:pass s:mut written module
+	read values.call_in s "std/regex" "_regex_parts" [] [(cx.look s:mut pattern:own)] span
+	parts parts_of:pass s:mut read it.span
+	problem ask_text:pass s:mut "std/regex" "_regex_problem" (hir.copy parts)
+	if problem != ""
+		ret err (wrong_pattern it problem)
+	ret ok (values.call_in s "std/regex" "_regex_of" [] [(cx.look s:mut parts:own)] span)
+
+fn parts_of s(p.Program):mut read(hir.Hir) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	match (p.evaluate s:mut read s.cx.types.module)
+		ok parts -> ret ok parts:own
+		err why
+			// Computing at build time was stopped by its limits, not by a mistake.
+			found diag.taken why:own
+			if found.message has "stopped: more than "
+				ret err (wrong "E4001" span "the pattern is too big to be compiled together with the program: compile it at run time with `regex.compile:safe`")
+			ret err (diag.Wrong (box found:own))
+
+// `pattern, character 5: …` points at the character itself when the pattern is written down as it is.
+fn wrong_pattern it(ast.Expr) problem(str) -> diag.Wrong
+	head "pattern, character "
+	if !(problem starts head)
+		ret wrong "E4001" it.span (problem clone)
+	rest problem.cut head.bytes problem.bytes or ""
+	colon byte_place rest COLON
+	number (rest.cut 0 colon or "") to_int or 0
+	match it.kind
+		ast.ExprKind.Str parts _
+			if (values.plain_text parts).is_some and number > 0
+				message rest.cut (colon + 2) rest.bytes or ""
+				ret wrong "E4001" (spots.place_in it (number - 1)) "pattern: {message}"
+		_ -> pass
+	ret wrong "E4001" it.span (problem clone)
+
+fn:pub sql_of s(p.Program):mut init(option<shared<ast.Expr>>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	match init
+		some it
+			match it.kind
+				ast.ExprKind.Str parts isRaw -> ret sql_query s:mut it parts isRaw
+				_ -> ret err (wrong "E2101" it.span "a `:sql` query is a string written right in the code: only there do interpolations become parameters; for text built at run time use `db.sql:safe text params`")
+		none -> ret err (wrong "E1101" span "the `:sql` marker needs a query: q:sql \"SELECT name FROM players WHERE id = {{id}}\"")
+
+// A plain literal is a query without parameters; in one with `{…}` the author has to say that they are parameters.
+fn:pub sql_literal s(p.Program):mut it(ast.Expr) parts(list<ast.StrPart>) isRaw(bool) -> result<hir.Hir, diag.Wrong>
+	for part:ref in parts
+		match part
+			ast.StrPart.Code _ place -> ret err (wrong "E2101" place "an interpolation in an ordinary string is a part of the text, not a parameter: build the query with the marker, `q:sql \"… {{id}}\"`, and pass `q`")
+			_ -> pass
+	ret sql_query s:mut it parts isRaw
+
+struct SqlValue
+	place(hir.Hir)
+	isName(bool)
+
+fn sql_query s(p.Program):mut it(ast.Expr) parts(list<ast.StrPart>) isRaw(bool) -> result<hir.Hir, diag.Wrong>
+	span it.span
+	seen ""
+	own ""
+	texts(list<ast.StrPart>) []
+	params(list<hir.Hir>) []
+	for part:ref in parts
+		match part
+			ast.StrPart.Text said _ _
+				seen add said
+				own add said
+				texts add (part clone)
+			ast.StrPart.Code inner _
+				value sql_value:pass s:mut inner
+				if value.isName
+					seen add NAME_MARK
+					texts add (part clone)
+				else
+					seen add VALUE_MARK
+					texts add (ast.StrPart.Text "?" "?" span)
+					params add (mem_place value:own)
+	if (own has VALUE_MARK) or (own has NAME_MARK)
+		ret err (wrong "E1001" span "the query has a control character in it")
+	check_sql:pass s:mut it seen
+	shown p.expr:pass s:mut (ast.Expr span (ast.ExprKind.Str texts:own isRaw) false) (some (cx.str_type s))
+	made(list<hir.Hir>) []
+	for place:own in params:own
+		made add (sql_param s:mut place:own)
+	given [shown:own]
+	given add (values.collection:pass s:mut "list" (cx.lang_type s "synxvalue" []) made:own span)
+	ret ok (values.call_in s "std/db" "_sql_query" [] given:own span)
+
+fn mem_place value(SqlValue):own -> hir.Hir
+	match value:own
+		SqlValue place _ -> ret place:own
+
+fn check_sql s(p.Program):mut it(ast.Expr) seen(str) -> result<unit, diag.Wrong>
+	problem ask_text:pass s:mut "std/db" "_sql_problem" (cx.str_at s seen it.span)
+	if problem == ""
+		ret ok
+	cut_ byte_place problem 1
+	at (problem.cut 0 cut_ or "") to_int or -1
+	message problem.cut (cut_ + 1) problem.bytes or ""
+	span it.span
+	if at >= 0
+		span = spots.place_in it at
+	ret err (wrong "E7001" span "SQL: {message}")
+
+fn sql_value s(p.Program):mut it(ast.Expr) -> result<SqlValue, diag.Wrong>
+	place cx.bare s:mut (p.expr:pass s:mut it none)
+	if (t.is_error place.type)
+		ret err (diag.quiet place.span)
+	if (t.is_adt place.type t.Lang.Sqlname)
+		ret ok (SqlValue place:own true)
+	if !(cx.has s:mut place.type "_sqlvalue")
+		if (t.is_result place.type)
+			cx.reject_wrapped:pass s place "an SQL parameter needs the value itself"
+		known "numbers, bool, str, list<u8> and options of these work"
+		if (t.is_int place.type)
+			known = "an integer in SQL is at most an `int`, convert it with `to_int:safe`"
+		ret err (wrong "E2101" it.span "`{cx.show s place.type}` cannot be an SQL parameter: {known}")
+	ret ok (SqlValue place:own false)
+
+fn sql_param s(p.Program):mut place(hir.Hir):own -> hir.Hir
+	type place.type clone
+	span place.span
+	id d.lang_method s.defs "_sqlvalue" "_to_sql"
+	given [(cx.look s:mut place:own)]
+	ret hir.make (hir.HirKind.Call id [type:own] given:own) (cx.lang_type s "synxvalue" []) span

@@ -1,0 +1,121 @@
+// Arithmetic exactly as the machine code does it, where one operation of the language is not enough.
+use std/math
+use wide
+use interp/code as vm
+use sema/types as t
+
+// The nearest whole number between the two; what is not a number gives zero.
+fn:pub int_of value(float) min(int) max(int) -> int
+	if value != value
+		ret 0
+	if value <= min.to_float
+		ret min
+	if value >= max.to_float
+		ret max
+	ret (math.trunc value).to_int or 0
+
+HALF:const 9223372036854775808.0
+HALF_INT:const 9223372036854775807
+
+fn:pub u64_of value(float) -> u64
+	if !(value > 0.0)
+		ret 0
+	if value >= HALF * 2.0
+		ret 18446744073709551615
+	if value < HALF
+		ret ((math.trunc value).to_int or 0).to_u64 or 0
+	ret (((math.trunc value) - HALF).to_int or 0).to_u64 or 0 + 9223372036854775808
+
+// The nearest number of 32 bits, rounded only once: a bit that stands for all the lost ones decides a tie.
+
+fn:pub short_of value(int) -> float
+	if value >= 0
+		ret short_of_u64 (value.to_u64 or 0)
+	if value == -HALF_INT - 1
+		ret -HALF
+	ret -(short_of_u64 ((-value).to_u64 or 0))
+
+fn:pub short_of_u64 value(u64) -> float
+	if value < 9007199254740992
+		ret value.to_float.to_f32.to_float
+	rest(u64) 0
+	if value % 2048 != 0
+		rest = 1
+	ret (((value / 2048) bit_or rest).to_float * 2048.0).to_f32.to_float
+
+// What a limit makes of a number: nothing when the computation has to stop.
+
+fn:pub limited_int rule(vm.Limit) value(int) -> option<int>
+	if value >= rule.min and value <= rule.max
+		ret some value
+	match (limited rule.limit (wide.of value))
+		some got -> ret some (wide.low_int got)
+		none -> ret none
+
+fn:pub limited_u64 rule(vm.Limit) value(u64) -> option<u64>
+	match (limited rule.limit (wide.of_u64 value))
+		some got -> ret wide.to_u64 got
+		none -> ret none
+
+fn limited limit(t.Limit) value(wide.Wide) -> option<wide.Wide>
+	min whole_of limit.min
+	max whole_of limit.max
+	isAbove !(is_less value min)
+	if isAbove and !(is_less_than max value)
+		ret some value
+	match limit.mode
+		t.LimitMode.Strict -> ret none
+		t.LimitMode.Clamp
+			if isAbove
+				ret max
+			ret min
+		t.LimitMode.Wrap
+			match min
+				some low
+					match max
+						some high
+							size wide.add (wide.sub high low) (wide.of 1)
+							rest wide.rem (wide.sub value low) size
+							ret some (wide.add (wide.rem (wide.add rest size) size) low)
+						none -> ret none
+				none -> ret none
+
+fn whole_of border(option<t.Scalar>) -> option<wide.Wide>
+	match border
+		some value
+			match value
+				t.Scalar.Int whole -> ret some whole
+				_ -> ret none
+		none -> ret none
+
+fn is_less value(wide.Wide) border(option<wide.Wide>) -> bool
+	match border
+		some known -> ret wide.less value known
+		none -> ret false
+
+fn is_less_than border(option<wide.Wide>) value(wide.Wide) -> bool
+	match border
+		some known -> ret wide.less known value
+		none -> ret false
+
+fn:pub limited_float limit(t.Limit) value(float) -> option<float>
+	min fraction_of limit.min
+	max fraction_of limit.max
+	isAbove min.is_none or value >= (min or 0.0)
+	if isAbove and (max.is_none or value <= (max or 0.0))
+		ret some value
+	match limit.mode
+		t.LimitMode.Clamp
+			if isAbove
+				ret max
+			ret min
+		_ -> ret none
+
+fn fraction_of border(option<t.Scalar>) -> option<float>
+	match border
+		some value
+			match value
+				t.Scalar.Float number -> ret some number
+				t.Scalar.Int whole -> ret some (wide.to_float whole)
+				_ -> ret none
+		none -> ret none

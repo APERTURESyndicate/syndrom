@@ -1,0 +1,85 @@
+// The calls to the system that std/db needs: files that one writer holds.
+extern "c" "libc"
+	fn flock file(i32) what(i32) -> i32
+	fn ftruncate file(i32) size(int) -> i32
+	fn unlink path(ptr<u8>) -> i32
+	fn rename from(ptr<u8>) to(ptr<u8>) -> i32
+	fn fchmod file(i32) mode(u32) -> i32
+	fn fchown file(i32) owner(u32) group(u32) -> i32
+
+// Locks belong to those who ask for them: other programs may still read.
+fn:safe _os_db_hold path(str):ref -> ptr<u8>
+	file _os_open:pass path 0xC0000000 4
+	loop
+		if (flock (_os_number file) 6) == 0
+			ret file
+		code _os_code
+		if code == 4
+			next
+		_os_close file
+		if code == (_cast<u32, i32> _sys_AGAIN)
+			fail Error.IO "{path}: the store is already open for writing"
+		fail _os_error path code
+
+// Whoever had the lock before removes the file, so the one that was opened here may be gone from its place by now.
+fn:safe _os_db_lock path(str):ref -> ptr<u8>
+	loop
+		file _os_db_hold:pass path
+		if _os_is_at (_os_number file) path
+			ret file
+		_os_close file
+
+fn _os_db_unlock lock(ptr<u8>) path(str):ref
+	named _os_path path
+	unlink named.items.data
+	_os_close lock
+
+fn:safe _os_db_file path(str):ref -> ptr<u8>
+	ret _os_db_hold:pass path
+
+fn:safe _os_db_cut file(ptr<u8>) path(str):ref size(int)
+	if (ftruncate (_os_number file) size) != 0
+		fail _os_error path _os_code
+	drop (_os_io_seek:pass file path size 0)
+
+// Puts one file in the place of another in one step, and waits until that is on the disk.
+fn:safe _os_db_replace from(str):ref to(str):ref
+	source _os_path from
+	target _os_path to
+	if (rename source.items.data target.items.data) != 0
+		fail _os_error to _os_code
+	_os_db_named:pass to
+
+// Waits until the name of a file is on the disk: a crash may leave a file that no folder knows.
+fn:safe _os_db_named path(str):ref
+	folder _os_open:pass (_os_db_folder path) 0x80000000 3
+	drop (_sys_sync (_os_number folder))
+	_os_close folder
+
+// Gives a new file the owner and the rights of the one whose place it will take.
+fn _os_db_alike from(ptr<u8>) to(ptr<u8>)
+	old _sys_stat_file (_os_number from)
+	number _os_number to
+	made _sys_stat_file number
+	if old.mode == 0
+		ret
+	if made.owner != old.owner or made.group != old.group
+		fchown number old.owner old.group
+	fchmod number (_cast<u32, int> (_and old.mode 0x1FF))
+
+fn _os_db_folder path(str):ref -> str
+	at path.len - 1
+	while at > 0 and (path._byte at) != 47
+		at -= 1
+	if at > 0
+		ret _str_of path.data at
+	if (path._byte 0) == 47
+		ret "/"
+	ret "."
+
+fn _os_db_cstr data(ptr<u8>) -> str
+	ret _os_text data
+
+fn:safe _os_db_ready
+	if !(_os_has_library _sys_LIBSQLITE)
+		fail Error.IO "a database needs the SQLite library: {_sys_LIBSQLITE}"

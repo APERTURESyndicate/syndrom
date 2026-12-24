@@ -1,0 +1,147 @@
+// The bounds of a limit are read before any type is checked, so they are worked out on the tree itself.
+use diag
+use wide
+use parse/ast
+use sema/defs as d
+use sema/reader
+use sema/types as t
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+fn:pub read_const<R:reader.Reader> r(R):mut defs(d.Defs) it(ast.Expr) type(t.Type) module(int) -> result<t.Scalar, diag.Wrong>
+	ret fitted defs (evaluate:pass r:mut defs it module []) type it.span
+
+// `array<int, SIZE>`.
+fn:pub read_size<R:reader.Reader> r(R):mut defs(d.Defs) id(int) -> result<int, diag.Wrong>
+	it d.const_at defs id
+	busy(list<str>) []
+	size fitted:pass defs (named:pass r:mut defs it.name it.module busy it.span) (t.int_type) it.span
+	match size
+		t.Scalar.Int value
+			match (wide.to_int value)
+				some count
+					if count >= 0
+						ret ok count
+				none -> pass
+		_ -> pass
+	ret err (wrong "E2101" it.span "the size of the array {it.name} is an integer from zero")
+
+fn fitted defs(d.Defs) value(t.Scalar) type(t.Type) span(diag.Span) -> result<t.Scalar, diag.Wrong>
+	if (t.is_float type)
+		match value
+			t.Scalar.Int whole
+				if !(wide.is_exact whole)
+					ret err (wrong "E2101" span "number `{wide.show whole}` cannot be represented exactly in a float")
+				ret ok (t.Scalar.Float (wide.to_float whole))
+			_ -> ret ok value
+	match value
+		t.Scalar.Int whole
+			match type
+				t.Type.Int bits isSigned
+					range t.int_range bits isSigned
+					if (wide.cmp whole range.min) < 0 or (wide.cmp whole range.max) > 0
+						ret err (wrong "E2101" span "number `{wide.show whole}` does not fit in `{d.show defs type}`")
+				_ -> pass
+			ret ok value
+		_ -> ret err (wrong "E2101" span "the bound `{t.show_scalar value}` is a float, but the type is `{d.show defs type}`")
+
+fn:pub init_of decl(ast.Stmt) -> option<ref ast.Expr>:ref<decl>
+	match decl.kind
+		ast.StmtKind.Decl it
+			match it.init
+				some init -> ret some init
+				none -> ret none
+		ast.StmtKind.Line _ init _ _
+			match init
+				some reading
+					match reading
+						ast.Reading.Fine expr -> ret some expr
+						_ -> ret none
+				none -> ret none
+		_ -> ret none
+
+fn is_arithmetic it(ast.Expr) -> bool
+	match it.kind
+		ast.ExprKind.Unary op arg -> ret op == ast.UnaryOp.Neg and (is_arithmetic arg)
+		ast.ExprKind.Binary _ left right -> ret (is_arithmetic left) and (is_arithmetic right)
+		ast.ExprKind.Int _ -> ret true
+		ast.ExprKind.Float _ _ -> ret true
+		ast.ExprKind.Name _ -> ret true
+		_ -> ret false
+
+fn evaluate<R:reader.Reader> r(R):mut defs(d.Defs) it(ast.Expr) module(int) busy(list<str>) -> result<t.Scalar, diag.Wrong>
+	match it.kind
+		ast.ExprKind.Int value -> ret ok (t.Scalar.Int value)
+		ast.ExprKind.Float value _ -> ret ok (t.Scalar.Float value)
+		ast.ExprKind.Unary op arg
+			if op == ast.UnaryOp.Neg
+				value evaluate:pass r:mut defs arg module busy
+				match value
+					t.Scalar.Int whole -> ret ok (t.Scalar.Int (wide.negate whole))
+					t.Scalar.Float number -> ret ok (t.Scalar.Float (-number))
+					_ -> ret ok value
+		ast.ExprKind.Name name -> ret named r:mut defs name module busy it.span
+		ast.ExprKind.Binary op left right
+			a evaluate:pass r:mut defs left module busy
+			ret calculate op a (evaluate:pass r:mut defs right module busy) it.span
+		_ -> pass
+	ret err (wrong "E4001" it.span "a bound is a number known at build time")
+
+fn named<R:reader.Reader> r(R):mut defs(d.Defs) name(str) module(int) busy(list<str>) span(diag.Span) -> result<t.Scalar, diag.Wrong>
+	code "E2001"
+	match (d.module_at defs module).scope.(name)
+		some id
+			code = "E4001"
+			match (d.def_at defs id).kind
+				d.DefKind.Const number
+					match (d.const_at defs number).decl
+						some decl
+							match (init_of decl)
+								some init
+									if (is_arithmetic init)
+										if busy has name
+											ret err (wrong "E2001" span "constant `{name}` depends on itself")
+										inner busy clone
+										inner add (name clone)
+										ret evaluate r:mut defs init module inner
+								none -> pass
+						none -> pass
+					match (r.const_of:pass defs number)
+						some value -> ret ok value
+						none -> pass
+				_ -> pass
+		none -> pass
+	ret err (wrong code span "`{name}` is not a constant known at build time")
+
+fn number_of value(t.Scalar) -> float
+	match value
+		t.Scalar.Int whole -> ret wide.to_float whole
+		t.Scalar.Float number -> ret number
+		_ -> ret 0.0
+
+fn calculate op(ast.BinaryOp) left(t.Scalar) right(t.Scalar) span(diag.Span) -> result<t.Scalar, diag.Wrong>
+	match left
+		t.Scalar.Int a
+			match right
+				t.Scalar.Int b
+					if (op == ast.BinaryOp.Div or op == ast.BinaryOp.Rem) and (wide.is_zero b)
+						ret err (wrong "E2201" span "division by zero")
+					match op
+						ast.BinaryOp.Add -> ret ok (t.Scalar.Int (wide.add a b))
+						ast.BinaryOp.Sub -> ret ok (t.Scalar.Int (wide.sub a b))
+						ast.BinaryOp.Mul -> ret ok (t.Scalar.Int (wide.mul a b))
+						ast.BinaryOp.Div -> ret ok (t.Scalar.Int (wide.div a b))
+						ast.BinaryOp.Rem -> ret ok (t.Scalar.Int (wide.rem a b))
+						_ -> pass
+				_ -> pass
+		_ -> pass
+	a number_of left
+	b number_of right
+	match op
+		ast.BinaryOp.Add -> ret ok (t.Scalar.Float (a + b))
+		ast.BinaryOp.Sub -> ret ok (t.Scalar.Float (a - b))
+		ast.BinaryOp.Mul -> ret ok (t.Scalar.Float (a * b))
+		ast.BinaryOp.Div -> ret ok (t.Scalar.Float (a / b))
+		ast.BinaryOp.Rem -> ret ok (t.Scalar.Float (a % b))
+		_ -> ret err (wrong "E4001" span "`{ast.op_text op}` is not used in a bound")

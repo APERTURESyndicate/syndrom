@@ -1,0 +1,186 @@
+// The heap of a WebAssembly program: one piece of memory that grows at its end. Lists of free chunks by size, neighbours
+// that are both free become one.
+//
+// A chunk begins with a word: its size, a multiple of 16, bit 0 - it is in use, bit 1 - the one before it is in use.
+// The data after this word lies at a multiple of 16. A free chunk keeps the next and the previous one of its list right
+// after the word, and its size once more at its very end, where the chunk behind it can see it.
+extern "c" "runtime"
+	fn syn_heap -> ptr<int>
+	fn syn_heap_base -> int
+	fn syn_memory_end -> int
+	fn syn_memory_grow pages(int) -> bool
+
+// In the words of `syn_heap`: which lists have something, 64 in a word; the chunk of no size at the end; the lists.
+_HEAP_END:const 3
+_HEAP_LISTS:const 4
+
+fn:inline _heap_cell at(int) -> ptr<int>
+	ret _bit_cast<ptr<int>, int> at
+
+fn:inline _heap_get at(int) -> int
+	ret _load (_heap_cell at)
+
+fn:inline _heap_put at(int) value(int)
+	_store (_heap_cell at) value
+
+fn:inline _heap_word at(int) -> ptr<int>
+	ret _at syn_heap at
+
+// Up to 1024 bytes a list for every size, above four for every doubling.
+fn _heap_list size(int) -> int
+	if size < 1024
+		ret size / 16
+	log 63 - (_leading_zeros (_cast<u64, int> size))
+	ret 64 + (log - 10) * 4 + (_and (_shr size (log - 2)) 3)
+
+// Puts a free chunk into its list. The chunk before it is in use: free ones are joined first.
+fn _heap_add chunk(int) size(int)
+	_heap_put chunk (size + 2)
+	_heap_put (chunk + size - 8) size
+	behind chunk + size
+	_heap_put behind (_and (_heap_get behind) -3)
+	list _heap_list size
+	first _load (_heap_word (_HEAP_LISTS + list))
+	_heap_put (chunk + 8) first
+	_heap_put (chunk + 16) 0
+	if first != 0
+		_heap_put (first + 16) chunk
+	_store (_heap_word (_HEAP_LISTS + list)) chunk
+	bits _heap_word (list / 64)
+	_store bits (_or (_load bits) (_shl 1 (list % 64)))
+
+fn _heap_remove chunk(int) size(int)
+	after _heap_get (chunk + 8)
+	before _heap_get (chunk + 16)
+	if after != 0
+		_heap_put (after + 16) before
+	if before != 0
+		_heap_put (before + 8) after
+		ret
+	list _heap_list size
+	_store (_heap_word (_HEAP_LISTS + list)) after
+	if after == 0
+		bits _heap_word (list / 64)
+		_store bits (_and (_load bits) (_xor (_shl 1 (list % 64)) -1))
+
+// A free chunk of at least this size; 0 when there is none.
+fn _heap_find size(int) -> int
+	list _heap_list size
+	if size >= 1024
+		// The sizes in this list differ, so the first few are looked at.
+		chunk _load (_heap_word (_HEAP_LISTS + list))
+		tries 0
+		while chunk != 0 and tries < 16
+			if (_heap_get chunk) >= size
+				ret chunk
+			chunk = _heap_get (chunk + 8)
+			tries += 1
+		list += 1
+	word list / 64
+	bits(u64) _cast<u64, int> (_and (_load (_heap_word word)) (_shl (-1) (list % 64)))
+	while bits == 0
+		word += 1
+		if word == 3
+			ret 0
+		bits = _cast<u64, int> (_load (_heap_word word))
+	ret _load (_heap_word (_HEAP_LISTS + word * 64 + (_trailing_zeros bits)))
+
+// Makes the heap longer by at least so many bytes; false when the host gives no more.
+fn _heap_more size(int) -> bool
+	last _load (_heap_word _HEAP_END)
+	if last == 0
+		last = (_and (syn_heap_base + 15) -16) + 8
+		_heap_put last 3
+	end syn_memory_end
+	if end - 8 - last < size
+		// More than is asked for, so that this happens seldom.
+		wanted (size + 65544) max (end / 8)
+		pages (wanted + 65535) / 65536
+		if !(syn_memory_grow pages)
+			pages = (size + 65544 + 65535) / 65536
+			if !(syn_memory_grow pages)
+				ret false
+		end = syn_memory_end
+	added end - 8 - last
+	_heap_put last (added + 1 + (_and (_heap_get last) 2))
+	_heap_put (end - 8) 3
+	_store (_heap_word _HEAP_END) (end - 8)
+	_heap_free_chunk last
+	ret true
+
+fn:inline _heap_size bytes(int) -> int
+	ret (_and (bytes + 23) -16) max 32
+
+// Leaves `size` bytes of a chunk in use and gives back the rest of it.
+fn _heap_cut chunk(int) whole(int) size(int)
+	flags 1 + (_and (_heap_get chunk) 2)
+	if whole - size < 32
+		_heap_put chunk (whole + flags)
+		behind chunk + whole
+		_heap_put behind (_or (_heap_get behind) 2)
+		ret
+	_heap_put chunk (size + flags)
+	_heap_put (chunk + size) (whole - size + 3)
+	_heap_free_chunk (chunk + size)
+
+// Null when there is no memory.
+fn _heap_take bytes(int) -> ptr<u8>
+	if (_cast<u64, int> bytes) > 0xFFFF0000
+		ret _null<u8>
+	size _heap_size bytes
+	chunk _heap_find size
+	if chunk == 0
+		if !(_heap_more size)
+			ret _null<u8>
+		chunk = _heap_find size
+		if chunk == 0
+			ret _null<u8>
+	whole _and (_heap_get chunk) -16
+	_heap_remove chunk whole
+	_heap_cut chunk whole size
+	ret _bit_cast<ptr<u8>, int> (chunk + 8)
+
+fn _heap_give data(ptr<u8>)
+	_heap_free_chunk ((_bit_cast<int, ptr<u8>> data) - 8)
+
+fn _heap_free_chunk one(int)
+	chunk one
+	head _heap_get chunk
+	size _and head -16
+	if (_and head 2) == 0
+		before _heap_get (chunk - 8)
+		chunk -= before
+		_heap_remove chunk before
+		size += before
+	next_head _heap_get (chunk + size)
+	if (_and next_head 1) == 0
+		more _and next_head -16
+		_heap_remove (chunk + size) more
+		size += more
+	_heap_add chunk size
+
+// Gives the block another size, where it lies if there is room behind it.
+fn _heap_resize data(ptr<u8>) bytes(int) -> ptr<u8>
+	if (_cast<u64, int> bytes) > 0xFFFF0000
+		ret _null<u8>
+	chunk (_bit_cast<int, ptr<u8>> data) - 8
+	whole _and (_heap_get chunk) -16
+	size _heap_size bytes
+	if whole < size
+		behind chunk + whole
+		// The last block grows together with the memory.
+		if behind == (_load (_heap_word _HEAP_END)) and !(_heap_more (size - whole))
+			ret _null<u8>
+		head _heap_get behind
+		more _and head -16
+		if (_and head 1) != 0 or whole + more < size
+			fresh _heap_take bytes
+			if _is_null fresh
+				ret fresh
+			_copy_mem fresh data (whole - 8)
+			_heap_give data
+			ret fresh
+		_heap_remove behind more
+		whole += more
+	_heap_cut chunk whole size
+	ret data

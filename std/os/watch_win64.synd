@@ -1,0 +1,156 @@
+// The calls to Windows that watch a folder for std/fs.
+extern "c" "kernel32.dll"
+	fn CreateFileW path(ptr<u16>) access(u32) share(u32) security(ptr<u8>) mode(u32) flags(u32) like(ptr<u8>) -> ptr<u8>
+	fn CloseHandle file(ptr<u8>) -> i32
+	fn GetLastError -> u32
+	fn CreateEventW security(ptr<u8>) isManual(i32) isSet(i32) name(ptr<u8>) -> ptr<u8>
+	fn WaitForSingleObject handle(ptr<u8>) ms(u32) -> u32
+	fn ReadDirectoryChangesW folder(ptr<u8>) to(ptr<u32>) size(u32) isDeep(i32) filter(u32) got(ptr<u8>) order(ptr<u8>) done(ptr<u8>) -> i32
+	fn GetOverlappedResult file(ptr<u8>) order(ptr<u8>) got(u32):mut isWaiting(i32) -> i32
+	fn CancelIoEx file(ptr<u8>) order(ptr<u8>) -> i32
+
+// A folder under watch. What happens between two requests the system keeps with the handle, from the first request on.
+struct _os_fs_Watch
+	folder(ptr<u8>)
+	data(ptr<u32>)
+	isDeep(bool)
+	// A program without tasks has one request that is always waiting; a task makes its own each time.
+	event(ptr<u8>)
+	order(ptr<u64>)
+	isPending(bool)
+
+struct _os_fs_Change
+	name(str)
+	kind(str)
+
+fn _os_fs_watch_none -> _os_fs_Watch
+	ret _os_fs_Watch (_null<u8>) (_alloc<u32> 0) false (_null<u8>) (_alloc<u64> 0) false
+
+fn:safe _os_fs_watch path(str):ref isDeep(bool) queue(list<_os_fs_Change>):mut -> _os_fs_Watch
+	wide _os_fs_wide:pass path
+	// The list right on a folder; the flags let a folder be opened and read without waiting.
+	folder CreateFileW wide.items.data 1 7 (_null<u8>) 3 0x42000000 (_null<u8>)
+	if _os_is_absent folder
+		fail _os_error path GetLastError
+	watch _os_fs_Watch folder (_alloc<u32> 16384) isDeep (_null<u8>) (_alloc<u64> 0) false
+	match _os_fs_watch_start:safe watch:mut path queue:mut
+		ok _ -> ret watch
+		err wrong
+			_os_fs_watch_close watch:mut
+			fail wrong
+
+fn:safe _os_fs_watch_start watch(_os_fs_Watch):mut path(str):ref queue(list<_os_fs_Change>):mut
+	if _has_tasks
+		drop _here
+		if !(_os_port_add (_ref _my_worker).port watch.folder _ORDER)
+			fail _os_error path GetLastError
+		// Nobody waits yet: the request is there only to be the first.
+		drop (_os_fs_watch_order:pass watch:mut path 1 queue:mut)
+	else
+		watch.event = CreateEventW (_null<u8>) 1 0 (_null<u8>)
+		watch.order = _alloc<u64> 4
+		_zero_mem watch.order 4
+		_store (_at watch.order 3) (_bit_cast<u64, ptr<u8>> watch.event)
+		_os_fs_watch_ask:pass watch path (_ptr_cast<u8, u64> watch.order)
+		watch.isPending = true
+
+fn:safe _os_fs_watch_ask watch(_os_fs_Watch):ref path(str):ref order(ptr<u8>)
+	isDeep(i32) 0
+	if watch.isDeep
+		isDeep = 1
+	// Names, sizes and times of writing.
+	if (ReadDirectoryChangesW watch.folder watch.data 65536 isDeep 0x1B (_null<u8>) order (_null<u8>)) == 0
+		code GetLastError
+		fail _os_error path code
+
+// Adds what has happened to the queue; false when the time ran out with nothing. `until` is a moment, zero for as long
+// as it takes.
+fn:safe:cut _os_fs_watch_wait watch(_os_fs_Watch):mut path(str):ref until(int) queue(list<_os_fs_Change>):mut -> bool
+	if _has_tasks
+		ret _os_fs_watch_order:pass watch:mut path until queue:mut
+	if !watch.isPending
+		_os_fs_watch_ask:pass watch path (_ptr_cast<u8, u64> watch.order)
+		watch.isPending = true
+	ms 0xFFFFFFFF
+	if until > 0
+		left ((until - _os_now + 999999) / 1000000) max 0
+		ms = left min 0xFFFFFFFE
+	found WaitForSingleObject watch.event (_cast<u32, int> ms)
+	if found == 258
+		ret false
+	got(u32) 0
+	watch.isPending = false
+	if found != 0 or (GetOverlappedResult watch.folder (_ptr_cast<u8, u64> watch.order) got:mut 1) == 0
+		code GetLastError
+		fail _os_error path code
+	_os_fs_watch_read watch (_cast<int, u32> got) queue:mut
+	_os_fs_watch_ask:pass watch path (_ptr_cast<u8, u64> watch.order)
+	watch.isPending = true
+	ret true
+
+fn:safe:cut _os_fs_watch_order watch(_os_fs_Watch):mut path(str):ref until(int) queue(list<_os_fs_Change>):mut -> bool
+	order _order_new
+	place _ptr_cast<u8, _Order> (_addr_mut order:mut)
+	match _os_fs_watch_ask:safe watch path place
+		ok _ -> pass
+		err wrong
+			_order_free order:mut
+			fail wrong
+	timer _Timer until (-1) _here
+	watched _null<_Timer>
+	if until > 0
+		watched = _addr timer
+		if until > _os_now
+			timer._set
+	_obey order:mut watch.folder watched _place
+	got(u32) 0
+	if (GetOverlappedResult watch.folder place got:mut 0) == 0
+		code GetLastError
+		// It has been called off.
+		if code == 995
+			ret false
+		fail _os_error path code
+	_os_fs_watch_read watch (_cast<int, u32> got) queue:mut
+	ret true
+
+fn _os_fs_watch_read watch(_os_fs_Watch):ref size(int) queue(list<_os_fs_Change>):mut
+	// Too much happened to be listed: the folder has to be read anew.
+	if size == 0
+		queue add (_os_fs_Change "" "overflow")
+		ret
+	at 0
+	loop
+		entry _at watch.data (at / 4)
+		action _cast<int, u32> (_load (_at entry 1))
+		length _cast<int, u32> (_load (_at entry 2))
+		name _os_narrow (_ptr_cast<u16, u32> (_at entry 3)) (length / 2)
+		kind "modified"
+		if action == 1
+			kind = "created"
+		elif action == 2
+			kind = "removed"
+		elif action == 4
+			kind = "renamed_from"
+		elif action == 5
+			kind = "renamed_to"
+		queue add (_os_fs_Change name kind)
+		step _cast<int, u32> (_load entry)
+		if step == 0
+			break
+		at += step
+
+fn _os_fs_watch_close watch(_os_fs_Watch):mut
+	if _is_null watch.folder
+		ret
+	if watch.isPending
+		place _ptr_cast<u8, u64> watch.order
+		drop (CancelIoEx watch.folder place)
+		got(u32) 0
+		// The system writes into the block until the request is really over.
+		drop (GetOverlappedResult watch.folder place got:mut 1)
+	if !(_is_null watch.event)
+		drop (CloseHandle watch.event)
+		_free watch.order 4
+	drop (CloseHandle watch.folder)
+	_free watch.data 16384
+	watch.folder = _null<u8>

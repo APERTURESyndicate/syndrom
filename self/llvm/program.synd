@@ -1,0 +1,305 @@
+// The whole text of a program for LLVM: the entry, the tests or the functions `:hot` with everything that they call.
+use diag
+use table
+use llvm/fn as writer
+use llvm/hot as reload
+use llvm/module as m
+use llvm/value as v
+use sema/defs as d
+use sema/program as p
+use sir/export
+use sir/sir as mid
+use system as sys
+
+enum:pub Failure
+	Wrong why(diag.Wrong)
+	// Nothing in the source is to blame.
+	Message text(str)
+
+// What JavaScript sees of a WebAssembly program.
+struct:pub Host
+	functions(list<export.Exported>):pub
+	hasMain(bool):pub
+
+struct:pub Output
+	text(str):pub
+	imports(list<m.Import>):pub
+	host(option<Host>):pub
+	// For `--hot`: what stands in the program besides its functions `:hot`, to see whether that has changed.
+	rest(str):pub
+
+// The program and a module with the same functions `:hot` as they are now.
+struct:pub HotBuild
+	program(Output):pub
+	module(Output):pub
+	// How each function `:hot` looks from outside, by its name.
+	shapes(map<str, str>):pub
+	// The names of the runtime that a module takes from the program.
+	shared_(list<str>):pub
+
+enum:copy Role
+	Program
+	Module
+
+// The runtime.
+
+PROFILE:const ";profile"
+QUIT:const ";quit"
+
+// The lines `;profile …` are for `synd profile` alone, the lines `;quit…` for programs with `exit`.
+fn plain_lines runtime(str) isProfiled(bool) canQuit(bool) -> list<str>
+	lines(list<str>) []
+	for line:own in runtime split "\n"
+		if (line starts QUIT)
+			if canQuit
+				lines add (line cut QUIT.bytes line.bytes or "")
+		elif !(line starts PROFILE)
+			lines add line:own
+		elif isProfiled
+			lines add (line cut PROFILE.bytes line.bytes or "")
+	ret lines
+
+fn has_module defs(d.Defs) path(str) -> bool
+	for module:ref in defs.modules
+		if module.path == path
+			ret true
+	ret false
+
+fn:pub runtime_of defs(d.Defs) system(sys.System) -> result<str, Failure>
+	whole system.runtime.base clone
+	if defs.hasTasks
+		whole add "\n"
+		whole add (system.runtime.tasks clone or "")
+	elif defs.canQuit
+		whole add "\n"
+		whole add system.runtime.quit
+	if (has_module defs "std/gpu")
+		whole add "\n"
+		whole add (system.runtime.windows clone or "")
+	lines plain_lines whole defs.isProfiled defs.canQuit
+	if defs.isProfiled
+		match system.runtime.profile
+			some counters
+				// One thread needs no words of its own.
+				if defs.hasTasks
+					lines add (counters clone)
+				else
+					lines add (without counters "thread_local(localexec) ")
+			none -> ret err (Failure.Message "`synd profile` does not work on this system yet")
+	ret ok (lines join "\n")
+
+// Takes out the first of such parts.
+fn without text(str) part(str) -> str
+	at 0
+	while at + part.bytes <= text.bytes
+		if (text cut at (at + part.bytes)) == (some (part clone))
+			ret "{text cut 0 at or ""}{text cut (at + part.bytes) text.bytes or ""}"
+		at += 1
+	ret text clone
+
+// Functions.
+
+// Writes what has been asked for, and what that asks for in its turn.
+fn drain e(m.Emitter):mut s(p.Program):mut
+	while e.next_ < e.queue.len and e.wrong.is_none
+		it (table.at e.queue e.next_) clone
+		e.next_ += 1
+		writer.emit_fn e:mut s:mut it
+
+fn emit_entry e(m.Emitter):mut s(p.Program):mut sir(shared<mid.SirFn>) symbol(str)
+	to m.named_target e:mut symbol (m.signature_of s.defs sir [])
+	m.ask e:mut (sir clone) [] to
+	drain e:mut s:mut
+
+// A function under one more name. `after` stands between its call and the way back.
+fn forward e(m.Emitter):mut s(p.Program) linkage(str) symbol(str) to(m.Target) attributes(str) before(str) after(str)
+	takes(list<str>) []
+	for type:ref in to.signature.params
+		match (v.layout_of e:mut s type).pieces
+			some pieces
+				for piece:ref in pieces
+					takes add "{piece.ll} %a{takes.len}"
+			none -> pass
+	all takes join ", "
+	type m.return_type (v.layout_of e:mut s to.signature.gives)
+	text "define {linkage} {type} {symbol}({all}) nounwind{attributes} {{\n  {before}"
+	if type == "void"
+		text add "call void {to.symbol}({all}){after}\n  ret void\n}}"
+	else
+		text add "%made = call {type} {to.symbol}({all}){after}\n  ret {type} %made\n}}"
+	m.add_text e:mut text:own
+
+// A function of the library that the runtime calls by a name of its own.
+fn emit_hook e(m.Emitter):mut s(p.Program):mut symbol(str) name(str)
+	to m.instance e:mut s:mut (d.lang_fn s.defs name) []
+	forward e:mut s "internal" symbol to "" "" ""
+	drain e:mut s:mut
+
+// What a function has printed is seen when it is over, not when the next line ends.
+fn open_to_host e(m.Emitter):mut s(p.Program) name(str) to(m.Target)
+	shown m.escape name
+	before ""
+	after "\n  call void @syn_flush()"
+	if s.defs.canQuit
+		// JavaScript goes on after the call, so `exit` ends the program right where it is.
+		before = "call void @syn_shield(i64 1)\n  "
+		after = "\n  call void @syn_shield(i64 -1){after}"
+	forward e:mut s "hidden" "@\"export {shown}\"" to " \"wasm-export-name\"=\"{shown}\"" before after
+
+// What a WebAssembly program and JavaScript have of each other: the heap, and the functions `:export`.
+fn emit_host e(m.Emitter):mut s(p.Program):mut fns(list<int>) hasMain(bool) -> Host
+	emit_hook e:mut s:mut "@heap_take" "_heap_take"
+	emit_hook e:mut s:mut "@heap_resize" "_heap_resize"
+	emit_hook e:mut s:mut "@heap_give" "_heap_give"
+	if !hasMain
+		m.add_text e:mut "define internal i64 @syn_main() nounwind {{\n  ret i64 0\n}}"
+	if !fns.is_empty
+		take m.instance e:mut s:mut (d.lang_fn s.defs "_export_take") []
+		open_to_host e:mut s "$take" take
+		free m.instance e:mut s:mut (d.lang_fn s.defs "_export_free") []
+		open_to_host e:mut s "$free" free
+	functions(list<export.Exported>) []
+	for id in fns
+		sir export.make_export s:mut id
+		name (d.fn_at s.defs id).name clone
+		to m.new_target e:mut s.defs "{name}.export" [] (m.signature_of s.defs sir [])
+		m.ask e:mut (shared sir:own) [] to
+		open_to_host e:mut s name to
+		functions add (export.describe_export s:mut id)
+	drain e:mut s:mut
+	ret Host functions hasMain
+
+fn finished e(m.Emitter):mut runtime(str) host(option<Host>):own rest(str):own -> result<Output, Failure>
+	match e.wrong.take
+		some why:own -> ret err (Failure.Wrong why:own)
+		none -> pass
+	text m.finish e:mut runtime
+	ret ok (Output text (e.imports clone) host:own rest:own)
+
+// Whole programs.
+
+fn no_main -> Failure
+	ret Failure.Message "the program has no `main` block"
+
+fn:pub emit_program s(p.Program):mut start(option<shared<mid.SirFn>>) system(sys.System) -> result<Output, Failure>
+	isWasm system.family == sys.Family.Wasm
+	exported(list<int>) []
+	if isWasm
+		exported = export.exported_fns s.defs
+	if start.is_none and exported.is_empty
+		if (export.exported_fns s.defs).is_empty
+			ret err (no_main)
+		ret err (Failure.Message "the program has no `main` block, and `:export` functions are called by JavaScript: build it with --target wasm")
+	runtime runtime_of:pass s.defs system
+	e m.new_emitter s (system clone) runtime
+	match start
+		some sir -> emit_entry e:mut s:mut sir "@syn_main"
+		none -> pass
+	host(option<Host>) none
+	if isWasm
+		host = some (emit_host e:mut s:mut exported start.is_some)
+	if s.defs.isProfiled
+		emit_hook e:mut s:mut "@syn_profile_start" "_profile_start"
+		emit_hook e:mut s:mut "@syn_profile_end" "_profile_end"
+	ret finished e:mut runtime host:own ""
+
+// The program of tests: each run of it does the one test whose number the runner gives it.
+fn:pub emit_tests s(p.Program):mut tests(list<shared<mid.SirFn>>) system(sys.System) -> result<Output, Failure>
+	runtime runtime_of:pass s.defs system
+	e m.new_emitter s (system clone) runtime
+	start m.instance e:mut s:mut (d.std_fn s.defs "std/core/sys" "_test_start") []
+	cases(list<str>) []
+	arms(list<str>) []
+	for at, one:ref in tests
+		to m.named_target e:mut "@test.{at}" (m.signature_of s.defs one [])
+		m.ask e:mut (one clone) [] to
+		cases add "t{at}:\n  call void @test.{at}()\n  ret i64 0\n"
+		arms add "i64 {at}, label %t{at}"
+	text "define i64 @syn_main() {{\n  %at = call i64 {start.symbol}()\n"
+	text add "  switch i64 %at, label %none [{arms join " "}]\n"
+	text add (cases join "")
+	if cases.is_empty
+		text add "\n"
+	text add "none:\n  ret i64 0\n}}"
+	m.add_text e:mut text:own
+	drain e:mut s:mut
+	host(option<Host>) none
+	if system.family == sys.Family.Wasm
+		host = some (emit_host e:mut s:mut [] true)
+	ret finished e:mut runtime host:own ""
+
+// A program whose functions `:hot` can be replaced while it runs. `build` is the number of the library and the runtime:
+// both sides have to come from the same ones.
+fn:pub emit_hot s(p.Program):mut start(option<shared<mid.SirFn>>) system(sys.System) build(int) -> result<HotBuild, Failure>
+	if system.family == sys.Family.Wasm or system.family == sys.Family.Macos
+		ret err (Failure.Message "hot reloading does not work on {system.name} yet")
+	match start
+		some sir
+			runtime hot_runtime system
+			isDll system.family == sys.Family.Windows
+			program emit_role:pass s:mut sir system (reload.open_runtime runtime isDll) build Role.Program
+			module emit_role:pass s:mut sir system (reload.borrow_runtime runtime isDll) build Role.Module
+			shapes(map<str, str>)
+			for id in (reload.hot_fns s.defs)
+				it d.fn_at s.defs id
+				shapes set (reload.hot_name s.defs it) (reload.hot_shape s.defs it)
+			ret ok (HotBuild program:own module:own shapes (reload.shared_names runtime))
+		none -> ret err (no_main)
+
+// Everything that the system has: what is new in a module may need any of it.
+fn:pub hot_runtime system(sys.System) -> str
+	whole system.runtime.base clone
+	whole add "\n"
+	whole add (system.runtime.tasks clone or "")
+	whole add "\n"
+	whole add (system.runtime.windows clone or "")
+	ret (plain_lines whole false false) join "\n"
+
+fn emit_role s(p.Program):mut start(shared<mid.SirFn>) system(sys.System) runtime(str) build(int) role(Role) -> result<Output, Failure>
+	e m.new_emitter s (system clone) runtime
+	if role == Role.Program
+		// From here on calls of functions `:hot` go through the table.
+		for at, id in (reload.hot_fns s.defs)
+			e.slots set id at
+		emit_entry e:mut s:mut start "@syn_main"
+	rest rest_of e
+	emit_table e:mut s:mut build role
+	ret finished e:mut runtime none rest:own
+
+// The places in the source move with every line.
+fn rest_of e(m.Emitter) -> str
+	lines(list<str>) []
+	for part:ref in e.parts
+		lines add (part.text clone)
+	if !e.constants.is_empty
+		for line:own in e.constants split "\n"
+			if !(line starts "@at")
+				lines add line:own
+	ret lines join "\n"
+
+// The functions `:hot` with all that they call, and the table of them. Inside they call each other directly: whoever has
+// come in from outside stays in one version to the end.
+fn emit_table e(m.Emitter):mut s(p.Program):mut build(int) role(Role)
+	m.start_anew e:mut
+	fns reload.hot_fns s.defs
+	types ["i64", "i64"]
+	values ["i64 {build}", "i64 {fns.len}"]
+	for id in fns
+		to m.instance e:mut s:mut id []
+		it d.fn_at s.defs id
+		values add "i64 {reload.hash64 (reload.hot_name s.defs it)}"
+		values add "i64 {reload.hash64 (reload.hot_shape s.defs it)}"
+		values add "ptr {to.symbol}"
+		types add ["i64", "i64", "ptr"]
+	drain e:mut s:mut
+	linkage "internal"
+	if role == Role.Module
+		linkage = ""
+		if e.system.family == sys.Family.Windows
+			linkage = "dllexport"
+	m.add_constant e:mut "@syn_hot_table = {linkage} constant <{{ {types join ", "} }}> <{{ {values join ", "} }}>, align 8"
+	if role == Role.Module
+		ret unit
+	now m.instance e:mut s:mut (d.lang_fn s.defs "_hot_now") []
+	drain e:mut s:mut
+	m.add_text e:mut "define internal ptr @syn_hot_now() nounwind {{\n  %table = call ptr {now.symbol}(ptr @syn_hot_table)\n  ret ptr %table\n}}"

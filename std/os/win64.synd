@@ -1,0 +1,257 @@
+// The calls to Windows that the core of the library needs.
+extern "c" "kernel32.dll"
+	fn GetStdHandle which(i32) -> ptr<u8>
+	fn GetConsoleMode file(ptr<u8>) mode(u32):mut -> i32
+	fn ReadConsoleW file(ptr<u8>) to(ptr<u16>) size(u32) got(u32):mut control(ptr<u8>) -> i32
+	fn ReadFile file(ptr<u8>) to(ptr<u8>) size(u32) got(u32):mut order(ptr<u8>) -> i32
+	fn WriteFile file(ptr<u8>) from(ptr<u8>) size(u32) got(u32):mut order(ptr<u8>) -> i32
+	fn CreateFileW path(ptr<u16>) access(u32) share(u32) security(ptr<u8>) mode(u32) flags(u32) like(ptr<u8>) -> ptr<u8>
+	fn GetFileSizeEx file(ptr<u8>) size(int):mut -> i32
+	fn CloseHandle file(ptr<u8>) -> i32
+	fn GetLastError -> u32
+	fn SetLastError code(u32)
+	fn FormatMessageW flags(u32) from(ptr<u8>) code(u32) language(u32) to(ptr<u16>) size(u32) args(ptr<u8>) -> u32
+	fn GetCommandLineW -> ptr<u16>
+	fn GetEnvironmentVariableW name(ptr<u16>) to(ptr<u16>) size(u32) -> u32
+	fn Sleep ms(u32)
+	fn QueryPerformanceCounter to(int):mut -> i32
+	fn QueryPerformanceFrequency to(int):mut -> i32
+	fn GetSystemTimePreciseAsFileTime to(int):mut
+	fn GetCurrentProcessId -> u32
+
+// The text in UTF-16 with a zero at the end.
+fn _os_wide text(str):ref -> buf<u16>
+	wide _buf_new<u16> (text.len + 1)
+	at 0
+	while at < text.len
+		from _at text.data at
+		code _code_at from
+		at += _width (_load from)
+		if code >= 0x10000
+			wide.items._push (_cast<u16, int> (0xD800 + (code - 0x10000) / 1024))
+			wide.items._push (_cast<u16, int> (0xDC00 + code % 1024))
+		else
+			wide.items._push (_cast<u16, int> code)
+	wide.items._push 0
+	ret wide
+
+// Halves of a pair standing alone become the sign of a lost character.
+fn _os_narrow data(ptr<u16>) size(int) -> str
+	out _str_new (size + size / 2)
+	at 0
+	while at < size
+		code _cast<int, u16> (_load (_at data at))
+		at += 1
+		if code >= 0xD800 and code < 0xE000
+			second 0
+			if code < 0xDC00 and at < size
+				second = _cast<int, u16> (_load (_at data at))
+			if second >= 0xDC00 and second < 0xE000
+				code = 0x10000 + (code - 0xD800) * 1024 + (second - 0xDC00)
+				at += 1
+			else
+				code = 0xFFFD
+		out._put_code code
+	ret out
+
+fn _os_error what(str):ref code(u32) -> Error
+	text _buf_new<u16> 512
+	// From the system, without places for arguments, without line breaks.
+	size FormatMessageW 0x12FF (_null<u8>) code 0 text.items.data 512 (_null<u8>)
+	reason (_os_narrow text.items.data (_cast<int, u32> size)) trim
+	ret Error.IO "{what}: {reason}"
+
+fn _os_args -> list<str>
+	line GetCommandLineW
+	size 0
+	while (_load (_at line size)) != 0
+		size += 1
+	found(list<str>) []
+	part _buf_new<u16> 0
+	at 0
+	isQuoted false
+	// The name of the program knows no backslashes: a quote always turns quoting on or off.
+	while at < size
+		word _load (_at line at)
+		if !isQuoted and (word == 32 or word == 9)
+			break
+		if word == 34
+			isQuoted = !isQuoted
+		at += 1
+	loop
+		while at < size and ((_load (_at line at)) == 32 or (_load (_at line at)) == 9)
+			at += 1
+		if at >= size
+			break
+		part clear
+		isQuoted = false
+		while at < size
+			word _load (_at line at)
+			if !isQuoted and (word == 32 or word == 9)
+				break
+			if word == 92
+				count 0
+				while at < size and (_load (_at line at)) == 92
+					count += 1
+					at += 1
+				isBeforeQuote at < size and (_load (_at line at)) == 34
+				kept count
+				if isBeforeQuote
+					kept = count / 2
+				while kept > 0
+					part add 92
+					kept -= 1
+				if isBeforeQuote and count % 2 == 1
+					part add 34
+					at += 1
+				next
+			at += 1
+			if word != 34
+				part add word
+			elif isQuoted and at < size and (_load (_at line at)) == 34
+				part add 34
+				at += 1
+			else
+				isQuoted = !isQuoted
+		found._push (_os_narrow part.items.data part.items.len)
+	ret found
+
+fn _os_env name(str):ref -> option<str>
+	wide _os_wide name
+	size(u32) 256
+	loop
+		text _buf_new<u16> (_cast<int, u32> size)
+		SetLastError 0
+		got GetEnvironmentVariableW wide.items.data text.items.data size
+		if got == 0 and GetLastError != 0
+			ret none
+		if got < size
+			ret some (_os_narrow text.items.data (_cast<int, u32> got))
+		size = got
+
+fn _os_sleep ms(int)
+	left ms
+	while left > 0
+		// The largest number means `for ever`.
+		part left min 4294967294
+		Sleep (_cast<u32, int> part)
+		left -= part
+
+fn _os_now -> int
+	place 0
+	QueryPerformanceCounter place:mut
+	count place
+	QueryPerformanceFrequency place:mut
+	rate place
+	ret count / rate * 1000000000 + count % rate * 1000000000 / rate
+
+// Nanoseconds since the first of January 1970.
+fn _os_clock -> int
+	place 0
+	GetSystemTimePreciseAsFileTime place:mut
+	ret (place - 116444736000000000) * 100
+
+fn _os_entropy -> u64
+	place 0
+	QueryPerformanceCounter place:mut
+	mixed Hasher _hash_seed
+	mixed._mix (_cast<u64, int> _os_clock)
+	mixed._mix (_cast<u64, int> place)
+	mixed._mix (_cast<u64, u32> GetCurrentProcessId)
+	ret mixed.value
+
+fn _os_is_absent file(ptr<u8>) -> bool
+	address _bit_cast<u64, ptr<u8>> file
+	ret address == 0 or address == 0xFFFFFFFFFFFFFFFF
+
+// Fills the block from the input; zero at its end.
+fn _os_read_input to(ptr<u8>) size(int) -> int
+	got(u32) 0
+	if (ReadFile (GetStdHandle (-10)) to (_cast<u32, int> size) got:mut (_null<u8>)) == 0
+		ret 0
+	ret _cast<int, u32> got
+
+// A console gives letters, not bytes, so it is read in another way.
+fn _os_is_console -> bool
+	file GetStdHandle (-10)
+	mode(u32) 0
+	ret !(_os_is_absent file) and (GetConsoleMode file mode:mut) != 0
+
+fn _os_console_line -> option<str>
+	file GetStdHandle (-10)
+	units _buf_new<u16> 256
+	loop
+		units.items._reserve 256
+		got(u32) 0
+		end _at units.items.data units.items.len
+		if (ReadConsoleW file end 256 got:mut (_null<u8>)) == 0
+			break
+		if got == 0
+			break
+		units.items.len += _cast<int, u32> got
+		if (_load (_at units.items.data (units.items.len - 1))) == 10
+			break
+	size units.items.len
+	// Ctrl+Z at the start of a line ends the input.
+	if size == 0 or (_load units.items.data) == 26
+		ret none
+	if (_load (_at units.items.data (size - 1))) == 10
+		size -= 1
+	ret some (_clean_line (_os_narrow units.items.data size))
+
+fn:safe _os_open path(str):ref access(u32) mode(u32) -> ptr<u8>
+	if path has "\u{0}"
+		fail Error.IO "there is a zero character in the path"
+	wide _os_wide path
+	// Others may read, write and delete the file meanwhile, as on other systems.
+	file CreateFileW wide.items.data access 7 (_null<u8>) mode 128 (_null<u8>)
+	if _os_is_absent file
+		fail _os_error path GetLastError
+	ret file
+
+fn:safe:cut _os_read_file path(str):ref -> buf<u8>
+	if _has_tasks
+		ret _blocking<result<buf<u8>, Error>>:pass (fn => _os_read_now:safe path)
+	ret _os_read_now:pass path
+
+fn:safe _os_read_now path(str):ref -> buf<u8>
+	file _os_open:pass path 0x80000000 3
+	made _buf_new<u8> 0
+	size 0
+	if (GetFileSizeEx file size:mut) != 0
+		made.items._reserve (size + 1)
+	loop
+		if made.items.cap == made.items.len
+			made.items._reserve (made.items.len max 65536)
+		got(u32) 0
+		room (made.items.cap - made.items.len) min 1073741824
+		end _at made.items.data made.items.len
+		if (ReadFile file end (_cast<u32, int> room) got:mut (_null<u8>)) == 0
+			code GetLastError
+			drop (CloseHandle file)
+			fail _os_error path code
+		if got == 0
+			break
+		made.items.len += _cast<int, u32> got
+	drop (CloseHandle file)
+	ret made
+
+// Never cut short: half a file helps nobody.
+fn:safe _os_write_file path(str):ref data(ptr<u8>) size(int)
+	if _has_tasks
+		_blocking<result<unit, Error>>:pass (fn => _os_write_now:safe path data size)
+		ret
+	_os_write_now:pass path data size
+
+fn:safe _os_write_now path(str):ref data(ptr<u8>) size(int)
+	file _os_open:pass path 0x40000000 2
+	done 0
+	while done < size
+		got(u32) 0
+		part (size - done) min 1073741824
+		if (WriteFile file (_at data done) (_cast<u32, int> part) got:mut (_null<u8>)) == 0
+			code GetLastError
+			drop (CloseHandle file)
+			fail _os_error path code
+		done += _cast<int, u32> got
+	drop (CloseHandle file)

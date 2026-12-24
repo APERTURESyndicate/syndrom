@@ -1,0 +1,382 @@
+// Values that are written down in the source: numbers, texts, lists and tuples; and the parts that are taken out of them.
+use diag
+use table
+use wide
+use parse/ast
+use sema/defs as d
+use sema/hir
+use sema/program as p
+use sema/secret
+use sema/types as t
+use check/calls
+use check/cx
+use check/limits
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+// The type that is wanted, without references.
+fn:pub bare_wish want(option<t.Type>) -> option<t.Type>
+	match want
+		some type -> ret some (t.deref_type type)
+		none -> ret none
+
+fn:pub is_unclear type(t.Type) -> bool
+	ret t.has_part type (fn it(ref t.Type) => t.is_error it)
+
+// Calls of functions that the compiler knows by name.
+
+fn:pub call_of s(p.Program) id(int) typeArgs(list<t.Type>):own args(list<hir.Hir>):own span(diag.Span) -> hir.Hir
+	one d.fn_at s.defs id
+	type t.substitute one.gives (t.subst_of one.typeParams typeArgs)
+	ret hir.make (hir.HirKind.Call id typeArgs:own args:own) type:own span
+
+fn:pub call_hook s(p.Program) name(str) typeArgs(list<t.Type>):own args(list<hir.Hir>):own span(diag.Span) -> hir.Hir
+	ret call_of s (d.lang_fn s.defs name) typeArgs:own args:own span
+
+// The same for a module of the library outside the prelude.
+fn:pub call_in s(p.Program) path(str) name(str) typeArgs(list<t.Type>):own args(list<hir.Hir>):own span(diag.Span) -> hir.Hir
+	ret call_of s (d.std_fn s.defs path name) typeArgs:own args:own span
+
+// Checks of values.
+
+fn:pub condition s(p.Program):mut it(ast.Expr) what(str) -> result<hir.Hir, diag.Wrong>
+	found p.expr:pass s:mut it (some t.Type.Bool)
+	if !(t.is_bool (t.deref_type found.type)) and !(t.is_error found.type)
+		cx.reject_wrapped:pass s found "{what}: expected `bool`"
+	ret cx.fit s:mut found:own t.Type.Bool what
+
+fn:pub expect_value it(hir.Hir) what(str) -> result<unit, diag.Wrong>
+	if (t.is_unit it.type)
+		ret err (wrong "E2101" it.span "{what}: expected a value, but this is `unit`: the function returns nothing")
+	ret ok
+
+fn:pub expect_key s(p.Program):mut type(t.Type) span(diag.Span) -> result<unit, diag.Wrong>
+	for lang in ["eq", "hash"]
+		if !(cx.has s:mut type lang)
+			why ""
+			if (t.is_float type)
+				why = ": floats cannot be keys"
+			name (d.trait_at s.defs (d.lang_trait s.defs lang)).name clone
+			ret err (wrong "E2101" span "key `{cx.show s type}` does not implement `{name}`{why}")
+	ret ok
+
+// Numbers.
+
+fn round value(float) -> float
+	ret value to_f32
+
+fn is_small type(t.Type) -> bool
+	match type
+		t.Type.Float bits -> ret bits == 32
+		_ -> ret false
+
+fn:pub int_of s(p.Program):mut value(wide.Wide) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	type t.int_type
+	match want
+		some wanted
+			// In the standard library: the literal fits every number the parameter can stand for.
+			if (t.is_param wanted) and (cx.is_numeric s:mut wanted) and !(wide.less (wide.of 127) value)
+				ret ok (hir.make (hir.HirKind.Int value) (wanted clone) span)
+			if (t.is_float wanted)
+				number wide.to_float value
+				if !(wide.is_exact value) or ((is_small wanted) and (round number) != number)
+					ret err (wrong "E2101" span "number `{wide.show value}` cannot be represented exactly in `{cx.show s wanted}`")
+				ret ok (hir.make (hir.HirKind.Float number) (wanted clone) span)
+			if (t.is_int wanted)
+				type = wanted clone
+		none -> pass
+	match type
+		t.Type.Int bits isSigned
+			range t.int_range bits isSigned
+			if (wide.less value range.min) or (wide.less range.max value)
+				ret err (wrong "E2101" span "number `{wide.show value}` does not fit in `{cx.show s type}`: allowed from {wide.show range.min} to {wide.show range.max}")
+		_ -> pass
+	ret ok (hir.make (hir.HirKind.Int value) type:own span)
+
+fn:pub float_of s(p.Program):mut value(float) text(str) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	type t.float_type
+	if (cx.is_shader s)
+		type = t.Type.Float 32
+	match want
+		some wanted
+			if (t.is_float wanted) or ((t.is_param wanted) and (cx.has s:mut wanted "_float"))
+				type = wanted clone
+		none -> pass
+	number value
+	if (is_small type)
+		number = round value
+	if !(number is_finite)
+		ret err (wrong "E2101" span "number `{text}` does not fit in `{cx.show s type}`")
+	ret ok (hir.make (hir.HirKind.Float number) type:own span)
+
+fn unit_size suffix(str) -> int
+	match suffix
+		"us" -> ret 1000
+		"ms" -> ret 1_000_000
+		"s" -> ret 1_000_000_000
+		"kb" -> ret 1024
+		"mb" -> ret 1_048_576
+		"gb" -> ret 1_073_741_824
+		_ -> ret 1
+
+// `64_mb` is a number of bytes and `500_ms` a duration.
+fn:pub measure s(p.Program):mut value(u64) suffix(str) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	size wide.mul (wide.of_u64 value) (wide.of (unit_size suffix))
+	number int_of:pass s:mut size (some (t.int_type)) span
+	if suffix ends "b"
+		ret ok number:own
+	type cx.lang_type s "duration" []
+	ret ok (hir.make (hir.HirKind.Make 0 [number:own]) type:own span)
+
+// Texts and lists are built in a hidden variable.
+
+struct:pub Building
+	local(int):pub
+	body(list<hir.Hir>):pub
+
+fn:pub start_building s(p.Program):mut made(hir.Hir):own span(diag.Span) -> Building
+	local cx.hidden s:mut "literal" (made.type clone) span
+	ret Building local [(cx.let_of local made:own span)]
+
+// The reference through which the variable is filled.
+fn:pub into s(p.Program):mut work(Building) span(diag.Span) -> hir.Hir
+	place cx.read_local s:mut work.local span
+	type t.ref_of (place.type clone) true
+	ret hir.make (hir.HirKind.Ref (shared place:own) true none) type:own span
+
+fn:pub built s(p.Program):mut work(Building):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	value cx.take:pass s:mut (cx.read_local s:mut work.local span)
+	type value.type clone
+	match work:own
+		Building _ body -> ret ok (hir.make (hir.HirKind.Block body:own (some (shared value:own))) type:own span)
+
+// The text of a literal without `{…}`.
+fn:pub plain_text parts(list<ast.StrPart>) -> option<str>
+	whole ""
+	for part:ref in parts
+		match part
+			ast.StrPart.Text text _ _ -> whole add text
+			_ -> ret none
+	ret some whole
+
+fn:pub text_of_parts s(p.Program):mut parts(list<ast.StrPart>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	match (plain_text parts)
+		some text -> ret ok (cx.str_at s text span)
+		none -> pass
+	// The parts of a message must not give a secret away, and those of any other text are left as they are.
+	isMessage s.cx.isMessage
+	s.cx.isMessage = false
+	size cx.int_at (parts.len * 16) span
+	made call_hook s "_str_new" [] [size:own] span
+	work start_building s:mut made:own span
+	for part:ref in parts
+		match part
+			ast.StrPart.Text text _ _
+				shown cx.look s:mut (cx.str_at s text span)
+				given [(into s:mut work span)]
+				given add shown:own
+				work.body add (call_hook s "_str_put" [] given:own span)
+			ast.StrPart.Code inner _
+				step put_value:pass s:mut inner isMessage work span
+				work.body add step:own
+	ret built s:mut work:own span
+
+fn put_value s(p.Program):mut it(ast.Expr) isMessage(bool) work(Building) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	found p.expr:pass s:mut it none
+	if isMessage and (secret.is_secret s found)
+		found = cx.str_at s "***" found.span
+	place cx.strip found:own
+	if (t.is_error place.type)
+		ret err (diag.quiet span)
+	cx.reject_wrapped:pass s place "`{{…}}` needs the value itself"
+	expect_value:pass place "`{{…}}`"
+	if !(cx.has s:mut place.type "display")
+		advice calls.bound_advice s place.type "Display"
+		if advice.is_empty
+			advice = calls.debug_advice s:mut place.type
+		ret err (wrong "E2101" span "`{{…}}` has a `{cx.show s place.type}` in it: this type does not implement Display{advice}")
+	type place.type clone
+	given [(cx.look s:mut place:own)]
+	given add (into s:mut work span)
+	ret ok (hir.make (hir.HirKind.Call (d.lang_method s.defs "display" "fmt") [type:own] given:own) t.Type.Unit span)
+
+fn:pub list_of s(p.Program):mut items(list<shared<ast.Expr>>) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	lang "list"
+	item(option<t.Type>) none
+	match want
+		some wanted
+			match wanted
+				t.Type.Array inner size -> ret array_of s:mut items wanted inner size span
+				_ -> pass
+			if (t.is_adt wanted t.Lang.Set)
+				lang = "set"
+			elif (t.is_adt wanted t.Lang.Buf)
+				lang = "buf"
+			if lang != "list" or (t.is_adt wanted t.Lang.List)
+				inner t.arg_at wanted 0
+				if !(is_unclear inner)
+					item = some inner:own
+		none -> pass
+	values(list<hir.Hir>) []
+	match item
+		some type -> values = typed:pass s:mut items type
+		none
+			values = same_typed:pass s:mut items span
+			if values.len > 0
+				item = some ((table.at values 0).type clone)
+	match item
+		some type -> ret collection s:mut lang type values:own span
+		none
+			match want
+				some wanted
+					if (t.is_adt wanted t.Lang.Map)
+						ret err (wrong "E2101" span "an empty map is written with its type: ({cx.show s wanted})")
+				none -> pass
+			ret err (wrong "E2101" span "the type of an empty list cannot be inferred: declare it explicitly, for example `xs(list<int>) []`")
+
+fn array_of s(p.Program):mut items(list<shared<ast.Expr>>) wanted(t.Type) item(t.Type) size(t.Type) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	match size
+		t.Type.Count count
+			if count != items.len
+				ret err (wrong "E2101" span "wrong number of elements for {cx.show s wanted}: expected {count}, found {items.len}")
+		_ -> pass
+	type item clone
+	fields(list<hir.Hir>) []
+	if (is_unclear item)
+		fields = same_typed:pass s:mut items span
+		type = t.Type.Unit
+		if fields.len > 0
+			type = (table.at fields 0).type clone
+	else
+		fields = typed:pass s:mut items item
+	whole t.array_of type:own (t.Type.Count items.len)
+	ret ok (hir.make (hir.HirKind.Make 0 fields:own) whole:own span)
+
+fn typed s(p.Program):mut items(list<shared<ast.Expr>>) type(t.Type) -> result<list<hir.Hir>, diag.Wrong>
+	values(list<hir.Hir>) []
+	for at, item:ref in items
+		values add (calls.value_for:pass s:mut item type "element {at}" none)
+	ret ok values
+
+// Elements without a prescribed type: the first one that is not a bare literal decides.
+fn same_typed s(p.Program):mut items(list<shared<ast.Expr>>) span(diag.Span) -> result<list<hir.Hir>, diag.Wrong>
+	if items.len == 0
+		ret ok []
+	main_ main_item items
+	found p.expr:pass s:mut (table.at items main_) none
+	first cx.settle:pass s:mut found:own
+	expect_value:pass first "a list element"
+	if (t.is_ref first.type)
+		ret err (wrong "E3002" span "a list owns its elements: put a copy in with `… clone`")
+	values(list<hir.Hir>) []
+	for at, item:ref in items
+		if at == main_
+			values add (hir.copy first)
+		else
+			values add (calls.value_for:pass s:mut item first.type "element {at} (the type of the list comes from element {main_})" none)
+	ret ok values
+
+fn main_item items(list<shared<ast.Expr>>) -> int
+	for at, item:ref in items
+		if !(calls.is_flexible item)
+			ret at
+	for at, item:ref in items
+		if (has_float item)
+			ret at
+	ret 0
+
+fn:pub has_float it(ast.Expr) -> bool
+	match it.kind
+		ast.ExprKind.Float _ _ -> ret true
+		ast.ExprKind.Unary _ arg -> ret has_float arg
+		ast.ExprKind.Binary _ left right -> ret (has_float left) or (has_float right)
+		_ -> ret false
+
+fn:pub collection s(p.Program):mut lang(str) item(t.Type) values(list<hir.Hir>):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	if lang == "set"
+		expect_key:pass s:mut item span
+	count values.len
+	made call_hook s "_{lang}_new" [(item clone)] [(cx.int_at count span)] span
+	if count == 0
+		ret ok made:own
+	work start_building s:mut made:own span
+	for value:own in values:own
+		given [(into s:mut work span)]
+		given add value:own
+		work.body add (call_hook s "_{lang}_put" [(item clone)] given:own span)
+	ret built s:mut work:own span
+
+fn:pub tuple_of s(p.Program):mut items(list<shared<ast.Expr>>) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	wishes(list<t.Type>) []
+	match want
+		some wanted
+			match wanted
+				t.Type.Tuple types
+					if types.len == items.len
+						wishes = t.list_of types
+				_ -> pass
+		none -> pass
+	fields(list<hir.Hir>) []
+	types(list<t.Type>) []
+	for at, item:ref in items
+		if wishes.len > 0
+			fields add (calls.value_for:pass s:mut item (table.at wishes at) "element {at}" none)
+		else
+			found p.expr:pass s:mut item none
+			field cx.settle:pass s:mut found:own
+			expect_value:pass field "a tuple element"
+			fields add field:own
+		types add ((table.at fields at).type clone)
+	ret ok (hir.make (hir.HirKind.Make 0 fields:own) (t.tuple_of types:own) span)
+
+// Parts.
+
+fn:pub tuple_item s(p.Program) place(hir.Hir):own at(int) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	types t.args_of place.type
+	match place.type
+		t.Type.Tuple items -> types = t.list_of items
+		_ -> pass
+	match (types get_clone at)
+		some type -> ret ok (hir.make (hir.HirKind.Field (shared (cx.in_place place:own)) 0 at) type:own span)
+		none -> ret err (wrong "E2201" span "`{cx.show s place.type}` has no element {at}: the last one is {types.len - 1}")
+
+// `items.(i)`: a place when the index is proved, otherwise an option.
+fn:pub element_at s(p.Program):mut place(hir.Hir):own key(hir.Hir):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	if (t.is_error place.type) or (t.is_error key.type)
+		ret err (diag.quiet span)
+	// `names.0` of a `shared<list<str>>` is an item of the list inside.
+	if (t.is_boxed place.type) and !(t.is_adt place.type t.Lang.Atomic) and !(calls.has_method s:mut place.type "get")
+		inner cx.unbox s:mut place:own
+		ret element_at s:mut inner:own key:own span
+	type place.type clone
+	match type
+		t.Type.Array item size
+			if (t.is_int (t.deref_type key.type))
+				index cx.fit:pass s:mut (hir.copy key) (t.int_type) "an index"
+				if (is_proved:pass s index size span)
+					kind hir.HirKind.Item (shared (cx.in_place place:own)) (shared index:own)
+					ret ok (hir.make kind:own (t.copy item) span)
+		_ -> pass
+	cx.reject_wrapped:pass s place "indexing needs the value itself"
+	if !(calls.has_method s:mut type "get")
+		ret err (wrong "E2101" span "`{cx.show s type}` has no elements")
+	site calls.plain_site "get" [(calls.given key:own)] span
+	site.receiver = some (calls.Receiver place:own "")
+	ret calls.call_method s:mut site:own span
+
+fn is_proved s(p.Program) index(hir.Hir) size(t.Type) span(diag.Span) -> result<bool, diag.Wrong>
+	count 0
+	match size
+		t.Type.Count known -> count = known
+		_ -> ret ok false
+	match (limits.interval_of s index)
+		some known
+			last wide.of (count - 1)
+			if (wide.less last known.min) or (wide.is_negative known.max)
+				shown wide.show known.min
+				if (wide.cmp known.min known.max) != 0
+					shown = "{shown}..{wide.show known.max}"
+				ret err (wrong "E2201" span "index {shown} is out of bounds: the array has 0..{wide.show last}")
+			ret ok (!(wide.is_negative known.min) and !(wide.less last known.max))
+		none -> ret ok false

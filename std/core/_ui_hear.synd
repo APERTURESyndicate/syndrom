@@ -1,0 +1,799 @@
+// std/ui: what the mouse and the keys do. Events come here before the handlers `on` of the program; those that belong to
+// the interface go no further. They work with the elements as they were drawn last: what is seen is what is pressed. A
+// press that a handler has to hear about ends the turn, and whatever comes after it waits for the next frame.
+use std/gpu
+
+_UI_SHIFT:const 16
+_UI_CTRL:const 17
+_UI_ALT:const 18
+// The mouse has to stay for this long before a tooltip opens, in nanoseconds.
+_UI_TIP_DELAY:const 500000000
+// One step of the wheel, in units.
+_UI_WHEEL(f32):const 66.0
+_UI_FAR:const 1000000
+// The clock never comes to this moment.
+_UI_NEVER:const 0x3FFFFFFFFFFFFFFF
+
+// The element under the mouse: -1 - none of them, -2 - what is there lies under a modal.
+_UI_NOTHING:const -1
+_UI_BLOCKED:const -2
+
+impl _Ui
+	// Another window begins from nothing: what was pressed and focused in the last one is gone.
+	fn _meet self:mut window(ptr<u8>)
+		if _is_same window self.window
+			ret
+		self.window = window
+		self._begin_frame
+		while self.alive.len > 0
+			self._forget (_load self.alive.data)
+			drop (self.alive._take_at 0)
+		_zero_mem self.taken._first 256
+		_zero_mem self.buttons._first 8
+		self.isShift = false
+		self.isCtrl = false
+		self.isAlt = false
+		self.hasMouse = false
+		self.presses = 0
+		self.focus = 0
+		self.near = 0
+		self.press = 0
+		self.drag = 0
+		self.tip = 0
+
+	// Begins a turn of the loop: 1 - a frame follows, 2 - nobody sees the window.
+	fn _wake self:mut turn(int)
+		self._meet (_ref (_ref gpu._gpu_root).window).handle
+		self.isMinimized = turn == 2
+		if self.isMinimized
+			ret
+		now _os_now
+		self.delta = _cast<f32, float> (((_cast<float, int> (now - self.last)) / 1000000000.0) min 0.1)
+		self.last = now
+		self.isStill = (_ref (_ref gpu._gpu_root).window).isHidden
+		if self.isStill
+			self.delta = 1.0
+		self._finish_menu
+		if !self.isDrawn
+			self._begin_frame
+		self.isDrawn = false
+		self._sweep
+		self.frame += 1
+		self.click = 0
+		self.pick = 0
+		self.closing = 0
+		self.isFull = false
+		self.edits clear
+		if self.isDragOver or (self._place_of self.drag) < 0
+			self.drag = 0
+		self.isDragOver = false
+		if (self._place_of self.focus) < 0
+			self.focus = 0
+		if now - self.askedAt > 1000000000
+			self.askedAt = now
+			self.isDark = _os_is_dark
+
+	// A command of a menu has been chosen, so all of the menu goes away.
+	fn _finish_menu self:mut
+		popup self._place_of self.chosen
+		self.chosen = 0
+		if popup < 0
+			ret
+		drop (self._close_popups -1)
+		self._focus_owner popup
+
+	// Whether the event belongs to the interface.
+	fn _take self:mut event(_GpuEvent) -> bool
+		kind event.kind
+		isKey kind == _GPU_KEY_PRESS or kind == _GPU_KEY_REPEAT or kind == _GPU_KEY_RELEASE
+		if isKey
+			self._hold event.code (kind != _GPU_KEY_RELEASE)
+		if self.isMinimized or (self.nodes.len == 0 and kind != _GPU_MOUSE_MOVE)
+			ret false
+		if self.edits.len > 0 and !(self._may_follow event)
+			self._put_back
+			ret true
+		if kind == _GPU_KEY_RELEASE
+			ret self._release_key event.code
+		if isKey
+			isTaken self._press_key event.code (kind == _GPU_KEY_REPEAT)
+			_store (_at self.taken._first (_and<int> event.code 255)) isTaken
+			ret isTaken
+		if kind == _GPU_TEXT
+			ret self._type event.code
+		point vec2 event.x event.y
+		if kind == _GPU_MOUSE_WHEEL
+			ret self._roll event.y
+		if kind == _GPU_MOUSE_MOVE or kind == _GPU_MOUSE_CLICK or kind == _GPU_MOUSE_RELEASE
+			self.mouse = point
+			self.hasMouse = true
+		if kind == _GPU_MOUSE_MOVE
+			ret self._move point
+		if kind == _GPU_MOUSE_CLICK
+			ret self._press event.code point
+		if kind == _GPU_MOUSE_RELEASE
+			ret self._let_go event.code point
+		ret false
+
+	fn _hold self:mut code(int) isDown(bool)
+		if code == _UI_SHIFT
+			self.isShift = isDown
+		elif code == _UI_CTRL
+			self.isCtrl = isDown
+		elif code == _UI_ALT
+			self.isAlt = isDown
+
+	// The event stays in the window for the next frame.
+	fn _put_back self:mut
+		win _ref_mut (_ref gpu._gpu_root).window
+		win.seen -= 1
+		self.isFull = true
+
+	// While a field has something to do, only what goes to the same field may be heard.
+	fn _may_follow self:ref event(_GpuEvent) -> bool
+		if event.kind == _GPU_TEXT or event.kind == _GPU_MOUSE_MOVE or event.kind == _GPU_KEY_RELEASE
+			ret true
+		if event.kind != _GPU_KEY_PRESS and event.kind != _GPU_KEY_REPEAT
+			ret false
+		at self._place_of self.focus
+		ret event.code >= _UI_SHIFT and event.code <= _UI_ALT or (at >= 0 and (self._is_for_field at event.code))
+
+	// Finding elements.
+
+	// The topmost element there that the mouse can touch; `isAny` - or just see.
+	fn _hit self:ref point(vec2) isAny(bool) -> int
+		level self.layers.len - 1
+		while level >= 0
+			top _load (_at self.layers.data level)
+			layer _ref (self._node top)
+			if layer.kind != _UI_TOOLTIP and !(self._is_shut top)
+				found self._hit_in top point isAny
+				if found >= 0
+					ret found
+				if layer.kind == _UI_MODAL
+					ret _UI_BLOCKED
+			level -= 1
+		ret _UI_NOTHING
+
+	fn _hit_in self:ref top(int) point(vec2) isAny(bool) -> int
+		at (_ref (self._node top)).end - 1
+		while at >= top
+			node _ref (self._node at)
+			isThere node.layer == top and !node.isHidden and node.kind != _UI_ROOT
+			if isThere and (isAny or node.isSolid) and (node.area._has point) and (node.clip._has point)
+				ret at
+			at -= 1
+		ret _UI_NOTHING
+
+	// A popup that has closed since it was drawn is still seen, but it hears nothing.
+	fn _is_shut self:ref top(int) -> bool
+		node _ref (self._node top)
+		if node.kind != _UI_POPUP
+			ret false
+		state (_ref (self._node node.parent)).state
+		ret !(_is_null state) and !(_ref state).isOpen
+
+	// The modal that holds everything below it.
+	fn _modal self:ref -> int
+		level self.layers.len - 1
+		while level >= 0
+			at _load (_at self.layers.data level)
+			if (_ref (self._node at)).kind == _UI_MODAL
+				ret at
+			level -= 1
+		ret -1
+
+	// The topmost open popup of a menu or of a select.
+	fn _popup self:ref -> int
+		level self.layers.len - 1
+		while level >= 0
+			at _load (_at self.layers.data level)
+			kind (_ref (self._node at)).kind
+			if kind == _UI_POPUP and !(self._is_shut at)
+				ret at
+			if kind == _UI_MODAL
+				ret -1
+			level -= 1
+		ret -1
+
+	fn _is_inside self:ref at(int) top(int) -> bool
+		ret at >= top and at < (_ref (self._node top)).end
+
+	fn _can_focus self:ref at(int) -> bool
+		node _ref (self._node at)
+		if !node.isActive or node.isOff or node.isHidden or node.kind == _UI_OPTION
+			ret false
+		if self._is_shut node.layer
+			ret false
+		modal self._modal
+		ret modal < 0 or node.layer >= modal
+
+	// The mouse.
+
+	fn _press self:mut code(int) point(vec2) -> bool
+		at self._hit point false
+		isTaken self._press_at at code point
+		_store (_at self.buttons._first code) isTaken
+		ret isTaken
+
+	fn _press_at self:mut at(int) code(int) point(vec2) -> bool
+		wasOpen self._close_popups at
+		if at == _UI_BLOCKED
+			ret true
+		if self.focus != 0 and at != (self._place_of self.focus)
+			self.focus = 0
+		self.isRing = false
+		if code != 0
+			ret at >= 0 or wasOpen
+		if self._press_bar point
+			ret true
+		if at < 0
+			ret wasOpen
+		node _load (self._node at)
+		if !node.isActive or node.isOff
+			ret true
+		self._count_press point
+		self.near = node.id
+		self.press = node.id
+		if node.kind == _UI_INPUT or node.kind == _UI_TEXT_AREA
+			self.focus = node.id
+			self.drag = node.id
+			self.isBar = false
+			self._press_text at point
+		elif node.kind == _UI_SLIDER
+			self.drag = node.id
+			self.isBar = false
+		ret true
+
+	// Presses in the same place one right after another: the second one selects a word.
+	fn _count_press self:mut point(vec2)
+		now _os_now
+		away point - self.pressPoint
+		isNear away.length < (self._px 5.0) and now - self.pressedAt < _os_double_press
+		self.presses += 1
+		if !isNear or self.presses > 3
+			self.presses = 1
+		self.pressedAt = now
+		self.pressPoint = point
+
+	// Everything that is open closes, except for what the press goes to.
+	fn _close_popups self:mut at(int) -> bool
+		wasOpen false
+		level 0
+		while level < self.layers.len
+			top _load (_at self.layers.data level)
+			level += 1
+			node _load (self._node top)
+			if node.kind != _UI_POPUP or at == node.parent or (at >= 0 and (self._is_inside at top))
+				next
+			owner _ref_mut (self._state_at node.parent)
+			wasOpen = wasOpen or owner.isOpen
+			owner.isOpen = false
+		ret wasOpen
+
+	fn _let_go self:mut code(int) point(vec2) -> bool
+		place _at self.buttons._first code
+		isTaken _load place
+		_store place false
+		if code != 0 or !isTaken
+			ret isTaken
+		press self.press
+		self.press = 0
+		if self.drag != 0
+			self._drag point
+			self._let_drag_go
+			ret true
+		at self._hit point false
+		if at >= 0 and press != 0 and (_ref (self._node at)).id == press
+			self._fire at false
+		ret true
+
+	// A slider has not seen the last place of the mouse yet: it does so when it is written down.
+	fn _let_drag_go self:mut
+		at self._place_of self.drag
+		if at >= 0 and (_ref (self._node at)).kind == _UI_SLIDER
+			self.isDragOver = true
+			self.isFull = true
+		else
+			self.drag = 0
+
+	fn _move self:mut point(vec2) -> bool
+		if self.drag != 0
+			self._drag point
+			ret true
+		ret _load self.buttons._first
+
+	fn _drag self:mut point(vec2)
+		at self._place_of self.drag
+		if at < 0
+			ret
+		if self.isBar
+			self._drag_bar at (point.y - self.grab)
+			ret
+		kind (_ref (self._node at)).kind
+		if (kind == _UI_INPUT or kind == _UI_TEXT_AREA) and self.edits.len == 0
+			self._drag_text at point
+
+	// The bar of a list, of a scroll or of a long text.
+
+	fn _has_bar self:ref at(int) -> bool
+		node _ref (self._node at)
+		if !(self._scrolls at) and node.kind != _UI_TEXT_AREA or (_is_null node.state)
+			ret false
+		state _ref node.state
+		ret state.whole > (_ui_far state.view) + 1.0 and state.view > 0.0
+
+	fn _thumb self:ref at(int) -> _UiArea
+		node _ref (self._node at)
+		state _ref node.state
+		pad self._px 3.0
+		room node.area.bottom - node.area.top - pad * 2.0
+		size ((room * state.view / (_ui_near state.whole)) max (self._px 24.0)) min room
+		top node.area.top + pad + (room - size) * (_ui_near (state.scroll / (state.whole - (_ui_far state.view))))
+		wide self._px 6.0
+		ret _UiArea (node.area.right - pad - wide) (_ui_whole top) (node.area.right - pad) (_ui_whole (top + size))
+
+	fn _press_bar self:mut point(vec2) -> bool
+		at self._scroller_at point 0.0
+		if at < 0 or !(self._has_bar at)
+			ret false
+		node _load (self._node at)
+		if point.x < node.area.right - (self._px _UI_BAR)
+			ret false
+		thumb self._thumb at
+		self.drag = node.id
+		self.isBar = true
+		if point.y >= thumb.top and point.y < thumb.bottom
+			self.grab = point.y - thumb.top
+			ret true
+		self.grab = (thumb.bottom - thumb.top) * 0.5
+		self._drag_bar at (point.y - self.grab)
+		ret true
+
+	fn _drag_bar self:mut at(int) top(f32)
+		node _load (self._node at)
+		if !(self._has_bar at)
+			ret
+		state _ref_mut node.state
+		thumb self._thumb at
+		pad self._px 3.0
+		room node.area.bottom - node.area.top - pad * 2.0 - (thumb.bottom - thumb.top)
+		if room <= 0.0
+			ret
+		part (((top - node.area.top - pad) / room) max 0.0) min 1.0
+		state.scroll = (_ui_far part) * (state.whole - (_ui_far state.view))
+		state.target = state.scroll
+
+	// What the wheel turns at this place: the innermost thing that can still go this way.
+	fn _scroller_at self:ref point(vec2) by(f32) -> int
+		at self._hit point true
+		while at >= 0
+			if self._can_roll at by
+				ret at
+			if (_ref (self._node at)).isLayer
+				ret -1
+			at = (_ref (self._node at)).parent
+		ret -1
+
+	fn _can_roll self:ref at(int) by(f32) -> bool
+		if !(self._has_bar at)
+			ret false
+		state _ref (_ref (self._node at)).state
+		if by < 0.0
+			ret state.target > 0.0
+		ret by == 0.0 or state.target < state.whole - (_ui_far state.view) - 0.5
+
+	fn _roll self:mut steps(f32) -> bool
+		at self._scroller_at self.mouse (-steps)
+		if at >= 0
+			state _ref_mut (_ref (self._node at)).state
+			state.target -= _ui_far (steps * (self._px _UI_WHEEL))
+			ret true
+		ret (self._hit self.mouse false) != _UI_NOTHING
+
+	// Something has been pressed: by the mouse, by Enter or by Space.
+	fn _fire self:mut at(int) isByKey(bool)
+		node _load (self._node at)
+		self.isFull = true
+		if node.kind == _UI_OPTION
+			self._pick_option at
+			ret
+		if node.kind == _UI_SELECT or node.kind == _UI_MENU
+			state _ref_mut (self._state_at at)
+			state.isOpen = !state.isOpen
+			if node.kind == _UI_SELECT
+				self.focus = node.id
+			elif state.isOpen and isByKey
+				self.opened = node.id
+			ret
+		if node.kind == _UI_CLOSE
+			self.closing = (_ref (self._node node.layer)).id
+			ret
+		self.click = node.id
+		if (_ref (self._node node.layer)).kind == _UI_POPUP
+			popup _ref (self._node node.layer)
+			self.chosen = popup.id
+
+	fn _pick_option self:mut at(int)
+		node _load (self._node at)
+		owner node.parent
+		if node.layer == node.parent and (_ref (self._node node.parent)).kind == _UI_POPUP
+			owner = (_ref (self._node node.parent)).parent
+			it _ref_mut (self._state_at owner)
+			it.isOpen = false
+		self.pick = (_ref (self._node owner)).id
+		self.pickAt = node.count
+
+	// The keyboard comes back to the outermost menu that has the popup.
+	fn _focus_owner self:mut popup(int)
+		if self.focus == 0
+			ret
+		at popup
+		while at >= 0 and (_ref (self._node at)).kind == _UI_POPUP
+			at = (_ref (self._node at)).parent
+			self.focus = (_ref (self._node at)).id
+			at = (_ref (self._node at)).layer
+
+	// The keys.
+
+	fn _release_key self:mut code(int) -> bool
+		place _at self.taken._first (_and<int> code 255)
+		isTaken _load place
+		_store place false
+		ret isTaken
+
+	fn _press_key self:mut code(int) isRepeat(bool) -> bool
+		if code >= _UI_SHIFT and code <= _UI_ALT
+			ret false
+		isHeld self._modal >= 0
+		if self.isAlt and !self.isCtrl
+			ret isHeld
+		popup self._popup
+		if popup >= 0 and (self._popup_key popup code isRepeat)
+			ret true
+		if code == _UI_TAB and !self.isCtrl
+			ret (self._go_round self.isShift) or isHeld
+		at self._place_of self.focus
+		if at >= 0 and !(_ref (self._node at)).isOff and (self._focused_key at code isRepeat)
+			ret true
+		if code == _UI_ESCAPE
+			ret (self._escape at isRepeat) or isHeld
+		if at >= 0 and (self._scroll_key at code)
+			ret true
+		ret isHeld
+
+	fn _escape self:mut at(int) isRepeat(bool) -> bool
+		if isRepeat
+			ret false
+		modal self._modal
+		if modal >= 0
+			self.closing = (_ref (self._node modal)).id
+			self.isFull = true
+			ret true
+		if at >= 0
+			kind (_ref (self._node at)).kind
+			if kind == _UI_INPUT or kind == _UI_TEXT_AREA
+				self.focus = 0
+				self.near = (_ref (self._node at)).id
+				ret true
+		ret false
+
+	fn _focused_key self:mut at(int) code(int) isRepeat(bool) -> bool
+		kind (_ref (self._node at)).kind
+		if kind == _UI_INPUT or kind == _UI_TEXT_AREA
+			ret self._field_key at code
+		if self.isCtrl
+			ret false
+		if kind == _UI_SLIDER or kind == _UI_TABS
+			step self._step_of code (kind == _UI_SLIDER)
+			if step == 0
+				ret false
+			it _ref_mut (self._state_at at)
+			it.steps += step
+			self.isFull = true
+			ret true
+		isOpening kind == _UI_SELECT or kind == _UI_MENU
+		if code == _UI_ENTER or code == _UI_BLANK or (isOpening and code == _UI_DOWN)
+			if !isRepeat
+				self._fire at true
+			ret true
+		ret false
+
+	fn _step_of self:ref code(int) isSlider(bool) -> int
+		if code == _UI_LEFT or (isSlider and code == _UI_DOWN)
+			ret -1
+		if code == _UI_RIGHT or (isSlider and code == _UI_UP)
+			ret 1
+		if code == _UI_HOME
+			ret -_UI_FAR
+		if code == _UI_LAST
+			ret _UI_FAR
+		if isSlider and code == _UI_PAGE_UP
+			ret 10
+		if isSlider and code == _UI_PAGE_DOWN
+			ret -10
+		ret 0
+
+	// Keys that a field needs: letters come once more as text.
+	fn _is_for_field self:ref at(int) code(int) -> bool
+		isLong (_ref (self._node at)).kind == _UI_TEXT_AREA
+		if self.isCtrl and !self.isAlt
+			if code == 65 or code == 67 or code == 86 or code == 88 or code == 89 or code == 90
+				ret true
+			ret (code >= _UI_LAST and code <= _UI_LEFT) or code == _UI_RIGHT or code == _UI_BACKSPACE or code == _UI_DELETE
+		if code == _UI_UP or code == _UI_DOWN or code == _UI_PAGE_UP or code == _UI_PAGE_DOWN
+			ret isLong
+		isEditing code == _UI_BACKSPACE or code == _UI_DELETE or code == _UI_ENTER or (code >= _UI_LAST and code <= _UI_RIGHT)
+		ret isEditing or (_ui_is_sign code)
+
+	fn _field_key self:mut at(int) code(int) -> bool
+		if !(self._is_for_field at code)
+			ret false
+		isOrder self.isCtrl and !self.isAlt
+		if isOrder or !(_ui_is_sign code)
+			self.edits._push (_UiKey _UI_KEY code self.isShift isOrder)
+			// What is typed after Enter belongs to whatever the handler does.
+			if code == _UI_ENTER and (_ref (self._node at)).kind == _UI_INPUT
+				self.isFull = true
+		ret true
+
+	fn _type self:mut code(int) -> bool
+		at self._place_of self.focus
+		if at >= 0 and !(self.isCtrl and !self.isAlt)
+			node _ref (self._node at)
+			if (node.kind == _UI_INPUT or node.kind == _UI_TEXT_AREA) and !node.isOff
+				self.edits._push (_UiKey _UI_LETTER code false false)
+				ret true
+		// The space that has pressed a button.
+		if code == _UI_BLANK and (_load (_at self.taken._first _UI_BLANK))
+			ret true
+		ret self._modal >= 0 or self._popup >= 0
+
+	// Keys that the focused element does not need move whatever it lies in.
+	fn _scroll_key self:mut at(int) code(int) -> bool
+		if self.isCtrl or code < _UI_PAGE_UP or code > _UI_DOWN or code == _UI_LEFT or code == _UI_RIGHT
+			ret false
+		over at
+		while over >= 0 and !((self._scrolls over) and (self._has_bar over))
+			over = (_ref (self._node over)).parent
+		if over < 0
+			ret false
+		state _ref_mut (_ref (self._node over)).state
+		if code == _UI_HOME
+			state.target = 0.0
+		elif code == _UI_LAST
+			state.target = state.whole
+		elif code == _UI_PAGE_UP
+			state.target -= _ui_far (state.view * 0.9)
+		elif code == _UI_PAGE_DOWN
+			state.target += _ui_far (state.view * 0.9)
+		elif code == _UI_UP
+			state.target -= _ui_far (self._px _UI_WHEEL)
+		else
+			state.target += _ui_far (self._px _UI_WHEEL)
+		ret true
+
+	// An open select or menu.
+
+	fn _popup_key self:mut popup(int) code(int) isRepeat(bool) -> bool
+		owner (_ref (self._node popup)).parent
+		if (_ref (self._node owner)).kind == _UI_SELECT
+			ret self._select_key popup owner code
+		if code == _UI_ESCAPE or code == _UI_TAB or (code == _UI_LEFT and (self._is_submenu owner))
+			it _ref_mut (self._state_at owner)
+			it.isOpen = false
+			self.focus = (_ref (self._node owner)).id
+			self.isRing = true
+			ret true
+		if code == _UI_UP or code == _UI_DOWN
+			self._go_inside popup (code == _UI_UP)
+			ret true
+		at self._place_of self.focus
+		if at < 0 or (_ref (self._node at)).layer != popup
+			ret code != _UI_ENTER and code != _UI_BLANK and self._modal >= 0
+		if code == _UI_RIGHT and (_ref (self._node at)).kind == _UI_MENU
+			self._fire at true
+			ret true
+		ret false
+
+	fn _is_submenu self:ref at(int) -> bool
+		ret (_ref (self._node (_ref (self._node at)).layer)).kind == _UI_POPUP
+
+	fn _select_key self:mut popup(int) owner(int) code(int) -> bool
+		state _ref_mut (self._state_at owner)
+		if code == _UI_ESCAPE or code == _UI_TAB
+			state.isOpen = false
+			ret true
+		if code == _UI_ENTER or code == _UI_BLANK
+			state.isOpen = false
+			if state.mark >= 0
+				self.pick = state.id
+				self.pickAt = state.mark
+			self.isFull = true
+			ret true
+		mark state.mark
+		if code == _UI_UP
+			mark -= 1
+		elif code == _UI_DOWN
+			mark += 1
+		elif code == _UI_PAGE_UP
+			mark -= 8
+		elif code == _UI_PAGE_DOWN
+			mark += 8
+		elif code == _UI_HOME
+			mark = 0
+		elif code == _UI_LAST
+			mark = state.count - 1
+		else
+			ret true
+		state.mark = (mark max 0) min (state.count - 1)
+		at popup + 1 + state.mark
+		if at < (_ref (self._node popup)).end
+			self._reveal at
+		ret true
+
+	// Who has the keyboard.
+
+	fn _go_round self:mut isBack(bool) -> bool
+		from self._place_of self.focus
+		if from < 0
+			from = self._place_of self.near
+		found self._next_focus from isBack 0 self.nodes.len
+		if found < 0
+			ret false
+		self._focus_on found
+		ret true
+
+	fn _go_inside self:mut popup(int) isBack(bool)
+		from self._place_of self.focus
+		if from < 0 or (_ref (self._node from)).layer != popup
+			from = popup
+			if isBack
+				from = (_ref (self._node popup)).end
+		found self._next_in popup from isBack
+		if found >= 0
+			self._focus_on found
+
+	// Among those of one popup, round and round.
+	fn _next_in self:ref popup(int) from(int) isBack(bool) -> int
+		low popup + 1
+		high (_ref (self._node popup)).end
+		at from
+		tries 0
+		while tries < high - low + 1
+			tries += 1
+			if isBack
+				at -= 1
+			else
+				at += 1
+			if at < low
+				at = high - 1
+			elif at >= high
+				at = low
+			if at >= low and at < high and (self._can_focus at) and (_ref (self._node at)).layer == popup
+				ret at
+		ret -1
+
+	fn _next_focus self:ref from(int) isBack(bool) low(int) high(int) -> int
+		at from
+		if from < 0 and isBack
+			at = high
+		tries 0
+		while tries <= high - low
+			tries += 1
+			if isBack
+				at -= 1
+			else
+				at += 1
+			if at < low
+				at = high - 1
+			elif at >= high
+				at = low
+			if at >= low and at < high and (self._can_focus at)
+				ret at
+		ret -1
+
+	fn _focus_on self:mut at(int)
+		node _load (self._node at)
+		self.focus = node.id
+		self.near = node.id
+		self.isRing = true
+		self._reveal at
+		// Coming to a field by Tab selects what is in it, as everywhere.
+		if node.kind == _UI_INPUT and !(_is_null (_ref node.state).edit)
+			edit _ref_mut (_ref node.state).edit
+			edit._go 0 false
+			edit._go node.text.len true
+
+	// Scrolls everything around the element so that it is seen.
+	fn _reveal self:mut at(int)
+		area (_ref (self._node at)).area
+		over (_ref (self._node at)).parent
+		while over >= 0
+			if (self._scrolls over) and (self._has_bar over)
+				outer (_ref (self._node over)).area
+				state _ref_mut (_ref (self._node over)).state
+				edge self._px 6.0
+				moved _ui_near (state.target - state.scroll)
+				if area.top - moved < outer.top + edge
+					state.target -= _ui_far (outer.top + edge - (area.top - moved))
+				elif area.bottom - moved > outer.bottom - edge
+					state.target += _ui_far (area.bottom - moved - (outer.bottom - edge))
+			over = (_ref (self._node over)).parent
+
+impl _Ui
+	// Once in a frame, when everything has been heard: what the mouse is over, and what it looks like there.
+	fn _look_around self:mut
+		if self.isMinimized
+			ret
+		win _ref (_ref gpu._gpu_root).window
+		isOver self.hasMouse and (win.isHidden or self.drag != 0 or (_os_mouse_is_in win.handle))
+		at _UI_NOTHING
+		if isOver
+			at = self._hit self.mouse false
+		self.hover = 0
+		if self.drag != 0
+			self.hover = self.drag
+		elif at >= 0 and (_ref (self._node at)).isActive
+			self.hover = (_ref (self._node at)).id
+		self._look_for_tip isOver
+		self._shape_mouse win isOver at
+
+	// Whoever has something to tell: the element under the mouse or what it lies in.
+	fn _look_for_tip self:mut isOver(bool)
+		found(u64) 0
+		if isOver and self.drag == 0
+			at self._hit self.mouse true
+			while at >= 0
+				node _ref (self._node at)
+				if node.tip.len > 0 or (self._has_tip at)
+					found = node.id
+					break
+				if node.isLayer
+					break
+				at = node.parent
+		if found != self.tip
+			self.tip = found
+			self.tipSince = self.last
+		// A press closes the tooltip until the mouse goes away.
+		if self.press != 0 or self.pressedAt >= self.last
+			self.tipSince = _UI_NEVER
+
+	// Whether there is an element `tooltip` right under this one.
+	fn _has_tip self:ref at(int) -> bool
+		child (_ref (self._node at)).first
+		while child >= 0
+			node _ref (self._node child)
+			if node.kind == _UI_TOOLTIP
+				ret true
+			child = node.after
+		ret false
+
+	fn _shape_mouse self:mut win(_GpuWindow):ref isOver(bool) at(int)
+		shape _OS_ARROW
+		if self.drag != 0 and !self.isBar
+			at = self._place_of self.drag
+		if at >= 0
+			node _ref (self._node at)
+			if (node.kind == _UI_INPUT or node.kind == _UI_TEXT_AREA) and !node.isOff
+				shape = _OS_BEAM
+		if shape == self.shape or win.isHidden
+			ret
+		self.shape = shape
+		if isOver
+			_os_set_cursor win.handle shape
+
+// The compiler calls these around the events of a frame: compiler/src/check/frames.ts.
+
+fn _ui_wake turn(int)
+	ui _ref_mut _ui_root
+	ui._wake turn
+
+// The next event that the interface leaves to the program.
+fn _ui_hear run(gpu._GpuLoop):mut -> bool
+	ui _ref_mut _ui_root
+	while !ui.isFull and (gpu._gpu_hear run:mut)
+		if !(ui._take run.event)
+			ret true
+	ui._look_around
+	ret false

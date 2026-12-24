@@ -1,0 +1,469 @@
+// Files and folders by their paths. Where the disk may take its time, a program with tasks waits on another thread;
+// a task that is cancelled meanwhile stops the work where it is.
+use std/time
+
+fn _fs_has found(int) bit(int) -> bool
+	ret found >= 0 and (_and found bit) != 0
+
+// Whether something is at the path; an error only when the system cannot say.
+fn:pub:safe exists path(str):ref -> bool
+	ret (_os_fs_attributes:pass path) >= 0
+
+fn:pub:safe is_dir path(str):ref -> bool
+	ret _fs_has (_os_fs_attributes:pass path) 0x10
+
+// Puts the parts together with the separator of the system. It joins text and checks no access:
+// `..` stays `..`, and the result may lead out of the first part.
+fn:pub join parts(list<str>):ref -> str
+	out _str_new 64
+	for part:ref in parts
+		_fs_append out:mut part
+	ret out
+
+fn _fs_append out(str):mut part(str):ref
+	from 0
+	if out.len > 0
+		while from < part.len and (_os_fs_is_sep (part._byte from))
+			from += 1
+		if from == part.len
+			ret
+		last out._byte (out.len - 1)
+		// `C:` alone means the current folder of the drive, so no separator follows it.
+		if !(_os_fs_is_sep last) and !(last == 58 and out.len == 2 and (_os_fs_root_len out) == 2)
+			out add _os_fs_SEPARATOR
+	out._put (_at part.data from) (part.len - from)
+
+fn _fs_under path(str):ref name(str):ref -> str
+	out _str_new (path.len + name.len + 1)
+	out add path
+	_fs_append out:mut name
+	ret out
+
+// Where the last name ends and where it begins.
+struct:copy _FsName
+	from(int)
+	to(int)
+
+fn _fs_name path(str):ref -> _FsName
+	root _os_fs_root_len path
+	to path.len
+	while to > root and (_os_fs_is_sep (path._byte (to - 1)))
+		to -= 1
+	from to
+	while from > root and !(_os_fs_is_sep (path._byte (from - 1)))
+		from -= 1
+	ret _FsName from to
+
+// The last name of the path; empty for a root.
+fn:pub file_name path(str):ref -> str
+	name _fs_name path
+	ret _str_of (_at path.data name.from) (name.to - name.from)
+
+// What follows the last dot of the name, without the dot. A name that begins with its only dot has none.
+fn:pub extension path(str):ref -> str
+	name _fs_name path
+	at name.to - 1
+	while at > name.from
+		if (path._byte at) == 46
+			// `..` is a folder, not a name with an extension.
+			if name.to - name.from == 2 and (path._byte name.from) == 46
+				ret ""
+			ret _str_of (_at path.data (at + 1)) (name.to - at - 1)
+		at -= 1
+	ret ""
+
+// The path without its last name; empty when there is nothing above.
+fn:pub parent path(str):ref -> str
+	root _os_fs_root_len path
+	name _fs_name path
+	if name.from == name.to
+		ret ""
+	to name.from
+	while to > root and (_os_fs_is_sep (path._byte (to - 1)))
+		to -= 1
+	ret _str_of path.data to
+
+// Whether the path begins at a root and so means the same from any folder. `C:name` does not.
+fn:pub is_absolute path(str):ref -> bool
+	root _os_fs_root_len path
+	ret root > 0 and ((_os_fs_is_sep (path._byte 0)) or (_os_fs_is_sep (path._byte (root - 1))))
+
+// The path from the root, with `.` and `..` resolved as text.
+fn:pub:safe absolute path(str):ref -> str
+	ret _os_fs_full:pass path
+
+// The path without empty parts, without `.` and without a `..` that takes back the name before it; `.` when nothing is
+// left. It is work on the text: where that name is a link, the answer leads elsewhere.
+fn:pub tidy path(str):ref -> str
+	root _os_fs_root_len path
+	out _str_new path.len
+	at 0
+	while at < root
+		if _os_fs_is_sep (path._byte at)
+			out add _os_fs_SEPARATOR
+		else
+			out._put_byte (path._byte at)
+		at += 1
+	isRooted root > 0 and (_os_fs_is_sep (path._byte (root - 1)))
+	kept(list<str>) []
+	names _fs_names path root
+	for name:own in names:own
+		if name == "."
+			next
+		if name != ".."
+			kept._push name
+		elif kept.len > 0 and (_ref (_at kept.data (kept.len - 1))) != ".."
+			drop kept.pop
+		elif !isRooted
+			kept._push name
+	if kept.len == 0 and root == 0
+		ret "."
+	for number, name:ref in kept
+		if number > 0
+			out add _os_fs_SEPARATOR
+		out add name
+	ret out
+
+// The path of the thing itself: links on the way are followed, and the letters are those that the disk has.
+fn:pub:safe real path(str):ref -> str
+	ret _os_fs_follow:pass path path
+
+// Whether the two paths lead to one file or folder: by other letters, through a link, by a second name of the file.
+// Nothing at one of them is no file at all.
+fn:pub:safe is_same a(str):ref b(str):ref -> bool
+	if (_os_fs_attributes:pass a) < 0 or (_os_fs_attributes:pass b) < 0
+		ret false
+	first _os_fs_identity:pass a
+	second _os_fs_identity:pass b
+	ret first.device == second.device and first.number == second.number
+
+// Whether the last name of the path is a link; on Windows a junction is one too.
+fn:pub:safe is_link path(str):ref -> bool
+	ret _os_fs_is_link:pass path
+
+// How to get to `path` from the folder `from`; `.` when that is the same. Both are compared as text. From one drive to
+// another there is no such way, and the answer is the whole path.
+fn:pub:safe relative path(str):ref from(str):ref -> str
+	target _os_fs_full:pass path
+	start _os_fs_full:pass from
+	targetRoot _str_of target.data (_os_fs_root_len target)
+	startRoot _str_of start.data (_os_fs_root_len start)
+	if !(_os_fs_is_one targetRoot startRoot)
+		ret target
+	names _fs_names target targetRoot.len
+	above _fs_names start startRoot.len
+	same 0
+	while same < names.len and same < above.len and (_os_fs_is_one (_ref (_at names.data same)) (_ref (_at above.data same)))
+		same += 1
+	out _str_new target.len
+	at same
+	while at < above.len
+		_fs_append out:mut ".."
+		at += 1
+	while same < names.len
+		_fs_append out:mut (_ref (_at names.data same))
+		same += 1
+	if out.len == 0
+		ret "."
+	ret out
+
+// The names in a full path after its root.
+fn _fs_names full(str):ref root(int) -> list<str>
+	found(list<str>) []
+	at root
+	while at < full.len
+		from at
+		while at < full.len and !(_os_fs_is_sep (full._byte at))
+			at += 1
+		if at > from
+			found._push (_str_of (_at full.data from) (at - from))
+		at += 1
+	ret found
+
+fn:pub:safe current_dir -> str
+	ret _os_fs_current_dir:pass
+
+fn:pub:safe temp_dir -> str
+	full _os_fs_temp_dir:pass
+	name _fs_name full
+	ret _str_of full.data name.to
+
+// Makes an empty folder in `temp_dir` whose name nobody else has: `prefix` and a number. Whoever asks for it removes it.
+fn:pub:safe new_temp_dir prefix(str):ref -> str
+	above temp_dir:pass:safe
+	tries 0
+	while tries < 100
+		number _cast<int, u64> (_shr _rand_next 1)
+		path _fs_under above "{prefix}{number}"
+		if _os_fs_make_new:pass path
+			ret path
+		tries += 1
+	fail Error.IO "{above}: could not make a new folder"
+
+// What lies in the folder, each as the folder's path and a name, in the order of the names.
+fn:pub:safe:cut list path(str):ref -> list<str>
+	if _has_tasks
+		ret _blocking<result<list<str>, Error>>:pass (fn => _fs_list:safe path)
+	ret _fs_list:pass path
+
+fn:safe _fs_list path(str):ref -> list<str>
+	entries _os_fs_entries:pass path
+	found(list<str>) []
+	for entry:ref in entries
+		found add (_fs_under path entry.name)
+	ret found
+
+_FS_DEPTH:const 64
+_FS_PATHS:const 100000
+
+// Everything under the folder, a folder before what lies in it. Links are listed and not followed.
+fn:pub:safe:cut walk path(str):ref -> list<str>
+	ret walk:pass:safe path _FS_DEPTH _FS_PATHS
+
+// The same with limits: going deeper than `depth` or past `count` paths is an error, never a shorter answer.
+fn:pub:safe:cut walk path(str):ref depth(int) count(int) -> list<str>
+	if _has_tasks
+		ret _blocking<result<list<str>, Error>>:pass (fn => _fs_walk_all:safe path depth count)
+	ret _fs_walk_all:pass path depth count
+
+fn:safe _fs_walk_all path(str):ref depth(int) count(int) -> list<str>
+	found(list<str>) []
+	folder _os_fs_enter:pass path
+	_fs_walk:pass folder path 1 depth count found:mut
+	ret found
+
+fn:safe _fs_walk folder(_os_fs_Folder):ref path(str):ref level(int) depth(int) count(int) found(list<str>):mut
+	entries _os_fs_entries_of:pass folder path
+	for entry:ref in entries
+		if level > depth
+			fail Error.Range "{path}: folders are nested deeper than {depth}"
+		if found.len >= count
+			fail Error.Range "{path}: more than {count} paths"
+		full _fs_under path entry.name
+		found add (full clone)
+		if entry.isDir and !entry.isLink
+			inner _os_fs_enter_inner:pass folder entry.name full
+			_fs_walk:pass inner full (level + 1) depth count found:mut
+
+// Makes the folder and every missing one above it; one that is there already is fine.
+fn:pub:safe mkdir path(str):ref
+	if _os_fs_make_dir:pass path
+		ret
+	above parent path
+	if above.len == 0
+		fail Error.IO "{path}: there is no folder above"
+	mkdir:pass:safe above
+	if !(_os_fs_make_dir:pass path)
+		fail Error.IO "{path}: could not create the folder"
+
+// Copies one file; a file that is there already stays unless `overwrite` says otherwise.
+fn:pub:safe:cut copy from(str):ref to(str):ref
+	copy:pass:safe from to false
+
+fn:pub:safe:cut copy from(str):ref to(str):ref overwrite(bool)
+	if _has_tasks
+		_blocking<result<unit, Error>>:pass (fn => _os_fs_copy:safe from to overwrite)
+		ret
+	_os_fs_copy:pass from to overwrite
+
+// Renames or moves a file or a folder; a folder cannot go to another disk.
+fn:pub:safe:cut move from(str):ref to(str):ref
+	move:pass:safe from to false
+
+fn:pub:safe:cut move from(str):ref to(str):ref overwrite(bool)
+	if _has_tasks
+		_blocking<result<unit, Error>>:pass (fn => _os_fs_move:safe from to overwrite)
+		ret
+	_os_fs_move:pass from to overwrite
+
+fn:safe _fs_attributes_of path(str):ref -> int
+	found _os_fs_attributes:pass path
+	if found < 0
+		fail Error.IO "{path}: there is no such path"
+	ret found
+
+// A file or an empty folder; a link to a folder goes, what it leads to stays.
+fn:pub:safe remove path(str):ref
+	found _fs_attributes_of:pass path
+	_os_fs_delete:pass path (_fs_has found 0x10)
+
+// The folder with everything in it, read-only files too. It never goes through a link, and it refuses
+// the root of a drive and a folder that the program itself stands in.
+fn:pub:safe:cut remove_all path(str):ref
+	if _has_tasks
+		_blocking<result<unit, Error>>:pass (fn => _fs_remove_all:safe path)
+		ret
+	_fs_remove_all:pass path
+
+fn:safe _fs_remove_all path(str):ref
+	full _os_fs_real:pass path
+	name _fs_name full
+	if name.from == name.to
+		fail Error.IO "{path}: the root of a drive is not removed whole"
+	target (_str_of full.data name.to)
+	if _os_fs_is_around:pass target
+		fail Error.IO "{path}: the program is running inside this folder"
+	found _fs_attributes_of:pass target
+	if (_fs_has found 1)
+		_os_fs_make_writable:pass target
+	// A link given by name is removed itself.
+	if (_fs_has found 0x10) and !(_fs_has found 0x400)
+		_os_fs_empty:pass target
+	_os_fs_delete:pass target (_fs_has found 0x10)
+
+// Bytes of a file.
+fn:pub:safe size path(str):ref -> int
+	found _os_fs_stat:pass path
+	if (_and found.attributes 0x10) != 0
+		fail Error.IO "{path}: this is a folder, not a file"
+	ret found.size
+
+// When the file or the folder was last written.
+fn:pub:safe modified path(str):ref -> time.DateTime
+	found _os_fs_stat:pass path
+	seconds found.modified / 1000000000
+	nanos found.modified % 1000000000
+	if nanos < 0
+		seconds -= 1
+		nanos += 1000000000
+	ret (time.from_unix seconds) add (duration nanos)
+
+// What has happened in a watched folder.
+struct:pub Change
+	// It begins with the path that the watch was given, as in `fs.list`, so that it can be opened as it is.
+	path(str):pub
+	// `created`, `removed`, `modified`, `renamed` or `overflow`: too much has happened at once, and what exactly is
+	// lost. The path is then the folder itself, which has to be read again.
+	kind(str):pub
+	// Where a renamed file was before; empty for the others.
+	from(str):pub
+
+impl Display for Change
+	fn fmt self:ref out(str):mut
+		if self.from.len > 0
+			out add "{self.kind} {self.from} -> {self.path}"
+		else
+			out add "{self.kind} {self.path}"
+
+// Watches a folder. Equal changes that follow one another are given once; the same writing may still be seen twice.
+struct:pub Watcher
+	root(str)
+	watch(_os_fs_Watch)
+	queue(list<Change>)
+	// The old name of a file whose new one has not come yet.
+	renamed(str)
+	// Why the watch is over; it is told after all that has been seen before.
+	wrong(option<Error>)
+
+impl Drop for Watcher
+	fn drop self:mut
+		_os_fs_watch_close self.watch:mut
+
+fn:pub:safe watcher path(str):ref -> Watcher
+	ret watcher:pass:safe path true
+
+fn:pub:safe watcher path(str):ref deep(bool) -> Watcher
+	made _fs_watching path deep
+	match made.wrong.take
+		some wrong -> fail wrong
+		none -> ret made
+
+// The same for `fs.watch`, which asks for the changes in a task of its own and learns there what is wrong.
+fn _fs_watching path(str):ref deep(bool) true -> Watcher
+	queue(list<Change>) []
+	made Watcher (path clone) _os_fs_watch_none queue "" none
+	seen(list<_os_fs_Change>) []
+	match _os_fs_watch:safe path deep seen:mut
+		ok watch
+			made.watch = watch
+			made._note seen
+		err wrong -> made.wrong = some wrong
+	ret made
+
+// How long nothing must happen before the changes are handed out: an editor writes a file in several steps.
+_FS_QUIET:const 10000000
+
+impl Watcher
+	// The next change, however long it takes.
+	fn:pub:safe:cut wait self:mut -> Change
+		loop
+			match self._next:pass 0
+				some change -> ret change
+				none -> pass
+
+	// The next change, or none when nothing happened within the time.
+	fn:pub:safe:cut wait self:mut timeout(duration) -> option<Change>
+		ret self._next:pass (_sat_add _os_now (timeout.ns max 1))
+
+	fn:safe:cut _next self:mut until(int) -> option<Change>
+		seen(list<_os_fs_Change>) []
+		while self.queue.len == 0
+			match self.wrong.take
+				some wrong -> fail wrong
+				none -> pass
+			limit until
+			// The new name follows the old one at once, or not at all.
+			if self.renamed.len > 0
+				limit = _os_now + _FS_QUIET
+			if _os_fs_watch_wait:pass self.watch:mut self.root limit seen:mut
+				self._note seen
+				seen clear
+				self._gather
+			elif self.renamed.len > 0
+				self._lose_renamed
+			else
+				ret none
+		ret some (self.queue._take_at 0)
+
+	// Takes what follows at once, but does not wait for the end of it for ever.
+	fn:cut _gather self:mut
+		seen(list<_os_fs_Change>) []
+		rounds 0
+		while rounds < 5
+			rounds += 1
+			match _os_fs_watch_wait:safe self.watch:mut self.root (_os_now + _FS_QUIET) seen:mut
+				ok isMore
+					if !isMore
+						ret
+					self._note seen
+					seen clear
+				err wrong
+					self.wrong = some wrong
+					ret
+
+	fn _note self:mut seen(list<_os_fs_Change>):ref
+		for one:ref in seen
+			if one.kind == "overflow"
+				self._lose_renamed
+				self._put (self.root clone) "overflow" ""
+				next
+			full _fs_under self.root one.name
+			if one.kind == "renamed_to"
+				if self.renamed.len > 0
+					self._put full "renamed" (self.renamed clone)
+					self.renamed = ""
+				else
+					self._put full "created" ""
+				next
+			self._lose_renamed
+			if one.kind == "renamed_from"
+				self.renamed = full
+			elif one.kind != "modified" or !(_fs_is_folder full)
+				self._put full (one.kind clone) ""
+
+	// The new name is outside of the folder.
+	fn _lose_renamed self:mut
+		if self.renamed.len > 0
+			self._put (self.renamed clone) "removed" ""
+			self.renamed = ""
+
+	fn _put self:mut path(str):take kind(str):take from(str):take
+		if self.queue.len > 0
+			last _ref (_at self.queue.data (self.queue.len - 1))
+			if last.path == path and last.kind == kind and last.from == from
+				ret
+		self.queue add (Change path kind from)
+
+// A folder counts as modified whenever something in it comes or goes, and that is reported by itself.
+fn _fs_is_folder path(str):ref -> bool
+	ret _fs_has (_os_fs_attributes:safe path or -1) 0x10

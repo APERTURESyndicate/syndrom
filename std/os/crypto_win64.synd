@@ -1,0 +1,104 @@
+// The calls to Windows CNG that std/crypto needs.
+extern "c" "bcrypt.dll"
+	fn BCryptGenRandom algorithm(u64) to(ptr<u8>) size(u32) flags(u32) -> i32
+	fn BCryptCreateHash algorithm(u64) hash(u64):mut object(ptr<u8>) objectSize(u32) secret(ptr<u8>) secretSize(u32) flags(u32) -> i32
+	fn BCryptHashData hash(u64) data(ptr<u8>) size(u32) flags(u32) -> i32
+	fn BCryptFinishHash hash(u64) to(ptr<u8>) size(u32) flags(u32) -> i32
+	fn BCryptDestroyHash hash(u64) -> i32
+	fn BCryptOpenAlgorithmProvider algorithm(u64):mut name(ptr<u16>) maker(ptr<u16>) flags(u32) -> i32
+	fn BCryptSetProperty object(u64) name(ptr<u16>) value(ptr<u16>) size(u32) flags(u32) -> i32
+	fn BCryptCloseAlgorithmProvider algorithm(u64) flags(u32) -> i32
+	fn BCryptGenerateSymmetricKey algorithm(u64) key(u64):mut object(ptr<u8>) objectSize(u32) secret(ptr<u8>) secretSize(u32) flags(u32) -> i32
+	fn BCryptEncrypt key(u64) from(ptr<u8>) fromSize(u32) info(ptr<u64>) iv(ptr<u8>) ivSize(u32) to(ptr<u8>) toSize(u32) got(u32):mut flags(u32) -> i32
+	fn BCryptDecrypt key(u64) from(ptr<u8>) fromSize(u32) info(ptr<u64>) iv(ptr<u8>) ivSize(u32) to(ptr<u8>) toSize(u32) got(u32):mut flags(u32) -> i32
+	fn BCryptDestroyKey key(u64) -> i32
+
+// A call into another library: the optimiser cannot drop it as a dead store before a free.
+extern "c" "ntdll.dll"
+	fn RtlZeroMemory to(ptr<u8>) size(u64)
+
+// Pseudo handles of Windows 10: no provider has to be opened for them.
+_os_crypto_SHA1(u64):const 0x31
+_os_crypto_SHA256(u64):const 0x41
+_os_crypto_SHA512(u64):const 0x61
+_os_crypto_HMAC_SHA256(u64):const 0xB1
+
+fn _os_crypto_wipe data(ptr<u8>) size(int)
+	RtlZeroMemory data (_cast<u64, int> size)
+
+fn:cold _os_crypto_error status(i32) -> Error
+	ret Error.IO "Windows cryptography failed, code {status}"
+
+fn:safe _os_crypto_done status(i32)
+	if status < 0
+		fail _os_crypto_error status
+
+fn:safe _os_crypto_random to(ptr<u8>) size(int)
+	// 2: the generator that the system prefers.
+	_os_crypto_done:pass (BCryptGenRandom 0 to (_cast<u32, int> size) 2)
+
+fn:safe _os_crypto_hash_open algorithm(u64) secret(ptr<u8>) size(int) -> u64
+	if size > 1073741824
+		fail Error.Range "the key is longer than 1 GiB"
+	hash(u64) 0
+	_os_crypto_done:pass (BCryptCreateHash algorithm hash:mut (_null<u8>) 0 secret (_cast<u32, int> size) 0)
+	ret hash
+
+fn:safe _os_crypto_hash_add hash(u64) data(ptr<u8>) size(int)
+	done 0
+	while done < size
+		part (size - done) min 1073741824
+		_os_crypto_done:pass (BCryptHashData hash (_at data done) (_cast<u32, int> part) 0)
+		done += part
+
+fn:safe _os_crypto_hash_finish hash(u64) to(ptr<u8>) size(int)
+	_os_crypto_done:pass (BCryptFinishHash hash to (_cast<u32, int> size) 0)
+
+fn _os_crypto_hash_close hash(u64)
+	drop (BCryptDestroyHash hash)
+
+fn:safe _os_crypto_gcm_provider -> u64
+	algorithm(u64) 0
+	name _os_wide "AES"
+	_os_crypto_done:pass (BCryptOpenAlgorithmProvider algorithm:mut name.items.data (_null<u16>) 0)
+	property _os_wide "ChainingMode"
+	mode _os_wide "ChainingModeGCM"
+	status BCryptSetProperty algorithm property.items.data mode.items.data (_cast<u32, int> (mode.items.len * 2)) 0
+	if status < 0
+		drop (BCryptCloseAlgorithmProvider algorithm 0)
+		fail _os_crypto_error status
+	ret algorithm
+
+// AES-256-GCM with a 12-byte nonce and a 16-byte tag. False when opening finds the tag wrong.
+fn:safe _os_crypto_gcm isSealing(bool) secret(ptr<u8>) nonce(ptr<u8>) extra(ptr<u8>) extraSize(int) from(ptr<u8>) size(int) to(ptr<u8>) tag(ptr<u8>) -> bool
+	algorithm _os_crypto_gcm_provider:pass
+	key(u64) 0
+	made BCryptGenerateSymmetricKey algorithm key:mut (_null<u8>) 0 secret 32 0
+	if made < 0
+		drop (BCryptCloseAlgorithmProvider algorithm 0)
+		fail _os_crypto_error made
+	// BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO: 88 bytes, version 1.
+	info _alloc<u64> 11
+	_zero_mem info 11
+	_store info 4294967384
+	_store (_at info 1) (_bit_cast<u64, ptr<u8>> nonce)
+	_store (_at info 2) 12
+	_store (_at info 3) (_bit_cast<u64, ptr<u8>> extra)
+	_store (_at info 4) (_cast<u64, int> extraSize)
+	_store (_at info 5) (_bit_cast<u64, ptr<u8>> tag)
+	_store (_at info 6) 16
+	got(u32) 0
+	length _cast<u32, int> size
+	status(i32) 0
+	if isSealing
+		status = BCryptEncrypt key from length info (_null<u8>) 0 to length got:mut 0
+	else
+		status = BCryptDecrypt key from length info (_null<u8>) 0 to length got:mut 0
+	_free info 11
+	drop (BCryptDestroyKey key)
+	drop (BCryptCloseAlgorithmProvider algorithm 0)
+	if status >= 0
+		ret true
+	if isSealing
+		fail _os_crypto_error status
+	ret false

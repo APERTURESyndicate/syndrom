@@ -1,0 +1,492 @@
+// `ui`: a component is a function that runs once a frame. Every element becomes calls of the hooks `_ui_…` in
+// std/core/_ui_*.synd: they write the element down, and those that end with an answer tell whether something has
+// happened to it, so that a handler is ordinary code in its own place.
+use std/mem
+use diag
+use table
+use parse/ast
+use parse/elements
+use sema/closest
+use sema/defs as d
+use sema/hir
+use sema/program as p
+use sema/types as t
+use check/calls
+use check/cx
+use check/flow
+use check/loops
+use check/names
+use check/paths
+use check/values
+use llvm/hot as reload
+
+// What `_ui_input` and `_ui_modal` answer with.
+CHANGED:const 1
+SUBMITTED:const 2
+IS_OPEN:const 1
+CLOSED:const 2
+// What is named so many times under one parent. The library itself takes the smaller numbers.
+MOST_ALIKE:const 1048576
+// Numbers of components stand above those of the elements.
+FIRST_NAME:const 256
+NAMES:const 2147483648
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+fn number_of name(str) -> int
+	number (reload.hash64 name) % NAMES
+	if number < 0
+		number += NAMES
+	ret FIRST_NAME + number
+
+// The place in the tree and not in the text: a component `:hot` that is written anew keeps what its elements remember.
+fn site_of s(p.Program):mut what(int) -> int
+	count s.cx.sites get_clone what or 0
+	s.cx.sites set what (count + 1)
+	ret what * MOST_ALIKE + count
+
+// The hook that has the variable of the element.
+fn hook_of name(str) -> str
+	match name
+		"checkbox" -> ret "toggle"
+		"switch" -> ret "toggle"
+		"slider" -> ret "slide"
+		"input" -> ret "input"
+		"text_area" -> ret "input"
+		"select" -> ret "choose"
+		"tabs" -> ret "choose"
+		_ -> ret ""
+
+fn call_ui s(p.Program) name(str) args(list<hir.Hir>):own span(diag.Span) -> hir.Hir
+	ret values.call_hook s "_ui_{name}" [] args:own span
+
+fn bind local(int) init(hir.Hir):own -> hir.Hir
+	span init.span
+	ret cx.let_of local init:own span
+
+fn when cond(hir.Hir):own then(hir.Hir):own -> hir.Hir
+	span cond.span
+	ret cx.if_of cond:own then:own none t.Type.Unit span
+
+fn:pub element_stmt s(p.Program):mut it(ast.Element) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	name(ref str) it.name.name
+	expect_tree:pass s span "`{name}`"
+	match (elements.element name)
+		none -> ret err (diag.quiet span)
+		some shape
+			cx.open_scope s:mut
+			made begin_element:pass s:mut it shape
+			for one:own in (inner_of:pass s:mut it shape span)
+				made add one:own
+			match it.tip
+				some below -> made add (insides s:mut below span)
+				none -> pass
+			cx.close_scope s:mut
+			ret ok (cx.block_of made:own none span)
+
+// Elements are written down in their order, so nothing else may run between them.
+fn expect_tree s(p.Program) span(diag.Span) what(str) -> result<unit, diag.Wrong>
+	if (table.at s.cx.frames s.cx.frame).parent.is_some or s.cx.deferDepth > 0
+		ret err (wrong "E7001" span "{what} is drawn only in the component itself: not inside `task`, a lambda or `defer`")
+	ret ok
+
+fn tag_value it(ast.Element) name(str) -> option<shared<ast.Expr>>
+	for tag:ref in it.tags
+		if tag.name.name == name
+			ret some (tag.value clone)
+	ret none
+
+fn kind_at shape(elements.Shape) at(int) -> option<elements.ValueKind>
+	if at >= shape.values.len
+		ret none
+	ret some (table.at shape.values at).kind
+
+// The element itself with everything that stands on its line, except for the variable that it changes.
+fn begin_element s(p.Program):mut it(ast.Element) shape(elements.Shape) -> result<list<hir.Hir>, diag.Wrong>
+	name(ref str) it.name.name
+	site site_of s:mut shape.kind
+	made [(begin:pass s:mut site (some shape.kind) (tag_value it "key") "begin" it.name.span)]
+	for at, value:ref in it.values
+		match (kind_at shape at)
+			some kind
+				match kind
+					elements.ValueKind.Text -> made add (tag_call:pass s:mut "text" value "the text of `{name}`")
+					elements.ValueKind.Number -> made add (tag_call:pass s:mut "value" value "the value of `{name}`")
+					elements.ValueKind.Picture -> made add (tag_call:pass s:mut "picture" value "the image of `{name}`")
+					_ -> pass
+			none -> pass
+	for tag:ref in it.tags
+		if tag.name.name == "key" or (it.items.is_some and tag.name.name == "row")
+			next
+		got(result<hir.Hir, diag.Wrong>) one_tag s:mut tag shape
+		match (p.keep s:mut got:own)
+			some call -> made add call:own
+			none -> pass
+	ret ok made
+
+fn one_tag s(p.Program):mut tag(ast.UiTag) shape(elements.Shape) -> result<hir.Hir, diag.Wrong>
+	for slot:ref in shape.tags
+		if slot.name == tag.name.name
+			match slot.kind
+				elements.ValueKind.Across -> ret chosen s tag "start center end stretch" "align"
+				elements.ValueKind.Along -> ret chosen s tag "start center end between" "justify"
+				elements.ValueKind.Own -> ret chosen s tag "auto start center end stretch" "align_self"
+				_ -> break
+	ret tag_call s:mut tag.name.name tag.value "tag `{tag.name.name}`"
+
+// `key` is a number or a text; without it the place in the tree is enough.
+fn begin s(p.Program):mut site(int) kind(option<int>) key(option<shared<ast.Expr>>) hook(str) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	args(list<hir.Hir>) []
+	match kind
+		some number -> args add (cx.int_at number span)
+		none -> pass
+	args add (cx.int_at site span)
+	match key
+		none -> ret ok (call_ui s hook args:own span)
+		some it
+			value cx.settle:pass s:mut (p.expr:pass s:mut it none)
+			type t.deref_type value.type
+			if (t.is_int type)
+				args add (cx.fit:pass s:mut value:own t.int_type "key")
+				ret ok (call_ui s "{hook}_int" args:own span)
+			if (t.is_str type)
+				args add (cx.borrow:pass s:mut value:own false)
+				ret ok (call_ui s "{hook}_str" args:own span)
+			ret err (wrong "E2101" it.span "`key` is a number or a string, but this is `{cx.show s type}`: \"{{…}}\" will do")
+
+// The type of the value is that of the parameter; numbers of any kind are fine where a length is expected.
+fn tag_call s(p.Program):mut name(str) value(shared<ast.Expr>) what(str) -> result<hir.Hir, diag.Wrong>
+	id d.lang_fn s.defs "_ui_tag_{name}"
+	one (d.fn_of s.defs id) clone
+	param(ref d.ParamDef) table.at one.params 0
+	match param.passing
+		d.Passing.Ref
+			arg calls.split_mark (ast.Arg none (value clone))
+			ret calls.call_fns s:mut [(one clone)] (calls.plain_site what [arg:own] value.span)
+		_ -> pass
+	if param.type == (t.Type.Float 32)
+		size length_of:pass s:mut value what
+		ret ok (hir.make (hir.HirKind.Call id [] [size:own]) t.Type.Unit value.span)
+	made calls.value_for:pass s:mut value param.type what none
+	ret ok (hir.make (hir.HirKind.Call id [] [made:own]) t.Type.Unit value.span)
+
+fn length_of s(p.Program):mut value(ast.Expr) what(str) -> result<hir.Hir, diag.Wrong>
+	short t.Type.Float 32
+	made cx.settle:pass s:mut (p.expr:pass s:mut value (some (short clone)))
+	type t.deref_type made.type
+	if (t.is_int type)
+		ret ok (call_ui s "of_int" [(cx.fit:pass s:mut made:own t.int_type what)] value.span)
+	if type == t.float_type
+		ret ok (call_ui s "of_float" [(cx.fit:pass s:mut made:own type what)] value.span)
+	ret cx.fit s:mut made:own short what
+
+fn chosen s(p.Program) tag(ast.UiTag) all(str) hook(str) -> result<hir.Hir, diag.Wrong>
+	words all split " "
+	name ""
+	match tag.value.kind
+		ast.ExprKind.Name said -> name = said clone
+		_ -> pass
+	span tag.value.span
+	match (words index_of name)
+		some at -> ret ok (call_ui s "tag_{hook}" [(cx.int_at at span)] span)
+		none -> pass
+	more ""
+	if name != ""
+		match (closest.closest_name name words)
+			some near -> more = "; did you mean `{near}`?"
+			none -> pass
+	ret err (wrong "E7001" span "`{tag.name.name}` is followed by one of these words: {words join ", "}{more}")
+
+// What comes after the line: the variable, the handlers and the children.
+fn inner_of s(p.Program):mut it(ast.Element) shape(elements.Shape) span(diag.Span) -> result<list<hir.Hir>, diag.Wrong>
+	name(ref str) it.name.name
+	match name
+		"list" -> ret rows_of s:mut it span
+		"canvas" -> ret drawing s:mut it span
+		"modal" -> ret modal s:mut it shape span
+		"menu" -> ret ok [(when (call_ui s "is_shown" [] span) (insides s:mut it.body span))]
+		"tooltip" -> ret ok [(when (call_ui s "is_shown" [] span) (insides s:mut it.body span))]
+		_ -> pass
+	hook hook_of name
+	if hook != ""
+		ret changing s:mut it shape hook span
+	made(list<hir.Hir>) []
+	if name == "button" or it.events.len > 0
+		made add (reacting s:mut it "on_click" (call_ui s "clicked" [] span))
+	if shape.hasChildren
+		made add (insides s:mut it.body span)
+	ret ok made
+
+// The answer of the hook is dropped when nobody wants it.
+fn reacting s(p.Program):mut it(ast.Element) event(str) answer(hir.Hir):own -> hir.Hir
+	for one:ref in it.events
+		if one.event.name == event
+			ret when answer:own (react s:mut one)
+	ret answer
+
+fn has_bit s(p.Program):mut local(int) bit(int) span(diag.Span) -> hir.Hir
+	ret call_ui s "has" [(flow.read s:mut local span), (cx.int_at bit span)] span
+
+fn changing s(p.Program):mut it(ast.Element) shape(elements.Shape) hook(str) span(diag.Span) -> result<list<hir.Hir>, diag.Wrong>
+	args(list<calls.CallArg>) []
+	for at, value:ref in it.values
+		match (kind_at shape at)
+			some kind
+				isPlace kind == elements.ValueKind.Place
+				if isPlace
+					expect_place:pass it.name value shape
+				if isPlace or kind == elements.ValueKind.Options
+					args add (calls.split_mark (ast.Arg none (value clone)))
+			none -> pass
+	all calls.std_hooks s "_ui_{hook}"
+	if args.len > 0
+		place(ref calls.CallArg) table.at args 0
+		found p.expr:pass s:mut place.value none
+		expect_type:pass s it.name found all place.value.span
+		first table.edit args:mut 0
+		first.it = some found:own
+	answer calls.call_fns:pass s:mut all (calls.plain_site it.name.name args:own span)
+	if hook != "input"
+		ret ok [(reacting s:mut it "on_change" answer:own)]
+	given_ cx.hidden s:mut "given" t.int_type span
+	heard(list<hir.Hir>) []
+	for event:ref in it.events
+		bit SUBMITTED
+		if event.event.name == "on_change"
+			bit = CHANGED
+		cond has_bit s:mut given_ bit span
+		heard add (when cond:own (react s:mut event))
+	if heard.is_empty
+		ret ok [answer:own]
+	made [(bind given_ answer:own)]
+	for one:own in heard:own
+		made add one:own
+	ret ok made
+
+fn expect_place name(ast.Ident) value(ast.Expr) shape(elements.Shape) -> result<unit, diag.Wrong>
+	match value.kind
+		ast.ExprKind.Marked _ markers
+			for marker:ref in markers
+				if marker.name == "mut"
+					ret ok
+		ast.ExprKind.Name _ -> ret ok
+		ast.ExprKind.Field _ _ -> ret ok
+		ast.ExprKind.Index _ _ -> ret ok
+		ast.ExprKind.At _ _ -> ret ok
+		_ -> pass
+	ret err (wrong "E7001" value.span "`{name.name}` changes the value, so a `:mut` variable goes here; write it as: {shape.shape}")
+
+// Says what the element works with instead of what its hooks take.
+fn expect_type s(p.Program) name(ast.Ident) found(hir.Hir) all(list<shared<d.Fn>>) span(diag.Span) -> result<unit, diag.Wrong>
+	type t.deref_type found.type
+	if (t.is_error type)
+		ret ok
+	shown cx.show s type
+	known(list<str>) []
+	for one:ref in all
+		if one.params.len > 0
+			known add (cx.show s (t.deref_type (table.at one.params 0).type))
+	if (known has shown)
+		ret ok
+	ret err (wrong "E2101" span "`{name.name}` changes a variable of type `{known join ", "}`, but this is `{shown}`")
+
+fn insides s(p.Program):mut body(list<ast.Stmt>) span(diag.Span) -> hir.Hir
+	cx.open_scope s:mut
+	guard guard_of s:mut (call_ui s "enter" [] span) span
+	outer mem.take s.cx.sites:mut
+	inside p.block s:mut body span
+	s.cx.sites = outer:own
+	cx.close_scope s:mut
+	ret flow.plain_block [guard:own, inside:own] span
+
+// The guard ends the element on every way out of the block around it.
+fn guard_of s(p.Program):mut enter(hir.Hir):own span(diag.Span) -> hir.Hir
+	place cx.hidden s:mut "place" (enter.type clone) span
+	ret bind place enter:own
+
+fn modal s(p.Program):mut it(ast.Element) shape(elements.Shape) span(diag.Span) -> result<list<hir.Hir>, diag.Wrong>
+	value(ref shared<ast.Expr>) table.at it.values 0
+	expect_place:pass it.name value shape
+	arg calls.split_mark (ast.Arg none (value clone))
+	answer calls.call_fns:pass s:mut (calls.std_hooks s "_ui_modal") (calls.plain_site it.name.name [arg:own] span)
+	state cx.hidden s:mut "state" t.int_type span
+	made [(bind state answer:own)]
+	closed has_bit s:mut state CLOSED span
+	made add (reacting s:mut it "on_close" closed:own)
+	isOpen has_bit s:mut state IS_OPEN span
+	made add (when isOpen:own (insides s:mut it.body span))
+	ret ok made
+
+fn rows_of s(p.Program):mut it(ast.Element) span(diag.Span) -> result<list<hir.Hir>, diag.Wrong>
+	match (tag_value it "row")
+		some height
+			match it.items
+				some items
+					made [(tag_call:pass s:mut "row" height "the `row` tag")]
+					cx.open_scope s:mut
+					guard guard_of s:mut (call_ui s "enter" [] span) span
+					outer mem.take s.cx.sites:mut
+					rows(result<hir.Hir, diag.Wrong>) loops.rows_loop s:mut items it.body span
+					s.cx.sites = outer:own
+					cx.close_scope s:mut
+					made add (flow.plain_block [guard:own, rows:pass] span)
+					ret ok made
+				none -> pass
+		none -> pass
+	ret err (diag.quiet span)
+
+// The block of `canvas` draws right away into a texture of the element.
+fn drawing s(p.Program):mut it(ast.Element) span(diag.Span) -> result<list<hir.Hir>, diag.Wrong>
+	if it.body.is_empty
+		ret err (wrong "E7001" span "`canvas` needs a block below it that draws: gpu.draw_circle …")
+	made(list<hir.Hir>) []
+	if it.events.len > 0
+		made add (reacting s:mut it "on_click" (call_ui s "clicked" [] span))
+	cx.open_scope s:mut
+	guard guard_of s:mut (call_ui s "canvas" [] span) span
+	size call_ui s "canvas_size" [] span
+	word ast.Ident "_" span
+	match (table.at it.values 0).kind
+		ast.ExprKind.Name name -> word = ast.Ident (name clone) (table.at it.values 0).span
+		_ -> pass
+	local cx.declare:pass s:mut word (size.type clone) cx.plain
+	inside code_of s:mut "canvas" it.body span
+	drawn_ flow.plain_block [(bind local size:own), inside:own] span
+	cx.close_scope s:mut
+	made add (when (call_ui s "canvas_ready" [] span) (flow.plain_block [guard:own, drawn_:own] span))
+	ret ok made
+
+// `ret` ends only the handler, and nothing in it leaves a loop around the element.
+fn react s(p.Program):mut it(ast.UiEvent) -> hir.Hir
+	timed s.cx.timedIn
+	s.cx.timedIn = none
+	stmts(list<ast.Stmt>) []
+	match it.act
+		some act -> stmts add (ast.Stmt act.span (ast.StmtKind.Expr (act clone) (ast.Tail [] none)))
+		none
+			match it.body
+				some below -> stmts = below clone
+				none -> pass
+	made code_of s:mut it.event.name stmts it.span
+	s.cx.timedIn = timed
+	ret made
+
+fn code_of s(p.Program):mut name(str) body(list<ast.Stmt>) span(diag.Span) -> hir.Hir
+	end cx.new_label s:mut t.Type.Unit
+	own p.plain_owner name
+	own.end = some end
+	owner mem.replace s.cx.owner:mut own:own
+	outerLoops mem.take s.cx.loops:mut
+	handler mem.take s.cx.handler:mut
+	made p.block s:mut body span
+	s.cx.owner = owner:own
+	s.cx.loops = outerLoops:own
+	s.cx.handler = handler:own
+	if (cx.is_used s end)
+		ret cx.label_of end made:own t.Type.Unit span
+	ret made
+
+// `Inspector world` as a line of the tree: its elements go where the line stands, with names of their own.
+fn:pub component_stmt s(p.Program):mut call(shared<ast.Expr>) key(option<shared<ast.Expr>>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	expect_tree:pass s span "component"
+	site site_of s:mut (number_of (name_of (target_of call)))
+	enter begin:pass s:mut site none key "enter_component" span
+	cx.open_scope s:mut
+	guard guard_of s:mut enter:own span
+	inside drawn:pass s:mut call
+	cx.close_scope s:mut
+	ret ok (flow.plain_block [guard:own, inside:own] span)
+
+fn:pub draw_stmt s(p.Program):mut call(shared<ast.Expr>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	if (cx.is_ui_fn s)
+		ret err (wrong "E7001" span "inside a component another component is written as a plain line: `Name parameters`")
+	match s.cx.loopPart
+		some part
+			if part.frame == s.cx.frame
+				ret err (wrong "E7001" span "`draw_ui` draws, so it goes in `frame`, not in {part.name}")
+		none -> pass
+	site site_of s:mut (number_of "{place_name s} {name_of (target_of call)}")
+	enter call_ui s "draw" [(cx.int_at site span)] span
+	root cx.hidden s:mut "root" (enter.type clone) span
+	cx.open_scope s:mut
+	inside drawn:pass s:mut call
+	cx.close_scope s:mut
+	place cx.borrow:pass s:mut (cx.read_local s:mut root span) true
+	end call_ui s "draw_end" [place:own] span
+	ret ok (flow.plain_block [(bind root enter:own), inside:own, end:own] span)
+
+// `draw_ui Inspector:ref`: the marker says how the state is passed, and the parameters say it already.
+fn without_ref it(shared<ast.Expr>) -> shared<ast.Expr>
+	match it.kind
+		ast.ExprKind.Marked base markers
+			if markers.len == 1 and (table.at markers 0).name == "ref"
+				ret base clone
+		_ -> pass
+	ret it clone
+
+fn target_of call(shared<ast.Expr>) -> shared<ast.Expr>
+	bare without_ref call
+	match bare.kind
+		ast.ExprKind.Seq first _ -> ret without_ref first
+		_ -> ret without_ref bare
+
+fn name_of head(ast.Expr) -> str
+	match head.kind
+		ast.ExprKind.Field _ last -> ret last.name clone
+		ast.ExprKind.Name said -> ret said clone
+		_ -> ret "…"
+
+// The function that draws a component.
+fn place_name s(p.Program) -> str
+	match s.cx.fn_id
+		some id -> ret reload.hot_name s.defs (d.fn_at s.defs id)
+		none -> ret "{(cx.module_of s).path}.{s.cx.owner.name}"
+
+fn drawn s(p.Program):mut call(shared<ast.Expr>) -> result<hir.Hir, diag.Wrong>
+	args(list<ast.Arg>) []
+	match (without_ref call).kind
+		ast.ExprKind.Seq _ rest -> args = rest clone
+		_ -> pass
+	target target_of call
+	expect_component:pass s:mut target
+	s.cx.isDrawn = true
+	ret names.call_target s:mut (names.Target target:own none []) args none call.span
+
+fn is_ui one(d.Fn) -> bool
+	match one.decl
+		some decl -> ret decl.isUi
+		none -> ret false
+
+fn expect_component s(p.Program):mut head(ast.Expr) -> result<unit, diag.Wrong>
+	def paths.path_def:pass s:mut head
+	name name_of head
+	match def
+		some id
+			match (d.def_at s.defs id).kind
+				d.DefKind.Fns set_
+					isDrawn true
+					for one:ref in (calls.fns_of s set_)
+						if !(is_ui one)
+							isDrawn = false
+					if isDrawn
+						ret ok
+				_ -> pass
+			ret err (wrong "E7001" head.span "`{name}` is not a component: a component is declared as `ui {name}`")
+		none -> pass
+	all(list<str>) []
+	for known, id in (cx.module_of s).scope
+		match (d.def_at s.defs id).kind
+			d.DefKind.Fns set_
+				for one:ref in (calls.fns_of s set_)
+					if (is_ui one)
+						all add (known clone)
+						break
+			_ -> pass
+	for part:ref in (elements.element_names)
+		all add (part clone)
+	more ""
+	match (closest.closest_name name all)
+		some near -> more = "; did you mean `{near}`?"
+		none -> pass
+	ret err (cx.fail_unknown s:mut name head.span "there is no component `{name}`{more}")

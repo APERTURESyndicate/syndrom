@@ -1,0 +1,158 @@
+// Splits a text into printed lines. Between two tokens there are only blanks, line breaks and comments.
+use table
+use lex/token as tok
+use fmt/markers
+use fmt/words
+
+enum:pub:copy LineKind
+	Code
+	Comment
+	Blank
+
+struct:pub Line
+	kind(LineKind):pub
+	// Unknown for a comment that was indented with spaces.
+	indent(option<int>):pub
+	words(list<words.Word>):pub
+	// The comment, on its own or after the code.
+	note(str):pub
+	// The line goes on inside a bracket that is still open.
+	isContinued(bool):pub
+
+struct Splitter
+	lines(list<Line>)
+	// The indent of the line that opened each bracket which is still open.
+	open(list<int>)
+	current(option<int>)
+
+fn:pub blank -> Line
+	ret Line LineKind.Blank (some 0) [] "" false
+
+fn is_blank byte(int) -> bool
+	ret byte == 0x20 or byte == 0x09
+
+fn without_end text(str) -> str
+	to text.bytes
+	while to > 0 and (is_blank (text.byte (to - 1) or 0))
+		to -= 1
+	ret text.cut 0 to or ""
+
+fn blanks_before text(str) -> int
+	at 0
+	while (is_blank (text.byte at or 0))
+		at += 1
+	ret at
+
+fn comment_of source(str) -> str
+	text without_end source
+	sign "#"
+	if text starts "//"
+		sign = "//"
+	rest text.cut sign.bytes text.bytes or ""
+	if rest == "" or rest starts "?" or rest starts "!" or (rest starts (sign.cut 0 1 or ""))
+		ret text
+	first rest.get 0 or ""
+	if (first trim) == ""
+		ret text
+	ret "{sign} {rest}"
+
+// The rest of the current line, if there is one, and then whole lines.
+fn read_gap s(Splitter):mut parts(list<str>)
+	from 0
+	match s.current
+		some at
+			if parts.len > 0
+				from = 1
+				note (table.at parts 0) trim
+				if note != ""
+					line table.edit s.lines:mut at
+					line.note = comment_of note
+		none -> pass
+	for at in from..(parts.len - 1)
+		part(ref str) table.at parts at
+		tabs blanks_before part
+		comment part.cut tabs part.bytes or ""
+		if comment == ""
+			s.lines add blank
+			next
+		indent(option<int>) some tabs
+		match s.open get (s.open.len - 1)
+			some opener -> indent = some (opener + 1)
+			none
+				if (part.cut 0 tabs or "") has " "
+					indent = none
+		s.lines add (Line LineKind.Comment indent [] (comment_of comment) false)
+
+fn start_line s(Splitter):mut first(words.Word) tabs(int)
+	indent tabs
+	isContinued false
+	match s.open get (s.open.len - 1)
+		some opener
+			isContinued = true
+			indent = opener + 1
+			if words.closes first
+				indent = opener
+		none -> pass
+	s.current = some s.lines.len
+	s.lines add (Line LineKind.Code (some indent) [] "" isContinued)
+
+fn add_word s(Splitter):mut word(words.Word):own gap(str)
+	parts gap split "\n"
+	if parts.len > 1 or s.current.is_none
+		indent parts pop or ""
+		read_gap s:mut parts
+		start_line s:mut word indent.bytes
+	at s.current or 0
+	line table.edit s.lines:mut at
+	if words.opens word
+		s.open add (line.indent or 0)
+	elif words.closes word
+		drop s.open.pop
+	line.words add word:own
+
+fn:pub split_lines code(tok.Code) -> list<Line>
+	s Splitter [] [] none
+	end 0
+	for at in 0..(code.count - 1)
+		token table.at code.tokens at
+		match token.kind
+			tok.TokenKind.Line -> next
+			tok.TokenKind.Indent -> next
+			tok.TokenKind.Dedent -> next
+			tok.TokenKind.End -> next
+			_ -> pass
+		// As it is written: names among the tokens are brought to one form.
+		text code.src.cut token.from token.to or ""
+		add_word s:mut (words.Word token.kind token.sign text token.hasSpace) (code.src.cut end token.from or "")
+		end = token.to
+	read_gap s:mut ((code.src.cut end code.src.bytes or "") split "\n")
+	match s:own
+		Splitter lines _ _ -> ret lines
+
+// Markers are reordered in the lines that declare something; a field is told by the `struct` above it.
+fn:pub order_markers all(list<Line>):own -> list<Line>
+	isStruct false
+	for line:mut in all
+		if line.kind != LineKind.Code or line.isContinued
+			next
+		indent line.indent or 0
+		if indent == 0
+			isStruct = (table.at line.words 0).sign == tok.Sign.Struct
+		line.words = markers.sorted (line.words clone) (isStruct and indent == 1)
+	ret all
+
+fn:pub print_line line(Line) -> str
+	if line.kind == LineKind.Blank
+		ret ""
+	out "\t" repeat (line.indent or 0)
+	if line.kind == LineKind.Comment
+		out add line.note
+		ret out
+	for at, word:ref in line.words
+		if at > 0 and (words.has_space (table.at line.words (at - 1)) word)
+			out add " "
+		out add word.text
+	if line.note != ""
+		out add " "
+		out add line.note
+	ret out

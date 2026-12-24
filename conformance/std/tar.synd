@@ -1,0 +1,154 @@
+use std/tar
+
+fn bytes text(str) -> list<u8>
+	made text.to_buf
+	ret made.to_list
+
+fn text_of data(list<u8>) -> str
+	made (data clone) to_buf
+	ret made.to_text:safe or "?"
+
+fn put data(list<u8>):mut at(int) byte(int)
+	data set_at:safe at (to_u8 byte or 0)
+		on_fail wrong
+			print wrong
+
+fn one name(str) text(str) -> list<tuple<str, list<u8>>>
+	ret [(name clone, bytes text)]
+
+fn message made(result<list<u8>, Error>) -> str
+	match made
+		ok data -> ret "made {data.len}"
+		err why -> ret why.message clone
+
+fn refusal data(list<u8>) -> str
+	match (tar.read:safe data)
+		ok files -> ret "read {files.len}"
+		err why -> ret why.message clone
+
+// The sum is written over spaces, as six octal digits, a zero and a space.
+fn sealed data(list<u8>):own -> list<u8>
+	for at in 148..155
+		put data:mut at 32
+	sum 0
+	for at in 0..511
+		sum += (to_int (data.(at) or 0) or 0)
+	at 153
+	while at >= 148
+		put data:mut at (48 + sum % 8)
+		sum = sum / 8
+		at -= 1
+	put data:mut 154 0
+	ret data
+
+// An archive of one file whose header has these bytes in this place.
+fn forged at(int) text(str) -> list<u8>
+	data tar.pack:safe (one "name" "text") or []
+	place at
+	for byte in (bytes text)
+		data set_at:safe place byte
+			on_fail wrong
+				print wrong
+		place += 1
+	ret sealed data:own
+
+test "there and back"
+	files(list<tuple<str, list<u8>>>) one "project.synx" "project\n  name x\n"
+	files add ("src/пример.synd", bytes "main\n\tpass\n")
+	files add ("empty", bytes "")
+	files add ("whole", bytes ("x" repeat 512))
+	data tar.pack:pass:safe files
+	assert data.len % 512 == 0
+	assert (tar.read:pass:safe data) == files
+	assert (tar.pack:pass:safe files) == data
+	assert (tar.read:pass:safe (tar.pack:pass:safe [])).is_empty
+
+test "the header is like that of tar --format=ustar"
+	data tar.pack:pass:safe (one "a/b.txt" "hello")
+	assert (text_of (data slice 0 7 or [])) == "a/b.txt"
+	assert (text_of (data slice 100 7 or [])) == "0000644"
+	assert (text_of (data slice 124 11 or [])) == "00000000005"
+	assert (text_of (data slice 148 6 or [])) == "007142"
+	assert (text_of (data slice 257 5 or [])) == "ustar"
+	assert data.len == 2048
+
+test "long names are split at a slash"
+	folder "f" repeat 50
+	long "{folder}/{folder}/{folder}/{"n" repeat 90}"
+	files one long "x"
+	assert (tar.read:pass:safe (tar.pack:pass:safe files)) == files
+	assert (message (tar.pack:safe (one ("n" repeat 101) "x"))) has "is too long"
+	assert (message (tar.pack:safe (one "{folder}/{"n" repeat 101}" "x"))) has "is too long"
+
+test "names that cannot be"
+	cases [
+		("", "has no name"),
+		("/etc/passwd", "is an absolute path"),
+		("../up", "leads out of the folder"),
+		("a/../../up", "leads out of the folder"),
+		("a//b", "has an empty part"),
+		("./a", "has an empty part"),
+		("a/", "has an empty part"),
+		("C:/a", "does not allow in names"),
+		("a:stream", "does not allow in names"),
+		("a\\b", "does not allow in names"),
+		("a?", "does not allow in names"),
+		("a\nb", "control character"),
+		("a\u{9B}b", "control character"),
+		("a.", "ends with a dot or a space"),
+		("a /b", "ends with a dot or a space"),
+		("src/nul.synd", "the name of a device"),
+		("COM1", "the name of a device"),
+		("lpt¹.txt", "the name of a device"),
+	]
+	for item:ref in cases
+		found message (tar.pack:safe (one item.0 "x"))
+		if !(found has item.1)
+			print "{item.0}: {found}"
+			assert false
+	twice(list<tuple<str, list<u8>>>) one "Read.me" "1"
+	twice add ("READ.ME", bytes "2")
+	assert (message (tar.pack:safe twice)) has "two entries have the name"
+	inside(list<tuple<str, list<u8>>>) one "a" "1"
+	inside add ("a/b", bytes "2")
+	assert (message (tar.pack:safe inside)) has "two entries have the name"
+
+test "a foreign archive: links, a way out of the folder, forged numbers"
+	assert (refusal (forged 0 "../x")) has "leads out of the folder"
+	assert (refusal (forged 0 "/abs")) has "is an absolute path"
+	assert (refusal (forged 0 "C:\\x")) has "does not allow in names"
+	assert (refusal (forged 156 "1")) has "is a link"
+	assert (refusal (forged 156 "2")) has "is a link"
+	assert (refusal (forged 156 "3")) has "is not a plain file"
+	assert (refusal (forged 156 "x")) has "is not a plain file"
+	assert (refusal (forged 156 "L")) has "is not a plain file"
+	assert (refusal (forged 156 "5")) has "breaks off"
+	assert (refusal (forged 124 "77777777777")) has "breaks off"
+	assert (refusal (forged 124 "0000000000z")) has "a number in a header is broken"
+	assert (refusal (forged 257 "gnutar")) has "only archives in the ustar form"
+	good tar.pack:pass:safe (one "name" "text")
+	spoilt good clone
+	put spoilt:mut 0 77
+	assert (refusal spoilt) has "check sum"
+	assert (refusal (good slice 0 1024 or [])) has "breaks off"
+	assert (refusal (good slice 0 1536 or [])) has "the end of the archive is broken"
+	assert (refusal []) has "breaks off"
+	tail good clone
+	tail add 1
+	assert (refusal tail) has "the end of the archive is broken"
+
+test "folders are skipped, too many files are refused"
+	folder(list<u8>) forged 124 "00000000000"
+	folder = forged 156 "5"
+	for at in 124..134
+		put folder:mut at 48
+	folder = sealed folder:own
+	// The four bytes of the file leave with its block.
+	short folder slice 0 512 or []
+	short add (folder slice 1024 1024 or []):own
+	assert (tar.read:pass:safe short).is_empty
+	files(list<tuple<str, list<u8>>>) one "a" "1"
+	files add ("b", bytes "2")
+	data tar.pack:pass:safe files
+	assert (tar.read:pass:safe data 2).len == 2
+	assert (tar.read:safe data 1).is_err

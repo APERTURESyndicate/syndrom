@@ -1,0 +1,108 @@
+// `fn:shader` seen from the processor: `tint_pixel glow` is not a call but a value, the text for the card together
+// with the parameters. std/gpu keeps it as `Shader` or `Compute`.
+use diag
+use llvm/hot as reload
+use sema/defs as d
+use sema/hir
+use sema/program as p
+use sema/types as t
+use shader/program as card
+use shader/types
+use check/calls
+use check/cx
+use check/values
+
+LIBRARY:const "std/gpu"
+
+fn:pub shader_value s(p.Program):mut one(shared<d.Fn>) site(calls.CallSite):own -> result<hir.Hir, diag.Wrong>
+	span site.span
+	if site.isSafe
+		ret err (diag.wrong "E1101" span "`{site.name}` is a shader: the `:safe` marker is not needed here")
+	shader card.shader_of:pass s:mut one.id span
+	isCompute d.has_marker one "compute"
+	type cx.lang_type s "shader" []
+	if isCompute
+		type = cx.lang_type s "compute" []
+	call calls.call_fns:pass s:mut [(as_maker one shader.own type)] site:own
+	body(list<hir.Hir>) []
+	parts(list<int>) []
+	for arg:own in (args_of call)
+		value whole_of arg:own
+		at value.span
+		part cx.hidden s:mut "part" (value.type clone) at
+		body add (cx.let_of part value:own at)
+		parts add part
+	text cx.borrow:pass s:mut (cx.str_at s shader.text span) false
+	// By its text and not by its place in the program: after a replacement a function `:hot` may bring another one.
+	start values.call_in s LIBRARY "_gpu_shader" [] [(cx.int_at (reload.hash64 shader.text) span), text:own, (cx.bool_at (shader.own > 1) span)] span
+	made cx.hidden s:mut "shader" (start.type clone) span
+	body add (cx.let_of made start:own span)
+	for part in parts
+		put_part:pass s:mut made part span body:mut
+	whole cx.take:pass s:mut (cx.read_local s:mut made span)
+	if isCompute
+		whole = values.call_in s LIBRARY "_gpu_compute" [] [whole:own] span
+	ret ok (cx.block_of body:own (some whole:own) span)
+
+// The same function for those who call it: without the parameters that the card fills in.
+fn as_maker one(d.Fn) own(int) type(t.Type) -> shared<d.Fn>
+	made one clone
+	made.params = one.params skip own
+	made.markers = []
+	made.gives = type clone
+	made.okType = type clone
+	ret shared made:own
+
+fn args_of call(hir.Hir) -> list<hir.Hir>
+	match call.kind
+		hir.HirKind.Call _ _ args -> ret args clone
+		_ -> ret []
+
+// Every argument is computed once, in the order of the source.
+fn whole_of arg(hir.Hir):own -> hir.Hir
+	match arg.kind
+		hir.HirKind.Ref place _ _
+			match place.kind
+				hir.HirKind.Temp value -> ret hir.copy value
+				_ -> pass
+		_ -> pass
+	ret arg:own
+
+fn put s(p.Program):mut made(int) name(str) args(list<hir.Hir>):own typeArgs(list<t.Type>):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	all [(cx.borrow:pass s:mut (cx.read_local s:mut made span) true)]
+	all add args:own
+	ret ok (values.call_in s LIBRARY "_gpu_put_{name}" typeArgs:own all:own span)
+
+fn put_part s(p.Program):mut made(int) part(int) span(diag.Span) body(list<hir.Hir>):mut -> result<unit, diag.Wrong>
+	place cx.strip (cx.read_local s:mut part span)
+	type place.type clone
+	if (types.is_texture s.defs type)
+		body add (put:pass s:mut made "texture" [(cx.borrow:pass s:mut place:own false)] [] span)
+		ret ok
+	if (types.is_buffer s.defs type)
+		name "buffer"
+		if (t.is_mut_ref (cx.local_at s part).type)
+			name = "target"
+		body add (put:pass s:mut made name [(cx.borrow:pass s:mut place:own false)] [(types.item_of type)] span)
+		ret ok
+	for leaf:ref in (types.leaves_of s.defs type)
+		at place clone
+		for index in leaf.path
+			at = field_at s at:own index
+		value cx.take:pass s:mut at:own
+		body add (put:pass s:mut made (putter_of s leaf.type) [value:own] [] span)
+	ret ok
+
+fn field_at s(p.Program) base(hir.Hir):own index(int) -> hir.Hir
+	type d.part_type s.defs base.type 0 index
+	span base.span
+	ret hir.make (hir.HirKind.Field (shared base:own) 0 index) type:own span
+
+// The end of the name of a function in std/gpu.synd: `_gpu_put_f32`, `_gpu_put_vec2`.
+fn putter_of s(p.Program) type(t.Type) -> str
+	match (types.scalar_of type or "")
+		"float" -> ret "f32"
+		"int" -> ret "i32"
+		"uint" -> ret "u32"
+		"bool" -> ret "bool"
+		_ -> ret d.show s.defs type

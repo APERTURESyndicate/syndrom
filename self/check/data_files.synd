@@ -1,0 +1,216 @@
+// Reads the files that the program has taken in with `use config/app.synx`: their keys become constants, and the records
+// in them modules. The library itself reads the text, so that it means the same here and in a program.
+use std/json
+use std/text
+use diag
+use wide
+use table
+use parse/ast
+use sema/defs as d
+use sema/program as p
+use check/records
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+fn:pub open_all s(p.Program):mut
+	for module in 0..(s.defs.loaded - 1)
+		source(option<str>) none
+		match (d.module_at s.defs module).data
+			some data -> source = some (data.text clone)
+			none -> pass
+		match source
+			some text_
+				got(result<unit, diag.Wrong>) open s:mut module text_
+				state d.DataState.Read
+				if got.is_err
+					state = d.DataState.Broken
+				mark s:mut module state
+				drop (p.keep s:mut got:own)
+			none -> pass
+
+fn mark s(p.Program):mut module(int) state(d.DataState)
+	own table.edit (p.change_defs s:mut).modules:mut module
+	match own.data
+		some data -> own.data = some (shared (d.DataFile (data.text clone) (data.keys clone) state (data.locales clone)))
+		none -> pass
+
+fn open s(p.Program):mut module(int) source(str) -> result<unit, diag.Wrong>
+	span diag.Span (d.module_at s.defs module).file 1 1 1
+	said records.ask:pass s:mut module "_static_dump" [(source clone)] span none
+	match (json.parse:safe said)
+		ok found
+			match found
+				JsonValue.Text problem -> ret err (records.fault s module span problem)
+				_ -> pass
+			match (record_of found)
+				some entries
+					fill s:mut module entries
+					ret ok
+				none -> pass
+			path(ref str) (d.module_at s.defs module).path
+			ret err (wrong "E5001" span "{path}: expected keys at the top of the file, not a list")
+		err why -> ret err (wrong "E4001" span "bug in the compiler: {why.message}")
+
+fn items_of node(JsonValue) -> list<JsonValue>
+	match node
+		JsonValue.Array items -> ret items clone
+		_ -> ret []
+
+fn text_at parts(list<JsonValue>) at(int) -> str
+	match (parts get at)
+		some one
+			match one
+				JsonValue.Text said -> ret said clone
+				JsonValue.Integer number -> ret "{number}"
+				_ -> pass
+		none -> pass
+	ret ""
+
+// A value is written as `["kind", …]`.
+fn kind_of node(JsonValue) -> str
+	ret text_at (items_of node) 0
+
+fn record_of node(JsonValue) -> option<list<JsonValue>>
+	if (kind_of node) != "record"
+		ret none
+	match ((items_of node).1)
+		some entries -> ret some (items_of entries)
+		none -> ret some []
+
+fn fill s(p.Program):mut module(int) entries(list<JsonValue>)
+	file (d.module_at s.defs module).file
+	rows(list<str>) []
+	match (d.module_at s.defs module).data
+		some data -> rows = data.text lines
+		none -> pass
+	for entry:ref in entries
+		parts items_of entry
+		name text_at parts 0
+		line (text_at parts 1) to_int or 1
+		at 0
+		match rows.(line - 1)
+			some row -> at = row index_of name or 0
+			none -> pass
+		span diag.Span file (line max 1) (at + 1) name.len
+		match parts.2
+			some node
+				kind def_of s:mut module name node span
+				defs p.change_defs s:mut
+				defs.defs add (d.Def kind:own span true)
+				number defs.defs.len - 1
+				own table.edit defs.modules:mut module
+				own.scope set name:own number
+				fix_const defs:mut number
+			none -> pass
+
+// A constant knows its definition by number, and that one has just been given.
+fn fix_const defs(d.Defs):mut def(int)
+	match (d.def_at defs def).kind
+		d.DefKind.Const id
+			it table.edit defs.consts:mut id
+			it.def = def
+		_ -> pass
+
+fn def_of s(p.Program):mut module(int) name(str) node(JsonValue) span(diag.Span) -> d.DefKind
+	match (record_of node)
+		some entries
+			inner add_record s:mut module name
+			fill s:mut inner entries
+			ret d.DefKind.Module inner
+		none -> pass
+	kind kind_of node
+	if kind == "env"
+		ret d.DefKind.Closed "comes from the environment (`:env`) and is only known when the program runs: read the file with `load_synx:safe`"
+	if kind == "secret"
+		ret d.DefKind.Closed "is marked `:secret`, and secrets are not written into the program: read the file at run time with `load_synx:safe`"
+	if kind == "null"
+		ret d.DefKind.Closed "is null in the file: read the whole record with `Type:from`"
+	match (literal node span)
+		some init
+			tail ast.Tail [] none
+			head ast.Ident (name clone) span
+			it ast.Decl head:own none none [] (some (shared init:own)) tail:own
+			decl shared (ast.Stmt span (ast.StmtKind.Decl (shared it:own)))
+			s.consts add p.ConstState.New
+			defs p.change_defs s:mut
+			id defs.consts.len
+			defs.consts add (d.ConstDef id -1 (name clone) module (some decl:own) span)
+			ret d.DefKind.Const id
+		_ -> pass
+	ret d.DefKind.Closed "is a list of records or of values of different kinds: read the whole record with `Type:from`"
+
+fn add_record s(p.Program):mut module(int) name(str) -> int
+	tree(shared<ast.Program>) (table.at s.trees module) clone
+	s.trees add tree:own
+	defs p.change_defs s:mut
+	id defs.modules.len
+	outer(ref d.Module) d.module_at defs module
+	keys [(name clone)]
+	text_ ""
+	match outer.data
+		some data
+			keys = data.keys clone
+			keys add (name clone)
+			text_ = data.text clone
+		none -> pass
+	path "{outer.path}: {keys join "."}"
+	scope(map<str, int>)
+	made d.Module id path:own outer.file false scope false false false none (some (shared (d.DataFile text_:own keys:own d.DataState.Read none))) [] false none
+	defs.modules add made:own
+	ret id
+
+fn literal node(JsonValue) span(diag.Span) -> option<ast.Expr>
+	parts items_of node
+	match (kind_of node)
+		"bool"
+			flag false
+			match parts.1
+				some one
+					match one
+						JsonValue.Bool value -> flag = value
+						_ -> pass
+				none -> pass
+			ret some (ast.Expr span (ast.ExprKind.Bool flag) false)
+		"str"
+			said text_at parts 1
+			ret some (ast.Expr span (ast.ExprKind.Str [(ast.StrPart.Text said:own "" span)] false) false)
+		"int" -> ret some (number_of (text_at parts 1) true span)
+		"float" -> ret some (number_of (text_at parts 1) false span)
+		"list"
+			match parts.1
+				some inside -> ret list_of (items_of inside) span
+				none -> pass
+		_ -> pass
+	ret none
+
+// The sign belongs to the literal, as the parser has it: the smallest int has no positive twin.
+fn number_of said(str) isWhole(bool) span(diag.Span) -> ast.Expr
+	if !isWhole
+		ret ast.Expr span (ast.ExprKind.Float (said to_float or 0.0) (said clone)) false
+	value whole_of (said replace "-" "")
+	if said starts "-"
+		value = wide.negate value
+	ret ast.Expr span (ast.ExprKind.Int value) false
+
+fn whole_of digits(str) -> wide.Wide
+	value wide.of 0
+	for sign in digits
+		value = wide.add (wide.mul value (wide.of 10)) (wide.of (sign to_int or 0))
+	ret value
+
+// Items of one kind, or nothing.
+fn list_of nodes(list<JsonValue>) span(diag.Span) -> option<ast.Expr>
+	items(list<shared<ast.Expr>>) []
+	kind ""
+	for at, node:ref in nodes
+		if at == 0
+			kind = kind_of node
+		elif (kind_of node) != kind
+			ret none
+		match (literal node span)
+			some item -> items add (shared item:own)
+			_ -> ret none
+	if items.is_empty
+		ret none
+	ret some (ast.Expr span (ast.ExprKind.List items:own) false)

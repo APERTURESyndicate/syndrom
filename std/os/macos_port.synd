@@ -1,0 +1,114 @@
+// What macOS does for std/os/posix_port.synd: the locks, and kqueue, which says which files are ready.
+extern "c" "libc"
+	fn os_unfair_lock_lock place(ptr<int>)
+	fn os_unfair_lock_unlock place(ptr<int>)
+	fn os_unfair_lock_trylock place(ptr<int>) -> bool
+	fn kqueue -> i32
+	fn kevent queue(i32) changes(ptr<int>) changeCount(i32) events(ptr<int>) size(i32) timeout(ptr<int>) -> i32
+	fn close file(i32) -> i32
+
+// The only lock of the system that needs nothing but a word of zeros: it takes the lower half of it. Whoever has taken it
+// lets it go on the same thread, and so it is with every lock of the library.
+fn:inline _os_lock place(ptr<int>)
+	os_unfair_lock_lock place
+
+fn:inline _os_unlock place(ptr<int>)
+	os_unfair_lock_unlock place
+
+// Takes the lock when it is free.
+fn:inline _os_try_lock place(ptr<int>) -> bool
+	ret os_unfair_lock_trylock place
+
+// `struct kevent` in words: what it is about, then the filter in 16 bits, the flags in 16 and what is wanted or has come in
+// 32, a number, and what the one who has asked wants to get back.
+_sys_EVENT_WORDS:const 4
+
+// Flags: EV_ADD; EV_ADD and EV_CLEAR - news come once for every change.
+_sys_EVENT_ADD:const 1
+_sys_EVENT_ADD_ONCE:const 0x21
+
+fn _sys_event_put to(ptr<int>) about(int) filter(int) flags(int) wanted(int) data(int)
+	_store to about
+	_store (_at to 1) (_or (_or (_and filter 0xFFFF) (_shl<int> flags 16)) (_shl<int> wanted 32))
+	_store (_at to 2) 0
+	_store (_at to 3) data
+
+// Not for child processes; below zero after a failure.
+fn _sys_events_new -> i32
+	made kqueue
+	if made >= 0
+		_sys_keep_here made
+	ret made
+
+// Takes up to `size` news; how many, below zero after a failure. `ms` below zero for as long as it takes.
+fn _sys_events_take queue(i32) news(ptr<int>) size(int) ms(int) -> int
+	time(array<int, 2>)
+	limit _null<int>
+	if ms >= 0
+		_store time._first (ms / 1000)
+		_store (_at time._first 1) ((ms % 1000) * 1000000)
+		limit = time._first
+	ret _cast<int, i32> (kevent queue (_null<int>) 0 news (_cast<i32, int> size) limit)
+
+// One change; zero, or below zero after a failure.
+fn _sys_event_set queue(i32) about(int) filter(int) flags(int) wanted(int) data(int) -> i32
+	change(array<int, 4>)
+	_sys_event_put change._first about filter flags wanted data
+	ret kevent queue change._first 1 (_null<int>) 0 (_null<int>)
+
+struct:copy _sys_Port
+	queue(i32)
+
+// Nothing when the system has no files left for it.
+fn _sys_port_new -> option<_sys_Port>
+	queue _sys_events_new
+	if queue < 0
+		ret none
+	// The bell, which rings when the queue of messages is not empty any more: EVFILT_USER.
+	if (_sys_event_set queue 0 (-10) _sys_EVENT_ADD_ONCE 0 0) != 0
+		close queue
+		ret none
+	ret some (_sys_Port queue)
+
+// NOTE_TRIGGER.
+fn _sys_port_ring port(_sys_Port)
+	_sys_event_set port.queue 0 (-10) 0 0x1000000 0
+
+// Reading and writing are asked about apart: EVFILT_READ, EVFILT_WRITE. The answers come at once, one for each: EV_RECEIPT.
+fn _sys_port_add port(_sys_Port) number(i32) file(ptr<_os_File>) -> bool
+	about _cast<int, i32> number
+	flags _sys_EVENT_ADD_ONCE + 0x40
+	data _bit_cast<int, ptr<_os_File>> file
+	changes(array<int, 8>)
+	_sys_event_put changes._first about (-1) flags 0 data
+	_sys_event_put (_at changes._first _sys_EVENT_WORDS) about (-2) flags 0 data
+	if (kevent port.queue changes._first 2 changes._first 2 (_null<int>)) != 2
+		ret false
+	reading _load (_at changes._first 2)
+	writing _load (_at changes._first (_sys_EVENT_WORDS + 2))
+	// Not every file has both sides, and one whose other end has gone may be refused: whoever waits for that side tries again
+	// and learns why.
+	if reading != 0
+		_atomic_store (_addr (_ref file).reader) 1
+	if writing != 0
+		_atomic_store (_addr (_ref file).writer) 1
+	if reading != 0 and writing != 0
+		_sys_set_errno (_cast<i32, int> reading)
+		ret false
+	ret true
+
+// Waits for news about files and gives them to `_os_port_hear`, or for the bell. False when nothing has come.
+fn _sys_port_wait port(_sys_Port) events(ptr<int>) got(int):mut size(int) ms(int) -> bool
+	news(array<int, 64>)
+	count _sys_events_take port.queue news._first ((size - got) min 16) ms
+	at 0
+	while at < count
+		one _at news._first (at * _sys_EVENT_WORDS)
+		file _bit_cast<ptr<_os_File>, int> (_load (_at one 3))
+		if !(_is_null file)
+			if (_and (_load (_at one 1)) 0xFFFF) == 0xFFFF
+				_os_port_hear (_addr (_ref file).reader) events got:mut
+			else
+				_os_port_hear (_addr (_ref file).writer) events got:mut
+		at += 1
+	ret count > 0

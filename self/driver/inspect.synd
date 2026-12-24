@@ -1,0 +1,354 @@
+// What `//? check name` and `synd check --var name` say about a variable: all that is known without running anything.
+use diag
+use driver/js
+use parse/ast
+use sema/defs as d
+use sema/program as p
+use sema/solve
+use sema/types as t
+use sir/flow
+use sir/ranges
+use sir/sir as mid
+use table
+use wide
+
+struct:pub:json Question
+	name(str):pub
+	// Without a line the question is about the end of the function.
+	line(option<int>):pub
+
+struct:pub:json Check
+	line(int):pub
+	what(str):pub
+
+struct:pub:json Answer
+	file(str):pub
+	line(int):pub
+	name(str):pub
+	type(str):pub
+	value(str):pub
+	owner(str):pub
+	isWritten(bool):pub
+	checks(list<Check>):pub
+
+fn show_checks checks(list<Check>) -> str
+	if checks.is_empty
+		ret "no"
+	places(map<str, list<str>>)
+	for one:ref in checks
+		lines places get_clone one.what or []
+		if !(lines has "{one.line}")
+			lines add "{one.line}"
+		places set (one.what clone) lines:own
+	parts(list<str>) []
+	for what, lines:ref in places
+		parts add "{what} ({lines join ", "})"
+	ret "{parts join "; "} (lines in parentheses)"
+
+fn:pub show it(Answer) -> str
+	written "no"
+	if it.isWritten
+		written = "yes"
+	lines [
+		"{it.file}:{it.line}: {it.name}",
+		"  type: {it.type}",
+		"  value: {it.value}",
+		"  changed: {written}",
+		"  ownership: {it.owner}",
+		"  checks at run time: {show_checks it.checks}",
+	]
+	ret lines join "\n"
+
+// ---- The answers ----
+
+// `start` is `main` and `tests` are the tests of the program. Without a line the answer is about the end of the function.
+fn:pub inspect s(p.Program):mut start(option<shared<mid.SirFn>>) tests(list<shared<mid.SirFn>>) asked(Question) -> result<list<Answer>, diag.Wrong>
+	defs s.defs clone
+	entry d.entry_of defs
+	all(list<shared<mid.SirFn>>) []
+	for it:ref in defs.fns
+		if it.module == entry and (table.at s.bodies it.id).is_some
+			with_closures all:mut (p.sir_of:pass s:mut it.id)
+	match start
+		some sir -> with_closures all:mut sir
+		none -> pass
+	for sir:ref in tests
+		with_closures all:mut sir
+	answers(list<Answer>) []
+	for sir:ref in all
+		add_answers answers:mut s:mut sir asked
+	match asked.line
+		some line
+			// The nearest declaration before the question is the one in sight.
+			nearest 0
+			for one:ref in answers
+				nearest = nearest max one.line
+			seen(list<Answer>) []
+			for one:own in answers:own
+				if one.line == nearest
+					one.line = line
+					seen add one:own
+			ret ok seen
+		none -> pass
+	ret ok answers
+
+fn with_closures all(list<shared<mid.SirFn>>):mut sir(shared<mid.SirFn>)
+	all add (sir clone)
+	for block:ref in sir.blocks
+		for stmt:ref in block.stmts
+			match stmt.kind
+				mid.StmtKind.Assign _ value
+					match value
+						mid.Rvalue.Closure body _ -> with_closures all:mut body
+						_ -> pass
+				_ -> pass
+
+fn add_answers answers(list<Answer>):mut s(p.Program):mut sir(shared<mid.SirFn>) asked(Question)
+	found(list<int>) []
+	last asked.line or 9223372036854775807
+	wanted some (asked.name clone)
+	for id, local:ref in sir.locals
+		if local.name == wanted and local.span.line <= last
+			found add id
+	if found.is_empty
+		ret
+	known ranges.find_ranges s.defs sir
+	for id in found
+		match answer_of s:mut sir known id asked
+			some answer -> answers add answer:own
+			none -> pass
+
+fn answer_of s(p.Program):mut sir(shared<mid.SirFn>) known(ranges.Ranges) id(int) asked(Question) -> option<Answer>
+	points points_of sir known id asked.line
+	if points.is_empty
+		ret none
+	isGone true
+	for point:ref in points
+		if !(is_gone point)
+			isGone = false
+	local(ref mid.SirLocal) table.at sir.locals id
+	lines writes_of sir id
+	defs s.defs clone
+	shown local.type clone
+	owner "owns the value"
+	isMutRef false
+	match local.type
+		t.Type.Ref to isMut
+			shown = t.copy to
+			isMutRef = isMut
+			owner = "a reference, read-only"
+			if isMut
+				owner = "a reference, can be changed"
+		_
+			if (solve.is_copy s.facts:mut defs local.type)
+				owner = "Copy: passed as a copy"
+	value "moved"
+	if isGone
+		owner = "moved earlier"
+	else
+		value = show_known points (t.is_int shown)
+	limit ""
+	match local.limit
+		some bounds -> limit = t.show_limit bounds
+		none -> pass
+	first 1
+	if id > 0 and id <= sir.paramCount
+		first = 0
+	made Answer
+		file (table.at s.files.names local.span.file) clone
+		line local.span.line
+		name asked.name clone
+		type "{d.show defs shown}{limit}"
+		value value:own
+		owner owner:own
+		isWritten lines.len > first or isMutRef
+		checks checks_of sir known lines
+	ret some made
+
+// What is known about the variable at one place; `Gone` when it has given its value away.
+enum Point
+	Gone
+	Unknown
+	Fact it(ranges.Known)
+
+fn is_gone point(Point) -> bool
+	match point
+		Point.Gone -> ret true
+		_ -> ret false
+
+// At the asked line, or at every end of the function.
+fn points_of sir(shared<mid.SirFn>) known(ranges.Ranges) id(int) asked(option<int>) -> list<Point>
+	holds states_of sir id
+	found(list<Point>) []
+	later(list<Point>) []
+	for at, block:ref in sir.blocks
+		facts(list<map<int, ranges.Known>>) known.points get_clone at or none or []
+		states(ref list<Hold>) table.at holds at
+		lines(list<int>) []
+		for stmt:ref in block.stmts
+			lines add stmt.span.line
+		ways mid.next_of block.term
+		for to in ways
+			next_(ref mid.Block) table.at sir.blocks to
+			match next_.stmts.0
+				some stmt -> lines add stmt.span.line
+				none -> lines add next_.term.span.line
+		for index, one:ref in facts
+			point Point.Unknown
+			match states.(index) or Hold.Absent
+				Hold.Absent -> next
+				Hold.Gone -> point = Point.Gone
+				Hold.Held
+					match one get id
+						some fact -> point = Point.Fact (fact clone)
+						none -> pass
+			isEnd index == facts.len - 1
+			isLast isEnd and ways.is_empty
+			later add (point clone)
+			match asked
+				some line
+					// The start of a block is the end of the one before it, unless there is nothing but the start.
+					before 0
+					if index > 0
+						before = lines.(index - 1) or 0
+					elif isEnd
+						before = block.term.span.line
+					after lines.(index) or 0
+					if isEnd
+						after = 0
+						for one_ in lines skip index
+							after = after max one_
+					if before > 0 and before <= line and (after > line or isLast)
+						found add point:own
+				none
+					if isLast
+						found add point:own
+	if !found.is_empty
+		ret found
+	if asked.is_none and later.len > 1
+		ret later skip (later.len - 1)
+	ret later
+
+enum:copy Hold
+	Absent
+	Held
+	Gone
+
+// Whether the variable holds its value before each statement and at the end of each block; nothing for a block never
+// reached.
+fn states_of sir(shared<mid.SirFn>) id(int) -> list<list<Hold>>
+	start(list<option<Hold>>) []
+	all(list<list<Hold>>) []
+	for at, _ in sir.blocks
+		all add []
+		if at > 0
+			start add none
+		elif id > 0 and id <= sir.paramCount
+			start add (some Hold.Held)
+		else
+			start add (some Hold.Absent)
+	queue [0]
+	from 0
+	while from < queue.len
+		at table.at queue from
+		from += 1
+		if !(table.at all at).is_empty
+			next
+		state start.(at) or none or Hold.Absent
+		states [state]
+		block(ref mid.Block) table.at sir.blocks at
+		for stmt:ref in block.stmts
+			for arg in mid.operands_of stmt
+				if (flow.emptied arg) == (some id)
+					state = Hold.Gone
+			match stmt.kind
+				mid.StmtKind.Dead local
+					if local == id
+						state = Hold.Absent
+				_ -> pass
+			match flow.dest_of stmt
+				some dest
+					if dest.local == id and dest.proj.is_empty
+						state = Hold.Held
+				none -> pass
+			states add state
+		table.put all:mut at states:own
+		for to in mid.next_of block.term
+			if (table.at start to).is_none
+				table.put start:mut to (some state)
+			queue add to
+	ret all
+
+// The lines that change the variable or lend it for changing.
+fn writes_of sir(shared<mid.SirFn>) id(int) -> set<int>
+	lines(set<int>)
+	for block:ref in sir.blocks
+		for stmt:ref in block.stmts
+			match flow.dest_of stmt
+				some dest
+					if dest.local == id
+						lines add stmt.span.line
+				none -> pass
+			match stmt.kind
+				mid.StmtKind.Assign _ value
+					match value
+						mid.Rvalue.Ref place isMut
+							if isMut and place.local == id
+								lines add stmt.span.line
+						_ -> pass
+				_ -> pass
+	ret lines
+
+fn checks_of sir(shared<mid.SirFn>) known(ranges.Ranges) lines(set<int>) -> list<Check>
+	checks(list<Check>) []
+	for at, block:ref in sir.blocks
+		for index, stmt:ref in block.stmts
+			if !(table.at (table.at known.checks at) index) or !(lines has stmt.span.line)
+				next
+			what "overflow"
+			match stmt.kind
+				mid.StmtKind.Assign _ value
+					match value
+						mid.Rvalue.Limit _ _ -> what = "a bound"
+						mid.Rvalue.Math op _ _ _
+							if op == ast.BinaryOp.Div or op == ast.BinaryOp.Rem
+								what = "division by zero"
+						_ -> pass
+				_ -> pass
+			checks add (Check stmt.span.line what)
+	ret checks
+
+fn show_known points(list<Point>) isInt(bool) -> str
+	texts(list<str>) []
+	spans(list<t.Bounds>) []
+	for point:ref in points
+		match point
+			Point.Gone -> pass
+			Point.Unknown -> ret "unknown"
+			Point.Fact it
+				match it
+					ranges.Known.Int min max
+						at spans.len
+						while at > 0 and (wide.less min (table.at spans (at - 1)).min)
+							at -= 1
+						spans insert:safe at (t.Bounds min max) or unit
+					ranges.Known.Number value -> texts add (js.number value)
+					ranges.Known.Answer value -> texts add "{value}"
+					ranges.Known.Text value -> texts add (js.quoted value)
+	joined(list<t.Bounds>) []
+	for one in spans
+		last joined.len - 1
+		if last >= 0 and !(wide.less (table.at joined last).max one.min)
+			before(mut t.Bounds) table.edit joined:mut last
+			before.max = wide.larger before.max one.max
+		else
+			joined add one
+	for one in joined
+		if one.min == one.max
+			texts add (wide.show one.min)
+		else
+			texts add "{wide.show one.min}..{wide.show one.max}"
+	if isInt and (texts has "-9223372036854775808..9223372036854775807")
+		ret "unknown"
+	different texts.unique
+	ret different join " or "

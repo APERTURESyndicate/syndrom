@@ -1,0 +1,527 @@
+// The machine that runs a program inside the compiler: its state, which outlives a computation, and the loop over the
+// operations. The loop knows nothing of the program; when it meets something that is not ready it stops, `run.synd`
+// prepares it, and the loop goes on from the same operation.
+use std/math
+use table
+use interp/code as vm
+use interp/memory as ram
+use interp/numbers
+use llvm/layout as lay
+use sema/types as t
+use sir/sir as mid
+
+STEP_LIMIT:const:pub 20000000
+DEPTH_LIMIT:const 1500
+// Addresses of code lie above all memory.
+CODE_START:const:pub 4026531840
+
+// A function with types in the places of its parameters.
+struct:pub Instance
+	sir(shared<mid.SirFn>):pub
+	typeArgs(list<t.Type>):pub
+	// The number of its first operation; below zero until it is prepared.
+	entry(int):pub
+	room(int):pub
+	// Where the result and every parameter lie in the frame.
+	places(list<int>):pub
+	isTracked(bool):pub
+	// In the core of the library numbers wrap silently; only what speaks for its caller is checked there.
+	isChecked(bool):pub
+
+struct:pub InstanceKey
+	sir(int):pub
+	typeArgs(list<t.Type>):pub
+
+// An operation that a type has by itself, or a function that is used as a value.
+struct:pub MadeKey
+	what(str):pub
+	callee(int):pub
+	types(list<t.Type>):pub
+
+// Which operations belong to an instance: those from `start` on, up to the next one.
+struct:pub:copy Part
+	start(int):pub
+	instance(int):pub
+
+struct:pub:copy Caller
+	// The operation after the call.
+	pc(int):pub
+	fp(int):pub
+
+struct:pub Machine
+	memory(ram.Memory):pub
+	code(vm.Code):pub
+	layouts(lay.Layouts):pub
+	instances(list<Instance>):pub
+	numbers(map<InstanceKey, int>):pub
+	made(map<MadeKey, int>):pub
+	parts(list<Part>):pub
+	callers(list<Caller>):pub
+	// The first free address of the frames: those of the computations under way lie below.
+	top(int):pub
+	// Where the values that lie in the program are kept here, by their numbers in `Program.statics`.
+	statics(list<int>):pub
+	frozen(Frozen):pub
+
+struct:pub FrozenKey
+	at(int):pub
+	count(int):pub
+	type(t.Type):pub
+
+struct:pub:copy Kept
+	from(int):pub
+	to(int):pub
+
+struct:pub Frozen
+	numbers(map<FrozenKey, int>):pub
+	// Memory of finished values: a reference may point only there.
+	kept(list<Kept>):pub
+
+fn:pub new_machine -> Machine
+	known(map<InstanceKey, int>)
+	made(map<MadeKey, int>)
+	frozen(map<FrozenKey, int>)
+	ret Machine ram.no_memory vm.no_code lay.no_layouts [] known made [] [] ram.STACK_START [] (Frozen frozen [])
+
+// One computation.
+struct:pub Run
+	pc(int):pub
+	fp(int):pub
+	stepsLeft(int):pub
+	// How many callers belong to the computations around this one.
+	base(int):pub
+
+// Why the loop has stopped.
+enum:pub:copy Stop
+	Done
+	// The computation cannot go on.
+	Overflow
+	DivideByZero
+	Reason which(int)
+	Text at(int)
+	Limit which(int)
+	TooManySteps
+	TooDeep
+	NoMemory
+	Lost
+	NoCode
+	// Something has to be prepared first.
+	Site which(int)
+	Instance number(int)
+	Table which(int)
+
+// Runs until the function that has been called first is over or something is in the way.
+fn:pub go code(vm.Code) instances(list<Instance>) r(ram.Memory):mut callers(list<Caller>):mut run(Run):mut -> Stop
+	pc run.pc
+	fp run.fp
+	left run.stepsLeft
+	why(Stop) Stop.Done
+	// The first operation of a function that is known only while the program runs.
+	found -1
+	loop
+		op table.at code.ops pc
+		pc += 1
+		match op
+			vm.Op.Enter which
+				shape table.at code.shapes which
+				if fp + shape.room > ram.STACK_END
+					why = Stop.TooDeep
+					break
+				ram.clear r:mut fp shape.gives
+				ram.clear r:mut (fp + shape.from) (shape.till - shape.from)
+				ram.copy r:mut (fp + shape.constsTo) shape.constsFrom shape.constsSize
+			vm.Op.Steps count
+				left -= count
+				if left < 0
+					why = Stop.TooManySteps
+					break
+				if r.isLost or r.isFull
+					break
+			vm.Op.Jump to -> pc = to
+			vm.Op.JumpIf flag to
+				if (ram.u8_at r:mut (fp + flag)) != 0
+					pc = to
+			vm.Op.JumpIfNot flag to
+				if (ram.u8_at r:mut (fp + flag)) == 0
+					pc = to
+			vm.Op.Switch from which -> pc = way_of (table.at code.switches which) (ram.int_at r:mut (fp + from))
+			vm.Op.Ret
+				if callers.len == run.base
+					break
+				match callers.pop
+					some back
+						pc = back.pc
+						fp = back.fp
+					none -> break
+			vm.Op.Call entry base
+				if callers.len - run.base >= DEPTH_LIMIT - 1
+					why = Stop.TooDeep
+					break
+				callers add (Caller pc fp)
+				fp += base
+				pc = entry
+			vm.Op.CallNew site _
+				why = Stop.Site site
+				break
+			vm.Op.FindFn callee env
+				at ram.int_at r:mut (fp + callee)
+				why = found_at (ram.int_at r:mut at) instances found:mut
+				if found < 0
+					break
+				ram.put_int r:mut (fp + env) (ram.int_at r:mut (at + 8))
+			vm.Op.FindOperation self index env
+				at ram.int_at r:mut (fp + self)
+				operations ram.int_at r:mut (at + 8)
+				why = found_at (ram.int_at r:mut (operations + 8 * index)) instances found:mut
+				if found < 0
+					break
+				ram.put_int r:mut (fp + env) (ram.int_at r:mut at)
+			vm.Op.FindRelease from env skip
+				at ram.int_at r:mut (fp + from)
+				release ram.int_at r:mut (at + 16)
+				if release == 0
+					pc = skip
+				else
+					why = found_at release instances found:mut
+					if found < 0
+						break
+					ram.put_int r:mut (fp + env) (ram.int_at r:mut (at + 8))
+			vm.Op.FindDynRelease from env
+				at ram.int_at r:mut (fp + from)
+				why = found_at (ram.int_at r:mut (ram.int_at r:mut (at + 8))) instances found:mut
+				if found < 0
+					break
+				ram.put_int r:mut (fp + env) (ram.int_at r:mut at)
+			vm.Op.CallFound base
+				if callers.len - run.base >= DEPTH_LIMIT - 1
+					why = Stop.TooDeep
+					break
+				callers add (Caller pc fp)
+				fp += base
+				pc = found
+			vm.Op.Stop which
+				why = Stop.Reason which
+				break
+			vm.Op.StopWith text
+				why = Stop.Text (ram.int_at r:mut (fp + text))
+				break
+
+			vm.Op.Copy1 to from -> ram.put_u8 r:mut (fp + to) (ram.u8_at r:mut (fp + from))
+			vm.Op.Copy2 to from -> ram.put_u16 r:mut (fp + to) (ram.u16_at r:mut (fp + from))
+			vm.Op.Copy4 to from -> ram.put_u32 r:mut (fp + to) (ram.u32_at r:mut (fp + from))
+			vm.Op.Copy8 to from -> ram.put_int r:mut (fp + to) (ram.int_at r:mut (fp + from))
+			vm.Op.CopyMany to from size -> ram.copy r:mut (fp + to) (fp + from) size
+			vm.Op.Load1 to via by -> ram.put_u8 r:mut (fp + to) (ram.u8_at r:mut ((ram.int_at r:mut (fp + via)) wrapping_add by))
+			vm.Op.Load2 to via by -> ram.put_u16 r:mut (fp + to) (ram.u16_at r:mut ((ram.int_at r:mut (fp + via)) wrapping_add by))
+			vm.Op.Load4 to via by -> ram.put_u32 r:mut (fp + to) (ram.u32_at r:mut ((ram.int_at r:mut (fp + via)) wrapping_add by))
+			vm.Op.Load8 to via by -> ram.put_int r:mut (fp + to) (ram.int_at r:mut ((ram.int_at r:mut (fp + via)) wrapping_add by))
+			vm.Op.LoadMany to via by size -> ram.copy r:mut (fp + to) ((ram.int_at r:mut (fp + via)) wrapping_add by) size
+			vm.Op.Store1 via by from -> ram.put_u8 r:mut ((ram.int_at r:mut (fp + via)) wrapping_add by) (ram.u8_at r:mut (fp + from))
+			vm.Op.Store2 via by from -> ram.put_u16 r:mut ((ram.int_at r:mut (fp + via)) wrapping_add by) (ram.u16_at r:mut (fp + from))
+			vm.Op.Store4 via by from -> ram.put_u32 r:mut ((ram.int_at r:mut (fp + via)) wrapping_add by) (ram.u32_at r:mut (fp + from))
+			vm.Op.Store8 via by from -> ram.put_int r:mut ((ram.int_at r:mut (fp + via)) wrapping_add by) (ram.int_at r:mut (fp + from))
+			vm.Op.StoreMany via by from size -> ram.copy r:mut ((ram.int_at r:mut (fp + via)) wrapping_add by) (fp + from) size
+			vm.Op.MoveMany via by via2 by2 size
+				from (ram.int_at r:mut (fp + via2)) wrapping_add by2
+				ram.copy r:mut ((ram.int_at r:mut (fp + via)) wrapping_add by) from size
+			vm.Op.Const to value -> ram.put_int r:mut (fp + to) value
+
+			vm.Op.Place to at -> ram.put_int r:mut (fp + to) (fp + at)
+			vm.Op.Shift to via by -> ram.put_int r:mut (fp + to) ((ram.int_at r:mut (fp + via)) wrapping_add by)
+			vm.Op.Item to at index size
+				ram.put_int r:mut (fp + to) ((fp + at) wrapping_add ((ram.int_at r:mut (fp + index)) wrapping_mul size))
+			vm.Op.ItemVia to via by index size
+				from (ram.int_at r:mut (fp + via)) wrapping_add by
+				ram.put_int r:mut (fp + to) (from wrapping_add ((ram.int_at r:mut (fp + index)) wrapping_mul size))
+			vm.Op.Step to from index size
+				at (ram.int_at r:mut (fp + from)) wrapping_add ((ram.int_at r:mut (fp + index)) wrapping_mul size)
+				ram.put_int r:mut (fp + to) (at bit_and 0xFFFFFFFF)
+
+			vm.Op.WideI1 to from -> ram.put_int r:mut (fp + to) (((ram.int_at r:mut (fp + from)) shift_left 56) shift_right 56)
+			vm.Op.WideI2 to from -> ram.put_int r:mut (fp + to) (((ram.int_at r:mut (fp + from)) shift_left 48) shift_right 48)
+			vm.Op.WideI4 to from -> ram.put_int r:mut (fp + to) (((ram.int_at r:mut (fp + from)) shift_left 32) shift_right 32)
+			vm.Op.WideU1 to from -> ram.put_int r:mut (fp + to) ((ram.int_at r:mut (fp + from)) bit_and 0xFF)
+			vm.Op.WideU2 to from -> ram.put_int r:mut (fp + to) ((ram.int_at r:mut (fp + from)) bit_and 0xFFFF)
+			vm.Op.WideU4 to from -> ram.put_int r:mut (fp + to) ((ram.int_at r:mut (fp + from)) bit_and 0xFFFFFFFF)
+			vm.Op.WideF4 to from -> ram.put_float r:mut (fp + to) (ram.f32_at r:mut (fp + from)).to_float
+			vm.Op.ShortF4 to from -> ram.put_f32 r:mut (fp + to) (ram.float_at r:mut (fp + from)).to_f32
+
+			vm.Op.AddI to a b
+				match (ram.int_at r:mut (fp + a)) checked_add (ram.int_at r:mut (fp + b))
+					ok sum -> ram.put_int r:mut (fp + to) sum
+					err _
+						why = Stop.Overflow
+						break
+			vm.Op.SubI to a b
+				match (ram.int_at r:mut (fp + a)) checked_sub (ram.int_at r:mut (fp + b))
+					ok rest -> ram.put_int r:mut (fp + to) rest
+					err _
+						why = Stop.Overflow
+						break
+			vm.Op.MulI to a b
+				match (ram.int_at r:mut (fp + a)) checked_mul (ram.int_at r:mut (fp + b))
+					ok product -> ram.put_int r:mut (fp + to) product
+					err _
+						why = Stop.Overflow
+						break
+			vm.Op.AddU to a b
+				match (ram.u64_at r:mut (fp + a)) checked_add (ram.u64_at r:mut (fp + b))
+					ok sum -> ram.put_u64 r:mut (fp + to) sum
+					err _
+						why = Stop.Overflow
+						break
+			vm.Op.SubU to a b
+				match (ram.u64_at r:mut (fp + a)) checked_sub (ram.u64_at r:mut (fp + b))
+					ok rest -> ram.put_u64 r:mut (fp + to) rest
+					err _
+						why = Stop.Overflow
+						break
+			vm.Op.MulU to a b
+				match (ram.u64_at r:mut (fp + a)) checked_mul (ram.u64_at r:mut (fp + b))
+					ok product -> ram.put_u64 r:mut (fp + to) product
+					err _
+						why = Stop.Overflow
+						break
+			vm.Op.AddW to a b -> ram.put_int r:mut (fp + to) ((ram.int_at r:mut (fp + a)) wrapping_add (ram.int_at r:mut (fp + b)))
+			vm.Op.SubW to a b -> ram.put_int r:mut (fp + to) ((ram.int_at r:mut (fp + a)) wrapping_sub (ram.int_at r:mut (fp + b)))
+			vm.Op.MulW to a b -> ram.put_int r:mut (fp + to) ((ram.int_at r:mut (fp + a)) wrapping_mul (ram.int_at r:mut (fp + b)))
+			vm.Op.DivI to a b min
+				x ram.int_at r:mut (fp + a)
+				y ram.int_at r:mut (fp + b)
+				if y == 0
+					why = Stop.DivideByZero
+					break
+				if y == -1 and x == min
+					why = Stop.Overflow
+					break
+				ram.put_int r:mut (fp + to) (x / y)
+			vm.Op.RemI to a b min
+				x ram.int_at r:mut (fp + a)
+				y ram.int_at r:mut (fp + b)
+				if y == 0
+					why = Stop.DivideByZero
+					break
+				if y == -1 and x == min
+					why = Stop.Overflow
+					break
+				ram.put_int r:mut (fp + to) (x % y)
+			vm.Op.DivU to a b
+				y ram.u64_at r:mut (fp + b)
+				if y == 0
+					why = Stop.DivideByZero
+					break
+				ram.put_u64 r:mut (fp + to) ((ram.u64_at r:mut (fp + a)) / y)
+			vm.Op.RemU to a b
+				y ram.u64_at r:mut (fp + b)
+				if y == 0
+					why = Stop.DivideByZero
+					break
+				ram.put_u64 r:mut (fp + to) ((ram.u64_at r:mut (fp + a)) % y)
+			vm.Op.Fit from min max
+				value ram.int_at r:mut (fp + from)
+				if value < min or value > max
+					why = Stop.Overflow
+					break
+			vm.Op.Outside to from min max
+				value ram.int_at r:mut (fp + from)
+				put_bool r:mut (fp + to) (value < min or value > max)
+			vm.Op.Near to from min max -> ram.put_int r:mut (fp + to) (((ram.int_at r:mut (fp + from)) max min) min max)
+			vm.Op.Over how to a b -> put_bool r:mut (fp + to) (is_over r:mut how (fp + a) (fp + b))
+			vm.Op.Full how to a b -> put_full r:mut how (fp + to) (fp + a) (fp + b)
+			vm.Op.And to a b -> ram.put_int r:mut (fp + to) ((ram.int_at r:mut (fp + a)) bit_and (ram.int_at r:mut (fp + b)))
+			vm.Op.Or to a b -> ram.put_int r:mut (fp + to) ((ram.int_at r:mut (fp + a)) bit_or (ram.int_at r:mut (fp + b)))
+			vm.Op.Xor to a b -> ram.put_int r:mut (fp + to) ((ram.int_at r:mut (fp + a)) bit_xor (ram.int_at r:mut (fp + b)))
+			vm.Op.ShiftLeft to a by bits
+				digits ram.int_at r:mut (fp + by)
+				value 0
+				if digits >= 0 and digits < bits
+					value = (ram.int_at r:mut (fp + a)) shift_left digits
+				ram.put_int r:mut (fp + to) value
+			vm.Op.ShiftRightI to a by bits
+				digits ram.int_at r:mut (fp + by)
+				value 0
+				if digits >= 0 and digits < bits
+					value = (ram.int_at r:mut (fp + a)) shift_right digits
+				ram.put_int r:mut (fp + to) value
+			vm.Op.ShiftRightU to a by bits
+				digits ram.int_at r:mut (fp + by)
+				value(u64) 0
+				if digits >= 0 and digits < bits
+					value = (ram.u64_at r:mut (fp + a)) shift_right digits
+				ram.put_u64 r:mut (fp + to) value
+			vm.Op.MulHigh to a b -> ram.put_u64 r:mut (fp + to) (math.mul_high (ram.u64_at r:mut (fp + a)) (ram.u64_at r:mut (fp + b)))
+			vm.Op.LeadingZeros to from -> ram.put_int r:mut (fp + to) (ram.u64_at r:mut (fp + from)).leading_zeros
+			vm.Op.TrailingZeros to from -> ram.put_int r:mut (fp + to) (ram.u64_at r:mut (fp + from)).trailing_zeros
+			vm.Op.CountOnes to from -> ram.put_int r:mut (fp + to) (ram.u64_at r:mut (fp + from)).count_ones
+
+			vm.Op.AddF to a b -> ram.put_float r:mut (fp + to) ((ram.float_at r:mut (fp + a)) + (ram.float_at r:mut (fp + b)))
+			vm.Op.SubF to a b -> ram.put_float r:mut (fp + to) ((ram.float_at r:mut (fp + a)) - (ram.float_at r:mut (fp + b)))
+			vm.Op.MulF to a b -> ram.put_float r:mut (fp + to) ((ram.float_at r:mut (fp + a)) * (ram.float_at r:mut (fp + b)))
+			vm.Op.DivF to a b -> ram.put_float r:mut (fp + to) ((ram.float_at r:mut (fp + a)) / (ram.float_at r:mut (fp + b)))
+			vm.Op.RemF to a b -> ram.put_float r:mut (fp + to) ((ram.float_at r:mut (fp + a)) % (ram.float_at r:mut (fp + b)))
+			vm.Op.NegateF to from -> ram.put_float r:mut (fp + to) (-(ram.float_at r:mut (fp + from)))
+			vm.Op.Float how to a b
+				x ram.float_at r:mut (fp + a)
+				ram.put_float r:mut (fp + to) (float_of how x (ram.float_at r:mut (fp + b)))
+			vm.Op.MulAdd to a b c isShort
+				x ram.float_at r:mut (fp + a)
+				y ram.float_at r:mut (fp + b)
+				z ram.float_at r:mut (fp + c)
+				if isShort
+					ram.put_float r:mut (fp + to) (math.mul_add x.to_f32 y.to_f32 z.to_f32).to_float
+				else
+					ram.put_float r:mut (fp + to) (math.mul_add x y z)
+
+			vm.Op.LessI to a b -> put_bool r:mut (fp + to) ((ram.int_at r:mut (fp + a)) < (ram.int_at r:mut (fp + b)))
+			vm.Op.MostI to a b -> put_bool r:mut (fp + to) ((ram.int_at r:mut (fp + a)) <= (ram.int_at r:mut (fp + b)))
+			vm.Op.LessU to a b -> put_bool r:mut (fp + to) ((ram.u64_at r:mut (fp + a)) < (ram.u64_at r:mut (fp + b)))
+			vm.Op.MostU to a b -> put_bool r:mut (fp + to) ((ram.u64_at r:mut (fp + a)) <= (ram.u64_at r:mut (fp + b)))
+			vm.Op.LessF to a b -> put_bool r:mut (fp + to) ((ram.float_at r:mut (fp + a)) < (ram.float_at r:mut (fp + b)))
+			vm.Op.MostF to a b -> put_bool r:mut (fp + to) ((ram.float_at r:mut (fp + a)) <= (ram.float_at r:mut (fp + b)))
+			vm.Op.Same to a b -> put_bool r:mut (fp + to) ((ram.int_at r:mut (fp + a)) == (ram.int_at r:mut (fp + b)))
+			vm.Op.Other to a b -> put_bool r:mut (fp + to) ((ram.int_at r:mut (fp + a)) != (ram.int_at r:mut (fp + b)))
+			vm.Op.SameF to a b -> put_bool r:mut (fp + to) ((ram.float_at r:mut (fp + a)) == (ram.float_at r:mut (fp + b)))
+			vm.Op.OtherF to a b -> put_bool r:mut (fp + to) ((ram.float_at r:mut (fp + a)) != (ram.float_at r:mut (fp + b)))
+			vm.Op.Not to from -> put_bool r:mut (fp + to) ((ram.u8_at r:mut (fp + from)) == 0)
+
+			vm.Op.FloatOfI to from -> ram.put_float r:mut (fp + to) (ram.int_at r:mut (fp + from)).to_float
+			vm.Op.FloatOfU to from -> ram.put_float r:mut (fp + to) (ram.u64_at r:mut (fp + from)).to_float
+			// Straight to 32 bits: going through 64 would round twice.
+			vm.Op.ShortOfI to from -> ram.put_float r:mut (fp + to) (numbers.short_of (ram.int_at r:mut (fp + from)))
+			vm.Op.ShortOfU to from -> ram.put_float r:mut (fp + to) (numbers.short_of_u64 (ram.u64_at r:mut (fp + from)))
+			vm.Op.IntOf to from min max -> ram.put_int r:mut (fp + to) (numbers.int_of (ram.float_at r:mut (fp + from)) min max)
+			vm.Op.U64Of to from -> ram.put_u64 r:mut (fp + to) (numbers.u64_of (ram.float_at r:mut (fp + from)))
+			vm.Op.Limit to from which
+				if !(put_limited r:mut (table.at code.limits which) (fp + to) (fp + from))
+					why = Stop.Limit which
+					break
+
+			vm.Op.Bytes to count size -> ram.put_int r:mut (fp + to) (ram.bytes_in (ram.int_at r:mut (fp + count)) size)
+			vm.Op.Alloc to size align -> ram.put_int r:mut (fp + to) (ram.alloc r:mut size align)
+			vm.Op.AllocMany to size align -> ram.put_int r:mut (fp + to) (ram.alloc r:mut (ram.int_at r:mut (fp + size)) align)
+			vm.Op.Realloc to data old size align
+				from ram.int_at r:mut (fp + data)
+				before ram.int_at r:mut (fp + old)
+				after ram.int_at r:mut (fp + size)
+				at ram.alloc r:mut after align
+				ram.copy r:mut at from (before min after)
+				ram.release r:mut from before align
+				ram.put_int r:mut (fp + to) at
+			vm.Op.Free data size align -> ram.release r:mut (ram.int_at r:mut (fp + data)) (ram.int_at r:mut (fp + size)) align
+			vm.Op.CopyMem to from size
+				bytes ram.int_at r:mut (fp + size)
+				left -= bytes / 64
+				ram.copy r:mut (ram.int_at r:mut (fp + to)) (ram.int_at r:mut (fp + from)) bytes
+			vm.Op.ZeroMem data size
+				bytes ram.int_at r:mut (fp + size)
+				left -= bytes / 64
+				ram.clear r:mut (ram.int_at r:mut (fp + data)) bytes
+			vm.Op.CompareMem to a b size
+				bytes ram.int_at r:mut (fp + size)
+				left -= bytes / 64
+				ram.put_int r:mut (fp + to) (ram.compare r:mut (ram.int_at r:mut (fp + a)) (ram.int_at r:mut (fp + b)) bytes)
+			vm.Op.PtrDiff to from till size
+				ram.put_int r:mut (fp + to) (((ram.int_at r:mut (fp + till)) wrapping_sub (ram.int_at r:mut (fp + from))) / size)
+			vm.Op.NicheTag to from empty
+				variant 1 - empty
+				if (ram.int_at r:mut (fp + from)) == 0
+					variant = empty
+				ram.put_int r:mut (fp + to) variant
+			vm.Op.Table _ which
+				why = Stop.Table which
+				break
+			vm.Op.AtomicAdd to data by
+				at ram.int_at r:mut (fp + data)
+				before ram.int_at r:mut at
+				ram.put_int r:mut at (before wrapping_add (ram.int_at r:mut (fp + by)))
+				ram.put_int r:mut (fp + to) before
+			vm.Op.AtomicSwap to data expected value
+				at ram.int_at r:mut (fp + data)
+				isSame (ram.int_at r:mut at) == (ram.int_at r:mut (fp + expected))
+				if isSame
+					ram.put_int r:mut at (ram.int_at r:mut (fp + value))
+				put_bool r:mut (fp + to) isSame
+	run.pc = pc
+	run.fp = fp
+	run.stepsLeft = left
+	// Whatever has come after that does not matter.
+	if r.isFull
+		ret Stop.NoMemory
+	if r.isLost
+		ret Stop.Lost
+	ret why
+
+// Leaves in `entry` where the function with this address begins, or says why it cannot be called.
+fn found_at address(int) instances(list<Instance>) entry(int):mut -> Stop
+	entry = -1
+	number address - CODE_START
+	if address < CODE_START or number >= instances.len
+		ret Stop.NoCode
+	entry = (table.at instances number).entry
+	if entry < 0
+		ret Stop.Instance number
+	ret Stop.Done
+
+fn way_of ways(vm.Switch) value(int) -> int
+	if value >= ways.least and value < ways.least + ways.row.len
+		ret ways.row.(value - ways.least) or ways.otherwise
+	if ways.far.is_empty
+		ret ways.otherwise
+	ret ways.far.(value) or ways.otherwise
+
+fn put_bool r(ram.Memory):mut at(int) value(bool)
+	if value
+		ram.put_u8 r:mut at 1
+	else
+		ram.put_u8 r:mut at 0
+
+fn is_over r(ram.Memory):mut how(vm.Exact) a(int) b(int) -> bool
+	match how
+		vm.Exact.AddI -> ret (((ram.int_at r:mut a) checked_add (ram.int_at r:mut b))).is_err
+		vm.Exact.SubI -> ret (((ram.int_at r:mut a) checked_sub (ram.int_at r:mut b))).is_err
+		vm.Exact.MulI -> ret (((ram.int_at r:mut a) checked_mul (ram.int_at r:mut b))).is_err
+		vm.Exact.AddU -> ret (((ram.u64_at r:mut a) checked_add (ram.u64_at r:mut b))).is_err
+		vm.Exact.SubU -> ret (((ram.u64_at r:mut a) checked_sub (ram.u64_at r:mut b))).is_err
+		vm.Exact.MulU -> ret (((ram.u64_at r:mut a) checked_mul (ram.u64_at r:mut b))).is_err
+
+fn put_full r(ram.Memory):mut how(vm.Exact) to(int) a(int) b(int)
+	match how
+		vm.Exact.AddI -> ram.put_int r:mut to ((ram.int_at r:mut a) saturating_add (ram.int_at r:mut b))
+		vm.Exact.SubI -> ram.put_int r:mut to ((ram.int_at r:mut a) saturating_sub (ram.int_at r:mut b))
+		vm.Exact.AddU -> ram.put_u64 r:mut to ((ram.u64_at r:mut a) saturating_add (ram.u64_at r:mut b))
+		_ -> ram.put_u64 r:mut to ((ram.u64_at r:mut a) saturating_sub (ram.u64_at r:mut b))
+
+fn float_of how(vm.FloatOp) x(float) y(float) -> float
+	match how
+		vm.FloatOp.Sqrt -> ret math.sqrt x
+		vm.FloatOp.Floor -> ret x.floor
+		vm.FloatOp.Ceil -> ret x.ceil
+		vm.FloatOp.Round -> ret x.round
+		vm.FloatOp.Trunc -> ret math.trunc x
+		vm.FloatOp.Abs -> ret x.abs
+		vm.FloatOp.CopySign
+			// A zero has a sign too.
+			if y < 0.0 or (y == 0.0 and 1.0 / y < 0.0)
+				ret -x.abs
+			ret x.abs
+
+fn put_limited r(ram.Memory):mut rule(vm.Limit) to(int) from(int) -> bool
+	match rule.kind
+		vm.LimitKind.Signed
+			match (numbers.limited_int rule (ram.int_at r:mut from))
+				some value
+					ram.put_int r:mut to value
+					ret true
+				none -> ret false
+		vm.LimitKind.Unsigned
+			match (numbers.limited_u64 rule (ram.u64_at r:mut from))
+				some value
+					ram.put_u64 r:mut to value
+					ret true
+				none -> ret false
+		vm.LimitKind.Float
+			match (numbers.limited_float rule.limit (ram.float_at r:mut from))
+				some value
+					ram.put_float r:mut to value
+					ret true
+				none -> ret false

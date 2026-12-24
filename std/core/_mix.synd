@@ -1,0 +1,800 @@
+// The mixer of std/audio. One thread mixes: it takes no locks, no memory and reads no files. Others tell it what they
+// want through words of the voices and the buses, so nothing they say can be lost for want of room.
+use std/math
+
+_MIX_VOICES:const 256
+_MIX_BUSES:const 64
+// Frames that are mixed at a time.
+_MIX_BLOCK:const 256
+// How long a change of loudness takes, in frames, and how long the edges of a sound do.
+_MIX_RAMP:const 256
+_MIX_EDGE:const 48
+// Frames of a source that are looked at together.
+_MIX_SPAN:const 4096
+// A stream begins, or goes on after a gap, with this many frames ready.
+_MIX_READY:const 4096
+_MIX_ONE:const 4294967296
+
+// The states of a voice.
+_MIX_FREE:const 0
+_MIX_TAKEN:const 1
+_MIX_ASKED:const 2
+_MIX_SOUNDS:const 3
+_MIX_OVER:const 4
+
+// ---- What sounds ----
+
+// A sound in memory: the samples of the left channel, then those of the right one. A stream has a file instead.
+struct:racy _audio_Source
+	data(list<f32>)
+	channels(int)
+	rate(int)
+	frames(int)
+	file(ptr<u8>)
+	size(int)
+	path(str)
+
+impl Drop for _audio_Source
+	fn drop self:mut
+		if !(_is_null self.file)
+			drop (_os_io_close:safe self.file self.path)
+
+fn _audio_source_of source(option<shared<_audio_Source>>):ref -> ptr<_audio_Source>
+	match source
+		some one -> ret _addr (_ref one.data).value
+		none -> ret _null<_audio_Source>
+
+fn _audio_about path(str):ref wrong(Error):ref -> Error
+	ret Error (wrong.code clone) "{path}: {wrong.message}" none
+
+// Frames on their way from the thread that decodes to the one that mixes, counted from the start of the voice.
+struct:racy _mix_Ring
+	data(ptr<f32>)
+	// A power of two.
+	room(int)
+	channels(int)
+	written(int)
+	// Everything before this may be written over.
+	read(int)
+	// How many frames there will be in all, -1 while that is not known.
+	end(int)
+	// What only the thread that decodes knows.
+	track(ptr<_audio_Track>)
+	ready(list<f32>)
+	given(int)
+	isFresh(bool)
+
+fn _mix_ring channels(int) rate(int) -> ptr<_mix_Ring>
+	room 32768
+	while room < rate / 2
+		room *= 2
+	ret _new (_mix_Ring (_alloc<f32> (room * channels)) room channels 0 0 -1 (_null<_audio_Track>) [] 0 false)
+
+impl Drop for _mix_Ring
+	fn drop self:mut
+		_free self.data (self.room * self.channels)
+		if !(_is_null self.track)
+			_drop_at self.track
+			_free self.track 1
+
+impl _mix_Ring
+	// Decodes until the ring is full or the sound ends.
+	fn:safe _feed self:mut source(_audio_Source):ref isLoop(bool)
+		if self.end >= 0
+			ret
+		if _is_null self.track
+			self.track = _new (_audio_track:pass (_audio_window source.file source.size))
+		track _ref_mut self.track
+		if track.channels != self.channels
+			fail _audio_wrong "the sound changed on the fly"
+		side self.channels
+		loop
+			room self.room - (self.written - (_atomic_load (_addr self.read)))
+			if room == 0
+				ret
+			count (self.ready.len / side - self.given) min room
+			if count > 0
+				from _at self.ready.data (self.given * side)
+				at 0
+				while at < count
+					place _and (self.written + at) (self.room - 1)
+					_store (_at self.data place) (_load (_at from (at * side)))
+					if side == 2
+						_store (_at self.data (self.room + place)) (_load (_at from (at * 2 + 1)))
+					at += 1
+				self.given += count
+				_atomic_store (_addr self.written) (self.written + count)
+				next
+			self.ready.len = 0
+			self.given = 0
+			if track._read:pass self.ready:mut
+				self.isFresh = false
+			elif isLoop and !self.isFresh
+				track._rewind:pass
+				self.isFresh = true
+			else
+				_atomic_store (_addr self.end) self.written
+				ret
+
+// A value on its way to another one. In a minute there are millions of steps, too small for an f32.
+struct:racy _mix_Ramp
+	value(float)
+	goal(float)
+	step(float)
+	left(int)
+
+fn _mix_ramp value(float) -> _mix_Ramp
+	ret _mix_Ramp value value 0.0 0
+
+impl _mix_Ramp
+	fn _go self:mut goal(float) frames(int)
+		self.goal = goal
+		if frames <= 0 or self.value == goal
+			self.value = goal
+			self.step = 0.0
+			self.left = 0
+			ret
+		self.step = (goal - self.value) / (_cast<float, int> frames)
+		self.left = frames
+
+	fn:inline _next self:mut -> f32
+		if self.left > 0
+			self.left -= 1
+			self.value += self.step
+			if self.left == 0
+				self.value = self.goal
+		ret _cast<f32, float> self.value
+
+struct:racy _mix_Voice
+	state(int)
+	// One for the handle and one for the mixer: a voice is free when both have left it.
+	refs(int)
+	// The next one in a chain of voices, counted from one.
+	following(int)
+	// The task that waits for the end.
+	waiter(int)
+	// What is wanted of it, see `_mix_wish`; the pitch is the bits of a fraction.
+	volume(int)
+	pitch(int)
+	// The last volume it was given, as the bits of a fraction.
+	said(int)
+	isPaused(int)
+	// Zero, or one more than the milliseconds in which it has to fall silent and end.
+	ending(int)
+	// Gaps of the stream that nobody has been told about.
+	gaps(int)
+	source(option<shared<_audio_Source>>)
+	ring(ptr<_mix_Ring>)
+	left(ptr<f32>)
+	right(ptr<f32>)
+	frames(int)
+	rate(int)
+	isLoop(bool)
+	bus(int)
+	// Known only to the mixer: the place in the source and its fraction in units of 2^-32.
+	at(int)
+	part(int)
+	loud(_mix_Ramp)
+	gate(_mix_Ramp)
+	seenVolume(int)
+	seenEnding(int)
+	isHeld(bool)
+	isStarved(bool)
+	hasTurned(bool)
+	// How long its edges take: a sound of a few frames has hardly any.
+	edge(int)
+
+struct:racy _mix_Bus
+	name(str)
+	volume(int)
+	said(int)
+	isMuted(int)
+	loud(_mix_Ramp)
+	seen(int)
+	isUsed(bool)
+	// Whether anything went through it in the last block: if not, a new volume needs no ramp.
+	wasUsed(bool)
+
+struct:racy _mix_Mixer
+	rate(int)
+	voices(ptr<_mix_Voice>)
+	buses(ptr<_mix_Bus>)
+	busCount(int)
+	// Chains of voices: those to begin and those that are over.
+	starts(int)
+	ends(int)
+	// The voices that sound.
+	sounding(list<int>)
+	// Two rows of a block for every bus, the sum of them all and the source of one voice.
+	rows(list<f32>)
+	sum(list<f32>)
+	span(list<f32>)
+	gains(list<f32>)
+	kernels(list<_mix_Kernel>)
+	// The loudest sample of late, never below the edge of the limiter.
+	peak(f32)
+	// Some stream has used up half of what was ready for it.
+	isHungry(bool)
+
+// ---- Wishes ----
+
+// A loudness and in how many milliseconds to come to it.
+fn _mix_wish volume(float) ms(int) -> int
+	bits _cast<int, u32> (_bit_cast<u32, f32> (_cast<f32, float> volume))
+	ret _or (_shl bits 32) (ms min 0x7FFFFFFF)
+
+fn _mix_wished word(int) -> float
+	ret _cast<float, f32> (_bit_cast<f32, u32> (_cast<u32, int> (_shr word 32)))
+
+fn _mix_new -> ptr<_mix_Mixer>
+	voices _alloc<_mix_Voice> _MIX_VOICES
+	at 0
+	while at < _MIX_VOICES
+		_store (_at voices at) (_mix_Voice 0 0 0 0 0 0 0 0 0 0 none (_null<_mix_Ring>) (_null<f32>) (_null<f32>) 0 0 false 0 0 0 (_mix_ramp 0.0) (_mix_ramp 0.0) 0 0 false false false 0)
+		at += 1
+	buses _alloc<_mix_Bus> _MIX_BUSES
+	made _new (_mix_Mixer 48000 voices buses 0 0 0 (_list_new<int> _MIX_VOICES) (_audio_zeros<f32> (_MIX_BUSES * 2 * _MIX_BLOCK)) (_audio_zeros<f32> (2 * _MIX_BLOCK)) (_audio_zeros<f32> (2 * _MIX_SPAN)) (_audio_zeros<f32> _MIX_BLOCK) _mix_kernels _MIX_EDGE_LEVEL false)
+	mixer _ref_mut made
+	drop (mixer._bus "master")
+	ret made
+
+impl _mix_Mixer
+	fn:inline _voice self:ref at(int) -> ptr<_mix_Voice>
+		ret _at self.voices at
+
+	// The number of a bus, or -1 when nobody has named it before. Names never change, so no lock is needed.
+	fn _find_bus self:ref name(str):ref -> int
+		at (_atomic_load (_addr self.busCount)) - 1
+		while at >= 0 and (_ref (_at self.buses at)).name != name
+			at -= 1
+		ret at
+
+	// The same, but the bus is made if there is none; -1 when there are too many. Under the lock.
+	fn _bus self:mut name(str):ref -> int
+		at self._find_bus name
+		if at >= 0
+			ret at
+		at = self.busCount
+		if at == _MIX_BUSES
+			ret -1
+		_store (_at self.buses at) (_mix_Bus (name clone) (_mix_wish 1.0 0) (_bit_cast<int, float> 1.0) 0 (_mix_ramp 1.0) (_mix_wish 1.0 0) false false)
+		_atomic_store (_addr self.busCount) (at + 1)
+		ret at
+
+	fn _is_idle self:ref -> bool
+		ret self.sounding.len == 0 and (_atomic_load (_addr self.starts)) == 0
+
+	// A voice nobody uses, or -1.
+	fn _take_voice self:ref -> int
+		at 0
+		while at < _MIX_VOICES
+			state _addr (_ref (_at self.voices at)).state
+			if (_atomic_load state) == _MIX_FREE and (_atomic_swap state _MIX_FREE _MIX_TAKEN)
+				ret at
+			at += 1
+		ret -1
+
+	fn _let_voice self:ref at(int)
+		voice _ref (_at self.voices at)
+		if (_atomic_add (_addr voice.refs) -1) == 1
+			_atomic_store (_addr voice.state) _MIX_FREE
+
+	// Puts a voice into a chain.
+	fn _chain self:ref chain(ptr<int>) at(int)
+		voice _ref_mut (_at self.voices at)
+		loop
+			first _atomic_load chain
+			voice.following = first
+			if _atomic_swap chain first (at + 1)
+				ret
+
+	// Everything about a voice is ready: the mixer takes it with its next block.
+	fn _begin_voice self:ref at(int)
+		voice _ref_mut (_at self.voices at)
+		voice.waiter = 0
+		voice.isPaused = 0
+		voice.ending = 0
+		voice.gaps = 0
+		voice.at = 0
+		voice.part = 0
+		voice.refs = 2
+		_atomic_store (_addr voice.state) _MIX_ASKED
+		self._chain (_addr self.starts) at
+
+	// What there is to do besides mixing: decodes ahead for the streams, frees the voices that are over and tells those
+	// who wait for them. Returns whether any stream sounds.
+	fn _tend self:mut wrongs(list<Error>):mut -> bool
+		hasStreams false
+		at 0
+		while at < _MIX_VOICES
+			voice _ref_mut (self._voice at)
+			state _atomic_load (_addr voice.state)
+			if (state == _MIX_ASKED or state == _MIX_SOUNDS) and !(_is_null voice.ring)
+				hasStreams = true
+				source _ref (_audio_source_of voice.source)
+				ring _ref_mut voice.ring
+				match ring._feed:safe source voice.isLoop
+					ok _ -> pass
+					err wrong
+						_atomic_store (_addr ring.end) ring.written
+						wrongs._push (_audio_about source.path wrong)
+				if (_atomic_put (_addr voice.gaps) 0) != 0
+					wrongs._push (Error.Timeout "{source.path}: the sound broke off, the file is read too slowly")
+			at += 1
+		at = _atomic_put (_addr self.ends) 0
+		while at > 0
+			voice _ref_mut (self._voice (at - 1))
+			mine at - 1
+			at = voice.following
+			waiter _atomic_put (_addr voice.waiter) 0
+			if waiter != 0
+				job _bit_cast<ptr<_Task>, int> waiter
+				_wake job
+				_let_go job
+			voice.source = none
+			if !(_is_null voice.ring)
+				_drop_at voice.ring
+				_free voice.ring 1
+				voice.ring = _null<_mix_Ring>
+			self._let_voice mine
+		ret hasStreams
+
+	// ---- Mixing ----
+
+	// Mixes the next frames, two samples each.
+	fn _render self:mut out(ptr<f32>) frames(int)
+		done 0
+		while done < frames
+			count (frames - done) min _MIX_BLOCK
+			self._render_block (_at out (done * 2)) count
+			done += count
+
+	fn _render_block self:mut out(ptr<f32>) count(int)
+		at _atomic_put (_addr self.starts) 0
+		while at > 0
+			voice _ref_mut (self._voice (at - 1))
+			self._admit voice:mut
+			self.sounding._push (at - 1)
+			at = voice.following
+		at = 0
+		while at < self.sounding.len
+			index _load (_at self.sounding.data at)
+			voice _ref_mut (self._voice index)
+			if self._mix_voice voice:mut count
+				at += 1
+				next
+			self.sounding.len -= 1
+			_store (_at self.sounding.data at) (_load (_at self.sounding.data self.sounding.len))
+			_atomic_store (_addr voice.state) _MIX_OVER
+			self._chain (_addr self.ends) index
+		_zero_mem self.sum.data (2 * _MIX_BLOCK)
+		at = _atomic_load (_addr self.busCount)
+		while at > 0
+			at -= 1
+			self._mix_bus at count
+		self._finish out count
+
+	fn _admit self:mut voice(_mix_Voice):mut
+		_atomic_store (_addr voice.state) _MIX_SOUNDS
+		wish _atomic_load (_addr voice.volume)
+		voice.seenVolume = wish
+		voice.loud = _mix_ramp (_mix_wished wish)
+		voice.gate = _mix_ramp 0.0
+		voice.seenEnding = 0
+		voice.isHeld = false
+		voice.hasTurned = false
+		voice.isStarved = !(_is_null voice.ring)
+		voice.edge = _MIX_EDGE
+		if !voice.isStarved
+			voice.edge = _MIX_EDGE min (voice.frames / 4)
+			voice.gate._go 1.0 voice.edge
+
+	fn _kernel_for self:ref step(int) -> int
+		at 0
+		while at < self.kernels.len - 1 and step > (_ref (_at self.kernels.data at)).top
+			at += 1
+		ret at
+
+	fn _frames_of self:ref ms(int) -> int
+		ret (ms * self.rate / 1000) max _MIX_RAMP
+
+	// Adds a voice to the rows of its bus. False when it is over.
+	fn _mix_voice self:mut voice(_mix_Voice):mut count(int) -> bool
+		wish _atomic_load (_addr voice.volume)
+		if wish != voice.seenVolume
+			voice.seenVolume = wish
+			voice.loud._go (_mix_wished wish) (self._frames_of (_and wish 0x7FFFFFFF))
+		ending _atomic_load (_addr voice.ending)
+		if ending != voice.seenEnding
+			voice.seenEnding = ending
+			voice.gate._go 0.0 (self._frames_of (ending - 1))
+		isHeld (_atomic_load (_addr voice.isPaused)) != 0
+		if ending == 0 and isHeld != voice.isHeld
+			voice.isHeld = isHeld
+			if isHeld
+				voice.gate._go 0.0 _MIX_RAMP
+			elif !voice.isStarved
+				voice.gate._go 1.0 _MIX_RAMP
+		pitch _bit_cast<float, int> (_atomic_load (_addr voice.pitch))
+		step ((_cast<int, float> (pitch * (_cast<float, int> voice.rate) / (_cast<float, int> self.rate) * 4294967296.0 + 0.5)) max 1)
+		kernel _ref (_at self.kernels.data (self._kernel_for step))
+		done 0
+		while done < count
+			if voice.isStarved
+				if !(self._is_fed voice:mut)
+					// Nobody hears it anyway.
+					ret ending == 0
+				voice.isStarved = false
+				if ending == 0 and !voice.isHeld
+					voice.gate._go 1.0 voice.edge
+			if voice.gate.left == 0 and voice.gate.value == 0.0
+				if ending != 0
+					ret false
+				if voice.isHeld
+					ret true
+			more self._mix_part voice:mut kernel step done (count - done)
+			if more < 0
+				ret false
+			done += more
+		ret true
+
+	// Whether a stream has enough ahead to go on.
+	fn _is_fed self:ref voice(_mix_Voice):mut -> bool
+		ring _ref voice.ring
+		end _atomic_load (_addr ring.end)
+		if end >= 0
+			ret true
+		ret (_atomic_load (_addr ring.written)) - voice.at >= _MIX_READY
+
+	// Mixes a part of a block that needs one stretch of the source. Returns how many frames, -1 when the voice is over.
+	fn _mix_part self:mut voice(_mix_Voice):mut kernel(_mix_Kernel):ref step(int) from(int) most(int) -> int
+		taps kernel.taps
+		frames most min (((_MIX_SPAN - taps - 2) * _MIX_ONE) / step + 1)
+		// How many frames are left before the sound ends or the stream runs dry.
+		isEnd true
+		limit voice.frames
+		isStream !(_is_null voice.ring)
+		if isStream
+			ring _ref voice.ring
+			limit = _atomic_load (_addr ring.end)
+			if limit < 0
+				// The end may have come between these two.
+				limit = (_atomic_load (_addr ring.written)) - taps
+				isEnd = false
+				if limit - voice.at < ring.room / 2
+					self.isHungry = true
+		if isStream or !voice.isLoop
+			left (limit - voice.at) * _MIX_ONE - voice.part
+			if left <= 0
+				if isEnd
+					ret -1
+				voice.isStarved = true
+				voice.gate = _mix_ramp 0.0
+				_atomic_store (_addr voice.gaps) 1
+				ret 0
+			last (left + step - 1) / step
+			if last > voice.edge
+				frames = frames min (last - voice.edge)
+			else
+				frames = frames min last
+				// The last frame is still heard a little.
+				if voice.gate.goal != 0.0 or voice.gate.left > last + 1
+					voice.gate._go 0.0 (last + 1)
+		reach (voice.part + (frames - 1) * step) / _MIX_ONE
+		span self.span.data
+		self._fetch voice voice.left (voice.at - taps / 2 + 1) (reach + taps) span
+		isWide !(_is_same voice.left voice.right)
+		if isWide
+			self._fetch voice voice.right (voice.at - taps / 2 + 1) (reach + taps) (_at span _MIX_SPAN)
+		gains self.gains.data
+		at 0
+		if voice.loud.left == 0 and voice.gate.left == 0
+			gain _cast<f32, float> (voice.loud.value * voice.gate.value)
+			while at < frames
+				_store (_at gains at) gain
+				at += 1
+		else
+			while at < frames
+				_store (_at gains at) (voice.loud._next * voice.gate._next)
+				at += 1
+		bus _ref_mut (_at self.buses voice.bus)
+		left _at self.rows.data (voice.bus * 2 * _MIX_BLOCK)
+		if !bus.isUsed
+			bus.isUsed = true
+			_zero_mem left (2 * _MIX_BLOCK)
+		left = _at left from
+		right _at left _MIX_BLOCK
+		if step == _MIX_ONE and voice.part == 0
+			// The rates are the same: nothing lies between the frames.
+			source _at span (taps / 2 - 1)
+			_mix_add left source gains frames
+			if isWide
+				source = _at source _MIX_SPAN
+			_mix_add right source gains frames
+		elif isWide
+			_mix_bend_two kernel span left right gains frames voice.part step
+		else
+			_mix_bend_one kernel span left right gains frames voice.part step
+		passed voice.part + frames * step
+		voice.at += passed / _MIX_ONE
+		voice.part = _and passed 0xFFFFFFFF
+		if isStream
+			ring _ref voice.ring
+			// The kernel looks back as far as it looks ahead.
+			_atomic_store (_addr ring.read) ((voice.at - 64) max 0)
+		elif voice.isLoop
+			if voice.at >= voice.frames
+				voice.at = voice.at % voice.frames
+				voice.hasTurned = true
+		ret frames
+
+	// Copies frames of one channel; what lies outside the sound is silence, or its other end if it goes round.
+	fn _fetch self:ref voice(_mix_Voice):ref plane(ptr<f32>) from(int) count(int) to(ptr<f32>)
+		at 0
+		if !(_is_null voice.ring)
+			ring _ref voice.ring
+			written _atomic_load (_addr ring.written)
+			while at < count
+				spot from + at
+				if spot < 0
+					_store (_at to at) 0.0
+					at += 1
+					next
+				if spot >= written
+					_zero_mem (_at to at) (count - at)
+					ret
+				place _and spot (ring.room - 1)
+				size ((count - at) min (written - spot)) min (ring.room - place)
+				_copy_mem (_at to at) (_at plane place) size
+				at += size
+			ret
+		while at < count
+			spot from + at
+			if voice.isLoop and (spot >= voice.frames or (spot < 0 and voice.hasTurned))
+				spot = spot % voice.frames
+				if spot < 0
+					spot += voice.frames
+			if spot < 0
+				size (-spot) min (count - at)
+				_zero_mem (_at to at) size
+				at += size
+				next
+			if spot >= voice.frames
+				_zero_mem (_at to at) (count - at)
+				ret
+			size (count - at) min (voice.frames - spot)
+			_copy_mem (_at to at) (_at plane spot) size
+			at += size
+
+	fn _mix_bus self:mut at(int) count(int)
+		bus _ref_mut (_at self.buses at)
+		wish _atomic_load (_addr bus.volume)
+		if (_atomic_load (_addr bus.isMuted)) != 0
+			wish = 0
+		if wish != bus.seen
+			bus.seen = wish
+			if bus.wasUsed
+				bus.loud._go (_mix_wished wish) _MIX_RAMP
+			else
+				bus.loud = _mix_ramp (_mix_wished wish)
+		bus.wasUsed = bus.isUsed or (at == 0 and self.sounding.len > 0)
+		sum self.sum.data
+		if at == 0
+			// Everything goes through the first bus.
+			if bus.isUsed
+				bus.isUsed = false
+				_mix_join sum self.rows.data 1.0 count
+			if bus.loud.left == 0
+				if bus.loud.value != 1.0
+					_mix_scale sum (_cast<f32, float> bus.loud.value) count
+				ret
+			spot 0
+			while spot < count
+				gain bus.loud._next
+				_store (_at sum spot) ((_load (_at sum spot)) * gain)
+				_store (_at sum (_MIX_BLOCK + spot)) ((_load (_at sum (_MIX_BLOCK + spot))) * gain)
+				spot += 1
+			ret
+		if !bus.isUsed
+			ret
+		bus.isUsed = false
+		row _at self.rows.data (at * 2 * _MIX_BLOCK)
+		if bus.loud.left == 0
+			_mix_join sum row (_cast<f32, float> bus.loud.value) count
+			ret
+		spot 0
+		while spot < count
+			gain bus.loud._next
+			_store (_at sum spot) ((_load (_at sum spot)) + (_load (_at row spot)) * gain)
+			_store (_at sum (_MIX_BLOCK + spot)) ((_load (_at sum (_MIX_BLOCK + spot))) + (_load (_at row (_MIX_BLOCK + spot))) * gain)
+			spot += 1
+
+	// Keeps the sum within -1..1: what is loud for long is turned down, short peaks are rounded off.
+	fn _finish self:mut out(ptr<f32>) count(int)
+		left self.sum.data
+		right _at left _MIX_BLOCK
+		peak self.peak
+		at 0
+		while at < count
+			a _load (_at left at)
+			b _load (_at right at)
+			most (_abs a) max (_abs b)
+			if most > peak
+				peak += (most - peak) * 0.02
+			elif peak > _MIX_EDGE_LEVEL
+				peak = (peak * 0.99995) max _MIX_EDGE_LEVEL
+			if peak > _MIX_EDGE_LEVEL or most > _MIX_EDGE_LEVEL
+				gain _MIX_EDGE_LEVEL / peak
+				a = _mix_round (a * gain)
+				b = _mix_round (b * gain)
+			_store (_at out (at * 2)) a
+			_store (_at out (at * 2 + 1)) b
+			at += 1
+		self.peak = peak
+
+// Below this level the mixer changes nothing.
+_MIX_EDGE_LEVEL(f32):const 0.95
+
+fn:inline _mix_round value(f32) -> f32
+	size _abs value
+	if size <= _MIX_EDGE_LEVEL
+		ret value
+	over (size - _MIX_EDGE_LEVEL) / 0.05
+	ret _copysign (_MIX_EDGE_LEVEL + 0.05 * (over / (1.0 + over))) value
+
+fn _mix_add to(ptr<f32>) from(ptr<f32>) gains(ptr<f32>) count(int)
+	at 0
+	while at < count
+		_store (_at to at) ((_load (_at to at)) + (_load (_at from at)) * (_load (_at gains at)))
+		at += 1
+
+fn _mix_join to(ptr<f32>) from(ptr<f32>) gain(f32) count(int)
+	at 0
+	while at < count
+		_store (_at to at) ((_load (_at to at)) + (_load (_at from at)) * gain)
+		_store (_at to (_MIX_BLOCK + at)) ((_load (_at to (_MIX_BLOCK + at))) + (_load (_at from (_MIX_BLOCK + at))) * gain)
+		at += 1
+
+fn _mix_scale to(ptr<f32>) gain(f32) count(int)
+	at 0
+	while at < count
+		_store (_at to at) ((_load (_at to at)) * gain)
+		_store (_at to (_MIX_BLOCK + at)) ((_load (_at to (_MIX_BLOCK + at))) * gain)
+		at += 1
+
+// ---- Between the frames ----
+
+// A sinc under a Kaiser window. A row has the weights of `taps` neighbours for one of 256 places between two frames.
+struct _mix_Kernel
+	taps(int)
+	// The step up to which nothing folds back into what is heard.
+	top(int)
+	rows(list<f32>)
+
+_MIX_PHASES:const 256
+_MIX_KERNELS:const 9
+
+// Every kernel but the first is for sounds played faster: they lose what the device could not play.
+fn _mix_kernels -> list<_mix_Kernel>
+	made(list<_mix_Kernel>) []
+	while made.len < _MIX_KERNELS
+		scale math.exp2 ((_cast<float, int> made.len) / 4.0)
+		taps ((_cast<int, float> (16.0 * scale + 3.99)) / 4) * 4
+		half (_cast<float, int> taps) / 2.0
+		cut 0.95 / scale
+		rows _list_new<f32> (taps * (_MIX_PHASES + 1))
+		phase 0
+		while phase <= _MIX_PHASES
+			shift (_cast<float, int> phase) / 256.0
+			total 0.0
+			at 0
+			while at < taps
+				weight _mix_weight ((_cast<float, int> (at - taps / 2 + 1)) - shift) half cut
+				total += weight
+				rows._push (_cast<f32, float> weight)
+				at += 1
+			at = rows.len - taps
+			while at < rows.len
+				_store (_at rows.data at) ((_load (_at rows.data at)) / (_cast<f32, float> total))
+				at += 1
+			phase += 1
+		made._push (_mix_Kernel taps (_cast<int, float> (scale * 1.03 * 4294967296.0)) rows:own)
+	ret made
+
+fn _mix_weight x(float) half(float) cut(float) -> float
+	if (_abs x) >= half
+		ret 0.0
+	side x / half
+	window (_mix_bessel (8.0 * (_sqrt (1.0 - side * side)))) / 427.5641157218048
+	angle math.pi * x * cut
+	if (_abs angle) < 0.000001
+		ret window
+	ret (math.sin angle) / angle * window
+
+// The modified Bessel function of order zero.
+fn _mix_bessel x(float) -> float
+	sum 1.0
+	part 1.0
+	at 1.0
+	while part > sum * 0.000000000001
+		part *= x * x / (4.0 * at * at)
+		sum += part
+		at += 1.0
+	ret sum
+
+// Four sums side by side fit the registers of the processor.
+fn _mix_bend_one kernel(_mix_Kernel):ref span(ptr<f32>) left(ptr<f32>) right(ptr<f32>) gains(ptr<f32>) count(int) part(int) step(int)
+	taps kernel.taps
+	rows kernel.rows.data
+	source span
+	rest part
+	at 0
+	while at < count
+		low _at rows ((_shr rest 24) * taps)
+		high _at low taps
+		mix(f32) (_cast<f32, int> (_and rest 0xFFFFFF)) / 16777216.0
+		a(f32) 0.0
+		b(f32) 0.0
+		c(f32) 0.0
+		d(f32) 0.0
+		k 0
+		while k < taps
+			a += (_load (_at source k)) * (_mix_between low high k mix)
+			b += (_load (_at source (k + 1))) * (_mix_between low high (k + 1) mix)
+			c += (_load (_at source (k + 2))) * (_mix_between low high (k + 2) mix)
+			d += (_load (_at source (k + 3))) * (_mix_between low high (k + 3) mix)
+			k += 4
+		value ((a + b) + (c + d)) * (_load (_at gains at))
+		_store (_at left at) ((_load (_at left at)) + value)
+		_store (_at right at) ((_load (_at right at)) + value)
+		rest += step
+		source = _at source (_shr rest 32)
+		rest = _and rest 0xFFFFFFFF
+		at += 1
+
+fn _mix_bend_two kernel(_mix_Kernel):ref span(ptr<f32>) left(ptr<f32>) right(ptr<f32>) gains(ptr<f32>) count(int) part(int) step(int)
+	taps kernel.taps
+	rows kernel.rows.data
+	source span
+	other _at span _MIX_SPAN
+	rest part
+	at 0
+	while at < count
+		low _at rows ((_shr rest 24) * taps)
+		high _at low taps
+		mix(f32) (_cast<f32, int> (_and rest 0xFFFFFF)) / 16777216.0
+		a(f32) 0.0
+		b(f32) 0.0
+		c(f32) 0.0
+		d(f32) 0.0
+		e(f32) 0.0
+		f(f32) 0.0
+		g(f32) 0.0
+		h(f32) 0.0
+		k 0
+		while k < taps
+			one _mix_between low high k mix
+			two _mix_between low high (k + 1) mix
+			three _mix_between low high (k + 2) mix
+			four _mix_between low high (k + 3) mix
+			a += (_load (_at source k)) * one
+			b += (_load (_at source (k + 1))) * two
+			c += (_load (_at source (k + 2))) * three
+			d += (_load (_at source (k + 3))) * four
+			e += (_load (_at other k)) * one
+			f += (_load (_at other (k + 1))) * two
+			g += (_load (_at other (k + 2))) * three
+			h += (_load (_at other (k + 3))) * four
+			k += 4
+		gain _load (_at gains at)
+		_store (_at left at) ((_load (_at left at)) + ((a + b) + (c + d)) * gain)
+		_store (_at right at) ((_load (_at right at)) + ((e + f) + (g + h)) * gain)
+		rest += step
+		source = _at source (_shr rest 32)
+		other = _at other (_shr rest 32)
+		rest = _and rest 0xFFFFFFFF
+		at += 1
+
+fn:inline _mix_between low(ptr<f32>) high(ptr<f32>) at(int) mix(f32) -> f32
+	one _load (_at low at)
+	ret one + ((_load (_at high at)) - one) * mix

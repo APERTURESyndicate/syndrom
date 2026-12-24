@@ -1,0 +1,690 @@
+// What is known about the variables before the program runs: the bounds of whole numbers and the values of constants.
+// Only `synd check --var` asks: LLVM finds the checks that can go by itself.
+use table
+use wide
+use parse/ast
+use sema/defs as d
+use sema/types as t
+use sir/flow
+use sir/sir as mid
+
+enum:pub Known
+	Int min(wide.Wide) max(wide.Wide)
+	Number value(float)
+	Answer value(bool)
+	Text value(str)
+
+struct:pub Ranges
+	// What is known before each statement of a block and, last, before its end, by the numbers of the variables; nothing
+	// for a block never reached.
+	points(list<option<list<map<int, Known>>>>):pub
+	// By blocks and statements: whether the check at run time is not proved to be needless.
+	checks(list<list<bool>>):pub
+
+// What stays the same while a function is looked at.
+struct Finder
+	// Variables that can change through a reference: nothing is claimed about them.
+	lent(flow.Bits)
+	// Bounds to stop at while widening, from the least one.
+	steps(list<wide.Wide>)
+
+// A way out of a block and what is known there.
+struct Way
+	to(int)
+	facts(map<int, Known>)
+
+_VISITS_BEFORE_WIDENING:const 3
+_NARROWING_ROUNDS:const 30
+
+fn:pub find_ranges defs(d.Defs) sir(mid.SirFn) -> Ranges
+	known finder_of sir
+	entry(list<option<map<int, Known>>>) []
+	visits(list<int>) []
+	for at in 0..(sir.blocks.len - 1)
+		visits add 0
+		entry add none
+	table.put entry:mut 0 (some no_facts)
+	waiting flow.all_blocks sir.blocks.len true
+	loop
+		at (flow.next_block waiting:mut) or -1
+		if at < 0
+			break
+		facts no_facts
+		match (table.at entry at)
+			some start -> facts = start clone
+			none -> next
+		table.put visits:mut at ((table.at visits at) + 1)
+		block table.at sir.blocks at
+		for stmt:ref in block.stmts
+			step defs known facts:mut stmt
+		isChanged false
+		for way:own in (leave known block facts)
+			match way:own
+				Way to news
+					merged(option<map<int, Known>>) none
+					match (table.at entry to)
+						some old
+							made merge known sir old news ((table.at visits to) > _VISITS_BEFORE_WIDENING)
+							if is_same made old
+								next
+							merged = some made:own
+						none -> merged = some news:own
+					table.put entry:mut to merged:own
+					isChanged = true
+		if isChanged
+			for to in (mid.next_of block.term)
+				flow.again waiting:mut to
+	for _ in 1.._NARROWING_ROUNDS
+		if !(sharpen defs known sir entry:mut)
+			break
+	ret points_of defs known sir entry
+
+fn no_facts -> map<int, Known>
+	facts(map<int, Known>)
+	ret facts
+
+fn finder_of sir(mid.SirFn) -> Finder
+	lent flow.bits sir.locals.len
+	steps(list<wide.Wide>) []
+	for block:ref in sir.blocks
+		for stmt:ref in block.stmts
+			match stmt.kind
+				mid.StmtKind.Call _ _ _ args _
+					for arg:ref in args
+						add_steps steps:mut arg
+				mid.StmtKind.Assign _ value
+					match value
+						mid.Rvalue.Ref place isMut
+							if isMut
+								flow.put lent:mut place.local
+						mid.Rvalue.Math _ left right _
+							add_steps steps:mut left
+							add_steps steps:mut right
+						mid.Rvalue.Compare _ left right
+							add_steps steps:mut left
+							add_steps steps:mut right
+						mid.Rvalue.Use arg -> add_steps steps:mut arg
+						_ -> pass
+				_ -> pass
+	ret Finder lent steps
+
+// The constant and its neighbours.
+fn add_steps steps(list<wide.Wide>):mut arg(mid.Operand)
+	match arg.kind
+		mid.OperandKind.Const value
+			match value
+				t.Scalar.Int number
+					for near in -1..1
+						add_step steps:mut (wide.add number (wide.of near))
+				_ -> pass
+		_ -> pass
+
+fn add_step steps(list<wide.Wide>):mut value(wide.Wide)
+	at steps.len
+	while at > 0 and (wide.less value (table.at steps (at - 1)))
+		at -= 1
+	steps insert at value or unit
+
+fn points_of defs(d.Defs) known(Finder) sir(mid.SirFn) entry(list<option<map<int, Known>>>) -> Ranges
+	points(list<option<list<map<int, Known>>>>) []
+	checks(list<list<bool>>) []
+	for at, block:ref in sir.blocks
+		needed(list<bool>) []
+		match (table.at entry at)
+			some start
+				facts start clone
+				seen [(start clone)]
+				for stmt:ref in block.stmts
+					needed add (needs_check facts stmt)
+					step defs known facts:mut stmt
+					seen add (facts clone)
+				points add (some seen:own)
+			none
+				for _ in block.stmts
+					needed add false
+				points add none
+		checks add needed:own
+	ret Ranges points checks
+
+// Widening overshoots; going round once more from what holds anyway brings the bounds back.
+fn sharpen defs(d.Defs) known(Finder) sir(mid.SirFn) entry(list<option<map<int, Known>>>):mut -> bool
+	news(list<option<map<int, Known>>>) [(some no_facts)]
+	for _ in 1..(sir.blocks.len - 1)
+		news add none
+	for at, block:ref in sir.blocks
+		facts no_facts
+		match (table.at entry at)
+			some start -> facts = start clone
+			none -> next
+		for stmt:ref in block.stmts
+			step defs known facts:mut stmt
+		for way:own in (leave known block facts)
+			match way:own
+				Way to more
+					merged(option<map<int, Known>>) none
+					match (table.at news to)
+						some old -> merged = some (merge known sir old more false)
+						none -> merged = some more:own
+					table.put news:mut to merged:own
+	isChanged false
+	for at, old:ref in entry
+		match (old, (table.at news at))
+			(some a, some b)
+				if !(is_same a b)
+					isChanged = true
+			(none, none) -> pass
+			_ -> isChanged = true
+	entry = news:own
+	ret isChanged
+
+// Values.
+
+fn is_same a(map<int, Known>) b(map<int, Known>) -> bool
+	if a.len != b.len
+		ret false
+	for local, one:ref in a
+		match b.(local)
+			some other
+				if !(is_same_value one other)
+					ret false
+			none -> ret false
+	ret true
+
+// NaN is the same as itself here, and the two zeros are not.
+fn is_same_value a(Known) b(Known) -> bool
+	match (a, b)
+		(Known.Number x, Known.Number y) -> ret (x == y and 1.0 / x == 1.0 / y) or (x.is_nan and y.is_nan)
+		_ -> ret a == b
+
+fn of_type type(t.Type) -> option<Known>
+	match type
+		t.Type.Int bits isSigned
+			range t.int_range bits isSigned
+			ret some (Known.Int range.min range.max)
+		_ -> ret none
+
+fn value_of facts(map<int, Known>) arg(mid.Operand) -> option<Known>
+	match arg.kind
+		mid.OperandKind.Const value
+			match value
+				t.Scalar.Int number -> ret some (Known.Int number number)
+				t.Scalar.Float number -> ret some (Known.Number number)
+				t.Scalar.Bool answer -> ret some (Known.Answer answer)
+		mid.OperandKind.Str text -> ret some (Known.Text (text clone))
+		mid.OperandKind.StrRef text -> ret some (Known.Text (text clone))
+		_ -> pass
+	match (mid.place_of arg)
+		some place
+			if place.proj.is_empty
+				match facts.(place.local)
+					some one -> ret some (one clone)
+					none -> pass
+			ret of_type arg.type
+		none -> ret none
+
+fn step defs(d.Defs) known(Finder) facts(map<int, Known>):mut stmt(mid.SirStmt)
+	match stmt.kind
+		mid.StmtKind.Dead local -> facts del local
+		mid.StmtKind.Forget local -> facts del local
+		mid.StmtKind.Assign dest value
+			if dest.proj.is_empty
+				set_fact known facts:mut dest.local (rvalue_of facts value dest.type)
+		mid.StmtKind.Call dest callee _ _ _
+			if dest.proj.is_empty
+				match (d.fn_at defs callee).limit
+					some limit -> set_fact known facts:mut dest.local (of_limit none limit dest.type)
+					none -> set_fact known facts:mut dest.local (of_type dest.type)
+		mid.StmtKind.Invoke dest _ _ _
+			if dest.proj.is_empty
+				facts del dest.local
+		_ -> pass
+
+fn set_fact known(Finder) facts(map<int, Known>):mut local(int) value(option<Known>):own
+	match value:own
+		some one
+			if !(flow.has known.lent local)
+				facts set local one:own
+				ret unit
+		none -> pass
+	facts del local
+
+fn rvalue_of facts(map<int, Known>) value(mid.Rvalue) type(t.Type) -> option<Known>
+	match value
+		mid.Rvalue.Use arg -> ret value_of facts arg
+		mid.Rvalue.Convert arg
+			from value_of facts arg
+			if (bounds_of from) != none and (t.is_int type)
+				ret from
+			ret of_type type
+		mid.Rvalue.Limit arg limit -> ret of_limit (value_of facts arg) limit type
+		mid.Rvalue.Negate arg
+			match (value_of facts arg)
+				some one
+					match one
+						Known.Number number -> ret some (Known.Number -number)
+						Known.Int min max -> ret fit (wide.negate max) (wide.negate min) type
+						_ -> ret none
+				none -> ret none
+		mid.Rvalue.Not arg
+			match (value_of facts arg)
+				some one
+					match one
+						Known.Answer answer -> ret some (Known.Answer !answer)
+						_ -> ret none
+				none -> ret none
+		mid.Rvalue.Math op left right _
+			exact math_of facts op left right
+			match (bounds_of exact)
+				some range -> ret fit range.min range.max type
+				none -> pass
+			if exact != none
+				ret exact
+			ret of_type type
+		mid.Rvalue.Compare op left right -> ret compared op (value_of facts left) (value_of facts right)
+		_ -> ret none
+
+fn bounds_of value(option<Known>) -> option<t.Bounds>
+	match value
+		some one
+			match one
+				Known.Int min max -> ret some (t.Bounds min max)
+				_ -> ret none
+		none -> ret none
+
+// The result before it is made to fit the type.
+fn math_of facts(map<int, Known>) op(ast.BinaryOp) left(mid.Operand) right(mid.Operand) -> option<Known>
+	first value_of facts left
+	second value_of facts right
+	match (first, second)
+		(some x, some y)
+			match (x, y)
+				(Known.Number a, Known.Number b) -> ret some (Known.Number (float_math op a b left.type))
+				(Known.Int min max, Known.Int low high) -> ret int_math op (t.Bounds min max) (t.Bounds low high)
+				_ -> ret none
+		_ -> ret none
+
+fn float_math op(ast.BinaryOp) a(float) b(float) type(t.Type) -> float
+	value a % b
+	match op
+		ast.BinaryOp.Add -> value = a + b
+		ast.BinaryOp.Sub -> value = a - b
+		ast.BinaryOp.Mul -> value = a * b
+		ast.BinaryOp.Div -> value = a / b
+		_ -> pass
+	if type == (t.Type.Float 32)
+		ret value.to_f32.to_float
+	ret value
+
+fn int_math op(ast.BinaryOp) a(t.Bounds) b(t.Bounds) -> option<Known>
+	zero wide.of 0
+	match op
+		ast.BinaryOp.Add -> ret some (Known.Int (wide.add a.min b.min) (wide.add a.max b.max))
+		ast.BinaryOp.Sub -> ret some (Known.Int (wide.sub a.min b.max) (wide.sub a.max b.min))
+		ast.BinaryOp.Rem
+			size wide.sub (wide.larger (wide.size_of b.min) (wide.size_of b.max)) (wide.of 1)
+			if (wide.is_negative size)
+				ret none
+			if a.min == a.max and b.min == b.max
+				left wide.rem a.min b.min
+				ret some (Known.Int left left)
+			min zero
+			max zero
+			if (wide.is_negative a.min)
+				min = wide.larger (wide.negate size) a.min
+			if (wide.less zero a.max)
+				max = wide.smaller size a.max
+			ret some (Known.Int min max)
+		ast.BinaryOp.Div
+			if !(wide.less zero b.min) and !(wide.is_negative b.max)
+				ret none
+		_ -> pass
+	corners(list<wide.Wide>) []
+	for x in [a.min, a.max]
+		for y in [b.min, b.max]
+			if op == ast.BinaryOp.Mul
+				corners add (product x y)
+			else
+				corners add (wide.div x y)
+	min table.at corners 0
+	max min
+	for one in corners
+		min = wide.smaller min one
+		max = wide.larger max one
+	ret some (Known.Int min max)
+
+// Two numbers of 64 bits may give more than `Wide` holds; past every type one number is as good as another.
+fn product a(wide.Wide) b(wide.Wide) -> wide.Wide
+	big wide.shift_left (wide.of 1) 62
+	if (wide.less (wide.size_of a) big) or (wide.less (wide.size_of b) big)
+		ret wide.mul a b
+	most wide.shift_left (wide.of 1) 126
+	if (wide.is_negative a) != (wide.is_negative b)
+		ret wide.negate most
+	ret most
+
+// An operation that does not fit ends the program, so what comes after it is within the type.
+fn fit min(wide.Wide) max(wide.Wide) type(t.Type) -> option<Known>
+	match type
+		t.Type.Int bits isSigned
+			range t.int_range bits isSigned
+			if (wide.less max range.min) or (wide.less range.max min)
+				ret some (Known.Int range.min range.max)
+			ret some (Known.Int (wide.larger min range.min) (wide.smaller max range.max))
+		_ -> ret none
+
+fn of_limit arg(option<Known>):own limit(t.Limit) type(t.Type) -> option<Known>
+	range t.Bounds (wide.of 0) (wide.of 0)
+	match type
+		t.Type.Int bits isSigned -> range = t.int_range bits isSigned
+		_ -> ret arg
+	min edge_of limit.min range.min
+	max edge_of limit.max range.max
+	match (bounds_of arg)
+		some has
+			if !(wide.less has.min min) and !(wide.less max has.max)
+				ret arg
+			isAbove wide.less max has.min
+			if limit.mode == t.LimitMode.Wrap or isAbove or (wide.less has.max min)
+				if limit.mode != t.LimitMode.Clamp
+					ret some (Known.Int min max)
+				if isAbove
+					ret some (Known.Int max max)
+				ret some (Known.Int min min)
+			ret some (Known.Int (wide.larger has.min min) (wide.smaller has.max max))
+		none -> ret some (Known.Int min max)
+
+fn edge_of value(option<t.Scalar>) otherwise(wide.Wide) -> wide.Wide
+	match value
+		some one
+			match one
+				t.Scalar.Int number -> ret number
+				_ -> ret otherwise
+		none -> ret otherwise
+
+fn compared op(ast.BinaryOp) left(option<Known>) right(option<Known>) -> option<Known>
+	match (left, right)
+		(some x, some y)
+			match (x, y)
+				(Known.Int min max, Known.Int low high) -> ret compared_ints op (t.Bounds min max) (t.Bounds low high)
+				(Known.Number a, Known.Number b) -> ret some (Known.Answer (holds op (a < b) (a == b) (a > b)))
+				(Known.Text a, Known.Text b) -> ret if_equal op (a == b)
+				(Known.Answer a, Known.Answer b) -> ret if_equal op (a == b)
+				_ -> ret none
+		_ -> ret none
+
+fn if_equal op(ast.BinaryOp) isSame(bool) -> option<Known>
+	if op == ast.BinaryOp.Eq or op == ast.BinaryOp.Ne
+		ret some (Known.Answer (isSame == (op == ast.BinaryOp.Eq)))
+	ret none
+
+// Whether the comparison is true for two values of which this is known; NaN is none of the three.
+fn holds op(ast.BinaryOp) isLess(bool) isSame(bool) isMore(bool) -> bool
+	match op
+		ast.BinaryOp.Eq -> ret isSame
+		ast.BinaryOp.Ne -> ret !isSame
+		ast.BinaryOp.Lt -> ret isLess
+		ast.BinaryOp.Le -> ret isLess or isSame
+		ast.BinaryOp.Gt -> ret isMore
+		_ -> ret isMore or isSame
+
+fn compared_ints op(ast.BinaryOp) a(t.Bounds) b(t.Bounds) -> option<Known>
+	if op == ast.BinaryOp.Eq or op == ast.BinaryOp.Ne
+		if (wide.less a.max b.min) or (wide.less b.max a.min)
+			ret some (Known.Answer (op == ast.BinaryOp.Ne))
+		if a.min == a.max and b.min == b.max
+			ret some (Known.Answer (op == ast.BinaryOp.Eq))
+		ret none
+	yes 0
+	for x in [a.min, a.max]
+		for y in [b.min, b.max]
+			order wide.cmp x y
+			if holds op (order < 0) (order == 0) (order > 0)
+				yes += 1
+	if yes == 0 or yes == 4
+		ret some (Known.Answer (yes == 4))
+	ret none
+
+// Checks at run time.
+
+fn needs_check facts(map<int, Known>) stmt(mid.SirStmt) -> bool
+	match stmt.kind
+		mid.StmtKind.Assign dest value
+			match value
+				mid.Rvalue.Limit arg limit -> ret !(is_within (value_of facts arg) (bounds_of (of_limit none limit dest.type)))
+				mid.Rvalue.Negate arg
+					match (value_of facts arg)
+						some one
+							match one
+								Known.Int min _ -> ret (t.is_int dest.type) and !(is_below (wide.negate min) dest.type)
+								_ -> ret t.is_int dest.type
+						none -> ret t.is_int dest.type
+				mid.Rvalue.Math op left right isProved
+					if isProved or !(t.is_int dest.type)
+						ret false
+					ret !(is_within (math_of facts op left right) (bounds_of (of_type dest.type)))
+				_ -> ret false
+		_ -> ret false
+
+fn is_within value(option<Known>) wanted(option<t.Bounds>) -> bool
+	match (bounds_of value)
+		some has
+			match wanted
+				some range -> ret !(wide.less has.min range.min) and !(wide.less range.max has.max)
+				none -> ret false
+		none -> ret false
+
+fn is_below value(wide.Wide) type(t.Type) -> bool
+	match (bounds_of (of_type type))
+		some range -> ret !(wide.less range.max value)
+		none -> ret false
+
+// Ways out of a block.
+
+// What is known on every way out of the block; a condition says something about what it has compared.
+fn leave known(Finder) block(mid.Block) facts(map<int, Known>) -> list<Way>
+	match block.term.kind
+		mid.TermKind.Goto to -> ret [(Way to (facts clone))]
+		mid.TermKind.Check to unwind -> ret [(Way to (facts clone)), (Way unwind (facts clone))]
+		mid.TermKind.Switch value cases otherwise -> ret choose known facts value cases otherwise
+		mid.TermKind.If cond then otherwise
+			match (value_of facts cond)
+				some one
+					match one
+						Known.Answer answer
+							if answer
+								ret [(Way then (facts clone))]
+							ret [(Way otherwise (facts clone))]
+						_ -> pass
+				none -> pass
+			ret leave_if known block.stmts facts cond then otherwise
+		_ -> ret []
+
+fn leave_if known(Finder) stmts(list<mid.SirStmt>) facts(map<int, Known>) cond(mid.Operand) then(int) otherwise(int) -> list<Way>
+	match (comparison_of stmts cond)
+		some value
+			match value
+				mid.Rvalue.Compare op left right
+					ways(list<Way>) []
+					for isTrue in [true, false]
+						way Way otherwise (facts clone)
+						asked opposite op
+						if isTrue
+							way.to = then
+							asked = op
+						a value_of facts left
+						b value_of facts right
+						if (narrow known way.facts:mut stmts left asked a b) and (narrow known way.facts:mut stmts right (mirrored asked) b a)
+							ways add way:own
+					ret ways
+				_ -> pass
+		none -> pass
+	ret [(Way then (facts clone)), (Way otherwise (facts clone))]
+
+fn choose known(Finder) facts(map<int, Known>) value(mid.Operand) cases(list<mid.Case>) otherwise(int) -> list<Way>
+	range bounds_of (value_of facts value)
+	local -1
+	match (mid.place_of value)
+		some place
+			if place.proj.is_empty and !(flow.has known.lent place.local)
+				local = place.local
+		none -> pass
+	ways(list<Way>) []
+	isCovered false
+	for one in cases
+		match range
+			some has
+				if (wide.less one.value has.min) or (wide.less has.max one.value)
+					next
+				if has.min == has.max
+					isCovered = true
+			none -> pass
+		way Way one.to (facts clone)
+		if local >= 0
+			way.facts set local (Known.Int one.value one.value)
+		ways add way:own
+	if !isCovered
+		ways add (Way otherwise (facts clone))
+	ret ways
+
+fn opposite op(ast.BinaryOp) -> ast.BinaryOp
+	match op
+		ast.BinaryOp.Eq -> ret ast.BinaryOp.Ne
+		ast.BinaryOp.Ne -> ret ast.BinaryOp.Eq
+		ast.BinaryOp.Lt -> ret ast.BinaryOp.Ge
+		ast.BinaryOp.Ge -> ret ast.BinaryOp.Lt
+		ast.BinaryOp.Gt -> ret ast.BinaryOp.Le
+		_ -> ret ast.BinaryOp.Gt
+
+fn mirrored op(ast.BinaryOp) -> ast.BinaryOp
+	match op
+		ast.BinaryOp.Lt -> ret ast.BinaryOp.Gt
+		ast.BinaryOp.Gt -> ret ast.BinaryOp.Lt
+		ast.BinaryOp.Le -> ret ast.BinaryOp.Ge
+		ast.BinaryOp.Ge -> ret ast.BinaryOp.Le
+		_ -> ret op
+
+// Adds what the comparison says about its operand. Returns whether it can come out this way at all.
+fn narrow known(Finder) facts(map<int, Known>):mut stmts(list<mid.SirStmt>) arg(mid.Operand) op(ast.BinaryOp) mine(option<Known>) other(option<Known>) -> bool
+	match (bounds_of mine, bounds_of other)
+		(some a, some b)
+			one wide.of 1
+			min a.min
+			max a.max
+			match op
+				ast.BinaryOp.Lt -> max = wide.smaller max (wide.sub b.max one)
+				ast.BinaryOp.Le -> max = wide.smaller max b.max
+				ast.BinaryOp.Gt -> min = wide.larger min (wide.add b.min one)
+				ast.BinaryOp.Ge -> min = wide.larger min b.min
+				ast.BinaryOp.Eq
+					min = wide.larger min b.min
+					max = wide.smaller max b.max
+				_
+					if b.min == b.max
+						if min == b.min
+							min = wide.add min one
+						if max == b.max
+							max = wide.sub max one
+			if (wide.less max min)
+				ret false
+			match (mid.place_of arg)
+				some place
+					if place.proj.is_empty
+						for local in (sources_of stmts place.local)
+							if !(flow.has known.lent local)
+								facts set local (Known.Int min max)
+				none -> pass
+			ret true
+		_ -> ret true
+
+// The comparison that has given the answer, if nothing else has.
+fn comparison_of stmts(list<mid.SirStmt>) cond(mid.Operand) -> option<ref mid.Rvalue>:ref<stmts>
+	local -1
+	match (mid.place_of cond)
+		some place
+			if place.proj.is_empty
+				local = place.local
+		none -> pass
+	for back in 1..stmts.len
+		stmt table.at stmts (stmts.len - back)
+		match (flow.dest_of stmt)
+			some dest
+				if dest.local != local
+					next
+				match stmt.kind
+					mid.StmtKind.Assign _ value -> ret some value
+					_ -> ret none
+			none -> pass
+	ret none
+
+// The variable itself and those it was copied from in this block, as far as nothing has changed them since.
+fn sources_of stmts(list<mid.SirStmt>) local(int) -> list<int>
+	found [local]
+	last local
+	changed(set<int>)
+	for back in 1..stmts.len
+		stmt table.at stmts (stmts.len - back)
+		match (flow.dest_of stmt)
+			some dest
+				if dest.local == last and dest.proj.is_empty
+					from copied_from stmt
+					if from >= 0 and !(changed has from)
+						found add from
+						last = from
+				changed add dest.local
+			none -> pass
+	ret found
+
+fn copied_from stmt(mid.SirStmt) -> int
+	match stmt.kind
+		mid.StmtKind.Assign _ value
+			match value
+				mid.Rvalue.Use arg
+					match arg.kind
+						mid.OperandKind.Copy place
+							if place.proj.is_empty
+								ret place.local
+						_ -> pass
+				_ -> pass
+		_ -> pass
+	ret -1
+
+// Where two ways meet, only what holds on both is left.
+fn merge known(Finder) sir(mid.SirFn) old(map<int, Known>) news(map<int, Known>) isWide(bool) -> map<int, Known>
+	merged no_facts
+	for local, a:ref in old
+		match news.(local)
+			some b
+				match (a, b)
+					(Known.Int min max, Known.Int low high)
+						least wide.smaller min low
+						most wide.larger max high
+						if isWide
+							match (table.at sir.locals local).type
+								t.Type.Int bits isSigned
+									range t.int_range bits isSigned
+									if (wide.less least min)
+										least = step_down known least range.min
+									if (wide.less max most)
+										most = step_up known most range.max
+								_ -> pass
+						merged set local (Known.Int least most)
+					(Known.Int _ _, _) -> pass
+					(_, Known.Int _ _) -> pass
+					_
+						if is_same_value a b
+							merged set local (a clone)
+			none -> pass
+	ret merged
+
+fn step_down known(Finder) value(wide.Wide) edge(wide.Wide) -> wide.Wide
+	for back in 1..known.steps.len
+		near table.at known.steps (known.steps.len - back)
+		if !(wide.less value near) and !(wide.less near edge)
+			ret near
+	ret edge
+
+fn step_up known(Finder) value(wide.Wide) edge(wide.Wide) -> wide.Wide
+	for near in known.steps
+		if !(wide.less near value) and !(wide.less edge near)
+			ret near
+	ret edge

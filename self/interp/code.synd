@@ -1,0 +1,218 @@
+// The code of the machine that computes at build time. A function of the middle form is laid out as a row of simple
+// operations once for every set of types it is used with. The variables of a call lie in its frame; `to`, `from`, `a`
+// and the like are places in the frame. An operation takes 64 bits there: a shorter number is widened first, `bool`
+// takes one byte. An address in a place `via` with `by` bytes added to it names a place anywhere in the memory.
+use diag
+use sema/types as t
+
+enum:pub:copy Op
+	// The first operation of every function: a number in `Code.shapes`.
+	Enter shape(int)
+	// Begins a block of the middle form and counts its statements.
+	Steps count(int)
+	Jump to(int)
+	JumpIf flag(int) to(int)
+	JumpIfNot flag(int) to(int)
+	// A number in `Code.switches`.
+	Switch from(int) which(int)
+	Ret
+	// The arguments and the result of a call lie where the frame of the other function begins, at `base`.
+	Call entry(int) base(int)
+	// A call whose function has not been looked up yet: a number in `Code.sites`.
+	CallNew site(int) base(int)
+	// Look up the function that the next operation calls and give it its first argument at `env`. `callee`, `self` and
+	// `at` hold the address of a value of a function type or of a `dyn`.
+	FindFn callee(int) env(int)
+	FindOperation self(int) index(int) env(int)
+	// What releases the captured values; when there are none the code goes on from `skip`.
+	FindRelease at(int) env(int) skip(int)
+	FindDynRelease at(int) env(int)
+	CallFound base(int)
+	// Stops with a text of `Code.reasons`, or with the one that the program gives.
+	Stop which(int)
+	StopWith text(int)
+	// Copies inside the frame, from the memory to it, back, and past it.
+	Copy1 to(int) from(int)
+	Copy2 to(int) from(int)
+	Copy4 to(int) from(int)
+	Copy8 to(int) from(int)
+	CopyMany to(int) from(int) size(int)
+	Load1 to(int) via(int) by(int)
+	Load2 to(int) via(int) by(int)
+	Load4 to(int) via(int) by(int)
+	Load8 to(int) via(int) by(int)
+	LoadMany to(int) via(int) by(int) size(int)
+	Store1 via(int) by(int) from(int)
+	Store2 via(int) by(int) from(int)
+	Store4 via(int) by(int) from(int)
+	Store8 via(int) by(int) from(int)
+	StoreMany via(int) by(int) from(int) size(int)
+	MoveMany via(int) by(int) via2(int) by2(int) size(int)
+	Const to(int) value(int)
+	// Addresses: of a place in the frame, of a part, of an item.
+	Place to(int) at(int)
+	Shift to(int) via(int) by(int)
+	Item to(int) at(int) index(int) size(int)
+	ItemVia to(int) via(int) by(int) index(int) size(int)
+	// `_at` may go below zero, as a pointer may.
+	Step to(int) from(int) index(int) size(int)
+	// Shorter numbers and back.
+	WideI1 to(int) from(int)
+	WideI2 to(int) from(int)
+	WideI4 to(int) from(int)
+	WideU1 to(int) from(int)
+	WideU2 to(int) from(int)
+	WideU4 to(int) from(int)
+	WideF4 to(int) from(int)
+	ShortF4 to(int) from(int)
+	// Arithmetic that stops at an overflow, for signed and unsigned numbers, and the one that wraps around.
+	AddI to(int) a(int) b(int)
+	SubI to(int) a(int) b(int)
+	MulI to(int) a(int) b(int)
+	AddU to(int) a(int) b(int)
+	SubU to(int) a(int) b(int)
+	MulU to(int) a(int) b(int)
+	AddW to(int) a(int) b(int)
+	SubW to(int) a(int) b(int)
+	MulW to(int) a(int) b(int)
+	// `min` is the least number of the type: it has no opposite.
+	DivI to(int) a(int) b(int) min(int)
+	RemI to(int) a(int) b(int) min(int)
+	DivU to(int) a(int) b(int)
+	RemU to(int) a(int) b(int)
+	// Whether a number fits a shorter type: stops if it does not, tells it, or takes the nearest one that does.
+	Fit from(int) min(int) max(int)
+	Outside to(int) from(int) min(int) max(int)
+	Near to(int) from(int) min(int) max(int)
+	// The same questions about 64 bits.
+	Over how(Exact) to(int) a(int) b(int)
+	Full how(Exact) to(int) a(int) b(int)
+	And to(int) a(int) b(int)
+	Or to(int) a(int) b(int)
+	Xor to(int) a(int) b(int)
+	// Zero when all digits have gone.
+	ShiftLeft to(int) a(int) by(int) bits(int)
+	ShiftRightI to(int) a(int) by(int) bits(int)
+	ShiftRightU to(int) a(int) by(int) bits(int)
+	MulHigh to(int) a(int) b(int)
+	LeadingZeros to(int) from(int)
+	TrailingZeros to(int) from(int)
+	CountOnes to(int) from(int)
+	AddF to(int) a(int) b(int)
+	SubF to(int) a(int) b(int)
+	MulF to(int) a(int) b(int)
+	DivF to(int) a(int) b(int)
+	RemF to(int) a(int) b(int)
+	NegateF to(int) from(int)
+	Float how(FloatOp) to(int) a(int) b(int)
+	MulAdd to(int) a(int) b(int) c(int) isShort(bool)
+	// Answers take one byte.
+	LessI to(int) a(int) b(int)
+	MostI to(int) a(int) b(int)
+	LessU to(int) a(int) b(int)
+	MostU to(int) a(int) b(int)
+	LessF to(int) a(int) b(int)
+	MostF to(int) a(int) b(int)
+	Same to(int) a(int) b(int)
+	Other to(int) a(int) b(int)
+	SameF to(int) a(int) b(int)
+	OtherF to(int) a(int) b(int)
+	Not to(int) from(int)
+	// Whole numbers and fractions. A fraction goes to the nearest whole number that the type has.
+	FloatOfI to(int) from(int)
+	FloatOfU to(int) from(int)
+	ShortOfI to(int) from(int)
+	ShortOfU to(int) from(int)
+	IntOf to(int) from(int) min(int) max(int)
+	U64Of to(int) from(int)
+	// A number in `Code.limits`.
+	Limit to(int) from(int) which(int)
+	// The heap; sizes are in bytes. `Bytes` tells how many of them so many items of `size` take.
+	Bytes to(int) count(int) size(int)
+	Alloc to(int) size(int) align(int)
+	AllocMany to(int) size(int) align(int)
+	Realloc to(int) data(int) old(int) size(int) align(int)
+	Free data(int) size(int) align(int)
+	CopyMem to(int) from(int) size(int)
+	ZeroMem data(int) size(int)
+	CompareMem to(int) a(int) b(int) size(int)
+	PtrDiff to(int) from(int) till(int) size(int)
+	// The variant of an enumeration that is told apart by a null pointer.
+	NicheTag to(int) from(int) empty(int)
+	// The operations of a type behind a `dyn`: a number in `Code.tables`.
+	Table to(int) which(int)
+	AtomicAdd to(int) data(int) by(int)
+	AtomicSwap to(int) data(int) expected(int) value(int)
+
+enum:pub:copy Exact
+	AddI
+	SubI
+	MulI
+	AddU
+	SubU
+	MulU
+
+enum:pub:copy FloatOp
+	Sqrt
+	Floor
+	Ceil
+	Round
+	Trunc
+	Abs
+	CopySign
+
+// How a frame begins: what has to be cleared in it, and the constants that are copied into it.
+struct:pub:copy Shape
+	// With the place for the arguments of the calls that the function makes.
+	room(int):pub
+	gives(int):pub
+	from(int):pub
+	till(int):pub
+	constsTo(int):pub
+	constsFrom(int):pub
+	constsSize(int):pub
+
+// The cases from `least` on lie in a row, or in a map when they are far from one another.
+struct:pub Switch
+	least(int):pub
+	row(list<int>):pub
+	far(map<int, int>):pub
+	otherwise(int):pub
+
+enum:pub:copy LimitKind
+	Signed
+	Unsigned
+	Float
+
+struct:pub Limit
+	kind(LimitKind):pub
+	limit(shared<t.Limit>):pub
+	min(int):pub
+	max(int):pub
+
+enum:pub Target
+	Fn callee(int) typeArgs(list<t.Type>)
+	Instance number(int)
+
+// Where the caller has put the arguments, to be compared with where the function expects them.
+struct:pub Site
+	target(Target):pub
+	places(list<int>):pub
+
+struct:pub Table
+	type(t.Type):pub
+	contract(t.TraitRef):pub
+
+struct:pub Code
+	ops(list<Op>):pub
+	// Where each operation comes from.
+	spans(list<diag.Span>):pub
+	shapes(list<Shape>):pub
+	switches(list<Switch>):pub
+	limits(list<Limit>):pub
+	sites(list<Site>):pub
+	tables(list<Table>):pub
+	reasons(list<str>):pub
+
+fn:pub no_code -> Code
+	ret Code [] [] [] [] [] [] [] []

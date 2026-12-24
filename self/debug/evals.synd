@@ -1,0 +1,122 @@
+// Computations while the program is being built: `tools/self-interp.ts` lists the expressions that were computed for
+// some program and compares the answers.
+use std/time
+use debug/world
+use diag
+use table
+use wide
+use interp/evaluate as ev
+use interp/run
+use sema/defs as d
+use sema/hir
+use sema/program as p
+use sir/sir as mid
+
+struct:json Question
+	module(int)
+	// The functions that were being checked at that moment.
+	busy(list<int>)
+	// The variables around the expression, some of them with known values; it has no parameters.
+	body(shared<hir.Body>)
+
+struct:json Questions
+	all(list<Question>)
+	// Whether to run the tests and the main code too, as if they were computed while the program is being built.
+	runsWhole(bool)
+	// Whether to compute something else each time a function is asked for, as its check would when it has constants.
+	nests(bool)
+
+struct:json Answer
+	what(str)
+	// The number in decimal or its bits, the text of a string, the words of a mistake.
+	text(str)
+	span(option<diag.Span>)
+	// The number of the value in `statics`.
+	data(option<int>)
+
+struct:json Answers
+	all(list<Answer>)
+	runs(list<Answer>)
+	statics(list<p.StaticData>)
+	micros(list<int>)
+
+fn:pub:safe answer worldPath(str) questionsPath(str) -> str
+	it world.read:pass worldPath
+	text read_file:pass questionsPath
+	asked shared (Questions:from_json:pass text)
+	compute p.no_late
+	compute.evaluate = fn s(mut p.Program) one(ref hir.Hir) module(int) => ev.evaluate s:mut one module
+	others asked clone
+	compute.sir_of = fn capture [others:own] s(mut p.Program) id(int) => made_already s:mut others id
+	s world.program_of it compute:own
+	answers(list<Answer>) []
+	micros(list<int>) []
+	for one:ref in asked.all
+		enter s:mut one
+		s.sirDiags = []
+		for id in one.busy
+			table.put s.fnStates:mut id p.FnState.Busy
+		watch time.start
+		got(result<hir.Hir, diag.Wrong>) p.evaluate s:mut one.body.value one.module
+		micros add watch.elapsed_us
+		answers add (answer_of got:own)
+		for id in one.busy
+			table.put s.fnStates:mut id p.FnState.Done
+	runs(list<Answer>) []
+	if asked.runsWhole
+		wanted(list<shared<mid.SirFn>>) it.testSirs clone
+		match it.startSir
+			some sir -> wanted add (sir clone)
+			none -> pass
+		for sir:ref in wanted
+			watch time.start
+			got(result<int, run.Failure>) run.run s:mut (sir clone)
+			micros add watch.elapsed_us
+			runs add (outcome_of got:own)
+	made Answers answers runs (s.statics clone) micros
+	ret to_json:pass made
+
+// The expression stands where its variables are.
+fn enter s(p.Program):mut one(Question)
+	s.cx.locals = one.body.locals clone
+	s.cx.frames = []
+	for frame:ref in one.body.frames
+		s.cx.frames add (p.Frame frame.parent (frame.captures clone) [] none)
+
+fn outcome_of got(result<int, run.Failure>):own -> Answer
+	match got:own
+		ok _ -> ret Answer "done" "" none none
+		err why
+			match why:own
+				run.Failure.Halt reason at -> ret Answer "halt" reason at none
+				run.Failure.Mistake inside -> ret Answer "wrong" (inside.diag.message clone) (some inside.diag.span) none
+
+// What is wrong with the functions that have no middle form is reported already.
+fn made_already s(p.Program):mut asked(Questions) id(int) -> result<shared<mid.SirFn>, diag.Wrong>
+	if asked.nests and s.cx.buildDepth < 2
+		s.cx.buildDepth += 1
+		for one:ref in asked.all take 3
+			enter s:mut one
+			drop (p.evaluate s:mut one.body.value one.module)
+		s.cx.buildDepth -= 1
+	match (table.at s.sirs id)
+		some made -> ret ok (made clone)
+		none -> ret err (diag.quiet (d.fn_at s.defs id).span)
+
+fn answer_of got(result<hir.Hir, diag.Wrong>):own -> Answer
+	match got:own
+		err why -> ret Answer "wrong" (why.diag.message clone) (some why.diag.span) none
+		ok it
+			match it.kind
+				hir.HirKind.Unit -> ret Answer "unit" "" (some it.span) none
+				hir.HirKind.Int value -> ret Answer "int" (wide.show value) (some it.span) none
+				hir.HirKind.Float value -> ret Answer "float" "{value.to_bits}" (some it.span) none
+				hir.HirKind.Bool value -> ret Answer "bool" "{value}" (some it.span) none
+				hir.HirKind.Str text -> ret Answer "str" (text clone) (some it.span) none
+				hir.HirKind.Static data -> ret Answer "static" "" (some it.span) (some data)
+				hir.HirKind.Deref base
+					match base.kind
+						hir.HirKind.Static data -> ret Answer "place" "" (some it.span) (some data)
+						_ -> pass
+				_ -> pass
+			ret Answer "other" "" (some it.span) none

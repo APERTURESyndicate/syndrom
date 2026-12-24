@@ -1,0 +1,1891 @@
+// Regular expressions without backtracking: the time of one search grows with the text, whatever the pattern is.
+// A pattern becomes an automaton over the bytes of UTF-8. A search runs it as a deterministic one, whose states are
+// made when they are first needed: forwards for the end of a match, then backwards for its start. Groups are
+// found afterwards, inside the match alone.
+use std/_categories
+
+_MAX_PATTERN:const 32768
+_MAX_OPS:const 50000
+_MAX_COUNT:const 1000
+_MAX_GROUPS:const 200
+_MAX_DEPTH:const 100
+// Cells of all the states of one automaton; when there are more, it begins anew.
+_MAX_CELLS:const 1048576
+_LAST_CODE:const 0x10FFFF
+
+// The pattern as a tree. The children of a node are linked by `more`.
+_EMPTY:const 0
+// One character: `a` is the first range in `sets`, `b` is how many there are.
+_CHARS:const 1
+_SEQUENCE:const 2
+_CHOICE:const 3
+// `b` times at least and `c` at most, -1 without a limit.
+_REPEAT:const 4
+// The group with the number `b`.
+_GROUP:const 5
+// The place with the property `b`.
+_PLACE:const 6
+
+_TEXT_START:const 0
+_TEXT_END:const 1
+_LINE_START:const 2
+_LINE_END:const 3
+_BORDER:const 4
+_NO_BORDER:const 5
+
+struct:copy _Node
+	kind(int)
+	a(int) 0
+	b(int) 0
+	c(int) 0
+	more(int) -1
+	// Can match an empty text.
+	isHollow(bool) false
+	isLazy(bool) false
+
+// A range of characters in one number, so that sorting the numbers sorts the ranges.
+fn:inline _range low(int) high(int) -> int
+	ret low * 2097152 + high
+
+fn:inline _low range(int) -> int
+	ret _shr range 21
+
+fn:inline _high range(int) -> int
+	ret _and range 0x1FFFFF
+
+fn _merge ranges(list<int>):mut
+	ranges sort
+	count 0
+	for at in 0..(ranges.len - 1)
+		range _load (_at ranges.data at)
+		if count > 0
+			last _load (_at ranges.data (count - 1))
+			if (_low range) <= (_high last) + 1
+				_store (_at ranges.data (count - 1)) (_range (_low last) ((_high last) max (_high range)))
+				next
+		_store (_at ranges.data count) range
+		count += 1
+	ranges.len = count
+
+// All the characters that are not in the merged ranges.
+fn _invert ranges(list<int>) -> list<int>
+	made(list<int>) []
+	from 0
+	for range in ranges
+		if (_low range) > from
+			made add (_range from ((_low range) - 1))
+		from = (_high range) + 1
+	if from <= _LAST_CODE
+		made add (_range from _LAST_CODE)
+	ret made
+
+// Every character next to its other case, both ways, in the form of ranges.
+fn _case_pairs -> list<int>
+	pairs(list<int>) []
+	_add_cases pairs:mut _UPPER
+	_add_cases pairs:mut _LOWER
+	for code in 65..90
+		pairs add (_range code (code + 32))
+		pairs add (_range (code + 32) code)
+	// Letters that are the same without being each other's case: two Greek ones spelled twice and the ligature st.
+	for range in [_range 0x390 0x1FD3, _range 0x3B0 0x1FE3, _range 0xFB05 0xFB06]
+		pairs add range
+		pairs add (_range (_high range) (_low range))
+	pairs sort
+	ret pairs
+
+fn _add_cases pairs(list<int>):mut runs(str)
+	at 0
+	while at < runs.len
+		code _decode runs at 4
+		last _decode runs (at + 4) 4
+		step _decode runs (at + 8) 4
+		shift (_decode runs (at + 12) 4) - 0x800000
+		while code <= last
+			// The dotless i is a letter of its own, although its capital is I.
+			if code != 0x131
+				pairs add (_range code (code + shift))
+				pairs add (_range (code + shift) code)
+			code += step
+		at += 16
+
+// Does without the table when all the characters are of ASCII, otherwise changes nothing and says no.
+fn _add_ascii_cases ranges(list<int>):mut -> bool
+	for range in ranges
+		if (_high range) >= 128
+			ret false
+	count ranges.len
+	for at in 0..(count - 1)
+		range _load (_at ranges.data at)
+		for code in (_low range)..(_high range)
+			small _or code 32
+			if small >= 97 and small <= 122
+				other _xor code 32
+				ranges add (_range other other)
+				if small == 107
+					// The sign of kelvin and the long s are letters k and s too.
+					ranges add (_range 0x212A 0x212A)
+				elif small == 115
+					ranges add (_range 0x17F 0x17F)
+	ret true
+
+// Runs whose tag is the step from one character to the next, as ranges.
+fn _add_steps ranges(list<int>):mut runs(str)
+	at 0
+	while at < runs.len
+		code _decode runs at 4
+		count _decode runs (at + 4) 3
+		step _decode runs (at + 7) 1
+		at += 8
+		if step == 1
+			ranges add (_range code (code + count - 1))
+			next
+		for i in 0..(count - 1)
+			ranges add (_range (code + i * step) (code + i * step))
+
+// The characters of every category whose name begins so; false when there is no such category.
+fn _add_categories ranges(list<int>):mut name(str) -> bool
+	wanted 0
+	names _categories._CATEGORY_NAMES split " "
+	for tag, one in names
+		if one.starts name
+			wanted += _shl 1 tag
+	runs _categories._CATEGORIES
+	at 0
+	while at < runs.len
+		if (_and (_shr wanted (_decode runs (at + 7) 1)) 1) == 1
+			code _decode runs at 4
+			ranges add (_range code (code + (_decode runs (at + 4) 3) - 1))
+		at += 8
+	ret wanted != 0
+
+// The characters of a general category of Unicode in order, none for a name that is not one.
+fn _property name(str) -> list<int>
+	ranges(list<int>) []
+	if name == "L"
+		_add_steps ranges:mut _LETTERS
+	elif name == "Lu" or name == "LC"
+		_add_steps ranges:mut _CAPITALS
+	elif name == "Ll"
+		_add_steps ranges:mut _SMALLS
+	if name == "LC"
+		_add_steps ranges:mut _SMALLS
+		drop (_add_categories ranges:mut "Lt")
+	if ranges.len > 0
+		_merge ranges:mut
+		ret ranges
+	if name == "Lo"
+		// The letters without the kinds that have tables of their own.
+		_add_steps ranges:mut _LETTERS
+		_merge ranges:mut
+		others _invert ranges
+		_add_steps others:mut _CAPITALS
+		_add_steps others:mut _SMALLS
+		drop (_add_categories others:mut "Lt")
+		drop (_add_categories others:mut "Lm")
+		_merge others:mut
+		ret _invert others
+	if name == "C" or name == "Cn"
+		_add_steps ranges:mut _LETTERS
+		for part in ["M", "N", "P", "S", "Z"]
+			drop (_add_categories ranges:mut part)
+		if name == "Cn"
+			drop (_add_categories ranges:mut "C")
+		_merge ranges:mut
+		ret _invert ranges
+	if name.len == 0 or !(_add_categories ranges:mut name)
+		ret []
+	_merge ranges:mut
+	ret ranges
+
+struct _Parser
+	codes(list<int>)
+	at(int) 0
+	nodes(list<_Node>) []
+	sets(list<int>) []
+	groups(int) 0
+	// The names of the groups by their numbers, empty for a group without one; nothing after the last named group.
+	names(list<str>) []
+	cases(list<int>) []
+	isAnyCase(bool) false
+	isByLine(bool) false
+	isDotAll(bool) false
+
+fn:cold _wrong at(int) message(str) -> Error
+	ret Error.Decode "pattern, character {at + 1}: {message}"
+
+impl _Parser
+	fn _peek self:ref -> int
+		ret self._ahead 0
+
+	fn _ahead self:ref by(int) -> int
+		if self.at + by >= self.codes.len
+			ret -1
+		ret _load (_at self.codes.data (self.at + by))
+
+	fn _put self:mut node(_Node) -> int
+		self.nodes add node
+		ret self.nodes.len - 1
+
+	fn _node self:ref at(int) -> _Node
+		ret _load (_at self.nodes.data at)
+
+	fn _link self:mut at(int) to(int)
+		node self._node at
+		node.more = to
+		_store (_at self.nodes.data at) node
+
+	fn _put_set self:mut ranges(list<int>) -> int
+		from self.sets.len
+		for range in ranges
+			self.sets add range
+		if ranges.len == 0
+			// Sets are told apart by where they begin, so one that nothing fits needs a place of its own.
+			self.sets add 0
+		ret self._put (_Node _CHARS from ranges.len)
+
+	// Adds the other cases of the characters; some have three relatives, hence the rounds.
+	fn _add_relatives self:mut ranges(list<int>):mut
+		if (_add_ascii_cases ranges:mut)
+			ret
+		if self.cases.len == 0
+			self.cases = _case_pairs
+		from 0
+		for round in 1..3
+			to ranges.len
+			for at in from..(to - 1)
+				range _load (_at ranges.data at)
+				low 0
+				high self.cases.len
+				while low < high
+					middle (low + high) / 2
+					if (_low (_load (_at self.cases.data middle))) < (_low range)
+						low = middle + 1
+					else
+						high = middle
+				while low < self.cases.len and (_low (_load (_at self.cases.data low))) <= (_high range)
+					other _high (_load (_at self.cases.data low))
+					ranges add (_range other other)
+					low += 1
+			from = to
+
+	fn _put_code self:mut code(int) -> int
+		ranges [_range code code]
+		if self.isAnyCase
+			self._add_relatives ranges:mut
+			_merge ranges:mut
+		ret self._put_set ranges
+
+	fn:safe _choice self:mut depth(int) -> int
+		if depth > _MAX_DEPTH
+			fail _wrong self.at "nesting is too deep, the limit is {_MAX_DEPTH}"
+		first self._sequence:pass depth
+		if self._peek != 124
+			ret first
+		last first
+		isHollow (self._node first).isHollow
+		while self._peek == 124
+			self.at += 1
+			more self._sequence:pass depth
+			isHollow = isHollow or (self._node more).isHollow
+			self._link last more
+			last = more
+		ret self._put (_Node _CHOICE first 0 0 -1 isHollow)
+
+	fn:safe _sequence self:mut depth(int) -> int
+		first -1
+		last -1
+		isHollow true
+		loop
+			code self._peek
+			if code == -1 or code == 124 or code == 41
+				break
+			item self._item:pass depth
+			if item < 0
+				next
+			isHollow = isHollow and (self._node item).isHollow
+			if first < 0
+				first = item
+			else
+				self._link last item
+			last = item
+		if first < 0
+			ret self._put (_Node _EMPTY 0 0 0 -1 true)
+		if first == last
+			ret first
+		ret self._put (_Node _SEQUENCE first 0 0 -1 isHollow)
+
+	// One thing with its repetition; -1 when there were only flags.
+	fn:safe _item self:mut depth(int) -> int
+		from self.at
+		one self._atom:pass depth
+		low 0
+		high -1
+		code self._peek
+		if code == 42
+			self.at += 1
+		elif code == 43
+			low = 1
+			self.at += 1
+		elif code == 63
+			high = 1
+			self.at += 1
+		elif code == 123
+			self.at += 1
+			low = self._count:pass
+			high = low
+			if self._peek == 44
+				self.at += 1
+				high = -1
+				if self._peek != 125
+					high = self._count:pass
+			if self._peek != 125
+				fail _wrong self.at "a `}}` is needed after the repeat count"
+			self.at += 1
+			if high >= 0 and high < low
+				fail _wrong from "repeats from {low} to {high}: the bounds are the wrong way round"
+		else
+			ret one
+		if one < 0 or (self._node one).kind == _PLACE
+			fail _wrong from "there is nothing to repeat here"
+		isLazy self._peek == 63
+		if isLazy
+			self.at += 1
+		again self._peek
+		if again == 42 or again == 43 or again == 63 or again == 123
+			fail _wrong self.at "two repeats in a row: put the inner one in a group (?:…)"
+		ret self._put (_Node _REPEAT one low high -1 (low == 0 or (self._node one).isHollow) isLazy)
+
+	fn:safe _count self:mut -> int
+		from self.at
+		value 0
+		while self._peek >= 48 and self._peek <= 57
+			value = (value * 10 + self._peek - 48) min 1000000
+			self.at += 1
+		if self.at == from
+			fail _wrong from "braces hold a repeat count; a brace itself is written `\\{{`"
+		if value > _MAX_COUNT
+			fail _wrong from "too many repeats, the limit is {_MAX_COUNT}"
+		ret value
+
+	fn:safe _atom self:mut depth(int) -> int
+		from self.at
+		code self._peek
+		if code == 42 or code == 43 or code == 63 or code == 123
+			if code == 123
+				fail _wrong from "`{{` starts a repeat count; a brace itself is written `\\{{`"
+			fail _wrong from "there is nothing to repeat here"
+		self.at += 1
+		if code == 40
+			ret self._group:pass depth
+		if code == 91
+			ret self._class:pass
+		if code == 92
+			ret self._escape:pass
+		if code == 46
+			if self.isDotAll
+				ret self._put_set [_range 0 _LAST_CODE]
+			ret self._put_set [_range 0 9, _range 11 12, _range 14 _LAST_CODE]
+		if code == 94
+			if self.isByLine
+				ret self._put_place _LINE_START
+			ret self._put_place _TEXT_START
+		if code == 36
+			if self.isByLine
+				ret self._put_place _LINE_END
+			ret self._put_place _TEXT_END
+		ret self._put_code code
+
+	fn _put_place self:mut what(int) -> int
+		ret self._put (_Node _PLACE 0 what 0 -1 true)
+
+	fn:safe _group self:mut depth(int) -> int
+		from self.at - 1
+		anyCase self.isAnyCase
+		byLine self.isByLine
+		dotAll self.isDotAll
+		number 0
+		isNamed self._peek == 63 and (self._ahead 1) == 60 and (self._ahead 2) != 61 and (self._ahead 2) != 33
+		if self._peek == 63 and !isNamed
+			self.at += 1
+			if (self._flags:pass from)
+				// (?i) holds until the group around it ends.
+				ret -1
+		else
+			self.groups += 1
+			number = self.groups
+			if number > _MAX_GROUPS
+				fail _wrong from "too many groups, the limit is {_MAX_GROUPS}"
+			if isNamed
+				self._name_group:pass number
+		inner self._choice:pass (depth + 1)
+		if self._peek != 41
+			fail _wrong from "a group is not closed"
+		self.at += 1
+		self.isAnyCase = anyCase
+		self.isByLine = byLine
+		self.isDotAll = dotAll
+		ret self._put (_Node _GROUP inner number 0 -1 (self._node inner).isHollow)
+
+	fn:safe _name_group self:mut number(int)
+		self.at += 2
+		from self.at
+		name _str_new 16
+		loop
+			code self._peek
+			isDigit code >= 48 and code <= 57
+			isLetter (code >= 97 and code <= 122) or (code >= 65 and code <= 90) or code == 95 or code >= 128
+			if !isLetter and !(isDigit and name.len > 0)
+				break
+			name._put_code code
+			self.at += 1
+		if name.len == 0 or self._peek != 62
+			fail _wrong self.at "a group name is letters, digits and `_`, not starting with a digit: (?<year>…)"
+		self.at += 1
+		for known in self.names
+			if known == name
+				fail _wrong from "group `{name}` already exists"
+		while self.names.len < number
+			self.names add ""
+		self.names add name:own
+
+	// What follows (?: true when the bracket closes right after the flags.
+	fn:safe _flags self:mut from(int) -> bool
+		isOn true
+		loop
+			code self._peek
+			self.at += 1
+			if code == 105
+				self.isAnyCase = isOn
+			elif code == 109
+				self.isByLine = isOn
+			elif code == 115
+				self.isDotAll = isOn
+			elif code == 45 and isOn
+				isOn = false
+			elif code == 58
+				ret false
+			elif code == 41 and self.at > from + 3
+				ret true
+			elif code == 61 or code == 33
+				fail _wrong from "lookahead is not supported: with it the search stops being linear"
+			elif code == 60 and (self._peek == 61 or self._peek == 33)
+				fail _wrong from "lookbehind is not supported: with it the search stops being linear"
+			elif code == 80
+				fail _wrong from "a named group is written without P: (?<name>…)"
+			else
+				fail _wrong from "`(?` takes the flags i, m, s and a colon"
+
+	// The value of `count` hexadecimal digits.
+	fn:safe _hex self:mut from(int) count(int) -> int
+		value 0
+		for i in 1..count
+			code self._peek
+			digit -1
+			if code >= 48 and code <= 57
+				digit = code - 48
+			elif code >= 65 and code <= 70
+				digit = code - 55
+			elif code >= 97 and code <= 102
+				digit = code - 87
+			if digit < 0
+				fail _wrong from "hexadecimal digits are needed: {count}"
+			value = value * 16 + digit
+			self.at += 1
+		ret value
+
+	// A character after the backslash, or -1 when it is the name of a class or a place.
+	fn:safe _escaped self:mut -> int
+		from self.at - 1
+		code self._peek
+		if code == -1
+			fail _wrong from "there is nothing after `\\`"
+		self.at += 1
+		if code == 110
+			ret 10
+		if code == 114
+			ret 13
+		if code == 116
+			ret 9
+		if code == 102
+			ret 12
+		if code == 118
+			ret 11
+		if code == 48 and !(self._peek >= 48 and self._peek <= 57)
+			ret 0
+		if code == 120
+			ret self._hex:pass from 2
+		if code == 117
+			value 0
+			if self._peek == 123
+				self.at += 1
+				digits 0
+				while (self._ahead digits) != 125 and digits < 7
+					digits += 1
+				if digits == 0 or digits == 7
+					fail _wrong from "`\\u{{…}}` takes from one to six hexadecimal digits"
+				value = self._hex:pass from digits
+				self.at += 1
+			else
+				value = self._hex:pass from 4
+			if value > _LAST_CODE or (value >= 0xD800 and value < 0xE000)
+				fail _wrong from "there is no such character in Unicode"
+			ret value
+		if code == 100 or code == 68 or code == 119 or code == 87 or code == 115 or code == 83 or code == 98 or code == 66 or code == 112 or code == 80
+			self.at -= 1
+			ret -1
+		if (code >= 48 and code <= 57) or code == 107
+			fail _wrong from "backreferences are not supported: with them the search stops being linear"
+		if code >= 128 or (code >= 65 and code <= 90) or (code >= 97 and code <= 122)
+			name ""
+			name._put_code code
+			fail _wrong from "unknown sequence `\\{name}`"
+		ret code
+
+	fn:safe _escape self:mut -> int
+		code self._escaped:pass
+		if code >= 0
+			ret self._put_code code
+		kind self._peek
+		self.at += 1
+		if kind == 98
+			ret self._put_place _BORDER
+		if kind == 66
+			ret self._put_place _NO_BORDER
+		ret self._put_set (self._ready:pass kind)
+
+	// The characters of a ready-made class, the letter of which has just been read.
+	fn:safe _ready self:mut kind(int) -> list<int>
+		if (_or kind 32) != 112
+			ret _named kind
+		from self.at - 2
+		name _str_new 4
+		if self._peek == 123
+			self.at += 1
+			while self._peek != 125 and self._peek != -1
+				name._put_code self._peek
+				self.at += 1
+		elif self._peek != -1
+			name._put_code self._peek
+		self.at += 1
+		ranges _property name
+		if ranges.len == 0 or self.at > self.codes.len
+			fail _wrong from "`\\p` is followed by a Unicode category: \\p{{L}}, \\p{{Lu}}, \\p{{Nd}} and others from L, M, N, P, S, Z, C; there are no scripts or other properties"
+		// The other categories already have both cases of everything.
+		if self.isAnyCase and name.len == 2 and (name.starts "L")
+			self._add_relatives ranges:mut
+			_merge ranges:mut
+		if kind == 80
+			ret _invert ranges
+		ret ranges
+
+	fn:safe _class self:mut -> int
+		from self.at - 1
+		isInverted self._peek == 94
+		if isInverted
+			self.at += 1
+		if self._peek == 93
+			fail _wrong from "an empty class; a bracket itself is written `\\]`"
+		ranges(list<int>) []
+		// Ready-made classes do not take part in (?i).
+		named(list<int>) []
+		loop
+			start self.at
+			low self._member:pass from named:mut
+			if low == -2
+				break
+			if low == -1
+				next
+			high low
+			if self._peek == 45 and (self._ahead 1) != 93 and (self._ahead 1) != -1
+				self.at += 1
+				high = self._member:pass from named:mut
+				if high < 0
+					fail _wrong start "a class cannot be an end of a range"
+				if high < low
+					fail _wrong start "the range is backwards: the end comes before the start"
+			ranges add (_range low high)
+		if self.isAnyCase
+			self._add_relatives ranges:mut
+		for range in named
+			ranges add range
+		_merge ranges:mut
+		if isInverted
+			ret self._put_set (_invert ranges)
+		ret self._put_set ranges
+
+	// A character of a class; -1 after a ready-made class, -2 after the closing bracket.
+	fn:safe _member self:mut from(int) named(list<int>):mut -> int
+		code self._peek
+		if code == -1
+			fail _wrong from "a class is not closed"
+		self.at += 1
+		if code == 93
+			ret -2
+		if code != 92
+			ret code
+		found self._escaped:pass
+		if found >= 0
+			ret found
+		kind self._peek
+		if kind == 98 or kind == 66
+			fail _wrong (self.at - 1) "there is no word boundary inside a class"
+		self.at += 1
+		ready self._ready:pass kind
+		for range in ready
+			named add range
+		ret -1
+
+// \d, \w, \s and their opposites.
+fn _named kind(int) -> list<int>
+	small _or kind 32
+	ranges(list<int>) []
+	if small == 100
+		ranges = [_range 48 57]
+	elif small == 119
+		ranges = [_range 48 57, _range 65 90, _range 95 95, _range 97 122]
+	else
+		ranges = [_range 9 13, _range 32 32, _range 0x85 0x85, _range 0xA0 0xA0, _range 0x1680 0x1680, _range 0x2000 0x200A, _range 0x2028 0x2029, _range 0x202F 0x202F, _range 0x205F 0x205F, _range 0x3000 0x3000]
+	if kind == small
+		ret ranges
+	ret _invert ranges
+
+// The automaton. An operation goes to the next one by itself, only `_BYTES` waits for a byte of the text.
+_BYTES:const 0
+// Both ways at once; `a` is preferred to `b`.
+_SPLIT:const 1
+// Writes the place into slot `b`.
+_SAVE:const 2
+// Goes on when the place has the property `b`.
+_CHECK:const 3
+_MATCH:const 4
+
+// Small, because the compiler puts whole automata into programs.
+struct:copy _Op
+	kind(i32)
+	a(i32)
+	b(i32)
+
+fn:inline _op kind(int) a(int) b(int) -> _Op
+	ret _Op (_cast<i32, int> kind) (_cast<i32, int> a) (_cast<i32, int> b)
+
+// One of the ways out of `_BYTES`: there they are from `a` on, `b` of them.
+struct:copy _Move
+	low(u8)
+	high(u8)
+	to(i32)
+
+fn:inline _move low(int) high(int) to(int) -> _Move
+	ret _Move (_cast<u8, int> low) (_cast<u8, int> high) (_cast<i32, int> to)
+
+struct _Program
+	ops(list<_Op>) []
+	moves(list<_Move>) []
+	// Where an attempt at one place begins and where a search through the text does.
+	entry(int) 0
+	search(int) 0
+
+// A way through a set of characters byte by byte: from point 0 to point 1.
+struct:copy _Step
+	from(int)
+	low(int)
+	high(int)
+	to(int)
+
+struct _Builder
+	nodes(list<_Node>)
+	sets(list<int>)
+	made(_Program) (_Program)
+	isBack(bool) false
+	isTooBig(bool) false
+	// The trails of the sets met so far, and for the start of every set the number of its trail, from 1.
+	trails(list<_Trail>) []
+	known(list<int>) []
+
+struct _Trail
+	steps(list<_Step>) []
+	points(int) 5
+	// The last of the points 2, 3 and 4 that something leads to.
+	whole(int) 1
+	// The first range that does not end before the characters looked at: they only grow while one list of leads is made.
+	near(int) 0
+
+impl _Trail
+	// Whether none, some or all of the characters from `low` to `high` are among the ranges: 0, 1, 2.
+	fn _cover self:mut ranges(ptr<int>) count(int) low(int) high(int) -> int
+		while self.near < count and (_high (_load (_at ranges self.near))) < low
+			self.near += 1
+		if self.near >= count
+			ret 0
+		range _load (_at ranges self.near)
+		if (_low range) > high
+			ret 0
+		if (_low range) <= low and (_high range) >= high
+			ret 2
+		ret 1
+
+	// The point from which `left` more bytes spell a character between `low` and `high`; -1 when there is none.
+	// Points 2, 3 and 4 take any one, two and three bytes.
+	fn _point self:mut ranges(ptr<int>) count(int) left(int) low(int) high(int) -> int
+		cover self._cover ranges count low high
+		if cover == 0
+			ret -1
+		if left == 0
+			ret 1
+		if cover == 2
+			self.whole = self.whole max (left + 1)
+			ret left + 1
+		here self.points
+		self.points += 1
+		size _shl 1 (6 * (left - 1))
+		from 0
+		last -1
+		for part in 0..63
+			start low + part * size
+			to self._point ranges count (left - 1) start (start + size - 1)
+			if to != last
+				if last >= 0
+					self.steps add (_Step here (128 + from) (127 + part) last)
+				from = part
+				last = to
+		if last >= 0
+			self.steps add (_Step here (128 + from) 191 last)
+		ret here
+
+	// First bytes from `lead` on, each with `left` bytes after it.
+	fn _leads self:mut ranges(ptr<int>) count(int) lead(int) many(int) left(int)
+		size _shl 1 (6 * left)
+		self.near = 0
+		from 0
+		last -1
+		for part in 0..(many - 1)
+			to self._point ranges count left (part * size) ((part + 1) * size - 1)
+			if to != last
+				if last >= 0
+					self.steps add (_Step 0 (lead + from) (lead + part - 1) last)
+				from = part
+				last = to
+		if last >= 0
+			self.steps add (_Step 0 (lead + from) (lead + many - 1) last)
+
+fn _trail_of ranges(ptr<int>) count(int) -> _Trail
+	made _Trail
+	for at in 0..(count - 1)
+		range _load (_at ranges at)
+		if (_low range) < 128
+			made.steps add (_Step 0 (_low range) ((_high range) min 127) 1)
+	if count > 0 and (_high (_load (_at ranges (count - 1)))) >= 128
+		made._leads ranges count 0xC0 32 1
+		made._leads ranges count 0xE0 16 2
+		made._leads ranges count 0xF0 5 3
+	for point in 2..made.whole
+		made.steps add (_Step point 128 191 (point - 1))
+	ret made
+
+impl _Builder
+	fn _add self:mut op(_Op) -> int
+		if self.made.ops.len >= _MAX_OPS
+			self.isTooBig = true
+			ret 0
+		self.made.ops add op
+		ret self.made.ops.len - 1
+
+	fn _set self:mut at(int) op(_Op)
+		if !self.isTooBig
+			_store (_at self.made.ops.data at) op
+
+	fn _node self:ref at(int) -> _Node
+		ret _load (_at self.nodes.data at)
+
+	// The operations that read one character of the set. Backwards every step is turned around.
+	fn _chars self:mut from(int) count(int) to(int) -> int
+		if self.made.ops.len + 64 >= _MAX_OPS or self.made.moves.len >= 4 * _MAX_OPS
+			self.isTooBig = true
+			ret 0
+		if (_load (_at self.known.data from)) == 0
+			self.trails add (_trail_of (_at self.sets.data from) count)
+			_store (_at self.known.data from) self.trails.len
+		trail (_ref (_at self.trails.data ((_load (_at self.known.data from)) - 1))) clone
+		first 0
+		last 1
+		if self.isBack
+			first = 1
+			last = 0
+		// The number of steps from every point, then the operation of the point.
+		counts(list<int>) []
+		for i in 1..trail.points
+			counts add 0
+		for step in trail.steps
+			point step.from
+			if self.isBack
+				point = step.to
+			_store (_at counts.data point) ((_load (_at counts.data point)) + 1)
+		places(list<int>) []
+		starts(list<int>) []
+		for point in 0..(trail.points - 1)
+			many _load (_at counts.data point)
+			if point == last
+				places add to
+			elif many == 0 and point != first
+				places add -1
+			else
+				places add (self._add (_op _BYTES self.made.moves.len many))
+			starts add self.made.moves.len
+			for i in 1..many
+				self.made.moves add (_move 0 0 0)
+		for step in trail.steps
+			here step.from
+			there step.to
+			if self.isBack
+				here = step.to
+				there = step.from
+			slot _load (_at starts.data here)
+			_store (_at starts.data here) (slot + 1)
+			_store (_at self.made.moves.data slot) (_move step.low step.high (_load (_at places.data there)))
+		ret _load (_at places.data first)
+
+	// The operations of the node, after which the automaton is at `to`. It is built from its end.
+	fn _emit self:mut at(int) to(int) -> int
+		if self.isTooBig
+			ret to
+		node self._node at
+		if node.kind == _CHARS
+			ret self._chars node.a node.b to
+		if node.kind == _PLACE
+			ret self._add (_op _CHECK to node.b)
+		if node.kind == _SEQUENCE
+			ret self._sequence node.a to
+		if node.kind == _CHOICE
+			ret self._choice node.a to
+		if node.kind == _REPEAT
+			ret self._repeat node to
+		if node.kind == _GROUP
+			if node.b == 0 or self.isBack
+				ret self._emit node.a to
+			close self._add (_op _SAVE to (node.b * 2 + 1))
+			inner self._emit node.a close
+			ret self._add (_op _SAVE inner (node.b * 2))
+		ret to
+
+	fn _parts self:ref first(int) -> list<int>
+		parts(list<int>) []
+		at first
+		while at >= 0
+			parts add at
+			at = (self._node at).more
+		ret parts
+
+	fn _sequence self:mut first(int) to(int) -> int
+		parts self._parts first
+		if !self.isBack
+			parts reverse
+		place to
+		for part in parts
+			place = self._emit part place
+		ret place
+
+	fn _choice self:mut first(int) to(int) -> int
+		parts self._parts first
+		place -1
+		at parts.len
+		while at > 0
+			at -= 1
+			one self._emit (_load (_at parts.data at)) to
+			if place < 0
+				place = one
+			else
+				place = self._add (_op _SPLIT one place)
+		ret place
+
+	fn _fork self:ref inner(int) to(int) isLazy(bool) -> _Op
+		if isLazy
+			ret _op _SPLIT to inner
+		ret _op _SPLIT inner to
+
+	fn _repeat self:mut node(_Node) to(int) -> int
+		place to
+		must node.b
+		if node.c < 0
+			// The last of them runs in a circle.
+			circle self._add (_op _SPLIT 0 0)
+			inner self._emit node.a circle
+			self._set circle (self._fork inner to node.isLazy)
+			place = inner
+			if must == 0
+				place = self._add (self._fork inner to node.isLazy)
+			must -= 1
+		else
+			for i in 1..(node.c - node.b)
+				if self.isTooBig
+					ret to
+				inner self._emit node.a place
+				place = self._add (self._fork inner to node.isLazy)
+		for i in 1..must
+			if self.isTooBig
+				ret to
+			before self.made.ops.len
+			place = self._emit node.a place
+			// Nothing to read, nothing to repeat: nested counts would multiply without end.
+			if self.made.ops.len == before
+				break
+		ret place
+
+	fn:safe _build self:mut root(int) isBack(bool) -> _Program
+		self.made = _Program
+		self.isBack = isBack
+		end self._add (_op _MATCH 0 0)
+		entry self._emit root end
+		search entry
+		if !isBack
+			// Any characters before the match, but as few as possible.
+			circle self._add (_op _SPLIT entry 0)
+			skip self._chars (self.sets.len - 1) 1 circle
+			self._set circle (_op _SPLIT entry skip)
+			search = circle
+		if self.isTooBig
+			fail _too_big
+		self.made.entry = entry
+		self.made.search = search
+		ret self.made clone
+
+// What stands at a place of the text: 0 at its edge, 1 a letter, digit or _ of ASCII, 2 the end of a line, 3 the rest.
+fn:inline _side byte(int) -> int
+	if byte < 0
+		ret 0
+	if (byte >= 97 and byte <= 122) or (byte >= 48 and byte <= 57) or (byte >= 65 and byte <= 90) or byte == 95
+		ret 1
+	if byte == 10 or byte == 13
+		ret 2
+	ret 3
+
+// The properties of a place between two sides, one bit for each.
+fn _facts before(int) after(int) -> int
+	found 0
+	if before == 0
+		found = 1
+	if after == 0
+		found += 2
+	if before == 0 or before == 2
+		found += 4
+	if after == 0 or after == 2
+		found += 8
+	if (before == 1) != (after == 1)
+		ret found + 16
+	ret found + 32
+
+struct:copy _State
+	from(int)
+	count(int)
+	// What stood before the place, when a check depends on it.
+	before(int)
+	hasChecks(bool)
+	isMatch(bool)
+
+_FORWARD:const 0
+_BACK:const 1
+_WHOLE:const 2
+
+// A deterministic automaton that is made on the go. A row of `cells` is a state: a cell for every class of bytes,
+// one for the edge of the text and one with the marks of the state. In a cell stands the first cell of the next
+// state, with a minus when that state is marked; 0 — not known yet, -1 — nothing can match any more.
+// A match is seen one byte later than it ends, because a check may ask for that byte.
+struct _Machine
+	kind(int)
+	width(int)
+	isSkipping(bool)
+	cells(list<i32>) []
+	states(list<_State>) []
+	items(list<int>) []
+	slots(list<int>) []
+	starts(list<int>) []
+	marks(list<int>) []
+	stamp(int) 0
+	stack(list<int>) []
+	ready(list<int>) []
+	made(list<int>) []
+
+_IS_MATCH:const 1
+_IS_START:const 2
+
+impl _Machine
+	// The operations that wait for a byte, reached from this one, the preferred ones first. Checks wait too while
+	// `facts` is -1.
+	fn _follow self:mut program(_Program) from(int) facts(int) isReady(bool)
+		self.stack add from
+		while self.stack.len > 0
+			self.stack.len -= 1
+			at _load (_at self.stack.data self.stack.len)
+			if (_load (_at self.marks.data at)) == self.stamp
+				next
+			_store (_at self.marks.data at) self.stamp
+			op _load (_at program.ops.data at)
+			if op.kind == _SPLIT
+				self.stack add op.b
+				self.stack add op.a
+			elif op.kind == _SAVE
+				self.stack add op.a
+			elif op.kind == _CHECK and facts >= 0
+				if (_and (_shr facts op.b) 1) == 1
+					self.stack add op.a
+			elif isReady
+				self.ready add at
+			else
+				self.made add at
+
+	fn _open self:mut program(_Program)
+		if self.starts.len > 0
+			ret
+		while self.marks.len < program.ops.len
+			self.marks add 0
+		self.cells.len = 0
+		self.states.len = 0
+		self.items.len = 0
+		self.slots.len = 0
+		for i in 1..256
+			self.slots add 0
+		// Row 0 belongs to nobody.
+		self._add_row
+		self.states add (_State 0 0 0 false false)
+		from program.entry
+		if self.kind == _FORWARD
+			from = program.search
+		isSkipping self.isSkipping
+		for before in 0..3
+			self.stamp += 1
+			self.made.len = 0
+			self._follow program from -1 false
+			row self._keep program before false isSkipping
+			self.starts add row
+
+	fn _add_row self:mut
+		for i in 1..self.width
+			self.cells add 0
+
+	// The state with the operations from `made`: a known one or a new one.
+	fn _keep self:mut program(_Program) side(int) isMatch(bool) isStart(bool) -> int
+		hasChecks false
+		at 0
+		while at < self.made.len
+			kind (_load (_at program.ops.data (_load (_at self.made.data at)))).kind
+			at += 1
+			if kind == _CHECK
+				hasChecks = true
+			elif kind == _MATCH and self.kind == _FORWARD
+				// What is less preferred than a match does not matter.
+				self.made.len = at
+		if self.made.len == 0 and !isMatch
+			ret -1
+		before 0
+		if hasChecks
+			before = side
+		hash(u64) _cast<u64, int> (before * 2 + (_from_bool isMatch))
+		for item in self.made
+			hash = _wrap_mul (_xor hash (_cast<u64, int> item)) 0x9E3779B97F4A7C15
+			hash = _xor hash (_shr hash 29)
+		mask self.slots.len - 1
+		slot _and (_cast<int, u64> (_shr hash 7)) mask
+		row 0
+		loop
+			index _load (_at self.slots.data slot)
+			if index == 0
+				break
+			state _load (_at self.states.data index)
+			if state.count == self.made.len and state.before == before and state.isMatch == isMatch and (_same_items (_at self.items.data state.from) self.made.data state.count)
+				row = index * self.width
+				break
+			slot = _and (slot + 1) mask
+		marks 0
+		if row == 0
+			index self.states.len
+			row = index * self.width
+			_store (_at self.slots.data slot) index
+			self.states add (_State self.items.len self.made.len before hasChecks isMatch)
+			for item in self.made
+				self.items add item
+			self._add_row
+			if isMatch
+				marks = _IS_MATCH
+			if self.states.len * 2 > self.slots.len
+				self._grow_slots
+		else
+			marks = _cast<int, i32> (_load (_at self.cells.data (row + self.width - 1)))
+		if isStart
+			marks = _or marks _IS_START
+		_store (_at self.cells.data (row + self.width - 1)) (_cast<i32, int> marks)
+		if marks > 0 and self.kind != _WHOLE
+			ret -row
+		ret row
+
+	fn _grow_slots self:mut
+		size self.slots.len * 4
+		self.slots.len = 0
+		for i in 1..size
+			self.slots add 0
+		for index in 1..(self.states.len - 1)
+			state _load (_at self.states.data index)
+			hash(u64) _cast<u64, int> (state.before * 2 + (_from_bool state.isMatch))
+			for at in state.from..(state.from + state.count - 1)
+				hash = _wrap_mul (_xor hash (_cast<u64, int> (_load (_at self.items.data at)))) 0x9E3779B97F4A7C15
+				hash = _xor hash (_shr hash 29)
+			slot _and (_cast<int, u64> (_shr hash 7)) (size - 1)
+			while (_load (_at self.slots.data slot)) != 0
+				slot = _and (slot + 1) (size - 1)
+			_store (_at self.slots.data slot) index
+
+	// Fills one cell and gives what is in it.
+	fn _step self:mut program(_Program) samples(list<int>) from(int) column(int) -> int
+		row from
+		if self.cells.len + self.width > _MAX_CELLS or self.items.len > _MAX_CELLS
+			row = self._renew program from
+		state _load (_at self.states.data (row / self.width))
+		byte _load (_at samples.data column)
+		after _side byte
+		source _at self.items.data state.from
+		count state.count
+		if state.hasChecks
+			facts _facts state.before after
+			if self.kind == _BACK
+				facts = _facts after state.before
+			self.stamp += 1
+			self.ready.len = 0
+			for at in 0..(count - 1)
+				self._follow program (_load (_at source at)) facts true
+			source = self.ready.data
+			count = self.ready.len
+		self.stamp += 1
+		self.made.len = 0
+		isMatch false
+		for at in 0..(count - 1)
+			op _load (_at program.ops.data (_load (_at source at)))
+			if op.kind == _MATCH
+				isMatch = true
+				if self.kind == _FORWARD
+					break
+				next
+			for one in op.a..(op.a + op.b - 1)
+				move _load (_at program.moves.data one)
+				if byte >= move.low and byte <= move.high
+					self._follow program move.to -1 false
+		value self._keep program after isMatch false
+		_store (_at self.cells.data (row + column)) (_cast<i32, int> value)
+		ret value
+
+	// Forgets all the states but this one.
+	fn:cold _renew self:mut program(_Program) row(int) -> int
+		state _load (_at self.states.data (row / self.width))
+		kept(list<int>) []
+		for at in state.from..(state.from + state.count - 1)
+			kept add (_load (_at self.items.data at))
+		self.starts.len = 0
+		self._open program
+		self.made.len = 0
+		for item in kept
+			self.made add item
+		ret (self._keep program state.before state.isMatch false) abs
+
+	fn:inline _cell self:ref at(int) -> int
+		ret _cast<int, i32> (_load (_at self.cells.data at))
+
+// What searches write to. One search at a time uses the one of the expression, the others make their own.
+struct _Memory
+	isBusy(int) 0
+	forward(_Machine)
+	back(_Machine)
+	whole(_Machine)
+
+// Everything about a pattern that is known once it is read. The compiler puts it into the program for `:regex`.
+struct _RegexParts
+	forward(_Program)
+	back(_Program)
+	classes(list<u8>)
+	samples(list<int>)
+	groups(int)
+	names(list<str>)
+	prefix(str)
+	isPlain(bool)
+	firsts(list<u8>)
+	isFromStart(bool)
+	wrong(str) ""
+
+struct:pub Regex
+	forward(_Program)
+	back(_Program)
+	// The class of every byte: bytes of one class are the same for the automaton. And a byte of every class, then -1.
+	classes(list<u8>)
+	samples(list<int>)
+	groups(int)
+	names(list<str>)
+	// Every match begins with this text; `isPlain` when the match is exactly it.
+	prefix(str)
+	isPlain(bool)
+	// Without a prefix: 1 for every byte that can begin a match; empty when there are too many of them.
+	firsts(list<u8>)
+	isFromStart(bool)
+	memory(ptr<_Memory>)
+
+// Checks the pattern and prepares the automaton.
+fn:pub:safe compile pattern(str):ref -> Regex
+	ret _regex_made (_regex_read:pass pattern)
+
+// Reads the pattern of a `:regex`; for a bad one the parts are empty and say what is wrong with it.
+fn _regex_parts pattern(str):ref -> _RegexParts
+	match _regex_read:safe pattern
+		ok made -> ret made
+		err wrong
+			nothing _RegexParts (_Program) (_Program)
+			nothing.wrong = "{wrong}"
+			ret nothing
+
+fn _regex_problem parts(_RegexParts):ref -> str
+	ret parts.wrong clone
+
+fn _regex_of parts(_RegexParts):ref -> Regex
+	ret _regex_made (parts clone)
+
+fn _regex_made parts(_RegexParts):take -> Regex
+	match parts:own
+		_RegexParts forward back classes samples groups names prefix isPlain firsts isFromStart _
+			made Regex forward:own back:own classes:own samples:own groups names:own prefix:own isPlain firsts:own isFromStart _null
+			made.memory = _alloc<_Memory> 1
+			_store made.memory made._new_memory
+			ret made
+
+fn:safe _regex_read pattern(str):ref -> _RegexParts
+	if pattern.len > _MAX_PATTERN
+		fail Error.Decode "the pattern is longer than {_MAX_PATTERN} bytes"
+	codes(list<int>) []
+	at 0
+	while at < pattern.len
+		codes add (_code_at (_at pattern.data at))
+		at += _width (pattern._byte at)
+	parser _Parser codes
+	root parser._choice:pass 0
+	if parser._peek == 41
+		fail _wrong parser.at "an extra closing parenthesis"
+	builder _Builder (parser.nodes clone) (parser.sets clone)
+	// The last set is any character.
+	builder.sets add (_range 0 _LAST_CODE)
+	for i in 1..builder.sets.len
+		builder.known add 0
+	forward builder._build:pass root false
+	back builder._build:pass root true
+	if parser.groups * forward.ops.len > 2000000
+		fail _too_big
+	prefix ""
+	isWhole _take_prefix parser root prefix:mut
+	classes, samples _classes_of forward
+	firsts(list<u8>) []
+	if prefix.len == 0
+		firsts = _firsts_of forward
+	ret _RegexParts forward:own back:own classes:own samples:own parser.groups (parser.names clone) prefix:own (isWhole and parser.groups == 0) firsts:own (_is_from_start parser root)
+
+fn:cold _too_big -> Error
+	ret Error.Decode "the pattern needs too large an automaton, the limit is {_MAX_OPS} states"
+
+// Collects the text that every match begins with; true when nothing else follows it.
+fn _take_prefix parser(_Parser) at(int) out(str):mut -> bool
+	node parser._node at
+	if node.kind == _EMPTY
+		ret true
+	if node.kind == _GROUP
+		ret _take_prefix parser node.a out:mut
+	if node.kind == _CHARS
+		if node.b != 1
+			ret false
+		range _load (_at parser.sets.data node.a)
+		if (_low range) != (_high range)
+			ret false
+		out._put_code (_low range)
+		ret true
+	if node.kind == _SEQUENCE
+		part node.a
+		while part >= 0
+			if !(_take_prefix parser part out:mut)
+				ret false
+			part = (parser._node part).more
+		ret true
+	if node.kind == _REPEAT and node.b > 0
+		drop (_take_prefix parser node.a out:mut)
+	ret false
+
+// Whether a match can only begin where the text does.
+fn _is_from_start parser(_Parser) at(int) -> bool
+	node parser._node at
+	if node.kind == _PLACE
+		ret node.b == _TEXT_START
+	if node.kind == _GROUP or node.kind == _SEQUENCE
+		ret _is_from_start parser node.a
+	if node.kind == _REPEAT
+		ret node.b > 0 and (_is_from_start parser node.a)
+	if node.kind == _CHOICE
+		part node.a
+		while part >= 0
+			if !(_is_from_start parser part)
+				ret false
+			part = (parser._node part).more
+		ret true
+	ret false
+
+fn _classes_of program(_Program) -> list<u8>, list<int>
+	// 1 where a new class begins.
+	borders(list<int>) []
+	for i in 0..256
+		borders add 0
+	for move in program.moves
+		_store (_at borders.data move.low) 1
+		_store (_at borders.data (move.high + 1)) 1
+	hasChecks false
+	for op in program.ops
+		if op.kind == _CHECK
+			hasChecks = true
+	if hasChecks
+		for byte in 1..255
+			if (_side byte) != (_side (byte - 1))
+				_store (_at borders.data byte) 1
+	classes(list<u8>) []
+	samples [0]
+	for byte in 0..255
+		if byte > 0 and (_load (_at borders.data byte)) == 1
+			samples add byte
+		classes add (_cast<u8, int> (samples.len - 1))
+	samples add -1
+	ret classes:own, samples:own
+
+fn _firsts_of program(_Program) -> list<u8>
+	found(list<u8>) []
+	for i in 0..255
+		found add 0
+	machine _Machine _WHOLE 0 false
+	for i in 1..program.ops.len
+		machine.marks add 0
+	machine.stamp = 1
+	machine._follow program program.entry -1 false
+	// Checks may let through anything that follows them.
+	at 0
+	while at < machine.made.len
+		op _load (_at program.ops.data (_load (_at machine.made.data at)))
+		at += 1
+		if op.kind == _MATCH
+			ret []
+		if op.kind == _CHECK
+			machine._follow program op.a -1 false
+			next
+		for one in op.a..(op.a + op.b - 1)
+			move _load (_at program.moves.data one)
+			for byte in move.low..move.high
+				_store (_at found.data byte) 1
+	count 0
+	for mark in found
+		count += _cast<int, u8> mark
+	if count > 128
+		ret []
+	ret found:own
+
+impl Drop for Regex
+	fn drop self:mut
+		_drop_at self.memory
+		_free self.memory 1
+
+impl Clone for Regex
+	fn clone self:ref -> Regex
+		made Regex (self.forward clone) (self.back clone) (self.classes clone) (self.samples clone) self.groups (self.names clone) (self.prefix clone) self.isPlain (self.firsts clone) self.isFromStart _null
+		made.memory = _alloc<_Memory> 1
+		_store made.memory made._new_memory
+		ret made
+
+// Bytes 1 in every byte of the number, and the highest bits of them.
+_ONES(u64):const 0x0101010101010101
+_TOPS(u64):const 0x8080808080808080
+
+// The first place of `part` at or after `from`, or -1. Eight places at a time are tried by the first and the last byte.
+fn _seek text(str) part(str) from(int) -> int
+	at from
+	last text.len - part.len
+	shift part.len - 1
+	first _wrap_mul (_cast<u64, u8> (part._byte 0)) _ONES
+	final _wrap_mul (_cast<u64, u8> (part._byte shift)) _ONES
+	while at + 7 <= last
+		off _or (_xor (_load64 (_at text.data at)) first) (_xor (_load64 (_at text.data (at + shift))) final)
+		// The high bit of the lowest zero byte; those above it may be false.
+		hits _and (_and (_wrap_sub off _ONES) (_xor off 0xFFFFFFFFFFFFFFFF)) _TOPS
+		while hits != 0
+			place at + (_trailing_zeros hits) / 8
+			if (_compare_mem (_at text.data place) part.data part.len) == 0
+				ret place
+			hits = _and hits (_wrap_sub hits 1)
+		at += 8
+	while at <= last
+		if (text._byte at) == (part._byte 0) and (_compare_mem (_at text.data at) part.data part.len) == 0
+			ret at
+		at += 1
+	ret -1
+
+fn:inline _byte_or_edge text(str) at(int) -> int
+	if at < 0 or at >= text.len
+		ret -1
+	ret _cast<int, u8> (text._byte at)
+
+impl Regex
+	fn _new_memory self:ref -> _Memory
+		width self.samples.len + 1
+		canSkip self.prefix.len > 0 or self.firsts.len > 0
+		ret _Memory 0 (_Machine _FORWARD width canSkip) (_Machine _BACK width false) (_Machine _WHOLE width false)
+
+	fn _borrow self:ref -> ptr<_Memory>
+		if _atomic_swap (_addr (_ref self.memory).isBusy) 0 1
+			ret self.memory
+		own _alloc<_Memory> 1
+		_store own self._new_memory
+		ret own
+
+	fn _return self:ref memory(ptr<_Memory>)
+		if (_ptr_diff memory self.memory) == 0
+			_atomic_store (_addr (_ref memory).isBusy) 0
+			ret
+		_drop_at memory
+		_free memory 1
+
+	// The next place where a match can begin, or -1.
+	fn _skip self:ref text(str) from(int) -> int
+		if self.prefix.len > 0
+			ret _seek text self.prefix from
+		firsts self.firsts.data
+		at from
+		while at < text.len
+			if (_load (_at firsts (_cast<int, u8> (text._byte at)))) != 0
+				ret at
+			at += 1
+		ret -1
+
+	// Where the leftmost match at or after `from` ends, or -1. With `isAny` — where some match ends.
+	fn _end_of self:ref machine(_Machine):mut text(str) from(int) isAny(bool) -> int
+		machine._open self.forward
+		size text.len
+		data text.data
+		classes self.classes.data
+		edge self.samples.len - 1
+		at from
+		if machine.isSkipping
+			at = self._skip text at
+			if at < 0
+				ret -1
+		state (_load (_at machine.starts.data (_side (_byte_or_edge text (at - 1)))))
+		if state == -1
+			ret -1
+		if state < 0
+			state = -state
+		last -1
+		loop
+			value 0
+			cells machine.cells.data
+			while at < size
+				value = _cast<int, i32> (_load (_at cells (state + (_cast<int, u8> (_load (_at classes (_cast<int, u8> (_load (_at data at)))))))))
+				if value <= 0
+					break
+				state = value
+				at += 1
+			if at >= size
+				value = machine._cell (state + edge)
+				if value == 0
+					value = machine._step self.forward self.samples state edge
+				if value < -1 and (_and (machine._cell (edge + 1 - value)) _IS_MATCH) != 0
+					ret size
+				ret last
+			if value == 0
+				value = machine._step self.forward self.samples state (_cast<int, u8> (_load (_at classes (_cast<int, u8> (_load (_at data at))))))
+				if value > 0
+					state = value
+					at += 1
+					next
+			if value == -1
+				ret last
+			state = -value
+			marks machine._cell (state + edge + 1)
+			if (_and marks _IS_MATCH) != 0
+				last = at
+				if isAny
+					ret at
+			at += 1
+			if (_and marks _IS_START) != 0
+				at = self._skip text at
+				if at < 0
+					ret last
+				state = (_load (_at machine.starts.data (_side (_byte_or_edge text (at - 1))))) abs
+
+	// Where the longest match that ends at `end` begins; not before `from`.
+	fn _start_of self:ref machine(_Machine):mut text(str) from(int) end(int) -> int
+		machine._open self.back
+		edge self.samples.len - 1
+		state (_load (_at machine.starts.data (_side (_byte_or_edge text end)))) abs
+		found end
+		at end
+		loop
+			column edge
+			if at > 0
+				column = _cast<int, u8> (_load (_at self.classes.data (_cast<int, u8> (text._byte (at - 1)))))
+			value machine._cell (state + column)
+			if value == 0
+				value = machine._step self.back self.samples state column
+			if value == -1
+				ret found
+			state = value abs
+			if value < 0
+				found = at
+			if at == from
+				ret found
+			at -= 1
+
+	fn _is_whole self:ref machine(_Machine):mut text(str) -> bool
+		machine._open self.forward
+		edge self.samples.len - 1
+		state _load machine.starts.data
+		at 0
+		while at <= text.len
+			if state == -1
+				ret false
+			column edge
+			if at < text.len
+				column = _cast<int, u8> (_load (_at self.classes.data (_cast<int, u8> (text._byte at))))
+			value machine._cell (state + column)
+			if value == 0
+				value = machine._step self.forward self.samples state column
+			state = value
+			at += 1
+		ret state != -1 and (_and (machine._cell (state + edge + 1)) _IS_MATCH) != 0
+
+	// The start and the end of the leftmost match at or after `from`; -1 and -1 when there is none.
+	fn _locate self:ref memory(ptr<_Memory>) text(str) from(int) -> int, int
+		if self.isFromStart and from > 0
+			ret -1, -1
+		if self.isPlain and self.prefix.len > 0
+			at _seek text self.prefix from
+			if at < 0
+				ret -1, -1
+			ret at, at + self.prefix.len
+		all _ref_mut memory
+		end self._end_of all.forward:mut text from false
+		if end < 0
+			ret -1, -1
+		if self.isFromStart
+			ret 0, end
+		ret (self._start_of all.back:mut text from end), end
+
+	// Where to look for the match after this one: an empty match does not repeat itself.
+	fn:inline _after self:ref text(str) start(int) end(int) -> int
+		if end > start
+			ret end
+		if end >= text.len
+			ret end + 1
+		ret end + (_width (text._byte end))
+
+	// The whole text is a match.
+	fn:pub matches self:ref text(str):ref -> bool
+		memory self._borrow
+		found self._is_whole (_ref_mut memory).whole:mut text
+		self._return memory
+		ret found
+
+	// The text has a match somewhere.
+	fn:pub has_match self:ref text(str):ref -> bool
+		if self.isPlain and self.prefix.len > 0
+			ret (_seek text self.prefix 0) >= 0
+		memory self._borrow
+		end self._end_of (_ref_mut memory).forward:mut text 0 true
+		self._return memory
+		ret end >= 0
+
+	fn:pub find self:ref text(str):ref -> option<str>
+		memory self._borrow
+		start, end self._locate memory text 0
+		self._return memory
+		if end < 0
+			ret none
+		ret some (_str_of (_at text.data start) (end - start))
+
+	// All the matches from left to right, none of them over another. Every one is a search of its own: a pattern
+	// that has to look to the end of the text each time, as `a.*b|a` in a text without `b`, takes the square of its length.
+	fn:pub find_all self:ref text(str):ref -> list<str>
+		found(list<str>) []
+		memory self._borrow
+		at 0
+		while at <= text.len
+			start, end self._locate memory text at
+			if end < 0
+				break
+			found add (_char_at_or_copy (_at text.data start) (end - start))
+			at = self._after text start end
+		self._return memory
+		ret found
+
+	// The groups of the first match: 0 is the match itself, the others are numbered by their opening brackets. Those
+	// written as (?<name>…) are found by the name too.
+	fn:pub captures self:ref text(str):ref -> option<Captures>
+		memory self._borrow
+		start, end self._locate memory text 0
+		self._return memory
+		if end < 0
+			ret none
+		slots self._slots_of text start end
+		parts(list<option<str>>) []
+		for group in 0..self.groups
+			from _load (_at slots.data (group * 2))
+			to _load (_at slots.data (group * 2 + 1))
+			if from < 0 or to < 0
+				parts add none
+			else
+				parts add (some (_str_of (_at text.data from) (to - from)))
+		ret some (Captures parts (self.names clone))
+
+	// Puts `with` in place of every match, exactly as it is.
+	fn:pub replace_in self:ref text(str):ref with(str):ref -> str
+		out _str_new text.len
+		memory self._borrow
+		at 0
+		copied 0
+		while at <= text.len
+			start, end self._locate memory text at
+			if end < 0
+				break
+			out._put (_at text.data copied) (start - copied)
+			out add with
+			copied = end
+			at = self._after text start end
+		self._return memory
+		out._put (_at text.data copied) (text.len - copied)
+		ret out
+
+	// The same with groups: $1, ${1} or ${name} stands for a group, $0 for the match, $$ for the sign itself. A group that
+	// took no part is empty.
+	fn:pub:track replace_groups self:ref text(str):ref pattern(str):ref -> str
+		// Pieces of the pattern between the groups: from, to, then the group or -1.
+		pieces(list<int>) []
+		from 0
+		look 0
+		while look < pattern.len
+			if (pattern._byte look) != 36
+				look += 1
+				next
+			at look + 1
+			if (_byte_or_edge pattern at) == 36
+				pieces add from
+				pieces add at
+				pieces add -1
+				look = at + 1
+				from = look
+				next
+			isBraced (_byte_or_edge pattern at) == 123
+			if isBraced
+				at += 1
+			digits at
+			group 0
+			while (_byte_or_edge pattern at) >= 48 and (_byte_or_edge pattern at) <= 57
+				group = (group * 10 + (_byte_or_edge pattern at) - 48) min 1000000
+				at += 1
+			if isBraced and at == digits
+				while at < pattern.len and (pattern._byte at) != 125
+					at += 1
+				group = _group_named self.names (_view (_at pattern.data digits) (at - digits))
+				if group < 0 and at > digits and at < pattern.len
+					_trap "replace_groups: the expression has no such group"
+			if at == digits or (isBraced and (_byte_or_edge pattern at) != 125)
+				look += 1
+				next
+			if isBraced
+				at += 1
+			if group > self.groups
+				_trap "replace_groups: the expression has no such group"
+			pieces add from
+			pieces add look
+			pieces add group
+			look = at
+			from = at
+		pieces add from
+		pieces add pattern.len
+		pieces add -1
+		out _str_new text.len
+		memory self._borrow
+		at 0
+		copied 0
+		while at <= text.len
+			start, end self._locate memory text at
+			if end < 0
+				break
+			out._put (_at text.data copied) (start - copied)
+			slots self._slots_of text start end
+			piece 0
+			while piece < pieces.len
+				low _load (_at pieces.data piece)
+				out._put (_at pattern.data low) ((_load (_at pieces.data (piece + 1))) - low)
+				group _load (_at pieces.data (piece + 2))
+				if group >= 0
+					first _load (_at slots.data (group * 2))
+					last _load (_at slots.data (group * 2 + 1))
+					if first >= 0 and last >= 0
+						out._put (_at text.data first) (last - first)
+				piece += 3
+			copied = end
+			at = self._after text start end
+		self._return memory
+		out._put (_at text.data copied) (text.len - copied)
+		ret out
+
+	// What stands between the matches. An empty match splits only between two characters.
+	fn:pub split self:ref text(str):ref -> list<str>
+		parts(list<str>) []
+		memory self._borrow
+		from 0
+		at 0
+		while at < text.len
+			start, end self._locate memory text at
+			if end < 0 or start >= text.len
+				break
+			if end == from
+				at = self._after text start end
+				next
+			parts add (_str_of (_at text.data from) (start - from))
+			from = end
+			at = end
+			if start == end
+				at = self._after text start end
+		self._return memory
+		parts add (_str_of (_at text.data from) (text.len - from))
+		ret parts
+
+	// The borders of the groups in the match from `start` to `end`, -1 for a group that took no part. All the ways
+	// through the automaton go side by side, the preferred ones first, and each remembers its own borders.
+	fn _slots_of self:ref text(str) start(int) end(int) -> list<int>
+		room self.groups * 2 + 2
+		found(list<int>) []
+		for i in 1..room
+			found add -1
+		if self.groups > 0
+			ways _Ways room
+			for i in 1..self.forward.ops.len
+				ways.marks add 0
+			for i in 1..room
+				ways.now add -1
+			ways._spread self.forward self.forward.entry start (_facts (_side (_byte_or_edge text (start - 1))) (_side (_byte_or_edge text start)))
+			at start
+			while at <= end
+				ways._swap
+				byte _byte_or_edge text at
+				facts _facts (_side byte) (_side (_byte_or_edge text (at + 1)))
+				way 0
+				while way < ways.old.len
+					op _load (_at self.forward.ops.data (_load (_at ways.old.data way)))
+					if op.kind == _MATCH
+						if at == end
+							_copy_mem found.data (_at ways.oldSlots.data (way * room)) room
+						break
+					for one in op.a..(op.a + op.b - 1)
+						move _load (_at self.forward.moves.data one)
+						if byte >= move.low and byte <= move.high
+							_copy_mem ways.now.data (_at ways.oldSlots.data (way * room)) room
+							ways._spread self.forward move.to (at + 1) facts
+							break
+					way += 1
+				at += 1
+		_store found.data start
+		_store (_at found.data 1) end
+		ret found
+
+// The number of the group with this name, or -1.
+fn _group_named names(list<str>):ref name(str):ref -> int
+	if name.len > 0
+		for number, one in names
+			if one == name
+				ret number
+	ret -1
+
+fn _char_at_or_copy from(ptr<u8>) size(int) -> str
+	if size == 1
+		ret _char_at from 1
+	ret _str_of from size
+
+struct _Ways
+	room(int)
+	marks(list<int>) []
+	stamp(int) 0
+	now(list<int>) []
+	old(list<int>) []
+	oldSlots(list<int>) []
+	new(list<int>) []
+	newSlots(list<int>) []
+	stack(list<int>) []
+
+impl _Ways
+	// What was new becomes old, and the new is empty.
+	fn _swap self:mut
+		_swap_lists self.old:mut self.new:mut
+		_swap_lists self.oldSlots:mut self.newSlots:mut
+		self.new.len = 0
+		self.newSlots.len = 0
+		self.stamp += 1
+
+	// Goes from the operation to all that wait for a byte. On the stack below an operation may lie what a slot has
+	// to become again: the value and the slot as a negative number.
+	fn _spread self:mut program(_Program) from(int) at(int) facts(int)
+		if self.stamp == 0
+			self.stamp = 1
+		self.stack add from
+		while self.stack.len > 0
+			self.stack.len -= 1
+			place _load (_at self.stack.data self.stack.len)
+			if place < 0
+				self.stack.len -= 1
+				_store (_at self.now.data (-place - 1)) (_load (_at self.stack.data self.stack.len))
+				next
+			if (_load (_at self.marks.data place)) == self.stamp
+				next
+			_store (_at self.marks.data place) self.stamp
+			op _load (_at program.ops.data place)
+			if op.kind == _SPLIT
+				self.stack add op.b
+				self.stack add op.a
+			elif op.kind == _SAVE
+				self.stack add (_load (_at self.now.data op.b))
+				self.stack add (-op.b - 1)
+				self.stack add op.a
+				_store (_at self.now.data op.b) at
+			elif op.kind == _CHECK
+				if (_and (_shr facts op.b) 1) == 1
+					self.stack add op.a
+			else
+				self.new add place
+				size self.newSlots.len
+				self.newSlots._reserve self.room
+				_copy_mem (_at self.newSlots.data size) self.now.data self.room
+				self.newSlots.len = size + self.room
+
+fn _swap_lists a(list<int>):mut b(list<int>):mut
+	first _addr_mut a:mut
+	second _addr_mut b:mut
+	kept _load first
+	_store first (_load second)
+	_store second kept:own
+
+// The groups of one match.
+struct:pub Captures
+	parts(list<option<str>>)
+	names(list<str>)
+
+impl Captures
+	// How many groups the expression has, together with the match itself.
+	fn:pub len self:ref -> int
+		ret self.parts.len
+
+	// The group with this number; none when it took no part in the match or does not exist.
+	fn:pub get self:ref at(int) -> option<ref str>:ref<self>
+		if at < 0 or at >= self.parts.len
+			ret none
+		match _ref (_at self.parts.data at)
+			some part -> ret some part
+			none -> ret none
+
+	// The group with this name: `groups."year"`.
+	fn:pub get self:ref name(str):ref -> option<ref str>:ref<self>
+		ret self.get (_group_named self.names name)
+
+impl Clone for Captures
+	fn clone self:ref -> Captures
+		ret Captures (self.parts clone) (self.names clone)

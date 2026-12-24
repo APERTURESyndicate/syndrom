@@ -1,0 +1,13 @@
+export interface Expectation {
+  exit: number;
+  stderr?: string;
+  stdout: string;
+}
+
+export function parseExpect(text: string): Expectation {
+  const [first = "", ...rest] = text.replaceAll("\r\n", "\n").split("\n");
+  const exit = /^exit (\d+)$/.exec(first)?.[1];
+  if (exit === undefined) throw new Error(`.expect: the first line must be \`exit N\`, not \`${first}\``);
+  const stderr = rest[0]?.startsWith("stderr: ") ? rest.shift()?.slice("stderr: ".length) : undefined;
+  return { exit: Number(exit), ...(stderr === undefined ? {} : { stderr }), stdout: rest.join("\n") };
+}

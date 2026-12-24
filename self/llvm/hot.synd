@@ -1,0 +1,240 @@
+// A program built with `--hot` calls its functions `:hot` through a table, and a module, which is a library with the
+// same functions built anew, brings another table. Both sides share the runtime and the data, so everything that passes
+// between them has to look the same: that is what the shapes are for.
+use std/crypto
+use std/text as texts
+use table
+use llvm/module as m
+use sema/defs as d
+use sema/types as t
+
+fn:pub hot_fns defs(d.Defs) -> list<int>
+	found(list<int>) []
+	for it:ref in defs.fns
+		if !it.isStd and (d.has_marker it "hot")
+			found add it.id
+	ret found
+
+fn:pub hot_name defs(d.Defs) it(d.Fn) -> str
+	owner ""
+	match it.owner
+		d.Owner.Impl id -> owner = "{d.show defs (d.impl_at defs id).type}."
+		_ -> pass
+	ret "{(d.module_at defs it.module).path}.{owner}{it.name}"
+
+// What the types are made of, each one once.
+struct Shapes
+	known(set<str>)
+	parts(list<str>)
+
+fn with_limit type(str):own limit(option<shared<t.Limit>>) -> str
+	match limit
+		some it -> ret "{type}{t.show_limit it}"
+		none -> ret type
+
+// The name of the type; what the types of the program are made of goes into `parts`.
+fn shape_of shapes(Shapes):mut defs(d.Defs) type(t.Type) -> str
+	match type
+		t.Type.Tuple items -> ret "({shapes_of shapes:mut defs items})"
+		t.Type.Array item size -> ret "[{shape_of shapes:mut defs item}; {shape_of shapes:mut defs size}]"
+		t.Type.Ref to isMut
+			if isMut
+				ret "ref mut {shape_of shapes:mut defs to}"
+			ret "ref {shape_of shapes:mut defs to}"
+		t.Type.Ptr to -> ret "ptr<{shape_of shapes:mut defs to}>"
+		t.Type.Fn params gives
+			all t.list_of params
+			all add (t.copy gives)
+			ret "func<{shapes_of shapes:mut defs all}>"
+		t.Type.Dyn id args
+			name dyn_shape shapes:mut defs id
+			if args.len == 0
+				ret name
+			ret "{name}<{shapes_of shapes:mut defs args}>"
+		t.Type.Adt id _ args -> ret adt_shape shapes:mut defs (d.adt_at defs id) args
+		// Its number is another one every time.
+		t.Type.Param id -> ret (d.param_at defs id).name clone
+		t.Type.Int _ _ -> ret t.number_name type
+		t.Type.Float _ -> ret t.number_name type
+		t.Type.Bool -> ret "bool"
+		t.Type.Unit -> ret "unit"
+		t.Type.Never -> ret "!"
+		t.Type.Error -> ret "?"
+		t.Type.Count value -> ret "#{value}"
+
+fn shapes_of shapes(Shapes):mut defs(d.Defs) types(list<t.Type>) -> str
+	all(list<str>) []
+	for type:ref in types
+		all add (shape_of shapes:mut defs type)
+	ret all join ", "
+
+fn dyn_shape shapes(Shapes):mut defs(d.Defs) id(int) -> str
+	contract d.trait_at defs id
+	name "dyn {(d.module_at defs contract.module).path}.{contract.name}"
+	if !(shapes.known add (name clone))
+		ret name
+	at shapes.parts.len
+	shapes.parts add ""
+	parts(list<str>) []
+	for method:ref in contract.methods
+		parts add (fn_shape shapes:mut defs (d.fn_at defs method.fn_id))
+	table.put shapes.parts:mut at "{name} = {parts join "; "}"
+	ret name
+
+fn adt_shape shapes(Shapes):mut defs(d.Defs) adt(d.Adt) args(list<t.Type>) -> str
+	name "{(d.module_at defs adt.module).path}.{adt.name}"
+	if !args.is_empty
+		name = "{name}<{shapes_of shapes:mut defs args}>"
+	// The library is the same on both sides: the number of the build says so.
+	if adt.isStd or !(shapes.known add (name clone))
+		ret name
+	at shapes.parts.len
+	shapes.parts add ""
+	subst t.subst_of adt.params args
+	markers adt.markers clone
+	markers sort
+	parts [(markers join ":")]
+	match adt.align
+		some align -> parts add "{align}"
+		none -> parts add ""
+	for variant:ref in adt.variants
+		fields(list<str>) []
+		for field:ref in variant.fields
+			type shape_of shapes:mut defs (t.substitute field.type subst)
+			fields add "{field.name} {with_limit type:own field.limit}"
+		parts add "{variant.name}({fields join ", "})"
+	table.put shapes.parts:mut at "{name} = {parts join "; "}"
+	ret name
+
+fn fn_shape shapes(Shapes):mut defs(d.Defs) it(d.Fn) -> str
+	params(list<str>) []
+	for param:ref in it.params
+		params add (with_limit (shape_of shapes:mut defs param.passed) param.limit)
+	ret "{it.name}({params join ", "}) {with_limit (shape_of shapes:mut defs it.gives) it.limit}"
+
+// Everything about a function that its callers rely on.
+fn:pub hot_shape defs(d.Defs) it(d.Fn) -> str
+	known(set<str>)
+	shapes Shapes known []
+	lines [(fn_shape shapes:mut defs it)]
+	lines add (shapes.parts clone)
+	ret lines join "\n"
+
+fn:pub hash64 text(str) -> int
+	bytes crypto.sha256_bytes text
+	made 0
+	for far in 1..8
+		byte bytes.(8 - far) or 0
+		made = (made wrapping_mul 256) wrapping_add (byte.to_int or 0)
+	ret made
+
+// The top-level pieces of the runtime: a line, or a function to its closing brace.
+fn pieces_of runtime(str) -> list<str>
+	pieces(list<str>) []
+	open(option<str>) none
+	for line:ref in runtime split "\n"
+		match open.take
+			some piece:own
+				piece add "\n"
+				piece add line
+				if line == "}}"
+					pieces add piece:own
+				else
+					open = some piece:own
+			none
+				if line starts "define "
+					open = some (line clone)
+				else
+					pieces add (line clone)
+	ret pieces
+
+INTERNAL_FN:const "define internal "
+INTERNAL_GLOBAL:const " = internal global "
+
+fn is_internal_fn piece(str) -> bool
+	ret piece starts INTERNAL_FN and (m.function_name (first_line piece)).is_some
+
+fn first_line piece(str) -> str
+	at 0
+	while at < piece.bytes and (piece byte at) != (some 10)
+		at += 1
+	ret piece cut 0 at or ""
+
+// The name of a variable of the runtime that only the runtime sees.
+fn internal_global piece(str) -> option<str>
+	if !(piece starts "@")
+		ret none
+	at 1
+	while (m.is_name_byte (piece byte at or 0))
+		at += 1
+	if at == 1 or (piece cut at (at + INTERNAL_GLOBAL.bytes)) != (some INTERNAL_GLOBAL)
+		ret none
+	ret piece cut 1 at
+
+// The piece without the first `from` bytes.
+fn rest_of piece(str) from(int) -> str
+	ret piece cut from piece.bytes or ""
+
+// What a module takes from the program: all functions and variables of the runtime.
+fn:pub shared_names runtime(str) -> list<str>
+	fns(list<str>) []
+	globals(list<str>) []
+	for piece:ref in (pieces_of runtime)
+		if (is_internal_fn piece)
+			fns add (m.function_name (first_line piece) or "")
+		match (internal_global piece)
+			some name -> globals add name:own
+			none -> pass
+	fns add globals:own
+	ret fns
+
+fn:pub open_runtime runtime(str) isDll(bool) -> str
+	mark ""
+	if isDll
+		mark = "dllexport "
+	made(list<str>) []
+	for piece:own in (pieces_of runtime)
+		if (is_internal_fn piece)
+			made add "define {mark}{rest_of piece INTERNAL_FN.bytes}"
+			next
+		match (internal_global piece)
+			some name -> made add "@{name} = {mark}global {rest_of piece (1 + name.bytes + INTERNAL_GLOBAL.bytes)}"
+			none -> made add piece:own
+	ret made join "\n"
+
+// The runtime as a module sees it. Constants and pieces of assembler are its own.
+fn:pub borrow_runtime runtime(str) isDll(bool) -> str
+	mark ""
+	if isDll
+		mark = "dllimport "
+	made(list<str>) []
+	for piece:own in (pieces_of runtime)
+		if piece has "@syn_start(" or piece has "thread_local"
+			next
+		if (is_internal_fn piece)
+			head first_line piece
+			end head.bytes
+			if head ends " {{"
+				end -= 2
+			made add "declare {mark}{head cut INTERNAL_FN.bytes end or ""}"
+			next
+		match (internal_global piece)
+			some name
+				type first_type (rest_of piece (1 + name.bytes + INTERNAL_GLOBAL.bytes))
+				made add "@{name} = external {mark}global {type}"
+			none -> made add piece:own
+	ret made join "\n"
+
+// The type at the beginning of the text: up to a space, or a whole array.
+fn first_type text(str) -> str
+	last(u8) 32
+	if text starts "["
+		last = 93
+	at 0
+	while at < text.bytes and (text byte at) != (some last)
+		at += 1
+	if last == 93
+		ret text cut 0 (at + 1) or ""
+	if at > 0 and (text byte (at - 1)) == (some 44)
+		at -= 1
+	ret text cut 0 at or ""

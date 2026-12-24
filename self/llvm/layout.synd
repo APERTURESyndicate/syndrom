@@ -1,0 +1,348 @@
+// Where the parts of a value lie. Only types without parameters come here.
+use table
+use sema/defs as d
+use sema/types as t
+
+// A number or an address that fits a register, by the name of its type in LLVM.
+struct:pub:json Piece
+	offset(int):pub
+	ll(str):pub
+	size(int):pub
+
+enum:pub:copy:json Tag
+	None
+	// A whole number of `size` bytes.
+	Number offset(int) size(int)
+	// No room of its own: the pointer at `offset` is null exactly in the variant `empty`.
+	Niche offset(int) empty(int)
+
+struct:pub:json Layout
+	size(int):pub
+	align(int):pub
+	// Offsets of the fields, by variant; a structure and a tuple have one.
+	variants(list<list<int>>):pub
+	tag(Tag):pub
+	// A pointer in this value that is never null.
+	niche(option<int>):pub
+	// All that is in the value, when it is at most `MOST` numbers: such a value travels in registers.
+	pieces(option<list<Piece>>):pub
+	// The type of the one number or address that the value is, if it is one.
+	scalar(option<str>):pub
+
+MOST:const 2
+
+// The layouts found so far. They never change; whoever asks for them keeps a cache of its own.
+struct:pub Layouts
+	known(map<t.Type, shared<Layout>>)
+
+fn:pub no_layouts -> Layouts
+	known(map<t.Type, shared<Layout>>)
+	ret Layouts known
+
+fn:pub of layouts(Layouts):mut defs(d.Defs) type(t.Type) -> shared<Layout>
+	match layouts.known get type
+		some known -> ret known clone
+		none -> pass
+	made compute layouts:mut defs type
+	made.scalar = scalar_of defs type made
+	ready shared made:own
+	layouts.known set (type clone) (ready clone)
+	ret ready
+
+fn:pub size_of layouts(Layouts):mut defs(d.Defs) type(t.Type) -> int
+	ret (of layouts:mut defs type).size
+
+fn:pub offset_of layouts(Layouts):mut defs(d.Defs) type(t.Type) variant(int) index(int) -> int
+	match type
+		t.Type.Array item _ -> ret index * (size_of layouts:mut defs item)
+		_ -> pass
+	known of layouts:mut defs type
+	match known.variants.(variant)
+		some offsets
+			match offsets.(index)
+				some offset -> ret offset
+				none -> pass
+		none -> pass
+	ret lost "{d.show defs type} has no field {variant}.{index}"
+
+// The name of a whole number of so many bytes.
+fn:pub int_ll bytes(int) -> str
+	match bytes
+		1 -> ret "i8"
+		2 -> ret "i16"
+		4 -> ret "i32"
+		8 -> ret "i64"
+		_ -> ret "i{bytes * 8}"
+
+fn:pub float_ll bits(int) -> str
+	if bits == 64
+		ret "double"
+	ret "float"
+
+fn:pub round_up size(int) align(int) -> int
+	ret (size + align - 1) / align * align
+
+fn lost why(str) -> int
+	print "bug in the compiler: {why}"
+	ret exit 70
+
+// Types that the writer of the code handles as one value of LLVM; a structure of one number is still handled in memory.
+fn is_scalar defs(d.Defs) type(t.Type) -> bool
+	match type
+		t.Type.Int _ _ -> ret true
+		t.Type.Float _ -> ret true
+		t.Type.Bool -> ret true
+		t.Type.Ptr _ -> ret true
+		t.Type.Ref _ _ -> ret true
+		t.Type.Adt id _ _
+			adt d.adt_at defs id
+			if !adt.isEnum
+				ret false
+			for variant:ref in adt.variants
+				if !variant.fields.is_empty
+					ret false
+			ret true
+		_ -> ret false
+
+fn scalar_of defs(d.Defs) type(t.Type) layout(Layout) -> option<str>
+	match layout.pieces
+		some pieces
+			if pieces.len != 1
+				ret none
+			only table.at pieces 0
+			if only.offset == 0 and only.size == layout.size and (is_scalar defs type)
+				ret some (only.ll clone)
+			ret none
+		none -> ret none
+
+fn one_number ll(str) size(int) niche(option<int>) -> Layout
+	ret Layout size size [[]] Tag.None niche (some [(Piece 0 (ll clone) size)]) none
+
+fn compute layouts(Layouts):mut defs(d.Defs) type(t.Type) -> Layout
+	match type
+		t.Type.Int bits _ -> ret one_number (int_ll (bits / 8)) (bits / 8) none
+		t.Type.Float bits -> ret one_number (float_ll bits) (bits / 8) none
+		t.Type.Bool -> ret one_number "i8" 1 none
+		t.Type.Ptr _ -> ret one_number "ptr" 8 none
+		t.Type.Ref _ _ -> ret one_number "ptr" 8 (some 0)
+		t.Type.Unit -> ret Layout 0 1 [[]] Tag.None none (some []) none
+		t.Type.Never -> ret Layout 0 1 [[]] Tag.None none (some []) none
+		// The code, what is captured, and what releases it.
+		t.Type.Fn _ _ -> ret Layout 24 8 [[]] Tag.None (some 0) none none
+		// The value and the table of its operations.
+		t.Type.Dyn _ _ -> ret Layout 16 8 [[]] Tag.None (some 0) (some [(Piece 0 "ptr" 8), (Piece 8 "ptr" 8)]) none
+		t.Type.Tuple items -> ret of_struct (all_of layouts:mut defs items) none
+		t.Type.Array item size
+			match (count_of size)
+				some count -> ret of_array layouts:mut defs item count
+				none -> pass
+		t.Type.Adt id _ _
+			adt d.adt_at defs id
+			if adt.isEnum
+				ret of_enum layouts:mut defs type adt
+			made of_struct (all_of layouts:mut defs (d.variant_types defs type 0)) (some adt)
+			if adt.isStd and (is_never_null adt.kind)
+				made.niche = some 0
+			ret made
+		_ -> pass
+	ret exit (lost "{d.show defs type} has no size")
+
+fn all_of layouts(Layouts):mut defs(d.Defs) types(list<t.Type>) -> list<shared<Layout>>
+	all(list<shared<Layout>>) []
+	for type:ref in types
+		all add (of layouts:mut defs type)
+	ret all
+
+fn count_of size(t.Type) -> option<int>
+	match size
+		t.Type.Count count -> ret some count
+		_ -> ret none
+
+// Types of the library that begin with an address which is always there.
+fn is_never_null lang(t.Lang) -> bool
+	match lang
+		t.Lang.Box -> ret true
+		t.Lang.Shared -> ret true
+		t.Lang.Weak -> ret true
+		t.Lang.Locked -> ret true
+		t.Lang.Str -> ret true
+		t.Lang.List -> ret true
+		t.Lang.Map -> ret true
+		t.Lang.Chan -> ret true
+		t.Lang.Mutex -> ret true
+		t.Lang.Task -> ret true
+		_ -> ret false
+
+fn of_array layouts(Layouts):mut defs(d.Defs) item(t.Type) count(int) -> Layout
+	one of layouts:mut defs item
+	made Layout (one.size * count) one.align [[]] Tag.None none none none
+	match one.pieces
+		some pieces
+			if pieces.len * count <= MOST
+				all(list<Piece>) []
+				for at in 0..(count - 1)
+					shift all:mut pieces (at * one.size)
+				made.pieces = some all
+		none -> pass
+	ret made
+
+fn shift all(list<Piece>):mut pieces(list<Piece>) by(int)
+	for piece:ref in pieces
+		all add (Piece (piece.offset + by) (piece.ll clone) piece.size)
+
+fn of_struct parts(list<shared<Layout>>) adt(option<ref d.Adt>) -> Layout
+	isPacked false
+	isC false
+	most 1
+	match adt
+		some it
+			isPacked = it.markers has "packed"
+			isC = it.markers has "repr_c"
+			most = it.align or 1
+		none -> pass
+	placed place parts 0 (isPacked or isC) isPacked
+	align placed.align max most
+	size round_up placed.end align
+	niche niche_in parts placed.offsets
+	pieces(option<list<Piece>>) none
+	if !isPacked
+		pieces = pieces_of parts placed.offsets
+	ret Layout size align [(placed.offsets clone)] Tag.None niche pieces none
+
+fn niche_in parts(list<shared<Layout>>) offsets(list<int>) -> option<int>
+	for at, part:ref in parts
+		match part.niche
+			some inside -> ret some ((table.at offsets at) + inside)
+			none -> pass
+	ret none
+
+fn of_enum layouts(Layouts):mut defs(d.Defs) type(t.Type) adt(d.Adt) -> Layout
+	variants(list<list<shared<Layout>>>) []
+	for at, _ in adt.variants
+		variants add [(all_of layouts:mut defs (d.variant_types defs type at))]
+	isC adt.markers has "repr_c"
+	if !isC
+		match (niched variants)
+			some made -> ret made
+			none -> pass
+	width 1
+	if isC
+		width = 4
+	elif adt.variants.len > 256
+		width = 2
+	align width max (adt.align or 1)
+	end width
+	offsets(list<list<int>>) []
+	for parts:ref in variants
+		placed place parts width isC false
+		align = align max placed.align
+		end = end max placed.end
+		offsets add [(placed.offsets clone)]
+	made Layout (round_up end align) align [] (Tag.Number 0 width) none none none
+	match (shared_pieces variants offsets)
+		some payload
+			if payload.len < MOST
+				all [(Piece 0 (int_ll width) width)]
+				all add payload:own
+				made.pieces = some all
+		none -> pass
+	made.variants = offsets
+	ret made
+
+// `option<ref T>` and the like: nothing but the value itself, null for `none`.
+fn niched variants(list<list<shared<Layout>>>) -> option<Layout>
+	if variants.len != 2
+		ret none
+	empty 0
+	if !(is_bare (table.at variants 0))
+		if !(is_bare (table.at variants 1))
+			ret none
+		empty = 1
+	parts table.at variants (1 - empty)
+	placed place parts 0 false false
+	match (niche_in parts placed.offsets)
+		some niche
+			size round_up placed.end placed.align
+			pieces pieces_of parts placed.offsets
+			nothing(list<int>) []
+			for _ in (table.at variants empty)
+				nothing add 0
+			offsets [nothing, (placed.offsets clone)]
+			if empty == 1
+				offsets reverse
+			ret some (Layout size placed.align offsets (Tag.Niche niche empty) none pieces none)
+		none -> ret none
+
+fn is_bare parts(list<shared<Layout>>) -> bool
+	for part:ref in parts
+		if part.size > 0
+			ret false
+	ret true
+
+// The same registers have to do for every variant.
+fn shared_pieces variants(list<list<shared<Layout>>>) offsets(list<list<int>>) -> option<list<Piece>>
+	common(list<Piece>) []
+	for at, parts:ref in variants
+		match (pieces_of parts (table.at offsets at))
+			some pieces
+				if pieces.is_empty
+					next
+				if !common.is_empty and !(is_same common pieces)
+					ret none
+				common = pieces
+			none -> ret none
+	ret some common
+
+fn is_same a(list<Piece>) b(list<Piece>) -> bool
+	if a.len != b.len
+		ret false
+	for at, one:ref in a
+		other table.at b at
+		if one.offset != other.offset or one.ll != other.ll
+			ret false
+	ret true
+
+fn pieces_of parts(list<shared<Layout>>) offsets(list<int>) -> option<list<Piece>>
+	all(list<Piece>) []
+	for at, part:ref in parts
+		match part.pieces
+			some pieces
+				if all.len + pieces.len > MOST
+					ret none
+				shift all:mut pieces (table.at offsets at)
+			none -> ret none
+	if all.len == 2 and (table.at all 1).offset < (table.at all 0).offset
+		all reverse
+	ret some all
+
+struct Placed
+	offsets(list<int>)
+	align(int)
+	end(int)
+
+// The biggest alignment goes first, so that no gaps are left; `start` bytes are taken by the tag. After a tag the small
+// ones come first: they fill the gap behind it.
+fn place parts(list<shared<Layout>>) start(int) isOrdered(bool) isPacked(bool) -> Placed
+	order(list<tuple<int, int>>) []
+	offsets(list<int>) []
+	for at, part:ref in parts
+		offsets add 0
+		if isOrdered
+			order add (0, at)
+		elif start == 0
+			order add (-part.align, at)
+		else
+			order add (part.align, at)
+	order sort
+	end start
+	align 1
+	for one in order
+		part table.at parts one.1
+		mine part.align
+		if isPacked
+			mine = 1
+		align = align max mine
+		end = round_up end mine
+		table.put offsets:mut one.1 end
+		end += part.size
+	ret Placed offsets align end

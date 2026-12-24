@@ -1,0 +1,1085 @@
+// Markdown into HTML that can be shown as it is, whoever has written the text: tags in it become plain letters, and
+// links lead only to web pages, mail and places of the same site.
+//
+// It knows CommonMark without raw HTML, and of what GitHub adds the tables, ~~struck~~ text, bare links and lists of
+// tasks. A definition `[name]: address` is read when it stands in one line outside of quotes and lists.
+use std/text as strings
+
+// Quotes and lists deeper than this are plain text, so that a text cannot exhaust the stack.
+_DEEPEST:const 24
+
+LETTERS:const "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+DIGITS:const "0123456789"
+MARKS:const "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{{|}}~"
+
+// The address of a link and its title.
+struct Target
+	address(str)
+	title(str)
+
+// What a whole text has in common.
+struct Page
+	links(map<str, Target>)
+	rel(str)
+
+// ---- Letters and addresses ----
+
+fn escape text(str) -> str
+	ret (((text replace "&" "&amp;") replace "<" "&lt;") replace ">" "&gt;") replace "\"" "&quot;"
+
+fn is_all text(str) signs(str) -> bool
+	for sign in text
+		if !(signs has sign)
+			ret false
+	ret !text.is_empty
+
+// The address as a link may have it; nothing when it could run a program.
+fn safe_address said(str) -> str
+	plain ""
+	for sign in said
+		if sign > " " and !(sign >= "\u{7F}" and sign < "\u{A0}")
+			plain add sign
+		elif sign == " "
+			plain add "%20"
+	head plain clone
+	for sign in ["/", "?", "#"]
+		head = (head split sign) get_clone 0 or ""
+	if head has ":"
+		scheme ((head split ":") get_clone 0 or "").lower
+		if !(["http", "https", "mailto"] has scheme)
+			ret ""
+	ret escape plain
+
+fn open_link target(Target) page(Page) -> str
+	out "<a href=\"{safe_address target.address}\""
+	if !target.title.is_empty
+		out add " title=\"{escape target.title}\""
+	if !page.rel.is_empty
+		out add " rel=\"{escape page.rel}\""
+	ret "{out}>"
+
+// ---- Inside a line ----
+
+// A piece of a line: ready HTML, or a run of `*`, `_`, `~` or a `[` that may turn out to be marks.
+struct Piece
+	html(str)
+	sign(str)
+	count(int)
+	canOpen(bool)
+	canClose(bool)
+	// What the marks have become: `before` stands before the rest of them, `after` after it.
+	before(str)
+	after(str)
+	// Its place among the signs of the line, for `[`.
+	at(int)
+
+struct Line
+	signs(list<str>)
+	pieces(list<Piece>)
+
+fn plain_piece html(str) -> Piece
+	ret Piece (html clone) "" 0 false false "" "" 0
+
+fn put l(Line):mut html(str)
+	l.pieces add (plain_piece html)
+
+fn sign_at signs(list<str>) at(int) -> str
+	ret signs get_clone at or ""
+
+fn is_space sign(str) -> bool
+	ret sign.is_empty or sign == " " or sign == "\t" or sign == "\n" or sign == "\u{A0}"
+
+fn is_mark sign(str) -> bool
+	if MARKS has sign
+		ret !sign.is_empty
+	ret (sign >= "\u{2010}" and sign <= "\u{2027}") or sign == "«" or sign == "»"
+
+fn run_at signs(list<str>) at(int) -> int
+	sign sign_at signs at
+	to at
+	while to < signs.len and (sign_at signs to) == sign
+		to += 1
+	ret to - at
+
+fn text_of signs(list<str>) from(int) to(int) -> str
+	ret ((signs skip from) take (to - from)) join ""
+
+// Marks `*` and `_` open a word or close it; what stands around them decides.
+fn add_run l(Line):mut at(int) -> int
+	sign sign_at l.signs at
+	count run_at l.signs at
+	before sign_at l.signs (at - 1)
+	if at == 0
+		before = ""
+	after sign_at l.signs (at + count)
+	isLeft !(is_space after) and (!(is_mark after) or (is_space before) or (is_mark before))
+	isRight !(is_space before) and (!(is_mark before) or (is_space after) or (is_mark after))
+	piece Piece "" (sign clone) count isLeft isRight "" "" at
+	if sign == "_"
+		piece.canOpen = isLeft and (!isRight or (is_mark before))
+		piece.canClose = isRight and (!isLeft or (is_mark after))
+	if sign == "~" and count > 2
+		piece.canOpen = false
+		piece.canClose = false
+	l.pieces add piece:own
+	ret at + count
+
+// `code` between equal runs of backticks; -1 when nothing closes it.
+fn add_code l(Line):mut at(int) -> int
+	count run_at l.signs at
+	from at + count
+	to from
+	while to < l.signs.len
+		if (sign_at l.signs to) == "`"
+			size run_at l.signs to
+			if size == count
+				said (text_of l.signs from to) replace "\n" " "
+				if (said starts " ") and (said ends " ") and !said.trim.is_empty
+					said = said cut 1 (said.bytes - 1) or ""
+				put l:mut "<code>{escape said}</code>"
+				ret to + count
+			to += size
+		else
+			to += 1
+	ret -1
+
+fn is_mail text(str) -> bool
+	parts text split "@"
+	if parts.len != 2 or !((parts.1 or "") has ".")
+		ret false
+	ret (is_all (parts.0 or "") "{LETTERS}{DIGITS}.!#$%&'*+/=?^_`{{|}}~-") and (is_all (parts.1 or "") "{LETTERS}{DIGITS}.-")
+
+// `<https://…>` and `<ann@example.com>`; -1 when it is neither.
+fn add_auto l(Line):mut at(int) page(Page) -> int
+	to at + 1
+	while to < l.signs.len and !(is_space (sign_at l.signs to)) and (sign_at l.signs to) != "<" and (sign_at l.signs to) != ">"
+		to += 1
+	if (sign_at l.signs to) != ">"
+		ret -1
+	said text_of l.signs (at + 1) to
+	address said clone
+	if is_mail said
+		address = "mailto:{said}"
+	elif !(said has ":")
+		ret -1
+	if (safe_address address).is_empty
+		ret -1
+	put l:mut "{open_link (Target address:own "") page}{escape said}</a>"
+	ret to + 1
+
+// A bare `https://…`: without the marks that end a sentence.
+fn add_bare l(Line):mut at(int) page(Page) -> int
+	start text_of l.signs at (at + 8)
+	if !(start starts "http://") and start != "https://"
+		ret -1
+	if at > 0 and !(is_space (sign_at l.signs (at - 1))) and !("*_~(" has (sign_at l.signs (at - 1)))
+		ret -1
+	to at
+	depth 0
+	while to < l.signs.len and !(is_space (sign_at l.signs to)) and (sign_at l.signs to) != "<"
+		if (sign_at l.signs to) == "("
+			depth += 1
+		if (sign_at l.signs to) == ")"
+			depth -= 1
+			if depth < 0
+				break
+		to += 1
+	while to > at and ("?!.,:;*_~'\"" has (sign_at l.signs (to - 1)))
+		to -= 1
+	said text_of l.signs at to
+	if said == "http://" or said == "https://"
+		ret -1
+	put l:mut "{open_link (Target (said clone) "") page}{escape said}</a>"
+	ret to
+
+// `&copy;` and `&#169;` stay as they are: the browser shows them.
+fn add_entity l(Line):mut at(int) -> int
+	to at + 1
+	while to < l.signs.len and to - at < 32 and ("{LETTERS}{DIGITS}#" has (sign_at l.signs to))
+		to += 1
+	name text_of l.signs (at + 1) to
+	isGood (sign_at l.signs to) == ";" and (is_all name "{LETTERS}{DIGITS}") and (is_all (name cut 0 1 or "") LETTERS)
+	if name starts "#"
+		isGood = (sign_at l.signs to) == ";" and name.bytes < 9 and (is_all (name cut 1 name.bytes or "") DIGITS)
+	if !isGood
+		ret -1
+	put l:mut "&{name};"
+	ret to + 1
+
+// The address and the title in `(address "title")`, and the place after them; nothing when it is not a link.
+fn read_target signs(list<str>) at(int) -> option<tuple<Target, int>>
+	from skip_space signs (at + 1)
+	address ""
+	if (sign_at signs from) == "<"
+		from += 1
+		while from < signs.len and (sign_at signs from) != ">"
+			if (sign_at signs from) == "\n" or (sign_at signs from) == "<"
+				ret none
+			if (sign_at signs from) == "\\" and (is_mark (sign_at signs (from + 1)))
+				from += 1
+			address add (sign_at signs from)
+			from += 1
+		if from >= signs.len
+			ret none
+		from += 1
+	else
+		depth 0
+		while from < signs.len and !(is_space (sign_at signs from))
+			sign sign_at signs from
+			if sign == "("
+				depth += 1
+				if depth > 32
+					ret none
+			elif sign == ")"
+				if depth == 0
+					break
+				depth -= 1
+			elif sign == "\\" and (is_mark (sign_at signs (from + 1)))
+				from += 1
+				sign = sign_at signs from
+			address add sign
+			from += 1
+		if depth != 0
+			ret none
+	after skip_space signs from
+	title ""
+	quote sign_at signs after
+	if after > from and (quote == "\"" or quote == "'" or quote == "(")
+		if quote == "("
+			quote = ")"
+		after += 1
+		while after < signs.len and (sign_at signs after) != quote
+			if (sign_at signs after) == "\\" and (is_mark (sign_at signs (after + 1)))
+				after += 1
+			title add (sign_at signs after)
+			after += 1
+		after = skip_space signs (after + 1)
+	if (sign_at signs after) != ")"
+		ret none
+	ret some ((Target address:own title:own), (after + 1))
+
+fn skip_space signs(list<str>) from(int) -> int
+	at from
+	while at < signs.len and (is_space (sign_at signs at))
+		at += 1
+	ret at
+
+// The names of links do not tell large letters from small ones, and any space is one space.
+fn link_name text(str) -> str
+	words(list<str>) []
+	for word:ref in ((text replace "\n" " ") replace "\t" " ") split " "
+		if !word.is_empty
+			words add word.lower
+	ret words join " "
+
+// What stands after `]`: `(address)`, `[name]`, `[]` or nothing, when the text itself is the name.
+fn target_after l(Line) from(int) at(int) page(Page) -> option<tuple<Target, int>>
+	if (sign_at l.signs (at + 1)) == "("
+		match read_target l.signs (at + 1)
+			some found -> ret some (found clone)
+			none -> pass
+	name text_of l.signs from at
+	to at + 1
+	if (sign_at l.signs to) == "["
+		end to + 1
+		while end < l.signs.len and end - to < 1000 and (sign_at l.signs end) != "]" and (sign_at l.signs end) != "["
+			end += 1
+		if (sign_at l.signs end) == "]"
+			if end > to + 1
+				name = text_of l.signs (to + 1) end
+			to = end + 1
+	if name.bytes > 1000
+		ret none
+	match page.links get (link_name name)
+		some target -> ret some ((target clone), to)
+		none -> ret none
+
+// `]`: makes a link or a picture of what stands after the last `[`. -1 when it is neither.
+fn close_bracket l(Line):mut open(list<int>):mut at(int) page(Page) -> int
+	last open.pop or -1
+	if last < 0
+		ret -1
+	sign ""
+	place 0
+	isGone false
+	match l.pieces get last
+		some piece
+			sign = piece.sign clone
+			place = piece.at
+			isGone = !piece.canOpen
+		none -> pass
+	if isGone
+		ret -1
+	match target_after l (place + sign.bytes) at page
+		some found
+			inside(list<Piece>) l.pieces skip (last + 1)
+			join_runs inside:mut
+			html html_of inside
+			l.pieces = l.pieces take last
+			if sign == "!["
+				put l:mut (picture found.0 (without_tags html))
+			else
+				put l:mut "{open_link found.0 page}{html}</a>"
+				// A link cannot lie in another link.
+				for one in open
+					match l.pieces get_mut one
+						some piece
+							if piece.sign == "["
+								piece.canOpen = false
+						none -> pass
+			ret found.1
+		none -> ret -1
+
+fn picture target(Target) alt(str) -> str
+	title ""
+	if !target.title.is_empty
+		title = " title=\"{escape target.title}\""
+	ret "<img src=\"{safe_address target.address}\" alt=\"{alt}\"{title}>"
+
+// The words of ready HTML. Every `<` of the text itself is `&lt;` there already.
+fn without_tags html(str) -> str
+	out ""
+	isTag false
+	for sign in html
+		if sign == "<"
+			isTag = true
+		elif sign == ">"
+			isTag = false
+		elif !isTag
+			out add sign
+	ret out
+
+// Finds pairs among the runs of `*`, `_` and `~` and turns them into tags.
+fn join_runs pieces(list<Piece>):mut
+	// Where the search for each kind of an opening run may stop: there is none before that place.
+	bottoms(map<str, int>)
+	at 0
+	while at < pieces.len
+		closer pieces get_clone at or (plain_piece "")
+		if !closer.canClose or closer.count == 0 or !("*_~" has closer.sign) or closer.sign.is_empty
+			at += 1
+			next
+		kind "{closer.sign}{closer.canOpen}{closer.count % 3}"
+		bottom bottoms get_clone kind or -1
+		found -1
+		from at - 1
+		while from > bottom and found < 0
+			match pieces get from
+				some opener
+					if opener.sign == closer.sign and opener.canOpen and opener.count > 0 and (fits opener closer)
+						found = from
+				none -> pass
+			from -= 1
+		if found < 0
+			bottoms set kind:own (at - 1)
+			at += 1
+			next
+		both 0
+		match pieces get found
+			some opener -> both = opener.count
+			none -> pass
+		size 1
+		tag "em"
+		if closer.sign == "~"
+			size = closer.count
+			tag = "del"
+		elif closer.count > 1 and both > 1
+			size = 2
+			tag = "strong"
+		match pieces get_mut found
+			some opener
+				opener.count -= size
+				opener.after = "<{tag}>{opener.after}"
+			none -> pass
+		// Runs between the two can have no pair any more.
+		for between in (found + 1)..(at - 1)
+			match pieces get_mut between
+				some piece
+					if "*_~" has piece.sign
+						piece.canOpen = false
+						piece.canClose = false
+				none -> pass
+		match pieces get_mut at
+			some piece
+				piece.count -= size
+				piece.before add "</{tag}>"
+			none -> pass
+
+fn fits opener(Piece) closer(Piece) -> bool
+	if closer.sign == "~"
+		ret opener.count == closer.count
+	if (opener.canClose or closer.canOpen) and (opener.count + closer.count) % 3 == 0
+		ret opener.count % 3 == 0 and closer.count % 3 == 0
+	ret true
+
+fn html_of pieces(list<Piece>) -> str
+	out ""
+	for piece:ref in pieces
+		out add piece.before
+		out add piece.html
+		if "*_~" has piece.sign
+			out add (piece.sign repeat piece.count)
+		else
+			out add piece.sign
+		out add piece.after
+	ret out
+
+// The marks inside a paragraph, a heading or a cell.
+fn inline said(str) page(Page) -> str
+	l Line (list_of said) []
+	open(list<int>) []
+	at 0
+	plain ""
+	while at < l.signs.len
+		sign sign_at l.signs at
+		if !("\\`*_~[]!<&h\n" has sign)
+			plain add (escape sign)
+			at += 1
+			next
+		if !plain.is_empty
+			put l:mut plain
+			plain clear
+		to -1
+		match sign
+			"\\"
+				after sign_at l.signs (at + 1)
+				if after == "\n"
+					put l:mut "<br>\n"
+					to = at + 2
+				elif is_mark after
+					put l:mut (escape after)
+					to = at + 2
+			"`"
+				to = add_code l:mut at
+				if to < 0
+					// The whole run is plain, or its rest would be tried again and again.
+					size run_at l.signs at
+					put l:mut ("`" repeat size)
+					to = at + size
+			"*" -> to = add_run l:mut at
+			"_" -> to = add_run l:mut at
+			"~" -> to = add_run l:mut at
+			"["
+				open add l.pieces.len
+				l.pieces add (Piece "" "[" 1 true false "" "" at)
+				to = at + 1
+			"!"
+				if (sign_at l.signs (at + 1)) == "["
+					open add l.pieces.len
+					l.pieces add (Piece "" "![" 1 true false "" "" at)
+					to = at + 2
+			"]" -> to = close_bracket l:mut open:mut at page
+			"<" -> to = add_auto l:mut at page
+			"&" -> to = add_entity l:mut at
+			"h" -> to = add_bare l:mut at page
+			_
+				// Two spaces at the end of a line break it.
+				isBreak at > 1 and (sign_at l.signs (at - 1)) == " " and (sign_at l.signs (at - 2)) == " "
+				trim_last l:mut
+				if isBreak
+					put l:mut "<br>\n"
+				else
+					put l:mut "\n"
+				to = skip_space l.signs (at + 1)
+		if to < 0
+			plain add (escape sign)
+			to = at + 1
+		at = to
+	put l:mut plain
+	join_runs l.pieces:mut
+	ret html_of l.pieces
+
+fn list_of said(str) -> list<str>
+	out(list<str>) []
+	for sign in said
+		out add (sign clone)
+	ret out
+
+fn trim_last l(Line):mut
+	match l.pieces get_mut (l.pieces.len - 1)
+		some piece
+			if piece.sign.is_empty
+				piece.html = piece.html.trim_end
+		none -> pass
+
+// ---- Blocks ----
+
+// How many spaces a line begins with; a tab goes on to the next fourth place.
+fn indent_of line(str) -> int
+	size 0
+	for sign in line
+		if sign == " "
+			size += 1
+		elif sign == "\t"
+			size += 4 - size % 4
+		else
+			ret size
+	ret size
+
+fn is_blank line(str) -> bool
+	ret line.trim.is_empty
+
+// The line without so many places at its beginning.
+fn cut_indent line(str) places(int) -> str
+	left places
+	at 0
+	size 0
+	for sign in line
+		if left <= 0 or (sign != " " and sign != "\t")
+			break
+		step 1
+		if sign == "\t"
+			step = 4 - size % 4
+		size += step
+		left -= step
+		at += 1
+	rest line cut at line.bytes or ""
+	if left < 0
+		// A tab was wider than what had to go.
+		ret "{" " repeat (0 - left)}{rest}"
+	ret rest
+
+fn is_rule line(str) -> bool
+	if (indent_of line) > 3
+		ret false
+	said (line replace " " "") replace "\t" ""
+	if said.bytes < 3
+		ret false
+	ret (is_all said "*") or (is_all said "-") or (is_all said "_")
+
+// How many # a heading has, 0 when it is none.
+fn heading_of line(str) -> int
+	if (indent_of line) > 3
+		ret 0
+	said line.trim
+	count said.bytes - (said trim_start "#").bytes
+	if count > 6 or count == 0
+		ret 0
+	after said cut count (count + 1) or ""
+	if after.is_empty or after == " " or after == "\t"
+		ret count
+	ret 0
+
+fn heading_text line(str) -> str
+	said ((line.trim) trim_start "#").trim
+	bare said trim_end "#"
+	// Marks at the end belong to the heading only after a space.
+	if bare.is_empty or (bare ends " ") or (bare ends "\t")
+		ret bare.trim
+	ret said
+
+// The marks that open a block of code, and nothing when the line does not.
+fn fence_of line(str) -> str
+	if (indent_of line) > 3
+		ret ""
+	said line.trim
+	for sign in ["`", "~"]
+		rest said trim_start sign
+		count said.bytes - rest.bytes
+		if count >= 3 and !(sign == "`" and (rest has "`"))
+			ret sign repeat count
+	ret ""
+
+// The mark of an item: its sign, its number and how many places the text is moved by.
+struct Mark
+	sign(str)
+	number(int)
+	width(int)
+
+fn mark_of line(str) -> option<Mark>
+	start indent_of line
+	if start > 3
+		ret none
+	said line.trim_start
+	size 0
+	sign ""
+	number 0
+	if is_all (said cut 0 1 or "") "-*+"
+		sign = said cut 0 1 or ""
+		size = 1
+	else
+		digits said.bytes - (said trim_start DIGITS).bytes
+		sign = said cut digits (digits + 1) or ""
+		if digits == 0 or digits > 9 or (sign != "." and sign != ")")
+			ret none
+		number = (said cut 0 digits or "").to_int:safe or 0
+		size = digits + 1
+	rest said cut size said.bytes or ""
+	if rest.trim.is_empty
+		ret some (Mark sign:own number (start + size + 1))
+	gap (indent_of "{" " repeat ((start + size) % 4)}{rest}") - (start + size) % 4
+	if gap == 0
+		ret none
+	if gap > 4
+		gap = 1
+	ret some (Mark sign:own number (start + size + gap))
+
+// Whether the line ends a paragraph before it.
+fn is_start line(str) -> bool
+	if (is_rule line) or (heading_of line) > 0 or !(fence_of line).is_empty
+		ret true
+	if (indent_of line) <= 3 and (line.trim_start starts ">")
+		ret true
+	match mark_of line
+		some mark
+			// A number in the middle of a text begins a list only when it is 1.
+			ret !(is_blank (cut_indent line mark.width)) and (mark.number == 1 or (is_all mark.sign "-*+"))
+		none -> ret false
+
+// The cells of a row of a table.
+fn cells_of line(str) -> list<str>
+	said line.trim
+	if said starts "|"
+		said = said cut 1 said.bytes or ""
+	cells(list<str>) []
+	cell ""
+	isEscaped false
+	for sign in said
+		if sign == "|" and !isEscaped
+			cells add cell.trim
+			cell clear
+		else
+			if sign == "|"
+				// The backslash was for the table, not for the text.
+				cell = cell cut 0 (cell.bytes - 1) or ""
+			cell add sign
+		isEscaped = sign == "\\" and !isEscaped
+	if !(is_blank cell)
+		cells add cell.trim
+	ret cells
+
+// How the columns line up by the row of dashes; empty when the line is no such row.
+fn aligns_of line(str) -> list<str>
+	aligns(list<str>) []
+	if !(line has "|") or !(line has "-")
+		ret aligns
+	for cell:ref in cells_of line
+		dashes (cell trim_start ":") trim_end ":"
+		if !(is_all dashes "-") or cell.bytes - dashes.bytes > 2
+			ret []
+		if (cell starts ":") and (cell ends ":")
+			aligns add " style=\"text-align:center\""
+		elif cell ends ":"
+			aligns add " style=\"text-align:right\""
+		elif cell starts ":"
+			aligns add " style=\"text-align:left\""
+		else
+			aligns add ""
+	ret aligns
+
+fn row_of line(str) aligns(list<str>) tag(str) page(Page) -> str
+	cells cells_of line
+	out "<tr>"
+	for at, align:ref in aligns
+		out add "<{tag}{align}>{inline (cells get_clone at or "") page}</{tag}>"
+	ret "{out}</tr>\n"
+
+// `[name]: address "title"`.
+fn definition_of line(str) -> option<tuple<str, Target>>
+	if (indent_of line) > 3 or !(line.trim_start starts "[")
+		ret none
+	signs list_of line.trim
+	end 1
+	while end < signs.len and (sign_at signs end) != "]" and (sign_at signs end) != "["
+		if (sign_at signs end) == "\\"
+			end += 1
+		end += 1
+	name link_name (text_of signs 1 end)
+	if (sign_at signs end) != "]" or (sign_at signs (end + 1)) != ":" or name.is_empty
+		ret none
+	signs = signs skip (end + 1)
+	signs set_at:safe 0 "(" or unit
+	signs add ")"
+	match read_target signs 0
+		some found
+			if found.1 != signs.len or (found.0.address.is_empty and (sign_at signs 1) != "<")
+				ret none
+			ret some (name:own, (found.0 clone))
+		none -> ret none
+
+struct Blocks
+	lines(list<str>)
+	at(int)
+	out(str)
+
+fn line_at b(Blocks) at(int) -> str
+	ret b.lines get_clone at or ""
+
+fn read_code b(Blocks):mut
+	fence fence_of (line_at b b.at)
+	start indent_of (line_at b b.at)
+	info (((line_at b b.at).trim) trim_start (fence cut 0 1 or "")).trim
+	language (info split " ") get_clone 0 or ""
+	b.at += 1
+	code ""
+	while b.at < b.lines.len
+		line line_at b b.at
+		b.at += 1
+		end fence_of line
+		if (end starts fence) and ((line.trim) trim_start (fence cut 0 1 or "")).is_empty
+			break
+		code add "{cut_indent line (start min (indent_of line))}\n"
+	kind ""
+	if !language.is_empty
+		kind = " class=\"language-{escape language}\""
+	b.out add "<pre><code{kind}>{escape code}</code></pre>\n"
+
+fn read_indented b(Blocks):mut
+	lines(list<str>) []
+	while b.at < b.lines.len and ((is_blank (line_at b b.at)) or (indent_of (line_at b b.at)) >= 4)
+		lines add (cut_indent (line_at b b.at) 4)
+		b.at += 1
+	while !lines.is_empty and (is_blank (lines get_clone (lines.len - 1) or ""))
+		drop lines.pop
+	b.out add "<pre><code>{escape (lines join "\n")}\n</code></pre>\n"
+
+fn read_quote b(Blocks):mut page(Page) depth(int)
+	lines(list<str>) []
+	isText false
+	while b.at < b.lines.len
+		line line_at b b.at
+		said line.trim_start
+		if (indent_of line) <= 3 and (said starts ">")
+			rest said cut 1 said.bytes or ""
+			if (rest starts " ") or (rest starts "\t")
+				rest = cut_indent rest 1
+			isText = !(is_blank rest) and !(is_start rest)
+			lines add rest:own
+		elif isText and !(is_blank line) and !(is_start line)
+			// The next line of a paragraph may go without its mark.
+			lines add line:own
+		else
+			break
+		b.at += 1
+	b.out add "<blockquote>\n{loose (blocks lines page (depth + 1))}</blockquote>\n"
+
+// The lines of one item, without its mark and the places before them.
+fn read_item b(Blocks):mut width(int) -> list<str>
+	lines [cut_indent (unmarked (line_at b b.at)) width]
+	b.at += 1
+	isText !(is_blank (lines.0 or ""))
+	fence fence_of (lines.0 or "")
+	while b.at < b.lines.len
+		line line_at b b.at
+		if is_blank line
+			// An item that begins with an empty line ends with the second one.
+			if lines.len == 1 and (is_blank (lines.0 or ""))
+				break
+			lines add ""
+			isText = false
+		elif (indent_of line) >= width
+			inside cut_indent line width
+			mark fence_of inside
+			if fence.is_empty
+				fence = mark clone
+			elif mark starts fence
+				fence clear
+			isText = !(is_start inside) or (mark_of inside).is_some
+			lines add inside:own
+		elif isText and fence.is_empty and !(is_start line) and (mark_of line).is_none
+			lines add line.trim_start
+		else
+			break
+		b.at += 1
+	ret lines
+
+// The line with spaces in place of the mark of an item.
+fn unmarked line(str) -> str
+	match mark_of line
+		some mark
+			said line.trim_start
+			size 1
+			if !(is_all mark.sign "-*+")
+				size = said.bytes - ((said trim_start DIGITS).bytes) + 1
+			ret "{" " repeat ((indent_of line) + size)}{said cut size said.bytes or ""}"
+		none -> ret line clone
+
+fn read_list b(Blocks):mut first(Mark) page(Page) depth(int)
+	items(list<list<str>>) []
+	isLoose false
+	while b.at < b.lines.len
+		line line_at b b.at
+		if is_rule line
+			break
+		width 0
+		match mark_of line
+			some mark
+				if mark.sign == first.sign
+					width = mark.width
+			none -> pass
+		if width == 0
+			break
+		lines read_item b:mut width
+		// Empty lines at the end are between the items, not in them.
+		gap 0
+		while lines.len > 1 and (is_blank (lines get_clone (lines.len - 1) or ""))
+			drop lines.pop
+			gap += 1
+		if has_gap lines
+			isLoose = true
+		items add lines:own
+		if gap > 0 and b.at < b.lines.len
+			match mark_of (line_at b b.at)
+				some mark
+					if mark.sign == first.sign and !(is_rule (line_at b b.at))
+						isLoose = true
+				none -> pass
+	tag "ul"
+	start ""
+	if !(is_all first.sign "-*+")
+		tag = "ol"
+		if first.number != 1
+			start = " start=\"{first.number}\""
+	b.out add "<{tag}{start}>\n"
+	for lines:ref in items
+		box_ ""
+		rest lines clone
+		head rest get_clone 0 or ""
+		for form in ["[ ] ", "[x] ", "[X] "]
+			if head starts form
+				box_ = "<input type=\"checkbox\" disabled> "
+				if form != "[ ] "
+					box_ = "<input type=\"checkbox\" checked disabled> "
+				rest set_at:safe 0 (head cut 4 head.bytes or "") or unit
+		inside blocks rest page (depth + 1)
+		if isLoose
+			inside = loose inside
+		else
+			inside = tight inside
+		if isLoose and !box_.is_empty and (inside starts "<p>")
+			inside = "<p>{box_}{inside cut 3 inside.bytes or ""}"
+			box_ clear
+		b.out add "<li>{box_}{inside}</li>\n"
+	b.out add "</{tag}>\n"
+
+// Whether there is an empty line between two blocks of an item, outside of its code and its own lists.
+fn has_gap lines(list<str>) -> bool
+	fence ""
+	isAfterGap false
+	for line:ref in lines
+		mark fence_of line
+		if !fence.is_empty
+			if mark starts fence
+				fence clear
+			next
+		if is_blank line
+			isAfterGap = true
+			next
+		if isAfterGap and (indent_of line) == 0
+			ret true
+		isAfterGap = false
+		fence = mark:own
+	ret false
+
+TIGHT:const "\u{1}"
+
+// Paragraphs of a list without empty lines lose their tags. They are marked with a sign that no text has, so that those
+// of a quote or another list inside stay as they are.
+fn tight html(str) -> str
+	ret ((html replace "<p>{TIGHT}" "") replace "{TIGHT}</p>\n" "\n").trim_end
+
+fn loose html(str) -> str
+	ret html replace TIGHT ""
+
+fn read_table b(Blocks):mut aligns(list<str>) page(Page)
+	b.out add "<table>\n<thead>\n{row_of (line_at b b.at) aligns "th" page}</thead>\n"
+	b.at += 2
+	rows ""
+	while b.at < b.lines.len and !(is_blank (line_at b b.at)) and !(is_start (line_at b b.at))
+		rows add (row_of (line_at b b.at) aligns "td" page)
+		b.at += 1
+	if !rows.is_empty
+		rows = "<tbody>\n{rows}</tbody>\n"
+	b.out add "{rows}</table>\n"
+
+fn read_paragraph b(Blocks):mut page(Page)
+	lines(list<str>) []
+	while b.at < b.lines.len
+		line line_at b b.at
+		if is_blank line
+			break
+		if !lines.is_empty
+			said line.trim
+			if (indent_of line) <= 3 and ((is_all said "=") or (is_all said "-"))
+				level 1
+				if said starts "-"
+					level = 2
+				b.at += 1
+				b.out add "<h{level}>{inline (lines join "\n").trim page}</h{level}>\n"
+				ret
+			if is_start line
+				break
+		lines add line.trim_start
+		b.at += 1
+	b.out add "<p>{TIGHT}{inline (lines join "\n").trim_end page}{TIGHT}</p>\n"
+
+fn blocks lines(list<str>) page(Page) depth(int) -> str
+	b Blocks (lines clone) 0 ""
+	while b.at < b.lines.len
+		line line_at b b.at
+		if is_blank line
+			b.at += 1
+			next
+		level heading_of line
+		aligns(list<str>) []
+		if line has "|"
+			aligns = aligns_of (line_at b (b.at + 1))
+			if aligns.len != (cells_of line).len
+				aligns clear
+		if (indent_of line) >= 4
+			read_indented b:mut
+		elif level > 0
+			b.out add "<h{level}>{inline (heading_text line) page}</h{level}>\n"
+			b.at += 1
+		elif is_rule line
+			b.out add "<hr>\n"
+			b.at += 1
+		elif !(fence_of line).is_empty
+			read_code b:mut
+		elif depth < _DEEPEST and (line.trim_start starts ">")
+			read_quote b:mut page depth
+		elif depth < _DEEPEST and (mark_of line).is_some
+			match mark_of line
+				some mark -> read_list b:mut mark page depth
+				none -> pass
+		elif depth == 0 and (definition_of line).is_some
+			b.at += 1
+		elif !aligns.is_empty
+			read_table b:mut aligns page
+		else
+			read_paragraph b:mut page
+	ret b.out clone
+
+// The definitions of the text: they may stand after the links that use them.
+fn links_of lines(list<str>) -> map<str, Target>
+	links(map<str, Target>)
+	fence ""
+	isStart true
+	for line:ref in lines
+		mark fence_of line
+		if !fence.is_empty
+			if mark starts fence
+				fence clear
+			next
+		if !mark.is_empty
+			fence = mark:own
+			isStart = true
+			next
+		found(option<tuple<str, Target>>) none
+		if isStart
+			found = definition_of line
+		match found
+			some one
+				if !(links has one.0)
+					links set (one.0 clone) (one.1 clone)
+			none -> isStart = (is_blank line) or (heading_of line) > 0 or (is_rule line)
+	ret links
+
+// The text as HTML: a row of blocks without `<html>` and `<body>` around them. `rel` is put into every link; for texts
+// of visitors take "nofollow ugc".
+fn:pub to_html source(str) rel(str) "" -> str
+	lines(list<str>) []
+	for line:ref in ((source replace "\r\n" "\n") replace "\r" "\n") split "\n"
+		lines add ((line replace "\u{0}" "\u{FFFD}") replace TIGHT "\u{FFFD}")
+	page Page (links_of lines) (rel clone)
+	ret loose (blocks lines page 0)
+
+// The words alone, without marks: for a description, a preview or a search. One line for every block.
+fn:pub to_text source(str) -> str
+	html without_tags (to_html source)
+	for pair in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&amp;", "&")]
+		html = html replace pair.0 pair.1
+	lines(list<str>) []
+	for line:ref in html split "\n"
+		if !(is_blank line)
+			lines add line.trim
+	ret lines join "\n"
+
+fn expect_all pairs(list<tuple<str, str>>)
+	for pair:ref in pairs
+		made to_html pair.0
+		if made != pair.1
+			print "{pair.0}\n---\n{made}\n--- not\n{pair.1}"
+			assert false
+
+test "blocks"
+	expect_all [
+		("", ""),
+		("one\ntwo\n\nthree", "<p>one\ntwo</p>\n<p>three</p>\n"),
+		("# One #\n## Two\n####### seven\n#none\nTitle\n===\nSecond\n---", "<h1>One</h1>\n<h2>Two</h2>\n<h1>####### seven\n#none\nTitle</h1>\n<h2>Second</h2>\n"),
+		("***\n- - -\n___", "<hr>\n<hr>\n<hr>\n"),
+		("```js\nif (a < b) {{}}\n\n  x\n```\nafter", "<pre><code class=\"language-js\">if (a &lt; b) {{}}\n\n  x\n</code></pre>\n<p>after</p>\n"),
+		("~~~\n```\n~~~~", "<pre><code>```\n</code></pre>\n"),
+		("```\nnever closed", "<pre><code>never closed\n</code></pre>\n"),
+		("    a\n\n      b\n\nc", "<pre><code>a\n\n  b\n</code></pre>\n<p>c</p>\n"),
+		("> one\ntwo\n> > three\n\nfour", "<blockquote>\n<p>one\ntwo</p>\n<blockquote>\n<p>three</p>\n</blockquote>\n</blockquote>\n<p>four</p>\n"),
+	]
+
+test "lists"
+	expect_all [
+		("- a\n- b\n  - c\n- d", "<ul>\n<li>a</li>\n<li>b\n<ul>\n<li>c</li>\n</ul></li>\n<li>d</li>\n</ul>\n"),
+		("3. a\n4. b", "<ol start=\"3\">\n<li>a</li>\n<li>b</li>\n</ol>\n"),
+		("- a\n\n- b", "<ul>\n<li><p>a</p>\n</li>\n<li><p>b</p>\n</li>\n</ul>\n"),
+		("- a\n\n  b\n- c", "<ul>\n<li><p>a</p>\n<p>b</p>\n</li>\n<li><p>c</p>\n</li>\n</ul>\n"),
+		("- a\n* b", "<ul>\n<li>a</li>\n</ul>\n<ul>\n<li>b</li>\n</ul>\n"),
+		("1. a\n\n   ```\n   x\n\n   y\n   ```", "<ol>\n<li><p>a</p>\n<pre><code>x\n\ny\n</code></pre>\n</li>\n</ol>\n"),
+		("- [ ] do\n- [x] done", "<ul>\n<li><input type=\"checkbox\" disabled> do</li>\n<li><input type=\"checkbox\" checked disabled> done</li>\n</ul>\n"),
+		("text\n14. not a list\n- a list", "<p>text\n14. not a list</p>\n<ul>\n<li>a list</li>\n</ul>\n"),
+		("-\n- a", "<ul>\n<li></li>\n<li>a</li>\n</ul>\n"),
+	]
+
+test "marks in a line"
+	expect_all [
+		("*a* **b** ***c*** _d_ __e__", "<p><em>a</em> <strong>b</strong> <em><strong>c</strong></em> <em>d</em> <strong>e</strong></p>\n"),
+		("snake_case_name 2 * 3 * 4 **", "<p>snake_case_name 2 * 3 * 4 **</p>\n"),
+		("**a *b* c** *(**x**)*", "<p><strong>a <em>b</em> c</strong> <em>(<strong>x</strong>)</em></p>\n"),
+		("*a **b* c**", "<p><em>a <em><em>b</em> c</em></em></p>\n"),
+		("**foo*", "<p>*<em>foo</em></p>\n"),
+		("~~gone~~ ~x~ ~~~no~~~", "<p><del>gone</del> <del>x</del> ~~~no~~~</p>\n"),
+		("`a*b*` ``x ` y`` `no", "<p><code>a*b*</code> <code>x ` y</code> `no</p>\n"),
+		("a  \nb\\\nc", "<p>a<br>\nb<br>\nc</p>\n"),
+		("\\*a\\* \\d &copy; &#169; & &nope", "<p>*a* \\d &copy; &#169; &amp; &amp;nope</p>\n"),
+		("*привет*, «**мир**»", "<p><em>привет</em>, «<strong>мир</strong>»</p>\n"),
+	]
+
+test "links and pictures"
+	expect_all [
+		("[a](/x \"t\") [b *c*](<https://e.com/a b>) ![d *e*](i.png)", "<p><a href=\"/x\" title=\"t\">a</a> <a href=\"https://e.com/a%20b\">b <em>c</em></a> <img src=\"i.png\" alt=\"d e\"></p>\n"),
+		("[a][Ref] [ref][] [ref] [nope]\n\n[ref]: https://e.com/ 'T'", "<p><a href=\"https://e.com/\" title=\"T\">a</a> <a href=\"https://e.com/\" title=\"T\">ref</a> <a href=\"https://e.com/\" title=\"T\">ref</a> [nope]</p>\n"),
+		("[a [b](/b) c](/d)", "<p>[a <a href=\"/b\">b</a> c](/d)</p>\n"),
+		("[![x](i.png)](/y)", "<p><a href=\"/y\"><img src=\"i.png\" alt=\"x\"></a></p>\n"),
+		("*[a*](/b)", "<p>*<a href=\"/b\">a*</a></p>\n"),
+		("[a](/b(c)d) [a](b c)", "<p><a href=\"/b(c)d\">a</a> [a](b c)</p>\n"),
+		("<https://e.com/?a=1&b> <ann@e.com> <b>", "<p><a href=\"https://e.com/?a=1&amp;b\">https://e.com/?a=1&amp;b</a> <a href=\"mailto:ann@e.com\">ann@e.com</a> &lt;b&gt;</p>\n"),
+		("see https://e.com/a_b_c. (http://e.com/x) xhttp://e.com", "<p>see <a href=\"https://e.com/a_b_c\">https://e.com/a_b_c</a>. (<a href=\"http://e.com/x\">http://e.com/x</a>) xhttp://e.com</p>\n"),
+	]
+
+test "tables"
+	expect_all [
+		("| a | b |\n|---|:-:|\n| 1 | `x\\|y` |\n| 2 |", "<table>\n<thead>\n<tr><th>a</th><th style=\"text-align:center\">b</th></tr>\n</thead>\n<tbody>\n<tr><td>1</td><td style=\"text-align:center\"><code>x|y</code></td></tr>\n<tr><td>2</td><td style=\"text-align:center\"></td></tr>\n</tbody>\n</table>\n"),
+		("a | b\n---:|---\n\nc", "<table>\n<thead>\n<tr><th style=\"text-align:right\">a</th><th>b</th></tr>\n</thead>\n</table>\n<p>c</p>\n"),
+		("a | b\n---\nc", "<h2>a | b</h2>\n<p>c</p>\n"),
+	]
+
+test "nothing dangerous gets through"
+	expect_all [
+		("<script>alert(1)</script>", "<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>\n"),
+		("<img src=x onerror=alert(1)>", "<p>&lt;img src=x onerror=alert(1)&gt;</p>\n"),
+		("[a](javascript:alert(1)) [b](JaVa\\script:x) [c](<java\tscript:x>) [d](data:text/html,x) [e](vbscript:x)", "<p><a href=\"\">a</a> <a href=\"\">b</a> <a href=\"\">c</a> <a href=\"\">d</a> <a href=\"\">e</a></p>\n"),
+		("[a](javascript&#58;alert(1)) [b](\u{1}javascript:x) [c](//e.com/a:b) [d](?a:b)", "<p><a href=\"javascript&amp;#58;alert(1)\">a</a> <a href=\"\">b</a> <a href=\"//e.com/a:b\">c</a> <a href=\"?a:b\">d</a></p>\n"),
+		("<javascript:alert(1)> ![x](javascript:x)", "<p>&lt;javascript:alert(1)&gt; <img src=\"\" alt=\"x\"></p>\n"),
+		("[a](/\"onmouseover=\"x) ![\" onerror=\"x](y) [a](/ \"\\\"><script>\")", "<p><a href=\"/&quot;onmouseover=&quot;x\">a</a> <img src=\"y\" alt=\"&quot; onerror=&quot;x\"> <a href=\"/\" title=\"&quot;&gt;&lt;script&gt;\">a</a></p>\n"),
+		("```\"><script>\nx\n```", "<pre><code class=\"language-&quot;&gt;&lt;script&gt;\">x\n</code></pre>\n"),
+		("a\u{0}b \u{1}", "<p>a�b �</p>\n"),
+	]
+
+test "rel"
+	assert (to_html "[a](/b) <https://e.com>" "nofollow ugc") == "<p><a href=\"/b\" rel=\"nofollow ugc\">a</a> <a href=\"https://e.com\" rel=\"nofollow ugc\">https://e.com</a></p>\n"
+
+test "the words alone"
+	assert (to_text "# Hi\n\nA *bold* <b> & [link](/x)\n\n- one\n- two") == "Hi\nA bold <b> & link\none\ntwo"
+
+test "a text cannot hang it"
+	for piece in ["[", "*a ", "> ", "- ", "`a``", "[a](", "**a _b ", "<", "![", "&", "a*b_", "|", "[a]: ", "~a "]
+		drop (to_html (piece repeat 2000))
+	assert ((to_html ("> " repeat 100)) has "<blockquote>")

@@ -1,0 +1,1345 @@
+// Elementary functions, vectors, noise and a generator with a seed. The elementary functions follow fdlibm (Sun
+// Microsystems, 1993) and its descendants; nothing here calls the C library. `abs`, `floor`, `ceil`, `round`,
+// `min`, `max`, `clamp`, `is_nan` and `is_finite` of numbers are known without this module.
+
+pi:const:pub 3.141592653589793
+tau:const:pub 6.283185307179586
+e:const:pub 2.718281828459045
+inf:const:pub _bit_cast<float, u64> 0x7FF0000000000000
+nan:const:pub _bit_cast<float, u64> 0x7FF8000000000000
+
+_LN2:const 6.93147180559945286227e-01
+// The first bits of ln 2, so that k · _LN2_HIGH is exact, and the rest of it.
+_LN2_HIGH:const 6.93147180369123816490e-01
+_LN2_LOW:const 1.90821492927058770002e-10
+_HALF_PI:const 1.5707963267948966
+_HALF_PI_LOW:const 6.12323399573676603587e-17
+
+// The upper half of the bits: the sign, the exponent and the first digits.
+fn:inline _high x(float) -> int
+	ret _cast<int, u64> (_shr (_bit_cast<u64, float> x) 32)
+
+// The number without the lower half of its bits: products of two such numbers are exact.
+fn:inline _cut x(float) -> float
+	ret _bit_cast<float, u64> (_and (_bit_cast<u64, float> x) 0xFFFFFFFF00000000)
+
+// 2^k for a k from -1022 to 1023.
+fn:inline _two_to k(int) -> float
+	ret _bit_cast<float, u64> (_shl (_cast<u64, int> (k + 1023)) 52)
+
+// x · 2^k, rounded once.
+fn _scale x(float) k(int) -> float
+	if k > 1023
+		ret x * (_two_to 1023) * (_two_to ((k - 1023) min 1023))
+	if k < -1022
+		ret x * (_two_to ((k + 969) max -1022)) * (_two_to -969)
+	ret x * (_two_to k)
+
+fn:pub is_inf x(float) -> bool
+	ret (_abs x) == inf
+
+fn:pub trunc x(float) -> float
+	ret _trunc x
+
+// What stands above the nearest whole number below: from 0 to 1, without 1.
+fn:pub fract x(float) -> float
+	ret (x - (_floor x)) min 0.9999999999999999
+
+fn:pub sign x(int) -> int
+	if x > 0
+		ret 1
+	if x < 0
+		ret -1
+	ret 0
+
+// Zero and NaN stay what they are.
+fn:pub sign x(float) -> float
+	if x > 0.0
+		ret 1.0
+	if x < 0.0
+		ret -1.0
+	ret x
+
+// From `a` at 0 to `b` at 1.
+fn:pub lerp a(float) b(float) t(float) -> float
+	ret a * (1.0 - t) + b * t
+
+fn:pub degrees angle(float) -> float
+	ret angle * 57.29577951308232
+
+fn:pub radians angle(float) -> float
+	ret angle * 0.017453292519943295
+
+fn:pub:track gcd a(int) b(int) -> int
+	one a
+	two b
+	while two != 0
+		rest 0
+		if two != -1
+			rest = one % two
+		one = two
+		two = rest
+	ret one abs
+
+fn:pub:track lcm a(int) b(int) -> int
+	if a == 0 or b == 0
+		ret 0
+	ret (a / (gcd a b) * b) abs
+
+fn:pub sqrt x(float) -> float
+	ret _sqrt x
+
+fn:pub cbrt x(float) -> float
+	size _abs x
+	if size == 0.0 or size == inf or x != x
+		ret x
+	near 0.0
+	if size < 2.2250738585072014e-308
+		near = _bit_cast<float, u64> (_shl (_cast<u64, int> ((_high (size * 18014398509481984.0)) / 3 + 696219795)) 32)
+	else
+		near = _bit_cast<float, u64> (_shl (_cast<u64, int> ((_high size) / 3 + 715094163)) 32)
+	r near * near * (near / size)
+	near = near * (1.87595182427177009643 + r * (-1.88497979543377169875 + r * 1.621429720105354466140) + r * r * r * (-0.758397934778766047437 + r * 0.145996192886612446982))
+	// 23 bits, so that the square is exact, and one step of Newton.
+	near = _bit_cast<float, u64> (_and ((_bit_cast<u64, float> near) + 0x80000000) 0xFFFFFFFFC0000000)
+	off size / (near * near)
+	ret _copysign (near + near * ((off - near) / (near + near + off))) x
+
+// The square of a number in two parts.
+fn:inline _square x(float) -> float, float
+	wide x * 134217729.0
+	high x - wide + wide
+	low x - high
+	whole x * x
+	ret whole, high * high - whole + 2.0 * high * low + low * low
+
+fn:pub hypot x(float) y(float) -> float
+	big (_abs x) max (_abs y)
+	small (_abs x) min (_abs y)
+	if (_abs x) == inf or (_abs y) == inf
+		ret inf
+	if x != x or y != y
+		ret nan
+	if small == 0.0 or big / small > 18446744073709551616.0
+		ret big + small
+	scale 1.0
+	if big > 6.7e153
+		scale = _two_to 700
+	elif small < 3.4e-136
+		scale = _two_to -700
+	back 1.0 / scale
+	bigSquare, bigRest _square (big * back)
+	smallSquare, smallRest _square (small * back)
+	ret scale * (_sqrt (smallRest + bigRest + smallSquare + bigSquare))
+
+// Binary digits of whole numbers of every width, as `value bit_and mask` and as `math.bit_and value mask`.
+
+// The digits of the number alone, without the copies of its sign above them.
+fn:inline _digits_of<T:_Int> value(T) -> u64
+	ret _and (_cast<u64, T> value) (_shr 0xFFFFFFFFFFFFFFFF (_cast<u64, int> (64 - _bits_of<T>)))
+
+impl<T:_Int> T
+	fn:pub bit_and self other(T) -> T
+		ret _and self other
+
+	fn:pub bit_or self other(T) -> T
+		ret _or self other
+
+	fn:pub bit_xor self other(T) -> T
+		ret _xor self other
+
+	fn:pub bit_not self -> T
+		ret _xor self (_cast<T, int> -1)
+
+	// The digits that do not fit are lost, without an overflow.
+	fn:pub:track shift_left self by(int) -> T
+		if by < 0 or by >= _bits_of<T>
+			_trap "shift_left: the shift is negative or not below the width of the number"
+		ret _shl self (_cast<T, int> by)
+
+	// A signed number keeps its sign: this is the division by 2^by, rounded down.
+	fn:pub:track shift_right self by(int) -> T
+		if by < 0 or by >= _bits_of<T>
+			_trap "shift_right: the shift is negative or not below the width of the number"
+		ret _shr self (_cast<T, int> by)
+
+	// Any number of steps: a full turn changes nothing, a negative one goes the other way.
+	fn:pub rotate_left self by(int) -> T
+		bits _digits_of self
+		left _cast<u64, int> (_and by (_bits_of<T> - 1))
+		right _cast<u64, int> (_and (_wrap_sub 0 by) (_bits_of<T> - 1))
+		ret _cast<T, u64> (_or (_shl bits left) (_shr bits right))
+
+	fn:pub rotate_right self by(int) -> T
+		ret self rotate_left (_wrap_sub 0 by)
+
+	fn:pub count_ones self -> int
+		ret _count_ones (_digits_of self)
+
+	// Of zero: the whole width.
+	fn:pub leading_zeros self -> int
+		ret (_leading_zeros (_digits_of self)) - (64 - _bits_of<T>)
+
+	fn:pub trailing_zeros self -> int
+		ret (_trailing_zeros (_digits_of self)) min _bits_of<T>
+
+fn:pub bit_and<T:_Int> a(T) b(T) -> T
+	ret a.bit_and b
+
+fn:pub bit_or<T:_Int> a(T) b(T) -> T
+	ret a.bit_or b
+
+fn:pub bit_xor<T:_Int> a(T) b(T) -> T
+	ret a.bit_xor b
+
+fn:pub bit_not<T:_Int> value(T) -> T
+	ret value.bit_not
+
+fn:pub:track shift_left<T:_Int> value(T) by(int) -> T
+	ret value.shift_left by
+
+fn:pub:track shift_right<T:_Int> value(T) by(int) -> T
+	ret value.shift_right by
+
+fn:pub rotate_left<T:_Int> value(T) by(int) -> T
+	ret value.rotate_left by
+
+fn:pub rotate_right<T:_Int> value(T) by(int) -> T
+	ret value.rotate_right by
+
+fn:pub count_ones<T:_Int> value(T) -> int
+	ret value.count_ones
+
+fn:pub leading_zeros<T:_Int> value(T) -> int
+	ret value.leading_zeros
+
+fn:pub trailing_zeros<T:_Int> value(T) -> int
+	ret value.trailing_zeros
+
+// The upper 64 binary digits of the product, which takes 128 of them.
+fn:pub mul_high a(u64) b(u64) -> u64
+	ret _mul_high a b
+
+// `a * b + c`, rounded only once.
+fn:pub mul_add<T:_Float> a(T) b(T) c(T) -> T
+	ret _fma a b c
+
+// Powers and logarithms.
+
+// e^(high - low), where both together are at most half of ln 2.
+fn:inline _exp_near high(float) low(float) -> float
+	x high - low
+	xx x * x
+	c x - xx * (1.66666666666666019037e-01 + xx * (-2.77777777770155933842e-03 + xx * (6.61375632143793436117e-05 + xx * (-1.65339022054652515390e-06 + xx * 4.13813679705723846039e-08))))
+	ret 1.0 + (x * c / (2.0 - c) - low + high)
+
+fn:pub exp x(float) -> float
+	if x != x or x > 709.782712893383973096
+		ret x + inf
+	if x < -745.13321910194110842
+		ret 0.0
+	if (_abs x) < 3.7e-9
+		ret 1.0 + x
+	k _round (x * 1.44269504088896338700)
+	ret _scale (_exp_near (x - k * _LN2_HIGH) (k * _LN2_LOW)) (_cast<int, float> k)
+
+fn:pub exp2 x(float) -> float
+	if x != x or x >= 1024.0
+		ret x + inf
+	if x < -1075.0
+		ret 0.0
+	k _round x
+	left x - k
+	first _cut left
+	ret _scale (_exp_near (first * _LN2_HIGH) (-((left - first) * _LN2 + first * _LN2_LOW))) (_cast<int, float> k)
+
+// e^x - 1 without the loss of digits near zero.
+fn _expm1 x(float) -> float
+	size _abs x
+	if x != x or x > 709.782712893383973096
+		ret x + inf
+	if x < -39.0
+		ret -1.0
+	if size < 5.5e-17
+		ret x
+	k 0.0
+	if size > 0.34657359027997264
+		k = _round (x * 1.44269504088896338700)
+	high x - k * _LN2_HIGH
+	low k * _LN2_LOW
+	r high - low
+	c (high - r) - low
+	half 0.5 * r
+	rr r * half
+	p 1.0 + rr * (-3.33333333333331316428e-02 + rr * (1.58730158725481460165e-03 + rr * (-7.93650757867487942473e-05 + rr * (4.00821782732936239552e-06 + rr * -2.01099218183624371326e-07))))
+	t 3.0 - p * half
+	q rr * ((p - t) / (6.0 - r * t))
+	if k == 0.0
+		ret r - (r * q - rr)
+	q = r * (q - c) - c - rr
+	if k == -1.0
+		ret 0.5 * (r - q) - 0.5
+	if k == 1.0
+		if r < -0.25
+			ret -2.0 * (q - (r + 0.5))
+		ret 1.0 + 2.0 * (r - q)
+	power _cast<int, float> k
+	if power < 0 or power > 56
+		ret (_scale (r - q + 1.0) power) - 1.0
+	back _two_to (-power)
+	if power < 20
+		ret (r - q + (1.0 - back)) * (_two_to power)
+	ret (r - (q + back) + 1.0) * (_two_to power)
+
+// x = (1 + f) · 2^k with 1 + f between √½ and √2.
+fn:inline _split x(float) -> float, float
+	bits _bit_cast<u64, float> x
+	k 0
+	if x < 2.2250738585072014e-308
+		bits = _bit_cast<u64, float> (x * 18014398509481984.0)
+		k = -54
+	bits += 0x3FF0000000000000 - 0x3FE6A09E00000000
+	k += (_cast<int, u64> (_shr bits 52)) - 1023
+	bits = (_and bits 0xFFFFFFFFFFFFF) + 0x3FE6A09E00000000
+	ret (_bit_cast<float, u64> bits) - 1.0, _cast<float, int> k
+
+// ln(1 + f) = f - f²/2 + s · (f²/2 + this), s = f / (2 + f).
+fn:inline _log_rest s(float) -> float
+	z s * s
+	w z * z
+	even w * (3.999999999940941908e-01 + w * (2.222219843214978396e-01 + w * 1.531383769920937332e-01))
+	odd z * (6.666666666666735130e-01 + w * (2.857142874366239149e-01 + w * (1.818357216161805012e-01 + w * 1.479819860511658591e-01)))
+	ret even + odd
+
+// Zero, negative numbers, infinity and NaN.
+fn:cold _log_edge x(float) -> float
+	if x == 0.0
+		ret -inf
+	if x < 0.0
+		ret nan
+	ret x
+
+fn:pub ln x(float) -> float
+	if !(x > 0.0 and x < inf)
+		ret _log_edge x
+	f, k _split x
+	half 0.5 * f * f
+	s f / (2.0 + f)
+	ret s * (half + (_log_rest s)) + k * _LN2_LOW - half + f + k * _LN2_HIGH
+
+// ln(1 + f) in two parts, the first of which has only half of the digits.
+fn:inline _log_parts f(float) -> float, float
+	half 0.5 * f * f
+	s f / (2.0 + f)
+	high _cut (f - half)
+	ret high, f - high - half + s * (half + (_log_rest s))
+
+fn:pub log2 x(float) -> float
+	if !(x > 0.0 and x < inf)
+		ret _log_edge x
+	f, k _split x
+	high, low _log_parts f
+	first high * 1.44269504072144627571
+	second (low + high) * 1.67517131648865118353e-10 + low * 1.44269504072144627571
+	sum k + first
+	ret second + ((k - sum) + first) + sum
+
+fn:pub log10 x(float) -> float
+	if !(x > 0.0 and x < inf)
+		ret _log_edge x
+	f, k _split x
+	high, low _log_parts f
+	first high * 4.34294481878168880939e-01
+	base k * 3.01029995663611771306e-01
+	second k * 3.69423907715893078616e-13 + (low + high) * 2.50829467116452752298e-11 + low * 4.34294481878168880939e-01
+	sum base + first
+	ret second + ((base - sum) + first) + sum
+
+fn:pub log x(float) base(float) -> float
+	if base == 2.0
+		ret log2 x
+	if base == 10.0
+		ret log10 x
+	ret (ln x) / (ln base)
+
+fn:pub pow x(float) y(float) -> float
+	if y == 0.0 or x == 1.0
+		ret 1.0
+	if x != x or y != y
+		ret nan
+	size _abs x
+	far _abs y
+	isWhole (_trunc y) == y
+	isOdd isWhole and far < 9007199254740992.0 and (_and (_cast<int, float> far) 1) == 1
+	if far == inf
+		if size == 1.0
+			ret 1.0
+		if (size > 1.0) == (y > 0.0)
+			ret inf
+		ret 0.0
+	if size == 0.0 or size == inf
+		found 0.0
+		if (size == 0.0) == (y < 0.0)
+			found = inf
+		if isOdd
+			ret _copysign found x
+		ret found
+	if x < 0.0 and !isWhole
+		ret nan
+	found _pow_near size y
+	if x < 0.0 and isOdd
+		ret -found
+	ret found
+
+// x^y for positive finite numbers: log₂ x is found in two parts, with more digits than a float has.
+fn _pow_near x(float) y(float) -> float
+	if y == 1.0
+		ret x
+	if y == 2.0
+		ret x * x
+	if y == 0.5
+		ret _sqrt x
+	if (_abs y) > 1e20
+		// Even the neighbour of 1 is out of range by now.
+		if x == 1.0
+			ret 1.0
+		if (x > 1.0) == (y > 0.0)
+			ret inf
+		ret 0.0
+	value x
+	n 0
+	if x < 2.2250738585072014e-308
+		value = x * 9007199254740992.0
+		n = -53
+	top _high value
+	n += top / 1048576 - 1023
+	digits top % 1048576
+	top = digits + 1072693248
+	base 1.0
+	isUpper false
+	if digits > 235662
+		if digits < 767610
+			isUpper = true
+			base = 1.5
+		else
+			n += 1
+			top -= 1048576
+	value = _bit_cast<float, u64> (_or (_shl (_cast<u64, int> top) 32) (_and (_bit_cast<u64, float> value) 0xFFFFFFFF))
+	// s = (value - base) / (value + base) in two parts.
+	u value - base
+	v 1.0 / (value + base)
+	s u * v
+	sHigh _cut s
+	middle 524288
+	if isUpper
+		middle += 262144
+	tHigh _bit_cast<float, u64> (_shl (_cast<u64, int> (top / 2 + 536870912 + middle)) 32)
+	tLow value - (tHigh - base)
+	sLow v * ((u - sHigh * tHigh) - sHigh * tLow)
+	ss s * s
+	r ss * ss * (5.99999999999994648725e-01 + ss * (4.28571428578550184252e-01 + ss * (3.33333329818377432918e-01 + ss * (2.72728123808534006489e-01 + ss * (2.30660745775561754067e-01 + ss * 2.06975017800338417784e-01)))))
+	r += sLow * (sHigh + s)
+	ss = sHigh * sHigh
+	tHigh = _cut (3.0 + ss + r)
+	tLow = r - ((tHigh - 3.0) - ss)
+	u = sHigh * tHigh
+	v = sLow * tHigh + tLow * s
+	pHigh _cut (u + v)
+	pLow v - (pHigh - u)
+	zHigh 9.61796700954437255859e-01 * pHigh
+	zLow -7.02846165095275826516e-09 * pHigh + pLow * 9.61796693925975554329e-01
+	baseHigh 0.0
+	if isUpper
+		zLow += 1.35003920212974897128e-08
+		baseHigh = 5.84962487220764160156e-01
+	t _cast<float, int> n
+	t1 _cut (zHigh + zLow + baseHigh + t)
+	t2 zLow - (((t1 - t) - baseHigh) - zHigh)
+	// y · log₂ x, also in two parts.
+	yHigh _cut y
+	pLow = (y - yHigh) * t1 + y * t2
+	pHigh = yHigh * t1
+	z pLow + pHigh
+	if z >= 1024.0
+		if z > 1024.0 or pLow + 8.0085662595372944372e-17 > z - pHigh
+			ret inf
+	if z <= -1075.0
+		if z < -1075.0 or pLow <= z - pHigh
+			ret 0.0
+	k _round z
+	pHigh -= k
+	t = _cut (pLow + pHigh)
+	u = t * 6.93147182464599609375e-01
+	v = (pLow - (t - pHigh)) * _LN2 + t * -1.90465429995776804525e-09
+	z = u + v
+	w v - (z - u)
+	t = z * z
+	c z - t * (1.66666666666666019037e-01 + t * (-2.77777777770155933842e-03 + t * (6.61375632143793436117e-05 + t * (-1.65339022054652515390e-06 + t * 4.13813679705723846039e-08))))
+	back z * c / (c - 2.0) - (w + z * w)
+	ret _scale (1.0 - (back - z)) (_cast<int, float> k)
+
+// Hyperbolic functions.
+
+// e^x / 2 where e^x itself is too big.
+fn _exp_half x(float) -> float
+	ret (exp (x - 1416.0996898839683)) * (_two_to 1021) * (_two_to 1021)
+
+fn:pub sinh x(float) -> float
+	size _abs x
+	if size < 3.7e-9 or x != x
+		ret x
+	found 0.0
+	if size < 1.0
+		t _expm1 size
+		found = 0.5 * (2.0 * t - t * t / (t + 1.0))
+	elif size < 709.782712893383973096
+		t _expm1 size
+		found = 0.5 * (t + t / (t + 1.0))
+	else
+		found = _exp_half size
+	ret _copysign found x
+
+fn:pub cosh x(float) -> float
+	size _abs x
+	if size < 0.6931471805599453
+		t _expm1 size
+		ret 1.0 + t * t / (2.0 * (1.0 + t))
+	if size < 709.782712893383973096
+		t exp size
+		ret 0.5 * (t + 1.0 / t)
+	ret _exp_half size
+
+fn:pub tanh x(float) -> float
+	size _abs x
+	if x != x or size < 1e-160
+		ret x
+	found 1.0
+	if size > 20.0
+		found = 1.0
+	elif size > 0.5493061443340549
+		found = 1.0 - 2.0 / ((_expm1 (2.0 * size)) + 2.0)
+	elif size > 0.25541281188299536
+		t _expm1 (2.0 * size)
+		found = t / (t + 2.0)
+	else
+		t _expm1 (-2.0 * size)
+		found = -t / (t + 2.0)
+	ret _copysign found x
+
+// Trigonometry. An angle becomes a quarter of the circle, counted from the axis, and what is left of it in two parts.
+
+struct:copy _Turn
+	quarter(int)
+	rest(float)
+	more(float)
+
+fn:inline _turn x(float) -> _Turn
+	if (_abs x) <= 0.7853981633974483
+		ret _Turn 0 x 0.0
+	if (_abs x) < 1647099.0
+		ret _turn_near x
+	ret _turn_far x
+
+// π/2 is taken away in pieces of 33 bits, as many of them as the lost digits ask for.
+fn _turn_near x(float) -> _Turn
+	k _round (x * 6.36619772367581382433e-01)
+	r x - k * 1.57079632673412561417
+	w k * 6.07710050650619224932e-11
+	rest r - w
+	power (_high (_abs x)) / 1048576
+	if power - (_high (_abs rest)) / 1048576 > 16
+		t r
+		w = k * 6.07710050630396597660e-11
+		r = t - w
+		w = k * 2.02226624879595063154e-21 - ((t - r) - w)
+		rest = r - w
+		if power - (_high (_abs rest)) / 1048576 > 49
+			t = r
+			w = k * 2.02226624871116645580e-21
+			r = t - w
+			w = k * 8.47842766036889956997e-32 - ((t - r) - w)
+			rest = r - w
+	ret _Turn (_cast<int, float> k) rest ((r - rest) - w)
+
+// The binary digits of 1/2π, six in a character counted from "0".
+_CIRCLE:const raw ":;iPfi>A1DYo2MGdODdgL3KHYFI?4>@@OiAHj_N^lEQ]bA^>T9=d^06BBkZ2M6B7?hMjaba:JLnj88emBjkA8CYW70V]5mn@CVAeSV3DcWdW8AORkgi:3\On9OogPFH3nl_4H]J2VdOKCIncbO;2KM?ASmVWUoZ;GDW^\O[iO5k?@LimhYBT^Y[nena7heM25H3<4KlNf^[l"
+
+// 64 of these digits after the first `from`; what stands before the point is zero.
+fn _circle from(int) -> u64
+	found(u64) 0
+	at (from + 66) / 6 - 11
+	shift 64 + from - at * 6
+	for step in 0..11
+		place at + step
+		shift -= 6
+		if place >= 0
+			digit _six _CIRCLE place
+			if shift >= 0
+				found = _or found (_shl digit (_cast<u64, int> shift))
+			else
+				found = _or found (_shr digit (_cast<u64, int> (-shift)))
+	ret found
+
+// The way of Payne and Hanek: only those digits of 1/2π are multiplied that change the angle within the circle.
+fn:cold _turn_far x(float) -> _Turn
+	if (_abs x) == inf or x != x
+		ret _Turn 0 nan nan
+	bits _bit_cast<u64, float> (_abs x)
+	whole _or (_and bits 0xFFFFFFFFFFFFF) 0x10000000000000
+	power (_cast<int, u64> (_shr bits 52)) - 1075
+	a1 _circle power
+	a2 _circle (power + 64)
+	a3 _circle (power + 128)
+	// The part of the circle in 128 bits.
+	carry _mul_high whole a3
+	low _wrap_add (_wrap_mul whole a2) carry
+	high _wrap_add (_wrap_mul whole a1) (_mul_high whole a2)
+	if low < carry
+		high = _wrap_add high 1
+	quarter _cast<int, u64> (_shr ((_shr high 61) + 1) 1)
+	high = _or (_shl high 2) (_shr low 62)
+	low = _shl low 2
+	isNegative (_shr high 63) == 1
+	if isNegative
+		// Closer to the next axis: counted back from it.
+		high = _xor high 0xFFFFFFFFFFFFFFFF
+		low = _wrap_sub 0 low
+		if low == 0
+			high = _wrap_add high 1
+	zeros _leading_zeros high
+	if zeros > 0 and zeros < 64
+		high = _or (_shl high (_cast<u64, int> zeros)) (_shr low (_cast<u64, int> (64 - zeros)))
+		low = _shl low (_cast<u64, int> zeros)
+	scale _two_to (-zeros - 26)
+	first (_cast<float, u64> (_shr high 38)) * scale
+	second (_cast<float, u64> (_or (_shl high 26) (_shr low 38))) * scale * (_two_to -64)
+	rest (first + second) * _HALF_PI
+	more (((first * 1.5707963407039642 - rest) + first * -1.3909067614167116e-8) + second * 1.5707963407039642) + second * -1.3909067614167116e-8
+	if isNegative != (x < 0.0)
+		rest = -rest
+		more = -more
+	if x < 0.0
+		quarter = -quarter
+	ret _Turn quarter rest more
+
+fn:inline _sin_near x(float) more(float) -> float
+	z x * x
+	w z * z
+	r 8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04 + z * 2.75573137070700676789e-06) + z * w * (-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10)
+	v z * x
+	ret x - ((z * (0.5 * more - v * r) - more) - v * -1.66666666666666324348e-01)
+
+fn:inline _cos_near x(float) more(float) -> float
+	z x * x
+	w z * z
+	r z * (4.16666666666666019037e-02 + z * (-1.38888888888741095749e-03 + z * 2.48015872894767294178e-05)) + w * w * (-2.75573143513906633035e-07 + z * (2.08757232129817482790e-09 + z * -1.13596475577881948265e-11))
+	half 0.5 * z
+	one 1.0 - half
+	ret one + (((1.0 - one) - half) + (z * r - x * more))
+
+fn:pub sin x(float) -> float
+	if (_abs x) < 7e-9
+		ret x
+	turn _turn x
+	found 0.0
+	if (_and turn.quarter 1) == 0
+		found = _sin_near turn.rest turn.more
+	else
+		found = _cos_near turn.rest turn.more
+	if (_and turn.quarter 2) == 0
+		ret found
+	ret -found
+
+fn:pub cos x(float) -> float
+	turn _turn x
+	found 0.0
+	if (_and turn.quarter 1) == 0
+		found = _cos_near turn.rest turn.more
+	else
+		found = _sin_near turn.rest turn.more
+	if (_and (turn.quarter + 1) 2) == 0
+		ret found
+	ret -found
+
+fn:pub tan x(float) -> float
+	if (_abs x) < 7e-9
+		ret x
+	turn _turn x
+	isOdd (_and turn.quarter 1) == 1
+	a turn.rest
+	b turn.more
+	isBig (_abs a) >= 0.67434
+	isNegative a < 0.0
+	if isBig
+		if isNegative
+			a = -a
+			b = -b
+		a = (0.7853981633974483 - a) + (3.06161699786838301793e-17 - b)
+		b = 0.0
+	z a * a
+	w z * z
+	r 1.33333333333201242699e-01 + w * (2.18694882948595424599e-02 + w * (3.59207910759131235356e-03 + w * (5.88041240820264096874e-04 + w * (7.81794442939557092300e-05 + w * -1.85586374855275456654e-05))))
+	v z * (5.39682539762260521377e-02 + w * (8.86323982359930005737e-03 + w * (1.45620945432529025516e-03 + w * (2.46463134818469906812e-04 + w * (7.14072491382608190305e-05 + w * 2.590730518636337e-05)))))
+	s z * a
+	r = b + z * (s * (r + v) + b) + s * 3.33333333333334091986e-01
+	w = a + r
+	if isBig
+		one 1.0
+		if isOdd
+			one = -1.0
+		found one - 2.0 * (a + (r - w * w / (w + one)))
+		if isNegative
+			ret -found
+		ret found
+	if !isOdd
+		ret w
+	// -1 / (a + r) in two parts.
+	first _cut w
+	left r - (first - a)
+	back -1.0 / w
+	cut _cut back
+	ret cut + back * (1.0 + cut * first + cut * left)
+
+fn:inline _asin_part z(float) -> float
+	p z * (1.66666666666666657415e-01 + z * (-3.25565818622400915405e-01 + z * (2.01212532134862925881e-01 + z * (-4.00555345006794114027e-02 + z * (7.91534994289814532176e-04 + z * 3.47933107596021167570e-05)))))
+	q 1.0 + z * (-2.40339491173441421878 + z * (2.02094576023350569471 + z * (-6.88283971605453293030e-01 + z * 7.70381505559019352791e-02)))
+	ret p / q
+
+fn:pub asin x(float) -> float
+	size _abs x
+	if size >= 1.0 or x != x
+		if size == 1.0
+			ret x * _HALF_PI
+		ret nan
+	if size < 0.5
+		if size < 1e-9
+			ret x
+		ret x + x * (_asin_part (x * x))
+	z (1.0 - size) * 0.5
+	s _sqrt z
+	r _asin_part z
+	found 0.0
+	if size >= 0.975
+		found = _HALF_PI - (2.0 * (s + s * r) - _HALF_PI_LOW)
+	else
+		f _cut s
+		c (z - f * f) / (s + f)
+		found = 0.7853981633974483 - ((2.0 * s * r - (_HALF_PI_LOW - 2.0 * c)) - (0.7853981633974483 - 2.0 * f))
+	ret _copysign found x
+
+fn:pub acos x(float) -> float
+	size _abs x
+	if size >= 1.0 or x != x
+		if x == 1.0
+			ret 0.0
+		if x == -1.0
+			ret pi
+		ret nan
+	if size < 0.5
+		if size < 6e-18
+			ret _HALF_PI
+		ret _HALF_PI - (x - (_HALF_PI_LOW - x * (_asin_part (x * x))))
+	if x < 0.0
+		z (1.0 + x) * 0.5
+		s _sqrt z
+		ret 2.0 * (_HALF_PI - (s + ((_asin_part z) * s - _HALF_PI_LOW)))
+	z (1.0 - x) * 0.5
+	s _sqrt z
+	f _cut s
+	c (z - f * f) / (s + f)
+	ret 2.0 * (f + ((_asin_part z) * s + c))
+
+fn:pub atan x(float) -> float
+	size _abs x
+	if size >= 7.4e19
+		ret _copysign _HALF_PI x
+	if size < 7e-9 or x != x
+		ret x
+	high 0.0
+	low 0.0
+	t size
+	if size >= 2.4375
+		t = -1.0 / size
+		high = _HALF_PI
+		low = _HALF_PI_LOW
+	elif size >= 1.1875
+		t = (size - 1.5) / (1.0 + 1.5 * size)
+		high = 9.82793723247329054082e-01
+		low = 1.39033110312309984516e-17
+	elif size >= 0.6875
+		t = (size - 1.0) / (size + 1.0)
+		high = 0.7853981633974483
+		low = 3.06161699786838301793e-17
+	elif size >= 0.4375
+		t = (2.0 * size - 1.0) / (2.0 + size)
+		high = 4.63647609000806093515e-01
+		low = 2.26987774529616870924e-17
+	z t * t
+	w z * z
+	odd z * (3.33333333333329318027e-01 + w * (1.42857142725034663711e-01 + w * (9.09088713343650656196e-02 + w * (6.66107313738753120669e-02 + w * (4.97687799461593236017e-02 + w * 1.62858201153657823623e-02)))))
+	even w * (-1.99999999998764832476e-01 + w * (-1.11111104054623557880e-01 + w * (-7.69187620504482999495e-02 + w * (-5.83357013379057348645e-02 + w * -3.65315727442169155270e-02))))
+	ret _copysign (high - ((t * (odd + even) - low) - t)) x
+
+// The angle of the point (x, y): from -π to π. The height comes first, as everywhere.
+fn:pub atan2 y(float) x(float) -> float
+	if x != x or y != y
+		ret nan
+	isLeft (_shr (_bit_cast<u64, float> x) 63) == 1
+	far _abs x
+	high _abs y
+	found 0.0
+	if high == 0.0
+		if isLeft
+			found = pi
+	elif far == 0.0
+		found = _HALF_PI
+	elif far == inf
+		if high == inf
+			found = 0.7853981633974483
+		if isLeft
+			found = pi - found
+	elif high == inf or high / far > 1.8446744073709552e19
+		found = _HALF_PI
+	else
+		if !isLeft or high / far > 5.4e-20
+			found = atan (high / far)
+		if isLeft
+			found = pi - (found - 1.2246467991473532e-16)
+	ret _copysign found y
+
+// Vectors of f32. Operators work component by component; a product of the other kind is always named.
+struct:pub:copy vec2
+	x(f32):pub
+	y(f32):pub
+
+struct:pub:copy vec3
+	x(f32):pub
+	y(f32):pub
+	z(f32):pub
+
+struct:pub:copy vec4
+	x(f32):pub
+	y(f32):pub
+	z(f32):pub
+	w(f32):pub
+
+fn:inline _short x(float) -> f32
+	ret _cast<f32, float> x
+
+impl vec2
+	fn:inline _add self other(vec2) -> vec2
+		ret vec2 (self.x + other.x) (self.y + other.y)
+
+	fn:inline _sub self other(vec2) -> vec2
+		ret vec2 (self.x - other.x) (self.y - other.y)
+
+	fn:inline _mul self other(vec2) -> vec2
+		ret vec2 (self.x * other.x) (self.y * other.y)
+
+	fn:inline _mul self by(float) -> vec2
+		k _short by
+		ret vec2 (self.x * k) (self.y * k)
+
+	fn:inline _div self other(vec2) -> vec2
+		ret vec2 (self.x / other.x) (self.y / other.y)
+
+	fn:inline _div self by(float) -> vec2
+		k _short by
+		ret vec2 (self.x / k) (self.y / k)
+
+	fn:inline _neg self -> vec2
+		ret vec2 (-self.x) (-self.y)
+
+	fn:pub:inline dot self other(vec2) -> f32
+		ret self.x * other.x + self.y * other.y
+
+	// Counted in float, so that the squares neither overflow nor vanish.
+	fn:pub:inline length self -> f32
+		ret _short (_sqrt (self._wide self))
+
+	// The same direction with the length of 1; a zero vector stays zero.
+	fn:pub:inline normalize self -> vec2
+		size _sqrt (self._wide self)
+		if size == 0.0
+			ret self
+		ret vec2 (_short (self.x / size)) (_short (self.y / size))
+
+	fn:inline _wide self other(vec2) -> float
+		x(float) self.x
+		y(float) self.y
+		ret x * other.x + y * other.y
+
+impl vec3
+	fn:inline _add self other(vec3) -> vec3
+		ret vec3 (self.x + other.x) (self.y + other.y) (self.z + other.z)
+
+	fn:inline _sub self other(vec3) -> vec3
+		ret vec3 (self.x - other.x) (self.y - other.y) (self.z - other.z)
+
+	fn:inline _mul self other(vec3) -> vec3
+		ret vec3 (self.x * other.x) (self.y * other.y) (self.z * other.z)
+
+	fn:inline _mul self by(float) -> vec3
+		k _short by
+		ret vec3 (self.x * k) (self.y * k) (self.z * k)
+
+	fn:inline _div self other(vec3) -> vec3
+		ret vec3 (self.x / other.x) (self.y / other.y) (self.z / other.z)
+
+	fn:inline _div self by(float) -> vec3
+		k _short by
+		ret vec3 (self.x / k) (self.y / k) (self.z / k)
+
+	fn:inline _neg self -> vec3
+		ret vec3 (-self.x) (-self.y) (-self.z)
+
+	fn:pub:inline dot self other(vec3) -> f32
+		ret self.x * other.x + self.y * other.y + self.z * other.z
+
+	fn:pub:inline cross self other(vec3) -> vec3
+		ret vec3 (self.y * other.z - self.z * other.y) (self.z * other.x - self.x * other.z) (self.x * other.y - self.y * other.x)
+
+	fn:pub:inline length self -> f32
+		ret _short (_sqrt (self._wide self))
+
+	fn:pub:inline normalize self -> vec3
+		size _sqrt (self._wide self)
+		if size == 0.0
+			ret self
+		ret vec3 (_short (self.x / size)) (_short (self.y / size)) (_short (self.z / size))
+
+	fn:inline _wide self other(vec3) -> float
+		x(float) self.x
+		y(float) self.y
+		z(float) self.z
+		ret x * other.x + y * other.y + z * other.z
+
+impl vec4
+	fn:inline _add self other(vec4) -> vec4
+		ret vec4 (self.x + other.x) (self.y + other.y) (self.z + other.z) (self.w + other.w)
+
+	fn:inline _sub self other(vec4) -> vec4
+		ret vec4 (self.x - other.x) (self.y - other.y) (self.z - other.z) (self.w - other.w)
+
+	fn:inline _mul self other(vec4) -> vec4
+		ret vec4 (self.x * other.x) (self.y * other.y) (self.z * other.z) (self.w * other.w)
+
+	fn:inline _mul self by(float) -> vec4
+		k _short by
+		ret vec4 (self.x * k) (self.y * k) (self.z * k) (self.w * k)
+
+	fn:inline _div self other(vec4) -> vec4
+		ret vec4 (self.x / other.x) (self.y / other.y) (self.z / other.z) (self.w / other.w)
+
+	fn:inline _div self by(float) -> vec4
+		k _short by
+		ret vec4 (self.x / k) (self.y / k) (self.z / k) (self.w / k)
+
+	fn:inline _neg self -> vec4
+		ret vec4 (-self.x) (-self.y) (-self.z) (-self.w)
+
+	fn:pub:inline dot self other(vec4) -> f32
+		ret self.x * other.x + self.y * other.y + self.z * other.z + self.w * other.w
+
+	fn:pub:inline length self -> f32
+		ret _short (_sqrt (self._wide self))
+
+	fn:pub:inline normalize self -> vec4
+		size _sqrt (self._wide self)
+		if size == 0.0
+			ret self
+		ret vec4 (_short (self.x / size)) (_short (self.y / size)) (_short (self.z / size)) (_short (self.w / size))
+
+	fn:inline _wide self other(vec4) -> float
+		x(float) self.x
+		y(float) self.y
+		z(float) self.z
+		w(float) self.w
+		ret x * other.x + y * other.y + z * other.z + w * other.w
+
+impl Display for vec2
+	fn fmt self:ref out(str):mut
+		out add "({self.x}, {self.y})"
+
+impl Display for vec3
+	fn fmt self:ref out(str):mut
+		out add "({self.x}, {self.y}, {self.z})"
+
+impl Display for vec4
+	fn fmt self:ref out(str):mut
+		out add "({self.x}, {self.y}, {self.z}, {self.w})"
+
+// Four columns: `m.w` is the last of them, where a transform keeps its shift.
+struct:pub:copy mat4
+	x(vec4):pub
+	y(vec4):pub
+	z(vec4):pub
+	w(vec4):pub
+
+impl mat4
+	fn:pub identity -> mat4
+		ret mat4 (vec4 1.0 0.0 0.0 0.0) (vec4 0.0 1.0 0.0 0.0) (vec4 0.0 0.0 1.0 0.0) (vec4 0.0 0.0 0.0 1.0)
+
+	fn:inline _add self other(mat4) -> mat4
+		ret mat4 (self.x + other.x) (self.y + other.y) (self.z + other.z) (self.w + other.w)
+
+	fn:inline _sub self other(mat4) -> mat4
+		ret mat4 (self.x - other.x) (self.y - other.y) (self.z - other.z) (self.w - other.w)
+
+	fn:inline _mul self other(mat4) -> mat4
+		ret mat4 (self.x * other.x) (self.y * other.y) (self.z * other.z) (self.w * other.w)
+
+	fn:inline _mul self by(float) -> mat4
+		ret mat4 (self.x * by) (self.y * by) (self.z * by) (self.w * by)
+
+	fn:inline _div self other(mat4) -> mat4
+		ret mat4 (self.x / other.x) (self.y / other.y) (self.z / other.z) (self.w / other.w)
+
+	fn:inline _div self by(float) -> mat4
+		ret mat4 (self.x / by) (self.y / by) (self.z / by) (self.w / by)
+
+	fn:inline _neg self -> mat4
+		ret mat4 (-self.x) (-self.y) (-self.z) (-self.w)
+
+	fn:pub:inline matmul self other(vec4) -> vec4
+		ret self.x * other.x + self.y * other.y + self.z * other.z + self.w * other.w
+
+	// The transform that does `other` first and `self` after it.
+	fn:pub matmul self other(mat4) -> mat4
+		ret mat4 (self.matmul other.x) (self.matmul other.y) (self.matmul other.z) (self.matmul other.w)
+
+	fn:pub transpose self -> mat4
+		a self.x
+		b self.y
+		c self.z
+		d self.w
+		ret mat4 (vec4 a.x b.x c.x d.x) (vec4 a.y b.y c.y d.y) (vec4 a.z b.z c.z d.z) (vec4 a.w b.w c.w d.w)
+
+impl Display for mat4
+	fn fmt self:ref out(str):mut
+		out add "[{self.x}, {self.y}, {self.z}, {self.w}]"
+
+// Color as it is stored: sRGB, 0–255, and opacity.
+struct:pub:copy color
+	r(u8):pub
+	g(u8):pub
+	b(u8):pub
+	a(u8):pub 255
+
+// Color as light: only here may colors be added and mixed. Opacity is not multiplied in.
+struct:pub:copy color_linear
+	r(f32):pub
+	g(f32):pub
+	b(f32):pub
+	a(f32):pub 1.0
+
+fn _to_light part(u8) -> f32
+	c (_cast<float, u8> part) / 255.0
+	if c <= 0.04045
+		ret _short (c / 12.92)
+	ret _short (pow ((c + 0.055) / 1.055) 2.4)
+
+// From 0–1 to 0–255; what is out of range goes to the nearest end, NaN to 0.
+fn _to_byte part(float) -> u8
+	if !(part > 0.0)
+		ret 0
+	ret _cast<u8, int> (_cast<int, float> (_floor ((part min 1.0) * 255.0 + 0.5)))
+
+fn _from_light part(f32) -> u8
+	c(float) part
+	if c <= 0.0031308
+		ret _to_byte (c * 12.92)
+	ret _to_byte (1.055 * (pow (c min 1.0) (1.0 / 2.4)) - 0.055)
+
+impl color
+	fn:pub to_linear self -> color_linear
+		ret color_linear (_to_light self.r) (_to_light self.g) (_to_light self.b) (_short ((_cast<float, u8> self.a) / 255.0))
+
+impl color_linear
+	fn:pub to_srgb self -> color
+		ret color (_from_light self.r) (_from_light self.g) (_from_light self.b) (_to_byte self.a)
+
+	fn:inline _add self other(color_linear) -> color_linear
+		ret color_linear (self.r + other.r) (self.g + other.g) (self.b + other.b) (self.a + other.a)
+
+	fn:inline _sub self other(color_linear) -> color_linear
+		ret color_linear (self.r - other.r) (self.g - other.g) (self.b - other.b) (self.a - other.a)
+
+	fn:inline _mul self other(color_linear) -> color_linear
+		ret color_linear (self.r * other.r) (self.g * other.g) (self.b * other.b) (self.a * other.a)
+
+	fn:inline _mul self by(float) -> color_linear
+		k _short by
+		ret color_linear (self.r * k) (self.g * k) (self.b * k) (self.a * k)
+
+	fn:inline _div self by(float) -> color_linear
+		k _short by
+		ret color_linear (self.r / k) (self.g / k) (self.b / k) (self.a / k)
+
+impl Display for color
+	fn fmt self:ref out(str):mut
+		out add "({self.r}, {self.g}, {self.b}, {self.a})"
+
+impl Display for color_linear
+	fn fmt self:ref out(str):mut
+		out add "({self.r}, {self.g}, {self.b}, {self.a})"
+
+// Noise without a table: the lattice never repeats. Every kind goes from -1 to 1 and depends on the seed alone.
+struct:pub:copy Noise
+	key(u64)
+
+fn:inline _mix_bits value(u64) -> u64
+	a _wrap_mul (_xor value (_shr value 30)) 0xBF58476D1CE4E5B9
+	b _wrap_mul (_xor a (_shr a 27)) 0x94D049BB133111EB
+	ret _xor b (_shr b 31)
+
+fn:inline _fade t(float) -> float
+	ret t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+
+fn:inline _between a(float) b(float) t(float) -> float
+	ret a + t * (b - a)
+
+// One of eight directions of the length 1, multiplied by (x, y).
+fn:inline _slope hash(u64) x(float) y(float) -> float
+	kind _shr hash 61
+	a x
+	b y
+	if kind >= 4
+		a = (x + y) * 0.7071067811865476
+		b = (x - y) * 0.7071067811865476
+	found a
+	if (_and kind 1) == 1
+		found = b
+	if (_and kind 2) == 2
+		ret -found
+	ret found
+
+// One of the twelve directions to the edges of a cube, multiplied by (x, y, z).
+fn:inline _slope hash(u64) x(float) y(float) z(float) -> float
+	kind _mul_high hash 12
+	a x
+	b y
+	if kind >= 8
+		a = y
+		b = z
+	elif kind >= 4
+		b = z
+	if (_and kind 1) == 1
+		a = -a
+	if (_and kind 2) == 2
+		b = -b
+	ret a + b
+
+impl Noise
+	fn:pub new seed(int) -> Noise
+		ret Noise (_mix_bits (_wrap_add (_cast<u64, int> seed) 0x9E3779B97F4A7C15))
+
+	fn:inline _at_node self x(int) y(int) z(int) -> u64
+		a _wrap_mul (_cast<u64, int> x) 0x9E3779B97F4A7C15
+		b _wrap_mul (_cast<u64, int> y) 0xC2B2AE3D27D4EB4F
+		c _wrap_mul (_cast<u64, int> z) 0x165667B19E3779F9
+		ret _mix_bits (_xor self.key (_wrap_add (_wrap_add a b) c))
+
+	fn:inline _level self x(int) y(int) z(int) -> float
+		ret (_cast<float, i64> (_cast<i64, u64> (self._at_node x y z))) * 1.0842021724855044e-19
+
+	fn:pub value self x(float) y(float) -> float
+		i _cast<int, float> (_floor x)
+		j _cast<int, float> (_floor y)
+		u _fade (x - (_floor x))
+		v _fade (y - (_floor y))
+		i1 _wrap_add i 1
+		j1 _wrap_add j 1
+		low _between (self._level i j 0) (self._level i1 j 0) u
+		high _between (self._level i j1 0) (self._level i1 j1 0) u
+		ret _between low high v
+
+	fn:pub value self x(float) y(float) z(float) -> float
+		i _cast<int, float> (_floor x)
+		j _cast<int, float> (_floor y)
+		k _cast<int, float> (_floor z)
+		u _fade (x - (_floor x))
+		v _fade (y - (_floor y))
+		w _fade (z - (_floor z))
+		i1 _wrap_add i 1
+		j1 _wrap_add j 1
+		k1 _wrap_add k 1
+		a _between (self._level i j k) (self._level i1 j k) u
+		b _between (self._level i j1 k) (self._level i1 j1 k) u
+		c _between (self._level i j k1) (self._level i1 j k1) u
+		d _between (self._level i j1 k1) (self._level i1 j1 k1) u
+		ret _between (_between a b v) (_between c d v) w
+
+	fn:pub perlin self x(float) y(float) -> float
+		i _cast<int, float> (_floor x)
+		j _cast<int, float> (_floor y)
+		fx x - (_floor x)
+		fy y - (_floor y)
+		u _fade fx
+		i1 _wrap_add i 1
+		j1 _wrap_add j 1
+		low _between (_slope (self._at_node i j 0) fx fy) (_slope (self._at_node i1 j 0) (fx - 1.0) fy) u
+		high _between (_slope (self._at_node i j1 0) fx (fy - 1.0)) (_slope (self._at_node i1 j1 0) (fx - 1.0) (fy - 1.0)) u
+		ret _unit ((_between low high (_fade fy)) * 1.4142135623730951)
+
+	fn:pub perlin self x(float) y(float) z(float) -> float
+		i _cast<int, float> (_floor x)
+		j _cast<int, float> (_floor y)
+		k _cast<int, float> (_floor z)
+		fx x - (_floor x)
+		fy y - (_floor y)
+		fz z - (_floor z)
+		u _fade fx
+		v _fade fy
+		i1 _wrap_add i 1
+		j1 _wrap_add j 1
+		k1 _wrap_add k 1
+		a _between (_slope (self._at_node i j k) fx fy fz) (_slope (self._at_node i1 j k) (fx - 1.0) fy fz) u
+		b _between (_slope (self._at_node i j1 k) fx (fy - 1.0) fz) (_slope (self._at_node i1 j1 k) (fx - 1.0) (fy - 1.0) fz) u
+		c _between (_slope (self._at_node i j k1) fx fy (fz - 1.0)) (_slope (self._at_node i1 j k1) (fx - 1.0) fy (fz - 1.0)) u
+		d _between (_slope (self._at_node i j1 k1) fx (fy - 1.0) (fz - 1.0)) (_slope (self._at_node i1 j1 k1) (fx - 1.0) (fy - 1.0) (fz - 1.0)) u
+		ret _unit ((_between (_between a b v) (_between c d v) (_fade fz)) * 0.9649214285521907)
+
+	// Triangles instead of squares: cheaper and without a visible grid.
+	fn:pub simplex self x(float) y(float) -> float
+		skew (x + y) * 0.3660254037844386
+		wholeX _floor (x + skew)
+		wholeY _floor (y + skew)
+		i _cast<int, float> wholeX
+		j _cast<int, float> wholeY
+		back (wholeX + wholeY) * 0.21132486540518713
+		x0 x - wholeX + back
+		y0 y - wholeY + back
+		stepX 0
+		stepY 1
+		if x0 > y0
+			stepX = 1
+			stepY = 0
+		x1 x0 - (_cast<float, int> stepX) + 0.21132486540518713
+		y1 y0 - (_cast<float, int> stepY) + 0.21132486540518713
+		x2 x0 - 0.5773502691896257
+		y2 y0 - 0.5773502691896257
+		sum (_bump (x0 * x0 + y0 * y0)) * (_slope (self._at_node i j 0) x0 y0)
+		sum += (_bump (x1 * x1 + y1 * y1)) * (_slope (self._at_node (_wrap_add i stepX) (_wrap_add j stepY) 0) x1 y1)
+		sum += (_bump (x2 * x2 + y2 * y2)) * (_slope (self._at_node (_wrap_add i 1) (_wrap_add j 1) 0) x2 y2)
+		ret _unit (sum * 99.20433458271866)
+
+	fn:pub simplex self x(float) y(float) z(float) -> float
+		skew (x + y + z) * 0.3333333333333333
+		wholeX _floor (x + skew)
+		wholeY _floor (y + skew)
+		wholeZ _floor (z + skew)
+		i _cast<int, float> wholeX
+		j _cast<int, float> wholeY
+		k _cast<int, float> wholeZ
+		back (wholeX + wholeY + wholeZ) * 0.16666666666666666
+		x0 x - wholeX + back
+		y0 y - wholeY + back
+		z0 z - wholeZ + back
+		// The order of the axes: the first step goes along the longest, the second one along the two longest.
+		xy _one_if (x0 >= y0)
+		xz _one_if (x0 >= z0)
+		yz _one_if (y0 >= z0)
+		rankX xy + xz
+		rankY 1 - xy + yz
+		rankZ 2 - xz - yz
+		sum (_bump (x0 * x0 + y0 * y0 + z0 * z0)) * (_slope (self._at_node i j k) x0 y0 z0)
+		for corner in 1..3
+			stepX _one_if (rankX >= 3 - corner)
+			stepY _one_if (rankY >= 3 - corner)
+			stepZ _one_if (rankZ >= 3 - corner)
+			shift (_cast<float, int> corner) * 0.16666666666666666
+			x1 x0 - (_cast<float, int> stepX) + shift
+			y1 y0 - (_cast<float, int> stepY) + shift
+			z1 z0 - (_cast<float, int> stepZ) + shift
+			node self._at_node (_wrap_add i stepX) (_wrap_add j stepY) (_wrap_add k stepZ)
+			sum += (_bump (x1 * x1 + y1 * y1 + z1 * z1)) * (_slope node x1 y1 z1)
+		ret _unit (sum * 76.88075003181987)
+
+fn:inline _one_if value(bool) -> int
+	if value
+		ret 1
+	ret 0
+
+fn:inline _bump square(float) -> float
+	t (0.5 - square) max 0.0
+	ret t * t * t * t
+
+// Rounding may lead one step out of the range.
+fn:inline _unit x(float) -> float
+	ret (x min 1.0) max -1.0
+
+// The generator behind `rand` starts from here again: the same seed gives the same numbers.
+fn:pub seed value(int)
+	_seed (_cast<u64, int> value)
+
+// A generator of its own: the numbers depend on the seed alone. It is xoshiro256++ and keeps no secrets.
+struct:pub Rng
+	s0(u64)
+	s1(u64)
+	s2(u64)
+	s3(u64)
+
+impl Rng
+	fn:pub new seed(int) -> Rng
+		made Rng 0 0 0 0
+		made.seed seed
+		ret made
+
+	fn:pub seed self:mut value(int)
+		state _cast<u64, int> value
+		self.s0 = _mix_bits (_wrap_add state 0x9E3779B97F4A7C15)
+		self.s1 = _mix_bits (_wrap_add state 0x3C6EF372FE94F82A)
+		self.s2 = _mix_bits (_wrap_add state 0xDAA66D2C7DDF743F)
+		self.s3 = _mix_bits (_wrap_add state 0x78DDE6E5FD29F054)
+
+	// 64 random bits.
+	fn:pub next_u64 self:mut -> u64
+		made _wrap_add (_rotate (_wrap_add self.s0 self.s3) 23) self.s0
+		kept _shl self.s1 17
+		self.s2 = _xor self.s2 self.s0
+		self.s3 = _xor self.s3 self.s1
+		self.s1 = _xor self.s1 self.s2
+		self.s0 = _xor self.s0 self.s3
+		self.s2 = _xor self.s2 kept
+		self.s3 = _rotate self.s3 45
+		ret made
+
+	// A whole number from the range, both ends included.
+	fn:pub:track range self:mut among(range) -> int
+		if among.to < among.from
+			_trap "Rng.range: empty range"
+		size _wrap_add (_wrap_sub (_cast<u64, int> among.to) (_cast<u64, int> among.from)) 1
+		if size == 0
+			ret _cast<int, u64> self.next_u64
+		ret _wrap_add among.from (_cast<int, u64> (self._below size))
+
+	// Without the draws below the border every number is equally likely (Lemire).
+	fn _below self:mut size(u64) -> u64
+		drawn self.next_u64
+		if (_wrap_mul drawn size) < size
+			border (_wrap_sub 0 size) % size
+			while (_wrap_mul drawn size) < border
+				drawn = self.next_u64
+		ret _mul_high drawn size
+
+	// From 0 to 1, without 1.
+	fn:pub float self:mut -> float
+		ret (_cast<float, u64> (_shr self.next_u64 11)) * 1.1102230246251565e-16
+
+	fn:pub shuffle<T> self:mut items(list<T>):mut
+		at items.len
+		while at > 1
+			other _cast<int, u64> (self._below (_cast<u64, int> at))
+			at -= 1
+			a _at items.data at
+			b _at items.data other
+			kept _load a
+			_store a (_load b)
+			_store b kept
+
+	// `none` only when the list is empty.
+	fn:pub pick<T> self:mut items(list<T>):ref -> option<ref T>:ref<items>
+		if items.len == 0
+			ret none
+		ret some (_ref (_at items.data (_cast<int, u64> (self._below (_cast<u64, int> items.len)))))

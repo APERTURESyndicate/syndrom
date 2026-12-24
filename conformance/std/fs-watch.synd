@@ -1,0 +1,203 @@
+use std/fs
+use std/time
+use std/proc
+
+// The path with the separators of this system.
+fn own path(str):ref -> str
+	ret fs.join (path split "/")
+
+// `fs.watch` lives as long as the function that has started it; what happened before its first turn is not lost.
+
+// macOS tells only that something has become of a folder, and the watch compares what it finds with what was there: every
+// step needs a moment of its own to be seen.
+fn is_mac -> bool
+	ret fs.exists:safe "/System/Library/CoreServices" or false
+
+fn step
+	if is_mac
+		sleep 60
+
+fn:safe watch_src seen(chan<str>):own
+	removed:atomic 0
+	fs.watch "src" event
+		seen send:pass:safe "{event.path} ({event.kind})"
+		if event.kind == "removed"
+			removed += 1
+	write_file:pass:safe "src/a.txt" "x"
+	write_file:pass:safe "src/a.txt" "xy"
+	step
+	fs.move:pass:safe "src/a.txt" "src/b.txt"
+	step
+	fs.mkdir:pass:safe "src/ui"
+	step
+	write_file:pass:safe "src/ui/c.txt" "x"
+	step
+	fs.remove:pass:safe "src/b.txt"
+	i 0
+	while removed == 0 and i < 400
+		sleep 5
+		i += 1
+
+test:isolated "the block gets everything that happened from this line on, and ends together with the function"
+	fs.mkdir:pass "src"
+	seen chan<str> 100
+	watch_src:pass (seen clone)
+	write_file:pass:safe "src/late.txt" "x"
+	sleep 50
+	seen close
+	all(list<str>) []
+	// On a busy machine two writings may come one by one.
+	last ""
+	for line in seen
+		if line != last
+			all add (line clone)
+		last = line clone
+	wanted ["src/a.txt (created)", "src/a.txt (modified)", "src/b.txt (renamed)", "src/ui (created)", "src/ui/c.txt (created)", "src/ui/c.txt (modified)", "src/b.txt (removed)"]
+	assert all == (wanted map (fn line(str) => own line))
+
+fn:safe tell_later seen(chan<str>):own
+	fs.watch "src" event
+		path event.path clone
+		task
+			sleep 5
+			seen send:pass:safe path:own
+	write_file:pass:safe "src/a.txt" "x"
+	sleep 200
+
+test:isolated "a task started in the block lives while the watching goes on"
+	fs.mkdir:pass "src"
+	seen chan<str> 100
+	tell_later:pass (seen clone)
+	assert (seen recv:pass) == (own "src/a.txt")
+
+fn watch_missing -> str
+	said chan<str> 1
+	fs.watch "no" event
+		said send:safe "{event}" or unit
+		on_fail err
+			said send:safe (err.message clone) or unit
+	ret said recv:safe or "?"
+
+test:isolated "there is no folder: the reason comes to `on_fail`"
+	assert watch_missing starts "no: "
+
+fn:safe next_of w(fs.Watcher):own -> str
+	watcher w
+	change watcher wait:pass:safe
+	ret "{change}"
+
+test:isolated "a task waits for a change without holding a thread, and it can be cancelled"
+	fs.mkdir:pass "src"
+	w fs.watcher:pass:safe "src"
+	early task next_of w:own
+	sleep 20
+	write_file:pass:safe "src/a.txt" "x"
+	assert (await early or "?") == "created {own "src/a.txt"}"
+	idle fs.watcher:pass:safe "src"
+	late task next_of idle:own
+	sw time.start
+	assert (await late timeout 60).is_err
+	assert (sw elapsed_ms) < 2000.0
+	fs.remove_all:pass:safe "src"
+
+test:isolated "a rename is one event, leaving the folder is a removal"
+	fs.mkdir:pass "src"
+	fs.mkdir:pass "other"
+	write_file:pass:safe "src/a.txt" "x"
+	write_file:pass:safe "other/in.txt" "x"
+	w fs.watcher:pass:safe "src"
+	fs.move:pass:safe "src/a.txt" "src/b.txt"
+	change w wait:pass:safe
+	assert change.kind == "renamed"
+	assert change.path == (own "src/b.txt")
+	assert change.from == (own "src/a.txt")
+	assert "{change}" == "renamed {own "src/a.txt"} -> {own "src/b.txt"}"
+	fs.move:pass:safe "src/b.txt" "other/b.txt"
+	gone w wait:pass:safe
+	assert "{gone}" == "removed {own "src/b.txt"}"
+	fs.move:pass:safe "other/in.txt" "src/in.txt"
+	came w wait:pass:safe
+	assert "{came}" == "created {own "src/in.txt"}"
+	assert (w wait:pass:safe 30_ms).is_none
+
+test:isolated "identical changes in a row arrive once"
+	fs.mkdir:pass "src"
+	w fs.watcher:pass:safe "src"
+	i 0
+	while i < 20
+		write_file:pass:safe "src/a.txt" "{i}"
+		i += 1
+	assert "{w wait:pass:safe}" == "created {own "src/a.txt"}"
+	assert "{w wait:pass:safe}" == "modified {own "src/a.txt"}"
+	assert (w wait:pass:safe 30_ms).is_none
+
+test:isolated "nested folders only if asked for"
+	fs.mkdir:pass "src/deep"
+	w fs.watcher:pass:safe "src" false
+	write_file:pass:safe "src/deep/a.txt" "x"
+	assert (w wait:pass:safe 50_ms).is_none
+	write_file:pass:safe "src/a.txt" "x"
+	assert (w wait:pass:safe).path == (own "src/a.txt")
+
+test:isolated "too much at once: the overflow event, and watching goes on"
+	// There a folder is read again as a whole, so nothing is ever lost.
+	if is_mac
+		ret
+	fs.mkdir:pass "src"
+	w fs.watcher:pass:safe "src"
+	i 0
+	// Windows has room for so many bytes, and Linux for so many events.
+	limit read_file:safe "/proc/sys/fs/inotify/max_queued_events" or "1200"
+	count limit.trim.to_int:pass:safe
+	while i <= count
+		write_file:pass:safe "src/длинное имя, чтобы записи о нём заняли всё место {i % 1200}.txt" "x"
+		i += 1
+	lost false
+	loop
+		match w wait:pass:safe 200_ms
+			some change
+				if change.kind == "overflow"
+					assert change.path == "src"
+					lost = true
+			none -> break
+	assert lost
+	write_file:pass:safe "src/ещё.txt" "x"
+	loop
+		change w wait:pass:safe
+		if change.path == (own "src/ещё.txt")
+			break
+
+fn:safe told w(fs.Watcher):mut -> list<str>
+	all(list<str>) []
+	loop
+		match w wait:pass:safe 50_ms
+			some change -> all add "{change}"
+			none -> ret all
+
+fn:safe sh command(str)
+	(proc.shell:pass:safe command) require_success:pass:safe
+
+test:isolated "a link in place of a folder does not lead the watching outside"
+	if (own "a/b") == "a\\b"
+		ret
+	sh:pass "mkdir -p src/a/in out/in; touch out/in/keep"
+	w fs.watcher:pass:safe "src"
+	sh:pass "mv src/a gone; ln -s ../out src/a"
+	assert (told:pass w:mut) == ["removed src/a", "created src/a"]
+	sh:pass "echo 1 > out/in/x; echo 2 > gone/in/y; echo 3 > src/b"
+	assert (told:pass w:mut) == ["created src/b", "modified src/b"]
+	sh:pass "rm src/a; mv gone src/a; echo 4 > src/a/in/z"
+	assert (told:pass w:mut) == ["removed src/a", "created src/a", "created src/a/in/z", "modified src/a/in/z"]
+
+test:isolated "a name that is not text comes as overflow, and the folder with it goes on being watched"
+	// The disk of a Mac does not take such a name at all.
+	if (own "a/b") == "a\\b" or is_mac
+		ret
+	fs.mkdir:pass:safe "src"
+	w fs.watcher:pass:safe "src"
+	sh:pass "mkdir \"src/$(printf 'x\\377')\""
+	assert (told:pass w:mut) == ["overflow src"]
+	sh:pass "cd src/x*; echo 1 > in"
+	assert (told:pass w:mut) == ["overflow src"]
+	sh:pass "mv src/x* src/y; echo 2 > src/y/in"
+	assert (told:pass w:mut) == ["overflow src", "created src/y", "modified src/y/in"]

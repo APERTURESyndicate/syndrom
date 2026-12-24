@@ -1,0 +1,264 @@
+// The heads of the lines under `ui`; the blocks below them belong to the parser of statements.
+use std/text
+use diag
+use table
+use lex/token as tok
+use parse/ast
+use parse/cursor as cur
+use parse/expr
+use parse/elements
+use sema/closest
+
+fn wrong span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong "E7001" span message:own
+
+fn token_in code(tok.Code) line(ast.Line) at(int) -> tok.Token
+	if line.from + at < line.to
+		ret table.at code.tokens (line.from + at)
+	ret tok.Token tok.TokenKind.End tok.Sign.Nothing 0 0 0 line.span true
+
+fn word_of code(tok.Code) token(tok.Token) -> str
+	if token.kind == tok.TokenKind.End
+		ret ""
+	ret tok.text_of code token
+
+fn:pub is_capital name(str) -> bool
+	first name.0 or ""
+	ret first.is_upper
+
+fn is_assignment sign(tok.Sign) -> bool
+	match sign
+		tok.Sign.Assign -> ret true
+		tok.Sign.SetPlus -> ret true
+		tok.Sign.SetMinus -> ret true
+		tok.Sign.SetTimes -> ret true
+		tok.Sign.SetOver -> ret true
+		_ -> ret false
+
+fn may_follow token(tok.Token) -> bool
+	ret token.hasSpace and !(is_assignment token.sign) and token.sign != tok.Sign.Comma
+
+// `ui Name`, `ui:pub Name` with a block below. In a file without std/ui it is a component only when elements stand
+// below, so that `ui` stays a name like any other.
+fn:pub is_ui code(tok.Code) line(ast.Line) isUsed(bool) -> bool
+	after token_in code line 1
+	if after.kind == tok.TokenKind.End or !(cur.is_word code (token_in code line 0) "ui")
+		ret false
+	if after.sign == tok.Sign.Colon
+		if after.hasSpace
+			ret false
+	elif after.kind != tok.TokenKind.Id or !after.hasSpace
+		ret false
+	if isUsed
+		ret true
+	for child:ref in line.children
+		if is_tree_line code child
+			ret true
+	ret false
+
+// Whether the line is an element and not code: `row gap 8`, but `row = 5`, `row.x` and `row(int) 5` are code.
+fn:pub is_tree_line code(tok.Code) line(ast.Line) -> bool
+	word token_in code line 0
+	after token_in code line 1
+	if word.kind == tok.TokenKind.End
+		ret false
+	if is_component code line.from line.to
+		ret true
+	if !(elements.is_element (word_of code word))
+		ret false
+	if word.kind == tok.TokenKind.Kw
+		ret word.sign == tok.Sign.Select and after.kind != tok.TokenKind.End
+	ret word.kind == tok.TokenKind.Id and (after.kind == tok.TokenKind.End or (may_follow after))
+
+// `Inspector world` and `panels.Inspector world`: types are not called on a line of their own, so it can only be a
+// component.
+fn is_component code(tok.Code) from(int) to(int) -> bool
+	at from
+	while at + 2 < to and (cur.token_at code at).kind == tok.TokenKind.Id and (cur.token_at code (at + 1)).sign == tok.Sign.Dot and !(cur.token_at code (at + 2)).hasSpace
+		at += 2
+	if at >= to
+		ret false
+	name cur.token_at code at
+	if name.kind != tok.TokenKind.Id or !(is_capital (table.at code.names name.value))
+		ret false
+	if at + 1 >= to
+		ret true
+	after cur.token_at code (at + 1)
+	if after.hasSpace
+		ret may_follow after
+	ret after.sign == tok.Sign.Colon or after.sign == tok.Sign.Less
+
+fn is_outer code(tok.Code) from(int) at(int) -> bool
+	depth 0
+	for one in from..(at - 1)
+		match (cur.token_at code one).sign
+			tok.Sign.Open -> depth += 1
+			tok.Sign.OpenList -> depth += 1
+			tok.Sign.Close -> depth -= 1
+			tok.Sign.CloseList -> depth -= 1
+			_ -> pass
+	ret depth == 0
+
+// `lable "x" bold true` would be a variable and a strange error about it. Tags and lines below show what was meant.
+fn:pub expect_element code(tok.Code) line(ast.Line) -> result<unit, diag.Wrong>
+	word token_in code line 0
+	after token_in code line 1
+	name word_of code word
+	hasMore after.kind != tok.TokenKind.End
+	if word.kind != tok.TokenKind.Id or (elements.is_element name) or (hasMore and !(may_follow after))
+		ret ok unit
+	near(str) elements.element_like name or ""
+	match elements.element near
+		some shape
+			isMeant !line.children.is_empty and (!hasMore or after.kind == tok.TokenKind.Str)
+			for at in 1..(line.to - line.from - 2)
+				token token_in code line at
+				value token_in code line (at + 1)
+				if token.kind != tok.TokenKind.Id or !value.hasSpace or value.kind == tok.TokenKind.Op or !(is_outer code line.from (line.from + at))
+					next
+				tag word_of code token
+				if (elements.has_tag shape tag) or (shape.events has tag)
+					isMeant = true
+			if isMeant
+				ret err (wrong word.span "there is no element `{name}`; did you mean `{near}`?")
+		none -> pass
+	ret ok unit
+
+struct:pub Head
+	values(list<shared<ast.Expr>>):pub
+	tags(list<ast.UiTag>):pub
+	events(list<ast.UiEvent>):pub
+	items(option<ast.ElementItems>):pub
+
+fn:pub read_element code(shared<tok.Code>) line(ast.Line) shape(elements.Shape) -> result<Head, diag.Wrong>
+	name (token_in code line 0).span
+	p cur.begin code (line.from + 1) line.to name
+	made Head [] [] [] none
+	if shape.name == "list"
+		made.items = some (read_items:pass p:mut shape name)
+	for slot:ref in shape.values
+		made.values add (shared (read_value:pass p:mut shape slot name))
+	seen(list<str>) []
+	isLastEvent false
+	while !(cur.at_end p)
+		word read_tag_word:pass p:mut shape seen.is_empty isLastEvent
+		isLastEvent = elements.is_event word.name
+		if seen has word.name
+			ret err (wrong word.span "tag `{word.name}` of `{shape.name}` is repeated")
+		seen add (word.name clone)
+		if cur.at_end p
+			what "the value"
+			if isLastEvent
+				what = "a function or a call in parentheses"
+			ret err (wrong word.span "{what} is expected after `{word.name}`")
+		value(shared<ast.Expr>) shared (expr.read_atom_slot:pass p:mut)
+		if isLastEvent
+			span word.span
+			made.events add (ast.UiEvent word:own (some value:own) none span)
+		else
+			made.tags add (ast.UiTag word:own value:own)
+	if !shape.required.is_empty and !(seen has shape.required)
+		ret err (wrong name "`{shape.name}` is missing the tag `{shape.required}`; write it as: {shape.shape}")
+	ret ok made
+
+fn read_tag_word p(cur.Cursor):mut shape(elements.Shape) isFirst(bool) isAfterEvent(bool) -> result<ast.Ident, diag.Wrong>
+	token cur.skip p:mut
+	word cur.text p token
+	known(list<str>) []
+	for tag:ref in shape.tags
+		known add (tag.name clone)
+	known add (shape.events clone)
+	near(option<str>) none
+	if token.kind == tok.TokenKind.Id
+		if known has word
+			if !(cur.at_end p) and (cur.is_glued p 0)
+				ret err (wrong (cur.peek p 0).span "a space is needed after the tag `{word}`: `{word} value`")
+			ret ok (ast.Ident word:own token.span)
+		near = closest.closest_name word known
+	if isAfterEvent and near.is_none
+		ret err (wrong token.span "`{shape.name}` has no tag `{word}`; if it is an argument of the handler, put the call in parentheses: on_click (save item)")
+	if token.kind != tok.TokenKind.Id and isFirst
+		ret err (wrong token.span "`{shape.name}` has an extra value: `{word}`; write it as: {shape.shape}")
+	hint ""
+	match near
+		some name -> hint = "did you mean `{name}`?"
+		none -> hint = "there are: {known join ", "}"
+	ret err (wrong token.span "`{shape.name}` has no tag `{word}`; {hint}")
+
+fn read_value p(cur.Cursor):mut shape(elements.Shape) slot(elements.Slot) name(diag.Span) -> result<ast.Expr, diag.Wrong>
+	if cur.at_end p
+		ret err (wrong name "`{shape.name}` is missing a value ({slot.name}); write it as: {shape.shape}")
+	token cur.peek p 0
+	after cur.peek p 1
+	if token.kind == tok.TokenKind.Id and after.kind != tok.TokenKind.End and after.hasSpace and (elements.has_tag shape (cur.text p token))
+		ret err (wrong token.span "`{shape.name}` is missing a value ({slot.name}); write it as: {shape.shape}")
+	if slot.kind != elements.ValueKind.Name
+		ret expr.read_atom_slot p:mut
+	given cur.read_ident:pass p:mut "a name is expected after `{shape.name}`: {shape.shape}"
+	ret ok (ast.Expr given.span (ast.ExprKind.Name (given.name clone)) false)
+
+// `item in items` and `i, item in items`.
+fn read_items p(cur.Cursor):mut shape(elements.Shape) name(diag.Span) -> result<ast.ElementItems, diag.Wrong>
+	message "a list is written `{shape.shape}`"
+	bindings(list<ast.Binding>) []
+	if cur.at_end p
+		ret err (wrong name message:own)
+	loop
+		bindings add (ast.Binding (cur.read_ident:pass p:mut message) none)
+		if bindings.len == 2 or !(cur.take p:mut tok.Sign.Comma)
+			break
+	if (cur.sign p 0) != tok.Sign.In or p.pos + 1 >= p.to
+		ret err (wrong (cur.here p) message:own)
+	p.pos += 1
+	// Whatever goes through a loop goes here too: `0..(count - 1)`, `names sorted`. It lasts until the first tag.
+	from p.pos
+	p.pos += 1
+	while p.pos < p.to
+		token cur.peek p 0
+		if token.kind == tok.TokenKind.Id and token.hasSpace and (is_outer p.code from p.pos) and (elements.has_tag shape (cur.text p token))
+			break
+		p.pos += 1
+	iter expr.parse_expr:pass p.code from p.pos name
+	ret ok (ast.ElementItems bindings:own (shared iter:own))
+
+// `Inspector world key world.name`.
+fn:pub read_component code(shared<tok.Code>) line(ast.Line) -> result<ast.StmtKind, diag.Wrong>
+	key line.to - 1
+	while key > line.from
+		token cur.token_at code key
+		if key + 1 < line.to and (cur.is_word code token "key") and (is_outer code line.from key) and (cur.token_at code (key + 1)).hasSpace
+			break
+		key -= 1
+	if key == line.from
+		call expr.parse_expr:pass code line.from line.to line.span
+		ret ok (ast.StmtKind.Component (shared call:own) none)
+	call expr.parse_expr:pass code line.from key line.span
+	p cur.begin code (key + 1) line.to line.span
+	value expr.read_atom_slot:pass p:mut
+	cur.expect_end:pass p
+	ret ok (ast.StmtKind.Component (shared call:own) (some (shared value:own)))
+
+// `draw_ui Inspector world:ref`; `draw_ui Inspector:ref` is a spelling too.
+fn:pub read_draw_ui code(shared<tok.Code>) line(ast.Line) -> result<ast.StmtKind, diag.Wrong>
+	if !(is_component code (line.from + 1) line.to)
+		place line.span
+		if line.from + 1 < line.to
+			place = (cur.token_at code (line.from + 1)).span
+		ret err (wrong place "write it as `draw_ui Name parameters`: a component name starts with an upper-case letter")
+	call expr.parse_expr:pass code (line.from + 1) line.to line.span
+	ret ok (ast.StmtKind.DrawUi (shared call:own))
+
+fn:pub is_shape_line code(tok.Code) line(ast.Line) -> bool
+	ret !(is_component code line.from line.to) and (elements.is_element (word_of code (token_in code line 0)))
+
+// `on_click` with a block below, or an event with a value right after it.
+fn:pub is_handler code(tok.Code) line(ast.Line) -> bool
+	word token_in code line 0
+	name word_of code word
+	if word.kind != tok.TokenKind.Id or !(name starts "on_")
+		ret false
+	after token_in code line 1
+	ret !line.children.is_empty or ((elements.is_event name) and after.kind != tok.TokenKind.End and after.hasSpace)
+
+fn:pub is_tip code(tok.Code) line(ast.Line) -> bool
+	ret !line.children.is_empty and (word_of code (token_in code line 0)) == "tooltip"

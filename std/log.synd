@@ -1,0 +1,386 @@
+// The log of the program: stderr, or a file of records in SYNXL 1. Every program knows `log` without `use`.
+use std/time
+
+_LOG_FIELDS:const "!fields ts ; level ; module ; message ; fields[block]\n"
+_LOG_LONG:const "!fields ts ; level ; module ; message[block] ; fields[block]\n"
+
+struct _LogFile
+	open(_LogOpen)
+	// As it was given, for messages, and from the root: the folder of the program may change.
+	path(str)
+	full(str)
+	// The size it may grow to, and the size at which that is looked at next; 0 - it grows without end.
+	max_bytes(int)
+	limit(int)
+	// How many full files stay beside it.
+	keep(int)
+
+struct:copy _LogOpen
+	handle(ptr<u8>)
+	size(int)
+	// It has only its first lines so far.
+	isEmpty(bool)
+
+struct _LogField
+	name(str)
+	text(str)
+	// Neither a number nor a bool.
+	isText(bool)
+
+// What stands after the message: the compiler makes it out of `log.info "…" user name ms 12`.
+struct _LogFields
+	isOn(bool)
+	all(list<_LogField>)
+
+fn _log_fields severity(int) -> _LogFields
+	ret _LogFields (severity >= _log_level) []
+
+fn _log_add<T:Display> to(_LogFields):mut name(str):ref isText(bool) value(T):ref
+	// Nothing is put together for a record that will not be written.
+	if !to.isOn
+		ret
+	text _str_new 16
+	value.fmt text:mut
+	to.all._push (_LogField (name clone) text isText)
+
+// 1 - debug, 2 - info, 3 - warn, 4 - err, 5 - off. A word never set means info.
+fn _log_level -> int
+	found _cast<int, u64> (_load (_at _globals _LOG_LEVEL))
+	if found == 0
+		ret 2
+	ret found
+
+fn _log_level_of name(str):ref -> int
+	if name == "debug"
+		ret 1
+	if name == "info"
+		ret 2
+	if name == "warn"
+		ret 3
+	if name == "err"
+		ret 4
+	if name == "off"
+		ret 5
+	ret 0
+
+// The lowest severity that is still written.
+fn:pub level -> str
+	found _log_level
+	if found == 1
+		ret "debug"
+	if found == 3
+		ret "warn"
+	if found == 4
+		ret "err"
+	if found == 5
+		ret "off"
+	ret "info"
+
+fn:pub:track level name(str):ref
+	found _log_level_of name
+	if found == 0
+		_trap "log.level: expected debug, info, warn, err or off"
+	_store (_at _globals _LOG_LEVEL) (_cast<u64, int> found)
+
+fn _log_label severity(int) -> str
+	if severity == 1
+		ret "DEBUG"
+	if severity == 2
+		ret "INFO"
+	if severity == 3
+		ret "WARN"
+	ret "ERROR"
+
+fn _log_to_stderr severity(int) module(str):ref text(str):ref fields(_LogFields):ref
+	now time.now
+	out _str_new (text.len + 64)
+	out add (now format "YYYY-MM-DDTHH:mm:ssZ")
+	out add " "
+	label _log_label severity
+	out add label
+	out add (" " repeat (6 - label.len))
+	if module.len > 0
+		out add module
+		out add ": "
+	out add text
+	mark "  "
+	for field:ref in fields.all
+		out add mark
+		out add field.name
+		out add "="
+		if field.isText
+			_log_put_escaped out:mut field.text
+		else
+			out add field.text
+		mark = " "
+	out._put_byte 10
+	_stdout_flush
+	_stderr_put out.data out.len
+
+fn _log_put_escaped out(str):mut text(str):ref
+	out._put_byte 34
+	at 0
+	while at < text.len
+		byte text._byte at
+		match byte
+			10 -> out add "\\n"
+			13 -> out add "\\r"
+			34 -> out add "\\\""
+			92 -> out add "\\\\"
+			_ -> out._put_byte byte
+		at += 1
+	out._put_byte 34
+
+// Puts the text into quotes; false, and nothing put, when no quotes can hold it.
+fn _log_put_quoted out(str):mut text(str):ref -> bool
+	if (text has "\n") or (text has "\r")
+		ret false
+	mark(u8) 34
+	if text has "\""
+		if text has "'"
+			ret false
+		mark = 39
+	out._put_byte mark
+	out add text
+	out._put_byte mark
+	ret true
+
+fn _log_put_lines out(str):mut text(str):ref pad(str):ref
+	out add " |+\n"
+	lines text split "\n"
+	for line:ref in lines
+		out add pad
+		out add line
+		out._put_byte 10
+
+// One record. A message that no quotes can hold goes into a block, between two lists of fields,
+// so that it is the same field `message` for whoever reads the file.
+fn _log_record severity(int) module(str):ref text(str):ref fields(_LogFields):ref -> str
+	now time.now
+	out _str_new (text.len + 96)
+	out add (now format "YYYY-MM-DDTHH:mm:ss.SSSZ")
+	out add " ; "
+	out add (_log_label severity)
+	out add " ; "
+	if module.len > 0
+		drop (_log_put_quoted out:mut module)
+	size out.len
+	out add " ; "
+	isInline _log_put_quoted out:mut text
+	if !isInline
+		out.len = size
+	out._put_byte 10
+	if !isInline
+		out add "  message"
+		_log_put_lines out:mut text "    "
+	if fields.all.len > 0
+		out add "  fields\n"
+		for field:ref in fields.all
+			_log_put_field out:mut field
+	if isInline
+		ret out
+	ret "{_LOG_LONG}{out}{_LOG_FIELDS}"
+
+fn _log_put_field out(str):mut field(_LogField):ref
+	out add "    "
+	out add field.name
+	if !field.isText
+		out._put_byte 32
+		out add field.text
+		out._put_byte 10
+		ret
+	size out.len
+	out._put_byte 32
+	// SYNX sees a comment in a line even inside quotes.
+	hasComment (field.text has "#") or (field.text has "//")
+	if !hasComment and (_log_put_quoted out:mut field.text)
+		out._put_byte 10
+		ret
+	out.len = size
+	_log_put_lines out:mut field.text "      "
+
+fn _log_file -> ptr<_LogFile>
+	ret _bit_cast<ptr<_LogFile>, int> (_load (_word _LOG_FILE))
+
+// The compiler calls this one for `log.info "…"`, with the module that the call stands in.
+fn _log_text severity(int) module(str):ref text(str):ref fields(_LogFields):take
+	if severity < _log_level
+		ret
+	if _is_null _log_file
+		_log_to_stderr severity module text fields
+		ret
+	record _log_record severity module text fields
+	match _log_append:safe record
+		ok _ -> pass
+		err wrong
+			_log_complain "the log was not written: {wrong}"
+			_log_to_stderr severity module text fields
+
+fn _log_value<T:Display> severity(int) module(str):ref value(T):ref fields(_LogFields):take
+	if severity < _log_level
+		ret
+	out _str_new 64
+	value.fmt out:mut
+	_log_text severity module out fields
+
+fn _log_complain text(str):ref
+	_log_to_stderr 4 "std/log" text (_log_fields 4)
+
+fn:safe _log_append record(str):ref
+	_lock (_word _LOG_LOCK)
+	defer
+		_unlock (_word _LOG_LOCK)
+	place _log_file
+	// Another thread has gone back to stderr meanwhile.
+	if _is_null place
+		fail Error.IO "the file is already closed"
+	file _ref_mut place
+	isOver file.max_bytes > 0 and !file.open.isEmpty and file.open.size + record.len > file.limit
+	if isOver
+		match file._turn:safe
+			ok _ -> pass
+			err wrong
+				// The records go on in the same file; the next try comes when it has grown as much again.
+				file.limit = file.open.size + file.max_bytes
+				_log_complain "the log could not be rotated and keeps growing: {wrong}"
+	_os_io_write:pass file.open.handle file.path record.data record.len
+	file.open.size += record.len
+	file.open.isEmpty = false
+
+impl _LogFile
+	// `app.synxl` becomes `app.1.synxl`, that one `app.2.synxl` and so on; the oldest goes.
+	fn:safe _turn self:mut
+		// Up to the first number that is free, or to the oldest.
+		number 1
+		while number < self.keep and (_os_fs_attributes:pass (_log_old_name self.full number)) >= 0
+			number += 1
+		while number > 1
+			_os_fs_move:pass (_log_old_name self.full (number - 1)) (_log_old_name self.full number) true
+			number -= 1
+		first _log_old_name self.full 1
+		_os_fs_move:pass self.full first true
+		match _log_open:safe self.full
+			ok opened
+				drop (_os_io_close:safe self.open.handle self.path)
+				self.open = opened
+				self.limit = self.max_bytes
+			err wrong
+				// The records stay where they were.
+				drop (_os_fs_move:safe first self.full false)
+				fail wrong
+		if self.keep == 0
+			_os_fs_delete:pass first false
+
+// The number stands before the ending, so that the file is still opened by what reads such files.
+fn _log_old_name path(str):ref number(int) -> str
+	at path.len - 1
+	while at > 0
+		byte path._byte at
+		if byte == 47 or byte == 92
+			break
+		if byte == 46
+			ret "{_view path.data at}.{number}{_view (_at path.data at) (path.len - at)}"
+		at -= 1
+	ret "{path}.{number}"
+
+fn:pub debug text(str):ref
+	_log_text 1 "" text (_log_fields 1)
+
+fn:pub debug<T:Display> value(T):ref
+	_log_value 1 "" value (_log_fields 1)
+
+fn:pub info text(str):ref
+	_log_text 2 "" text (_log_fields 2)
+
+fn:pub info<T:Display> value(T):ref
+	_log_value 2 "" value (_log_fields 2)
+
+fn:pub warn text(str):ref
+	_log_text 3 "" text (_log_fields 3)
+
+fn:pub warn<T:Display> value(T):ref
+	_log_value 3 "" value (_log_fields 3)
+
+fn:pub err text(str):ref
+	_log_text 4 "" text (_log_fields 4)
+
+fn:pub err<T:Display> value(T):ref
+	_log_value 4 "" value (_log_fields 4)
+
+// Back to stderr; the file is closed.
+fn:pub to_stderr
+	_lock (_word _LOG_LOCK)
+	_log_close
+	_unlock (_word _LOG_LOCK)
+
+fn _log_close
+	place _log_file
+	if _is_null place
+		ret
+	_store (_word _LOG_FILE) 0
+	file _ref place
+	drop (_os_io_close:safe file.open.handle file.path)
+	_drop_at place
+	_free place 1
+
+// Adds records to this file from now on; a new file gets its first line, another kind of file is refused. A file that
+// would grow over `max_bytes` gives way to a new one, and the last `keep` of them stay: `app.1.synxl` is the newest.
+fn:pub:safe to_file path(str):ref max_bytes(int) 0 keep(int) 5
+	if max_bytes < 0
+		fail Error.Range "log: max_bytes is the file size in bytes or 0, not {max_bytes}"
+	if keep < 0 or keep > 1000
+		fail Error.Range "log: from 0 to 1000 old files are kept, not {keep}"
+	full _os_fs_full:pass path
+	opened _log_open:pass path
+	made _new (_LogFile opened (path clone) full max_bytes max_bytes keep)
+	_lock (_word _LOG_LOCK)
+	_log_close
+	_store (_word _LOG_FILE) (_bit_cast<int, ptr<_LogFile>> made)
+	_unlock (_word _LOG_LOCK)
+
+// Every record goes to the system at once; this waits until it is on the disk, as before the power goes off.
+fn:pub:safe:cut flush
+	if _has_tasks
+		_blocking<result<unit, Error>>:pass (fn => _log_flush:safe)
+		ret
+	_log_flush:pass
+
+fn:safe _log_flush
+	_lock (_word _LOG_LOCK)
+	defer
+		_unlock (_word _LOG_LOCK)
+	place _log_file
+	if _is_null place
+		ret
+	file _ref place
+	_os_io_flush:pass file.open.handle file.path
+
+fn:safe _log_open path(str):ref -> _LogOpen
+	// To read the first line and to append, never to write over.
+	handle _os_io_open:pass path 5 4
+	match _log_start:safe handle path
+		ok opened -> ret opened
+		err wrong
+			drop (_os_io_close:safe handle path)
+			fail wrong
+
+fn:safe _log_start handle(ptr<u8>) path(str):ref -> _LogOpen
+	size _os_io_size:pass handle path
+	head _str_new 80
+	if size == 0
+		head add "!synxl 1\n"
+	else
+		block _buf_new<u8> 16
+		block.items._reserve 16
+		got _os_io_read:pass handle path block.items.data 16
+		block.items.len = got
+		first block.to_text or ""
+		if !(first.starts "!synxl 1\n") and !(first.starts "!synxl 1\r")
+			fail Error.Version "{path}: this is not a SYNXL 1 log"
+		drop (_os_io_seek:pass handle path (size - 1) 0)
+		ending _os_io_read:pass handle path block.items.data 1
+		if ending == 1 and (_load block.items.data) != 10
+			head add "\n"
+	head add _LOG_FIELDS
+	_os_io_write:pass handle path head.data head.len
+	ret _LogOpen handle (size + head.len) (size == 0)

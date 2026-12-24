@@ -1,0 +1,261 @@
+use std/net
+use std/zip
+
+// Reads a request as it is: the head and the body behind it.
+fn:safe read_ask conn(net.Conn):mut -> str
+	all ""
+	size 0
+	loop
+		line conn.read_line:pass or ""
+		if line == ""
+			break
+		all add "{line}\n"
+		if line starts "content-length: "
+			size = int.parse:pass (line slice 16 (line.len - 16) or "")
+	body conn.read_exact:pass size
+	all add (body.to_text or "?")
+	ret all
+
+// Gives every connection the next of the answers and passes on what it was asked.
+fn:safe play inbox(net.Listener):own answers(list<str>):own asks(chan<str>)
+	for answer in answers
+		conn inbox.accept:pass
+		asks send:pass (read_ask:pass conn:mut)
+		conn.write:pass answer
+		conn.finish
+
+fn page body(str):ref -> str
+	ret "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {body.bytes}\r\n\r\n{body}"
+
+test "a request and a response"
+	inbox net.listen:pass 0
+	base "http://127.0.0.1:{inbox.port}"
+	asks chan<str> 10
+	answers [page "hello"]
+	task
+		play:pass inbox:own answers:own asks
+	res net.get:pass "{base}/a b/ю?q=1&w=два#часть"
+	assert res.status == 200 and res.is_ok and res.is_text
+	assert res.body == "hello"
+	assert (res.header "Content-Type" or "") == "text/plain"
+	ask asks.recv:pass
+	assert ask starts "GET /a%20b/%D1%8E?q=1&w=%D0%B4%D0%B2%D0%B0 HTTP/1.1\nhost: 127.0.0.1:"
+	assert ask has "\naccept-encoding: gzip\n"
+
+test "a body in chunks, up to the end of the connection, and compressed"
+	inbox net.listen:pass 0
+	base "http://127.0.0.1:{inbox.port}"
+	asks chan<str> 10
+	text "compressed text, compressed text, compressed text"
+	packed zip.gzip:pass (text.to_buf)
+	head "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n"
+	answers ["{head}transfer-encoding: chunked\r\n\r\n5;x=1\r\nhello\r\nA\r\n, chunked!\r\n0\r\ntrailer: 1\r\n\r\n", "{head}\r\nto the end"]
+	task
+		play:pass inbox:own answers:own asks
+	assert (net.get:pass base).body == "hello, chunked!"
+	assert (net.get:pass base).body == "to the end"
+	second net.listen:pass 0
+	port second.port
+	task
+		conn second.accept:pass
+		drop (read_ask:pass conn:mut)
+		conn.write:pass "{head}content-encoding: gzip\r\ncontent-length: {packed.len}\r\n\r\n"
+		conn.write:pass packed
+	res net.get:pass "http://127.0.0.1:{port}"
+	assert res.body == text
+	assert (res.header "content-encoding").is_none
+
+fn refused answer(str):ref -> str
+	match net.listen:safe 0
+		err e -> ret "{e}"
+		ok inbox
+			port inbox.port
+			asks chan<str> 1
+			answers [answer clone]
+			task
+				play:pass inbox:own answers:own asks
+			options net.RequestOptions.default
+			options.max_body = 10
+			options.timeout = 300_ms
+			match net.get:safe "http://127.0.0.1:{port}/" options
+				ok res -> ret "response {res.status} `{res.body}`"
+				err e -> ret "{e.code}: {e.message}"
+
+test "wrong responses"
+	ok "HTTP/1.1 200 OK\r\n"
+	assert (refused "{ok}content-length: 3\r\n\r\nabc") == "response 200 `abc`"
+	assert (refused "{ok}content-length: 11\r\n\r\nabcdefghijk") starts "Range: "
+	assert (refused "{ok}\r\nabcdefghijk") starts "Range: "
+	assert (refused "{ok}transfer-encoding: chunked\r\n\r\nb\r\nabcdefghijk\r\n0\r\n\r\n") starts "Range: "
+	assert (refused "{ok}content-length: 5\r\n\r\nabc") starts "IO: "
+	assert (refused "{ok}content-length: 5\r\ncontent-length: 3\r\n\r\nabc") starts "Decode: "
+	assert (refused "{ok}content-length: +3\r\n\r\nabc") starts "Decode: "
+	assert (refused "{ok}transfer-encoding: chunked\r\n\r\nxyz\r\n") starts "Decode: "
+	assert (refused "{ok}transfer-encoding: chunked\r\n\r\nffffffffffffffffff\r\n") starts "Decode: "
+	assert (refused "{ok}bad header: 1\r\n\r\n") starts "Decode: "
+	assert (refused "SSH-2.0-OpenSSH_9.6\r\n\r\n") starts "Decode: "
+	assert (refused "HTTP/1.1 100 Continue\r\n\r\n{ok}content-length: 2\r\n\r\nda") == "response 200 `da`"
+	assert (refused "HTTP/1.1 204 No Content\r\n\r\n") == "response 204 ``"
+	assert (refused "") starts "IO: "
+	assert (refused "{ok}content-length: 92233720368547758085\r\n\r\nhello") starts "Decode: "
+	assert (refused "{ok}x: 1\r\n  2\r\ncontent-length:\r\n\t3\r\n\r\nabc") == "response 200 `abc`"
+	assert (refused "HTTP/1.1 101 Switching Protocols\r\nupgrade: x\r\n\r\nda") starts "Decode: "
+
+test "a silent server and cancelling a request"
+	inbox net.listen:pass 0
+	base "http://127.0.0.1:{inbox.port}"
+	options net.RequestOptions.default
+	options.timeout = 30_ms
+	match net.get:safe base options
+		ok _ -> assert false
+		err e -> assert e.code == "Timeout"
+	job task net.get:safe base
+	match await job timeout 30
+		ok _ -> assert false
+		err e -> assert e.code == "Timeout"
+
+test "redirects do not carry off secret headers"
+	first net.listen:pass 0
+	second net.listen:pass 0
+	base "http://127.0.0.1:{first.port}"
+	other "http://127.0.0.1:{second.port}"
+	asks chan<str> 10
+	there chan<str> 10
+	moved "HTTP/1.1 302 Found\r\ncontent-length: 0\r\nlocation: "
+	near ["{moved}/two\r\n\r\n", "{moved}{other}/three\r\n\r\n"]
+	far [page "arrived"]
+	task
+		play:pass first:own near:own asks
+	task
+		play:pass second:own far:own there
+	options net.RequestOptions.default
+	options.headers set "Authorization" "Bearer 1"
+	res net.post:pass "{base}/one" "body" options
+	assert res.body == "arrived" and res.url == "{other}/three"
+	one asks.recv:pass
+	two asks.recv:pass
+	three there.recv:pass
+	assert one starts "POST /one HTTP/1.1\n" and one has "authorization: Bearer 1\n" and one ends "\nbody"
+	assert two starts "GET /two HTTP/1.1\n" and two has "authorization: Bearer 1\n" and !(two has "body")
+	assert three starts "GET /three HTTP/1.1\n" and !(three has "Bearer")
+
+test "a circle of redirects and a 307 with a body"
+	inbox net.listen:pass 0
+	base "http://127.0.0.1:{inbox.port}"
+	asks chan<str> 10
+	again "HTTP/1.1 307 Temporary Redirect\r\ncontent-length: 0\r\nlocation: /next\r\n\r\n"
+	answers [again clone, again clone, again]
+	task
+		play:pass inbox:own answers:own asks
+	options net.RequestOptions.default
+	options.redirects = 2
+	match net.put:safe "{base}/" "body" options
+		ok _ -> assert false
+		err e -> assert e.message has "too many redirects, the limit is 2"
+	drop (asks.recv:pass)
+	last asks.recv:pass
+	assert last starts "PUT /next HTTP/1.1\n" and last ends "\nbody"
+
+test "where location leads"
+	inbox net.listen:pass 0
+	base "http://127.0.0.1:{inbox.port}"
+	asks chan<str> 10
+	moved "HTTP/1.1 302 Found\r\ncontent-length: 0\r\nlocation: "
+	answers ["{moved}next?at=12:30\r\n\r\n", "{moved}../x/./y/../z?a=../b\r\n\r\n", "{moved}?q\r\n\r\n", "{moved}/../../w#part\r\n\r\n", page "arrived"]
+	task
+		play:pass inbox:own answers:own asks
+	assert (net.get:pass "{base}/a/b").url == "{base}/w"
+	for wanted in ["/a/b", "/a/next?at=12:30", "/x/z?a=../b", "/x/z?q", "/w"]
+		assert (asks.recv:pass) starts "GET {wanted} HTTP/1.1\n"
+
+// The connection stays open and the body of the redirect never ends.
+fn:safe move_and_wait inbox(net.Listener):own
+	first inbox.accept:pass
+	drop (read_ask:pass first:mut)
+	first.write:pass "HTTP/1.1 302 Found\r\nlocation: /b\r\n\r\nwait"
+	second inbox.accept:pass
+	drop (read_ask:pass second:mut)
+	second.write:pass (page "arrived")
+	second.finish
+	sleep 5000
+
+test "a redirect does not wait for the end of its body"
+	inbox net.listen:pass 0
+	base "http://127.0.0.1:{inbox.port}"
+	task
+		move_and_wait:pass inbox:own
+	options net.RequestOptions.default
+	options.timeout = 2_s
+	assert (net.get:pass "{base}/a" options).body == "arrived"
+
+test "server errors are responses"
+	inbox net.listen:pass 0
+	base "http://127.0.0.1:{inbox.port}"
+	asks chan<str> 10
+	answers ["HTTP/1.1 503 Service Unavailable\r\ncontent-type: text/plain\r\ncontent-length: 4\r\n\r\nбу"]
+	task
+		play:pass inbox:own answers:own asks
+	res net.get:pass base
+	assert res.status == 503 and !res.is_ok and res.body == "бу"
+	match res.require_ok:safe
+		ok _ -> assert false
+		err e -> assert e.message has "503"
+
+// Forgets the connection after the request for `/last`.
+fn:safe answer_many conn(net.Conn):own
+	loop
+		ask read_ask:pass conn:mut
+		if ask != ""
+			conn.write:pass (page "answer")
+		if ask == "" or ask starts "GET /last "
+			break
+
+test "a client keeps the connection"
+	inbox net.listen:pass 0
+	base "http://127.0.0.1:{inbox.port}"
+	count(int):atomic 0
+	task
+		loop
+			conn inbox.accept:pass
+			count += 1
+			task
+				answer_many:pass conn:own
+	client net.Client.new
+	assert (client.get:pass "{base}/1").body == "answer"
+	assert (client.get:pass "{base}/2").body == "answer"
+	assert count == 1
+	assert (client.get:pass "{base}/last").body == "answer"
+	sleep 20
+	assert (client.get:pass "{base}/4").body == "answer"
+	assert count == 2
+
+test "a response in parts"
+	inbox net.listen:pass 0
+	base "http://127.0.0.1:{inbox.port}"
+	asks chan<str> 10
+	answers [page "one\ntwo\r\nthree"]
+	task
+		play:pass inbox:own answers:own asks
+	flow net.stream:pass "GET" base
+	assert (flow.read_line:pass or "-") == "one"
+	assert (flow.read_line:pass or "-") == "two"
+	rest flow.read:pass
+	assert (rest.to_text or "?") == "three"
+	assert (flow.read_line:pass).is_none
+
+test "addresses and headers that cannot be"
+	for url in ["ftp://a", "http://", "http://a b/", "http://a:0/", "http://u:p@a/", "//a", "", "http://[127.0.0.1]/", "http://[::1", "http://[::1]a/", "http://a:65536/"]
+		match net.get:safe url
+			ok _ -> assert false
+			err e -> assert e.code == "Decode"
+	options net.RequestOptions.default
+	options.headers set "x" "1\r\nevil: 2"
+	match net.get:safe "http://127.0.0.1:1/" options
+		ok _ -> assert false
+		err e -> assert e.code == "Decode"
+
+test "encoding the parts of an address"
+	assert (net.url_encode "a b/ю&=") == "a%20b%2F%D1%8E%26%3D"
+	assert (net.url_decode:pass "a%20b%2F%D1%8E") == "a b/ю"
+	assert (net.url_decode:safe "%zz").is_err
+	assert (net.url_decode:safe "%ff").is_err

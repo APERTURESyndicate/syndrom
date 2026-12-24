@@ -1,0 +1,703 @@
+// Reads the entry file and everything that it uses. A module comes after the ones that it uses, the entry is the last.
+use habits
+use std/fs
+use std/mem
+use std/text as strings
+use diag
+use driver/library as lib
+use driver/systems
+use system as sys
+use driver/words
+use lex/lexer
+use lex/token as tok
+use parse/ast
+use parse/parser
+use sema/collect
+use sema/defs as d
+use sema/loaded
+use source
+use table
+
+CORE:const "std/core/"
+LOCALES:const "locales"
+// In place of the number of a module that is being read, and of one that has mistakes: they are named once.
+BUSY:const -1
+BROKEN:const -2
+
+// `entry` is what `use pkg/name` without a longer path means. `name` is that of the registry, empty for a folder on the
+// disk.
+struct:pub Package
+	root(str):pub
+	entry(str):pub
+	packages(shared<map<str, Package>>):pub
+	name(str):pub
+
+// Where the paths of `use` start, where the packages of the project lie and what it is built for.
+struct:pub Site
+	root(str):pub
+	packages(shared<map<str, Package>>):pub
+	system(sys.System):pub
+	// Functions `:hot` may be replaced while the program runs.
+	isHot(bool):pub
+
+// The project or the package that a module belongs to; `prefix` is empty for the project itself. `isClosed`: a package of
+// the registry, whose files may name nothing outside its folder.
+struct Home
+	root(str)
+	packages(shared<map<str, Package>>)
+	prefix(str)
+	isClosed(bool)
+
+struct:pub Loader
+	library(shared<lib.Library>):pub
+	// These three outlive one program: checking it again reads no part of the library twice, so the numbers of files
+	// stay as they are.
+	files(diag.Files):pub
+	numbers(map<str, int>)
+	// By the kind of system and the path of the module.
+	known_trees(map<str, shared<ast.Program>>)
+	// What an editor has open, by the key of the file: it stands before what lies on the disk, saved or not.
+	opened(map<str, str>):pub
+	// Every file of the program that was looked for the last time, whether it is there or not: whoever waits for a
+	// mistake to be corrected has to know them all.
+	asked(list<str>):pub
+	// For an editor, which checks one program again and again: files with the same text are not read twice, and the
+	// checker writes down what names mean.
+	isNoted(bool):pub
+	kept(map<int, Kept>)
+	system(sys.System)
+	// The files of the library for this system.
+	parts(map<str, str>)
+	// Modules by the file behind them, for one file may be named by several paths; those of the library by their paths.
+	known(map<str, int>):pub
+	modules(list<d.Module>)
+	trees(list<shared<ast.Program>>)
+	defs(list<d.Def>)
+	used(set<int>)
+	// Numbers of modules that belong to packages.
+	foreign(set<int>)
+	diags(list<diag.Diag>)
+
+// A file of the program itself as it was read the last time.
+struct Kept
+	system(str)
+	said(words.Words)
+	tree(shared<ast.Program>)
+
+// A module that has no number yet.
+struct Draft
+	module(d.Module)
+	tree(shared<ast.Program>)
+
+fn:pub new_loader library(shared<lib.Library>) -> Loader
+	s Loader
+		library library clone
+		system systems.host
+	ret s
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+fn file_number s(Loader):mut name(str) -> int
+	match s.numbers get name
+		some number -> ret number
+		none -> pass
+	number diag.add_file s.files:mut name
+	s.numbers set (name clone) number
+	ret number
+
+fn note_wrong s(Loader):mut why(diag.Wrong):own
+	one diag.taken why:own
+	if !one.code.is_empty
+		s.diags add one:own
+
+// The mistake is written down, and the work goes on.
+fn keep<T> s(Loader):mut got(result<T, diag.Wrong>):own -> option<T>
+	match got:own
+		ok value -> ret some value:own
+		err why
+			note_wrong s:mut why:own
+			ret none
+
+fn shown path(str) -> str
+	ret path replace "\\" "/"
+
+fn without text(str) ending(str) -> str
+	if text ends ending
+		ret text cut 0 (text.bytes - ending.bytes) or ""
+	ret text clone
+
+fn last_name path(str) -> str
+	parts path split "/"
+	ret (parts.(parts.len - 1) or "") clone
+
+// The one name of a file that has many paths.
+fn:pub key_of file(str) -> str
+	real fs.real:safe file
+		on_fail _
+			recover (fs.absolute:safe file or (file clone))
+	if systems.host.family == sys.Family.Windows
+		ret real lower
+	ret real
+
+fn is_there s(Loader) path(str) -> bool
+	if !s.opened.is_empty and s.opened has (key_of path)
+		ret true
+	ret fs.exists:safe path or false
+
+fn expect_inside path(str) place(str) home(Home) span(diag.Span) -> result<unit, diag.Wrong>
+	if home.isClosed
+		way shown (fs.relative:safe place home.root or "..")
+		if (fs.is_absolute way) or ((way split "/").0 or "") == ".."
+			ret err (wrong "E2001" span "a package of the registry cannot use what lies outside its folder: {path}")
+	ret ok unit
+
+// `use lib/Math` for `math.synd`: Windows finds the file, and Linux would not.
+fn same_letters path(str) place(str) home(Home) span(diag.Span) -> result<unit, diag.Wrong>
+	parts path split "/"
+	folder home.root clone
+	for at, part:ref in parts
+		written part clone
+		if at == parts.len - 1
+			written = fs.file_name place
+		names(list<str>) []
+		for one:ref in (fs.list:safe folder or [])
+			names add (fs.file_name one)
+		if names !has written
+			for name:ref in names
+				if name.lower == written.lower
+					right parts clone
+					real name clone
+					if at == parts.len - 1 and !(part.lower ends ".{(fs.extension name) lower}")
+						real = without real ".{fs.extension name}"
+					right set_at:safe at real:own or unit
+					ret err (wrong "E2001" span "upper and lower case matter in a path: `use {right join "/"}`")
+		folder = fs.join [folder:own, written:own]
+	ret ok
+
+fn text_of s(Loader) path(str) file(int) -> result<str, list<diag.Diag>>
+	if !s.opened.is_empty
+		match s.opened get (key_of path)
+			some text -> ret ok (text clone)
+			none -> pass
+	ret source.read path file
+
+// The file read before, if it says the same now.
+fn kept_of s(Loader) file(int) text(str) -> option<ref Kept>:ref<s>
+	match s.kept get file
+		some one
+			if one.system == s.system.name and one.tree.code.src == text
+				ret some one
+		none -> pass
+	ret none
+
+fn words_in s(Loader) file(int) text(str) -> words.Words
+	match kept_of s file text
+		some one -> ret one.said clone
+		none -> ret words.words_of text
+
+// ---- What the library consists of ----
+
+// The part of the core that knows JSON and SYNX: it is big, and most programs do without it.
+fn data_parts -> list<str>
+	names "_os_fs _os_io data _pattern _synx _synx_active _synx_write _deflate _synxb _synxl synx _derive _synx_static"
+	parts(list<str>) []
+	for name:ref in names split " "
+		parts add "{CORE}{name}"
+	ret parts
+
+// The calls to the system that one module needs are read together with it, as are the big parts of the core.
+fn is_apart path(str) -> bool
+	name path cut CORE.bytes path.bytes or ""
+	match name
+		"_http" -> ret true
+		"_hot" -> ret true
+		"_net" -> ret true
+		"_sha" -> ret true
+		"_aes" -> ret true
+		"_mix" -> ret true
+		"_vorbis" -> ret true
+		"_wav" -> ret true
+		"_sqlite" -> ret true
+		"_wasm" -> ret true
+		"_wasm_run" -> ret true
+		"_os_time" -> ret false
+		"_os_task" -> ret false
+		"_os_port" -> ret false
+		"_os_profile" -> ret false
+		_ -> ret (name starts "_ui_") or (name starts "_os_")
+
+// What a module takes besides its own calls to the system.
+fn more_parts path(str) -> str
+	match path
+		"std/fs" -> ret "_os_watch"
+		"std/net" -> ret "_net _os_tls _http"
+		"std/io" -> ret "_os_fs"
+		"std/log" -> ret "_os_fs _os_io"
+		"std/proc" -> ret "_os_fs"
+		"std/db" -> ret "_os_fs _sqlite"
+		"std/crypto" -> ret "_sha _aes"
+		"std/zip" -> ret "_os_fs _os_plugin"
+		"std/audio" -> ret "_os_fs _mix _vorbis _wav"
+		"std/gpu" -> ret "_os_window _os_image _os_glyphs"
+		"std/plugin" -> ret "_os_fs _os_io _wasm _wasm_run"
+		"std/ui" -> ret "_ui_tree _ui_tags _ui_hook _ui_layout _ui_edit _ui_hear _ui_text _ui_paint"
+		_ -> ret ""
+
+// They are named by any system that has them: one that does not cannot run the module.
+fn parts_of s(Loader) path(str) -> list<str>
+	parts(list<str>) []
+	if !(path starts CORE)
+		calls "{CORE}_os_{path cut 4 path.bytes or ""}"
+		if lib.knows s.library calls
+			parts add calls:own
+	for name:ref in (more_parts path) split " "
+		if !name.is_empty
+			parts add "{CORE}{name}"
+	ret parts
+
+fn is_planned path(str) -> bool
+	names "io fs net math time text regex sync ui gpu audio crypto db i18n proc zip plugin cli log json" split " "
+	ret (path starts "std/") and (names has (path cut 4 path.bytes or ""))
+
+// ---- Files into modules ----
+
+fn push s(Loader):mut draft(Draft):own -> int
+	id s.modules.len
+	match draft:own
+		Draft module tree
+			module.id = id
+			s.modules add module:own
+			s.trees add tree:own
+	ret id
+
+fn is_start before(option<tok.Token>) -> bool
+	match before
+		some token -> ret token.kind == tok.TokenKind.Line or token.kind == tok.TokenKind.Indent or token.kind == tok.TokenKind.Dedent
+		none -> ret true
+
+// A page has one thread, and waiting on it would freeze everything. A `mutex` alone waits for nobody there.
+fn refuse_tasks code(tok.Code) from(int) to(int) -> result<unit, diag.Wrong>
+	for at in from..(to - 1)
+		token table.at code.tokens at
+		before(option<tok.Token>) none
+		if at > from
+			before = code.tokens.(at - 1)
+		after(option<tok.Token>) none
+		if at + 1 < to
+			after = code.tokens.(at + 1)
+		isRefused token.sign == tok.Sign.Task or token.sign == tok.Sign.Await or token.sign == tok.Sign.Select
+		if token.kind == tok.TokenKind.Id
+			name tok.text_of code token
+			match after
+				some next_one
+					if next_one.sign == tok.Sign.Less and name == "chan"
+						isRefused = true
+					if next_one.kind == tok.TokenKind.Int and name == "every" and (is_start before)
+						isRefused = true
+				none -> pass
+		if isRefused
+			ret err (wrong "E6001" token.span "{tok.text_of code token}: tasks do not work in WebAssembly yet")
+		if token.kind == tok.TokenKind.Str
+			for part:ref in (table.at code.strings token.value).parts
+				match part
+					tok.StrPart.Code start end _ -> refuse_tasks:pass code (code.count + start) (code.count + end)
+					_ -> pass
+	ret ok unit
+
+fn parse s(Loader):mut file(int) text(str):own isOwn(bool) -> option<shared<ast.Program>>
+	match lexer.lex_file file text:own
+		ok code
+			if isOwn and s.system.family == sys.Family.Wasm
+				match keep s:mut (refuse_tasks code 0 code.count)
+					some _ -> pass
+					none -> ret none
+			match parser.parse_program file (shared code:own)
+				ok tree -> ret some (shared tree:own)
+				err diags -> s.diags add diags:own
+		err diags -> s.diags add diags:own
+	ret none
+
+fn draft_of path(str):own file(int) isStd(bool) tree(shared<ast.Program>) -> Draft
+	module d.Module
+		path path:own
+		file file
+		isStd isStd
+		allowsUnsafe tree.directives has "unsafe"
+		isScript tree.isScript
+	ret Draft module:own (tree clone)
+
+// The parts of the library that a file of the program brings in without `use`, by its words alone.
+fn:pub parts_by said(words.Words) isWasm(bool) -> list<str>
+	parts(list<str>) []
+	if said.hasData
+		parts add (data_parts)
+	if said.hasRegex
+		parts add "std/regex"
+	if said.hasSql
+		parts add "std/db"
+	if said.hasFormat
+		parts add "std/text"
+	if said.hasExport and isWasm
+		parts add "{CORE}_os_export"
+	ret parts
+
+// A file of the program itself. `said` is what it speaks of.
+fn read_own s(Loader):mut path(str):own file(int) text(str):own said(words.Words) -> option<Draft>
+	isWasm s.system.family == sys.Family.Wasm
+	found(option<shared<ast.Program>>) none
+	match kept_of s file text
+		some one -> found = some (one.tree clone)
+		none -> pass
+	if found.is_none
+		found = parse s:mut file text:own true
+	match found
+		some tree
+			if s.isNoted
+				s.kept set file (Kept (s.system.name clone) (said clone) (tree clone))
+			for part:ref in (parts_by said isWasm)
+				_ load_std s:mut part
+			draft draft_of path:own file false tree
+			draft.module.usesTasks = said.hasTasks and !isWasm
+			draft.module.usesExit = said.hasExit
+			draft.module.rows = said.rows clone
+			ret some draft
+		none -> ret none
+
+fn read_std s(Loader):mut path(str) from(str) -> option<Draft>
+	key "{s.system.files} {path}"
+	file file_number s:mut "{path}.synd"
+	tree(option<shared<ast.Program>>) s.known_trees get_clone key
+	if tree.is_none
+		match source.read (fs.join [s.library.root clone, from clone]) file
+			ok text -> tree = parse s:mut file text:own false
+			err diags -> s.diags add diags:own
+	match tree
+		some made
+			s.known_trees set key:own (made clone)
+			for part:ref in parts_of s path
+				_ load_std s:mut part
+			if path == "std/json" or path == "std/synx" or path == "std/db" or path == "std/net"
+				for part:ref in data_parts
+					_ load_std s:mut part
+			draft draft_of (path clone) file true made
+			draft.module.usesTasks = s.system.family != sys.Family.Wasm and (path == "std/net" or path == "std/audio" or path == "std/db")
+			ret some draft
+		none -> ret none
+
+// The number of a module of the library; none when there is no such, when it is being read or has mistakes.
+fn load_std s(Loader):mut path(str) -> option<int>
+	match s.known get path
+		some id
+			if id < 0
+				ret none
+			ret some id
+		none -> pass
+	from s.parts get_clone path or ""
+	if from.is_empty
+		ret none
+	s.known set (path clone) BUSY
+	match read_std s:mut path from
+		some draft
+			nowhere Home "" (shared (map_of_none)) "" false
+			follow s:mut draft:mut nowhere
+			id push s:mut draft:own
+			s.known set (path clone) id
+			ret some id
+		none -> ret none
+
+fn map_of_none -> map<str, Package>
+	made(map<str, Package>)
+	ret made
+
+fn module_def s(Loader):mut id(int) span(diag.Span) -> int
+	s.defs add (d.Def (d.DefKind.Module id) span false)
+	ret s.defs.len - 1
+
+// Puts the modules that a file uses into its scope.
+fn follow s(Loader):mut draft(Draft):mut home(Home)
+	tree draft.tree clone
+	for item:ref in tree.items
+		match item
+			ast.Item.Use it
+				match take_in s:mut draft:mut it home
+					ok _ -> pass
+					err why -> note_wrong s:mut why:own
+			_ -> pass
+
+fn take_in s(Loader):mut draft(Draft):mut it(ast.UseDecl) home(Home) -> result<unit, diag.Wrong>
+	match find:pass s:mut it draft.module.isStd home
+		some id
+			name last_name it.path
+			span it.span
+			match it.alias
+				some alias
+					name = alias.name clone
+					span = alias.span
+				none -> name = words.without_ending name
+			match draft.module.scope get name
+				some other
+					line (table.at s.defs other).span.line
+					ret err (wrong "E2001" span "the name `{name}` is already taken by line {line}: give another one with `as`")
+				none -> pass
+			def module_def s:mut id span
+			draft.module.scope set name:own def
+		none -> pass
+	ret ok unit
+
+// `log` is known without `use`; it is read only by files that mention it. No line has brought the name in, so any
+// declaration of the file may take it.
+fn add_log s(Loader):mut draft(Draft):mut said(words.Words)
+	if !said.hasLog or (draft.module.scope has "log")
+		ret
+	match load_std s:mut "std/log"
+		some id
+			def module_def s:mut id (diag.Span draft.module.file 0 0 0)
+			draft.module.scope set "log" def
+			s.used add def
+		none -> pass
+
+fn find s(Loader):mut it(ast.UseDecl) isStd(bool) home(Home) -> result<option<int>, diag.Wrong>
+	if it.path starts "std/"
+		ret find_std s:mut it.path it.span isStd
+	if it.path starts "pkg/"
+		ret find_package s:mut it.path it.span home
+	if it.path ends ".synx"
+		ret open_data s:mut it.path it.span home
+	ret open_module s:mut it.path it.span home
+
+fn missing s(Loader) path(str) span(diag.Span) home(Home) -> diag.Wrong
+	plain ((path replace "\"" "") replace "::" "/") replace "." "/"
+	if plain != path and plain starts "std/"
+		ret wrong "E2001" span "a path is written with `/` and without quotes: `use {plain}`"
+	// `use shapes` for a package and `use math` for a module of the library.
+	first (path split "/").0 or ""
+	if home.packages has first
+		ret wrong "E2001" span "there is no file {path}: a package is brought in with `pkg/`, as in `use pkg/{path}`"
+	if !(path starts "_") and (s.parts has "std/{path}")
+		ret wrong "E2001" span "there is no file {path}: a library module is brought in with `std/`, as in `use std/{path}`"
+	root shown home.root
+	if root.is_empty
+		root = "."
+	ret wrong "E2001" span "there is no file {path}: the path starts at the folder {root}"
+
+// `use config/app.synx`: the text is read later, by the library itself.
+fn open_data s(Loader):mut path(str) span(diag.Span) home(Home) -> result<option<int>, diag.Wrong>
+	place fs.tidy (fs.join [home.root clone, path clone])
+	expect_inside:pass path place home span
+	s.asked add (shown place)
+	if !(is_there s place)
+		ret err (missing s path span home)
+	same_letters:pass path place home span
+	key key_of place
+	match s.known get key
+		some id
+			if id < 0
+				ret ok none
+			ret ok (some id)
+		none -> pass
+	file file_number s:mut (shown place)
+	match text_of s place file
+		ok text
+			tree ast.Program
+				file file
+				code shared (tok.Code (text clone))
+			name path clone
+			if home.isClosed
+				name = "{home.prefix}{path}"
+			draft draft_of name:own file false (shared tree:own)
+			draft.module.data = some (shared (d.DataFile text:own [] d.DataState.Waiting none))
+			id push s:mut draft:own
+			s.known set key:own id
+			if !home.prefix.is_empty
+				s.foreign add id
+			ret ok (some id)
+		err diags
+			s.diags add diags:own
+			ret ok none
+
+fn find_package s(Loader):mut path(str) span(diag.Span) home(Home) -> result<option<int>, diag.Wrong>
+	parts path split "/"
+	name parts.1 or ""
+	match home.packages get name
+		some found
+			prefix "pkg/{name}/"
+			if !found.name.is_empty
+				prefix = "{found.name}/"
+			inner Home (found.root clone) (found.packages clone) prefix:own !found.name.is_empty
+			longer path cut (name.bytes + 5) path.bytes or ""
+			if parts.len > 2
+				ret open_module s:mut longer span inner
+			ret open_module s:mut found.entry span inner
+		none
+			names home.packages.keys
+			has "there are none"
+			if !names.is_empty
+				has = "it has: {names join ", "}"
+			ret err (wrong "E2001" span "package `{name}` is not in the `deps` of project.synx; {has}")
+
+// The statements of a script that another file uses would never run, and nobody would learn of it.
+fn idle_in tree(ast.Program) -> option<diag.Span>
+	if tree.isScript
+		for stmt:ref in tree.start
+			if !(collect.is_const_decl stmt)
+				ret some stmt.span
+	ret none
+
+fn open_module s(Loader):mut path(str) span(diag.Span) home(Home) -> result<option<int>, diag.Wrong>
+	place fs.join [home.root clone, path clone]
+	if !(path ends ".synd")
+		place add ".synd"
+	place = fs.tidy place
+	expect_inside:pass path place home span
+	s.asked add (shown place)
+	if !(is_there s place)
+		ret err (missing s path span home)
+	same_letters:pass path place home span
+	key key_of place
+	match s.known get key
+		some id
+			if id == BUSY
+				ret err (wrong "E2001" span "modules use each other in a cycle: {path}")
+			if id == BROKEN
+				ret ok none
+			ret ok (some id)
+		none -> pass
+	s.known set (key clone) BUSY
+	file file_number s:mut (shown place)
+	match text_of s place file
+		ok text
+			said words_in s file text
+			from fs.relative:safe place home.root or (place clone)
+			name "{home.prefix}{without (shown from) ".synd"}"
+			match read_own s:mut name:own file text:own said
+				some draft
+					match draft.tree.startSpan
+						some start -> s.diags add (diag.Diag "E1101" start "`main` is only allowed in the main file")
+						none -> pass
+					match (idle_in draft.tree)
+						some at -> s.diags add (diag.Diag "E1101" at "code outside of functions only runs in the main file: move it into a function")
+						none -> pass
+					follow s:mut draft:mut home
+					add_log s:mut draft:mut said
+					id push s:mut draft:own
+					s.known set key:own id
+					if !home.prefix.is_empty
+						s.foreign add id
+					ret ok (some id)
+				none -> pass
+		err diags -> s.diags add diags:own
+	s.known set key:own BROKEN
+	ret ok none
+
+fn find_std s(Loader):mut path(str) span(diag.Span) isInside(bool) -> result<option<int>, diag.Wrong>
+	plain without path ".synd"
+	if !(lib.knows s.library plain) or (plain starts CORE) or ((plain starts "std/_") and !isInside)
+		names(list<str>) []
+		for name, _ in s.parts
+			if !(name starts CORE) and !(name starts "std/_")
+				names add (name clone)
+		all names join ", "
+		if is_planned plain
+			ret err (wrong "E6001" span "the module {plain} is planned but not implemented yet; there are: {all}")
+		home habits.home_of (plain cut 4 plain.bytes or "")
+		if home != ""
+			ret err (wrong "E2001" span "the standard library has no {plain}: {home}")
+		ret err (wrong "E2001" span "the standard library has no {plain}; there are: {all}")
+	isLacking(bool) false
+	match s.library.absent get s.system.files
+		some absent -> isLacking = absent has plain
+		none -> pass
+	for part:ref in parts_of s plain
+		if !(s.parts has part)
+			isLacking = true
+	if isLacking
+		ret err (wrong "E6001" span "the module {plain} does not work on {s.system.name} yet")
+	ret ok (load_std s:mut plain)
+
+// Next to `use locales/ru.synx` lie the same messages in other languages.
+fn add_locales s(Loader):mut
+	for id in 0..(s.modules.len - 1)
+		module table.at s.modules id
+		folder fs.parent (table.at s.files.names module.file)
+		if module.data.is_none or (last_name folder) != LOCALES
+			next
+		tags(list<str>) []
+		for path:ref in (fs.list:safe folder or [])
+			if path ends ".synx"
+				tags add (without (fs.file_name path) ".synx")
+		tags sort
+		files(list<d.LocaleFile>) []
+		for tag:own in tags:own
+			name "{folder}/{tag}.synx"
+			file file_number s:mut name
+			match text_of s name file
+				ok text -> files add (d.LocaleFile tag:own name:own text:own)
+				err diags -> s.diags add diags:own
+		text ""
+		match (table.at s.modules id).data
+			some data -> text = data.text clone
+			none -> pass
+		locales d.Locales folder:own (s.foreign has id) files:own
+		changed table.edit s.modules:mut id
+		changed.data = some (shared (d.DataFile text:own [] d.DataState.Waiting (some locales:own)))
+
+fn:pub is_cli tree(ast.Program) -> bool
+	for one:ref in tree.start
+		match one.kind
+			ast.StmtKind.Cli _ -> ret true
+			_ -> pass
+	ret false
+
+fn read_all s(Loader):mut entry(str) site(Site)
+	// The keys stay, the table of parts is not changed.
+	names s.parts.keys
+	apart data_parts
+	for path:ref in names
+		if (path starts CORE) and !(apart has path) and !(is_apart path)
+			_ load_std s:mut path
+	if site.isHot
+		_ load_std s:mut "{CORE}_os_hot"
+		_ load_std s:mut "{CORE}_hot"
+	name shown entry
+	s.known set (key_of entry) BUSY
+	file file_number s:mut name
+	text(str) ""
+	match text_of s entry file
+		ok found -> text = found
+		err diags
+			s.diags add diags:own
+			ret
+	said words_in s file text
+	home Home (site.root clone) (site.packages clone) "" false
+	read read_own s:mut (without (last_name name) ".synd") file text:own said
+	match read:mut
+		some draft
+			follow s:mut draft:mut home
+			add_log s:mut draft:mut said
+		none -> pass
+	if s.known has "std/i18n"
+		add_locales s:mut
+	match read:own
+		some draft
+			// The block is known without `use std/cli`.
+			if is_cli draft.tree
+				_ load_std s:mut "std/cli"
+			push s:mut draft:own
+		none -> pass
+
+// The program that begins in the file `entry`, or all the mistakes on the way to it.
+fn:pub load s(Loader):mut entry(str) site(Site) -> result<loaded.Loaded, list<diag.Diag>>
+	s.system = site.system clone
+	s.parts = s.library.sets get_clone site.system.files or (s.parts clone)
+	s.known clear
+	s.asked = [entry clone]
+	s.used clear
+	s.foreign clear
+	read_all s:mut entry site
+	modules mem.take s.modules:mut
+	trees mem.take s.trees:mut
+	defs mem.take s.defs:mut
+	if !s.diags.is_empty
+		ret err (diag.sort_diags (mem.take s.diags:mut))
+	ret ok (loaded.Loaded (s.files clone) modules:own defs:own (s.used clone) trees:own s.isNoted)

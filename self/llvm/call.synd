@@ -1,0 +1,260 @@
+// How functions are called: ours, those of C, methods of COM objects and values of function types.
+use diag
+use table
+use llvm/abi
+use llvm/layout as lay
+use llvm/module as m
+use llvm/value as v
+use sema/defs as d
+use sema/program as p
+use sema/types as t
+use sir/sir as mid
+
+struct Arg
+	ll(str)
+	// What C has to know besides the type, with a space behind it.
+	attributes(str)
+	text(str)
+
+fn plain ll(str) text(str):own -> Arg
+	ret Arg (ll clone) "" text:own
+
+fn joined given(list<Arg>) -> str
+	out ""
+	for at, arg:ref in given
+		if at > 0
+			out add ", "
+		out add arg.ll
+		out add " "
+		out add arg.attributes
+		out add arg.text
+	ret out
+
+fn:pub call e(m.Emitter):mut s(p.Program):mut callee(m.Callee) given(list<mid.Operand>) dest(mid.Place) span(diag.Span)
+	match callee
+		m.Callee.Symbol to
+			if to.signature.isForeign
+				call_foreign e:mut s:mut to.symbol none to.signature given dest
+				ret unit
+			all args_of e:mut s:mut to.signature.params given
+			if to.signature.isTracked
+				all add (plain "ptr" (v.location e:mut s span))
+			emit_call e:mut s:mut to.symbol all:own to.signature.gives dest
+		m.Callee.Com slot signature -> call_foreign e:mut s:mut "" (some slot) signature given dest
+		m.Callee.Virtual index _ signature
+			all args_of e:mut s:mut signature.params given
+			self (table.at all 0).text clone
+			data v.load e:mut "ptr" (v.at_base (self clone) 8)
+			operations v.load e:mut "ptr" (v.Address self:own 8 8)
+			code v.load e:mut "ptr" (v.Address operations:own (8 * (index + 1)) 8)
+			table.put all:mut 0 (plain "ptr" data:own)
+			emit_call e:mut s:mut code all:own signature.gives dest
+		m.Callee.Intrinsic name _ -> v.lost "the operation {name} is not a call"
+
+// Calls a value of a function type.
+fn:pub invoke e(m.Emitter):mut s(p.Program):mut callee(mid.Operand) given(list<mid.Operand>) dest(mid.Place)
+	type t.deref_type (v.type_of e callee)
+	from v.at_base (v.value_of e:mut s:mut callee) 8
+	code v.load e:mut "ptr" from
+	captured v.load e:mut "ptr" (v.further from 8)
+	match type
+		t.Type.Fn params gives
+			all [(plain "ptr" captured:own)]
+			all add (args_of e:mut s:mut params given)
+			emit_call e:mut s:mut code all:own gives dest
+		_ -> v.lost "a call of something that is not a function: {d.show s.defs type}"
+
+fn args_of e(m.Emitter):mut s(p.Program):mut types(list<t.Type>) given(list<mid.Operand>) -> list<Arg>
+	all(list<Arg>) []
+	for at, arg:ref in given
+		add_arg e:mut s:mut all:mut (table.at types at) arg
+	ret all
+
+fn add_arg e(m.Emitter):mut s(p.Program):mut all(list<Arg>):mut type(t.Type) arg(mid.Operand)
+	layout v.layout_of e:mut s type
+	if layout.size == 0
+		ret unit
+	match layout.scalar
+		some ll
+			all add (plain ll (scalar_arg e:mut s:mut type arg))
+			ret unit
+		none -> pass
+	match layout.pieces
+		some pieces
+			from v.address_of e:mut s:mut arg
+			for piece:ref in pieces
+				all add (plain piece.ll (v.load e:mut piece.ll (v.further from piece.offset)))
+			ret unit
+		none -> pass
+	// The function owns the memory it gets: a value that is given away lends its own place.
+	match arg.kind
+		mid.OperandKind.Move place
+			if place.proj.is_empty
+				from v.place_address e:mut s:mut place
+				all add (plain "ptr" (v.pointer e:mut from))
+				ret unit
+		_ -> pass
+	copy v.alloca e:mut layout.size layout.align
+	v.put e:mut s:mut copy arg
+	all add (plain "ptr" (copy.base clone))
+
+fn scalar_arg e(m.Emitter):mut s(p.Program):mut type(t.Type) arg(mid.Operand) -> str
+	value v.value_of e:mut s:mut arg
+	if (t.is_bool type)
+		ret v.widened e:mut value
+	ret value
+
+fn emit_call e(m.Emitter):mut s(p.Program):mut code(str) all(list<Arg>):own gives(t.Type) dest(mid.Place)
+	layout v.layout_of e:mut s gives
+	type m.return_type layout
+	first ""
+	if layout.size > 0 and layout.pieces.is_none
+		to v.place_address e:mut s:mut dest
+		first = "ptr sret([{layout.size} x i8]) align {layout.align} {v.pointer e:mut to}"
+		if !all.is_empty
+			first add ", "
+	last ""
+	// `exit` does return: its caller then releases what it has and returns too.
+	if (t.is_never gives) and !s.defs.canQuit
+		last = " noreturn"
+	text "call {type} {code}({first}{joined all}){last}"
+	if type == "void"
+		v.line e:mut text
+		ret unit
+	made v.temp e:mut text
+	to v.place_address e:mut s:mut dest
+	match layout.pieces
+		some pieces -> spread e:mut made type pieces to
+		none -> pass
+
+// Puts what came back in registers into its place.
+fn spread e(m.Emitter):mut made(str) type(str) pieces(list<lay.Piece>) to(v.Address)
+	for at, piece:ref in pieces
+		part made clone
+		if pieces.len > 1
+			part = v.temp e:mut "extractvalue {type} {made}, {at}"
+		v.store e:mut piece.ll part (v.further to piece.offset)
+
+// Functions of C, and with a `slot` the operations of COM objects.
+fn call_foreign e(m.Emitter):mut s(p.Program):mut symbol(str) slot(option<int>) signature(m.Signature) given(list<mid.Operand>) dest(mid.Place)
+	gives signature.gives clone
+	layout v.layout_of e:mut s gives
+	registers abi.registers_of e.system.abi
+	result abi.Passing.Address
+	if layout.size == 0
+		result = abi.Passing.Pieces []
+	else
+		match layout.scalar
+			some ll -> result = abi.Passing.Pieces [(lay.Piece 0 (ll clone) layout.size)]
+			none
+				if slot.is_none
+					result = abi.result registers:mut e.layouts:mut s.defs gives
+	list(list<Arg>) []
+	for at, arg:ref in given
+		match signature.params.(at)
+			some type
+				if (v.layout_of e:mut s type).size > 0
+					add_foreign e:mut s:mut list:mut registers:mut type arg
+			none -> pass
+	pieces(list<lay.Piece>) []
+	match result:own
+		abi.Passing.Pieces all -> pieces = all:own
+		_
+			to v.place_address e:mut s:mut dest
+			back Arg "ptr" "sret([{layout.size} x i8]) align {layout.align} " (v.pointer e:mut to)
+			// A method gets the object first, and any structure comes back from it by address.
+			place 0
+			if slot.is_some and !list.is_empty
+				place = 1
+			list insert:safe place back:own
+				on_fail _why
+					v.lost "there is no place for the result"
+	type "void"
+	if pieces.len == 1
+		type = (table.at pieces 0).ll clone
+	elif pieces.len > 1
+		names(list<str>) []
+		for piece:ref in pieces
+			names add (piece.ll clone)
+		type = "{{ {names join ", "} }}"
+	types(list<str>) []
+	for arg:ref in list
+		if arg.attributes starts "byval"
+			types add "ptr {arg.attributes trim}"
+		else
+			types add (arg.ll clone)
+	open ""
+	code ""
+	match slot
+		some number
+			object "null"
+			if !list.is_empty
+				object = (table.at list 0).text clone
+			code = operation e:mut object:own number
+		none
+			match (abi.named_arguments e.system.abi (symbol cut 1 symbol.bytes or ""))
+				some named
+					if list.len > named
+						open_arguments e:mut list:mut named
+						types = types:own take named
+						types add "..."
+						open = " ({types join ", "})"
+				none -> pass
+			m.declare_foreign e:mut symbol type types
+			code = symbol clone
+	text "call {type}{open} {code}({joined list})"
+	if pieces.is_empty
+		v.line e:mut text
+		ret unit
+	made v.temp e:mut text
+	to v.place_address e:mut s:mut dest
+	spread e:mut made type pieces to
+
+// The arguments after the named ones: C gives fractions of 32 bits there as those of 64.
+fn open_arguments e(m.Emitter):mut all(list<Arg>):mut named(int)
+	for at in named..(all.len - 1)
+		arg table.edit all:mut at
+		if arg.ll == "float"
+			arg.text = v.temp e:mut "fpext float {arg.text} to double"
+			arg.ll = "double"
+			arg.attributes = ""
+
+fn add_foreign e(m.Emitter):mut s(p.Program):mut all(list<Arg>):mut registers(abi.Registers):mut type(t.Type) arg(mid.Operand)
+	layout v.layout_of e:mut s type
+	match layout.scalar
+		some ll
+			abi.take_scalar registers:mut ll
+			all add (Arg (ll clone) (extension type) (scalar_arg e:mut s:mut type arg))
+			ret unit
+		none -> pass
+	passing abi.argument registers:mut e.layouts:mut s.defs type
+	align layout.align max 8
+	size layout.size
+	match passing
+		abi.Passing.Whole _ whole -> size = whole
+		_ -> pass
+	copy v.alloca e:mut size align
+	v.put e:mut s:mut copy arg
+	match passing
+		abi.Passing.Whole ll _ -> all add (plain ll (v.load e:mut ll copy))
+		abi.Passing.Pieces pieces
+			for piece:ref in pieces
+				all add (plain piece.ll (v.load e:mut piece.ll (v.further copy piece.offset)))
+		abi.Passing.Stack -> all add (Arg "ptr" "byval([{size} x i8]) align {align} " (copy.base clone))
+		abi.Passing.Address -> all add (plain "ptr" (copy.base clone))
+
+fn extension type(t.Type) -> str
+	match type
+		t.Type.Bool -> ret "zeroext "
+		t.Type.Int bits isSigned
+			if bits >= 32
+				ret ""
+			if isSigned
+				ret "signext "
+			ret "zeroext "
+		_ -> ret ""
+
+// The first word of a COM object leads to the table of its operations.
+fn operation e(m.Emitter):mut object(str):own slot(int) -> str
+	operations v.load e:mut "ptr" (v.at_base object:own 8)
+	ret v.load e:mut "ptr" (v.Address operations:own (8 * slot) 8)

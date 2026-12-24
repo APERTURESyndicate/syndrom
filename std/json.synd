@@ -1,0 +1,455 @@
+// JSON by RFC 8259, with nothing beyond it.
+
+// The largest text, the deepest nesting and the most values that `parse` takes.
+MAX_SIZE:const:pub 268435456
+MAX_DEPTH:const:pub 512
+MAX_VALUES:const:pub 16777216
+
+struct _Reader
+	data(ptr<u8>)
+	size(int)
+	at(int)
+	depth(int)
+	// How many values may still come.
+	left(int)
+	// Finished values that wait for the end of the list or record they are in, and the keys of the open records.
+	values(list<JsonValue>)
+	keys(list<_Key>)
+	// A string with escapes is put together here.
+	scratch(str)
+	problem(option<Error>)
+
+// The text is looked at where it stands, unless there were escapes in it.
+struct _Key
+	text(str)
+	place(int)
+
+fn:pub:safe parse text(str):ref -> JsonValue
+	ret _parse:pass text MAX_SIZE MAX_DEPTH MAX_VALUES
+
+// The same with narrower limits: bytes of text, levels of nesting, values.
+fn:pub:safe parse text(str):ref size(int) depth(int) values(int) -> JsonValue
+	ret _parse:pass text size (depth min MAX_DEPTH) values
+
+fn:safe _parse text(str):ref size(int) depth(int) values(int) -> JsonValue
+	if text.len > size
+		fail Error.Decode "JSON: {text.len} bytes, but no more than {size} are allowed"
+	reader _Reader text.data text.len 0 depth values [] [] "" none
+	reader._space
+	if (reader._value) and (reader._end)
+		reader.values.len -= 1
+		ret _load (_at reader.values.data 0)
+	match reader.problem.take
+		some wrong -> fail wrong
+		none -> fail Error.Decode "JSON: parsing failed"
+
+impl _Reader
+	fn:cold _bad self:mut at(int) what(str):take -> bool
+		line 1
+		column 1
+		place 0
+		while place < at
+			byte _load (_at self.data place)
+			if byte == 10
+				line += 1
+				column = 1
+			elif (_bit_cast<i8, u8> byte) >= -64
+				column += 1
+			place += 1
+		self.problem = some (Error.Decode "JSON, line {line}, column {column}: {what}")
+		ret false
+
+	fn:cold _wrong self:mut what(str):take -> bool
+		at self.at
+		ret self._bad at what
+
+	fn:cold _unexpected self:mut wanted(str) -> bool
+		if self.at >= self.size
+			ret self._wrong "the text broke off, expected: {wanted}"
+		byte _load (_at self.data self.at)
+		found _str_of (_at self.data self.at) (_width byte)
+		if byte < 32
+			ret self._wrong "a character with code {byte} is here, expected: {wanted}"
+		ret self._wrong "found `{found}`, expected: {wanted}"
+
+	fn:inline _space self:mut
+		if self.at < self.size and (_load (_at self.data self.at)) <= 32
+			self._spaces
+
+	fn _spaces self:mut
+		at self.at
+		while at < self.size
+			if self.size - at >= 8
+				// Spaces come in long runs: eight at a time.
+				rest _xor (_load64 (_at self.data at)) 0x2020202020202020
+				if rest == 0
+					at = _wrap_add at 8
+					next
+				at = _wrap_add at (_shr (_trailing_zeros rest) 3)
+			byte _load (_at self.data at)
+			if !(byte == 32 or byte == 10 or byte == 13 or byte == 9)
+				break
+			at = _wrap_add at 1
+		self.at = at
+
+	fn _end self:mut -> bool
+		self._space
+		if self.at == self.size
+			ret true
+		ret self._wrong "there is something extra after the value"
+
+	// Reads one value and leaves it on top of the stack; the place is at its first byte.
+	fn _value self:mut -> bool
+		if self.at >= self.size
+			ret self._unexpected "a value"
+		if self.left <= 0
+			ret self._wrong "more values than allowed"
+		self.left = _wrap_sub self.left 1
+		byte _load (_at self.data self.at)
+		if byte == 34
+			text(str) ""
+			if !(self._text text:mut)
+				ret false
+			self.values._push (JsonValue.Text text)
+			ret true
+		if byte == 123
+			ret self._object
+		if byte == 91
+			ret self._array
+		if byte == 45 or (_wrap_sub byte 48) <= 9
+			ret self._number
+		if byte == 116
+			ret self._word "true" (JsonValue.Bool true)
+		if byte == 102
+			ret self._word "false" (JsonValue.Bool false)
+		if byte == 110
+			ret self._word "null" JsonValue.Null
+		ret self._unexpected "a value"
+
+	fn _word self:mut word(str) value(JsonValue):take -> bool
+		if self.size - self.at < word.len or (_compare_mem (_at self.data self.at) word.data word.len) != 0
+			ret self._wrong "unknown word, there are only true, false and null"
+		self.at += word.len
+		self.values._push value
+		ret true
+
+	fn _array self:mut -> bool
+		if self.depth <= 0
+			ret self._wrong "nesting is too deep"
+		self.depth -= 1
+		start self.values.len
+		self.at += 1
+		self._space
+		if self.at < self.size and (_load (_at self.data self.at)) == 93
+			self.at += 1
+		else
+			loop
+				if !(self._value)
+					ret false
+				self._space
+				if self.at >= self.size
+					ret self._unexpected "`,` or `]`"
+				byte _load (_at self.data self.at)
+				if byte == 93
+					self.at += 1
+					break
+				if byte != 44
+					ret self._unexpected "`,` or `]`"
+				self.at += 1
+				self._space
+		count self.values.len - start
+		items _list_new<JsonValue> count
+		_copy_mem items.data (_at self.values.data start) count
+		items.len = count
+		self.values.len = start
+		self.values._push (JsonValue.Array items)
+		self.depth += 1
+		ret true
+
+	fn _object self:mut -> bool
+		if self.depth <= 0
+			ret self._wrong "nesting is too deep"
+		self.depth -= 1
+		start self.values.len
+		first self.keys.len
+		// A bit for every key seen: when it is not set, the key is certainly new.
+		seen(u64) 0
+		size 0
+		self.at += 1
+		self._space
+		if self.at < self.size and (_load (_at self.data self.at)) == 125
+			self.at += 1
+		else
+			loop
+				if self.at >= self.size or (_load (_at self.data self.at)) != 34
+					ret self._unexpected "a key in quotes"
+				place self.at
+				key(str) ""
+				from self.at + 1
+				to _json_plain self.data from self.size
+				if to < self.size and (_load (_at self.data to)) == 34
+					self.at = _wrap_add to 1
+					key = _view (_at self.data from) (_wrap_sub to from)
+				elif !(self._long_text from to key:mut)
+					ret false
+				bit _key_bit key
+				if (_and seen bit) != 0 and self.keys.len - first <= _FEW and (self._is_known first key)
+					ret self._twice key place
+				seen = _or seen bit
+				size += key.len
+				self.keys._push (_Key key place)
+				self._space
+				if self.at >= self.size or (_load (_at self.data self.at)) != 58
+					ret self._unexpected "`:`"
+				self.at += 1
+				self._space
+				if !(self._value)
+					ret false
+				self._space
+				if self.at >= self.size
+					ret self._unexpected "`,` or `}}`"
+				byte _load (_at self.data self.at)
+				if byte == 125
+					self.at += 1
+					break
+				if byte != 44
+					ret self._unexpected "`,` or `}}`"
+				self.at += 1
+				self._space
+		count self.values.len - start
+		all _fields_new<JsonValue> count size
+		text _fields_text all.data count
+		at 0
+		while at < count
+			key _ref (_at self.keys.data (first + at))
+			if count > _FEW
+				if (all._index_of key.text) >= 0
+					ret self._twice (key.text clone) key.place
+				_fields_link (_fields_table all.data count) (_fields_slots count) (_hash_of key.text) at
+			from _at self.values.data (start + at)
+			_store (_at all.data at) (field<JsonValue> (_key_in text key.text) (_load from) (_cast<u32, int> key.place) false)
+			text = _at text key.text.len
+			// What has moved is no longer on the stack: a mistake further on must not drop it twice.
+			_store from JsonValue.Null
+			at += 1
+			all.len = at
+		self.values.len = start
+		self.keys._truncate first
+		self.values._push (JsonValue.Object all)
+		self.depth += 1
+		ret true
+
+	fn _is_known self:ref first(int) key(str):ref -> bool
+		at first
+		while at < self.keys.len
+			if (_ref (_at self.keys.data at)).text == key
+				ret true
+			at += 1
+		ret false
+
+	fn:cold _twice self:mut key(str) place(int) -> bool
+		ret self._bad place "key `{_shown_key key}` is repeated"
+
+	// The place is at the opening quote; afterwards behind the closing one.
+	fn:inline _text self:mut into(str):mut -> bool
+		from _wrap_add self.at 1
+		to _json_plain self.data from self.size
+		if to < self.size and (_load (_at self.data to)) == 34
+			self.at = _wrap_add to 1
+			into = _str_of (_at self.data from) (_wrap_sub to from)
+			ret true
+		ret self._long_text from to into:mut
+
+	fn _long_text self:mut from(int) stop(int) into(str):mut -> bool
+		self.scratch.len = 0
+		at from
+		to stop
+		loop
+			self.scratch._put (_at self.data at) (to - at)
+			if to >= self.size
+				ret self._wrong "the string is not closed"
+			byte _load (_at self.data to)
+			if byte == 34
+				break
+			if byte != 92
+				ret self._bad to "control character {byte} in a string is written as an escape code"
+			at = self._escape to
+			if at < 0
+				ret false
+			to = _json_plain self.data at self.size
+		self.at = to + 1
+		into = _str_of self.scratch.data self.scratch.len
+		ret true
+
+	// Puts the escaped character into the scratch and gives the place behind the escape, -1 after a mistake.
+	fn _escape self:mut at(int) -> int
+		letter(u8) 0
+		if at + 1 < self.size
+			letter = _load (_at self.data (at + 1))
+		match letter
+			34 -> self.scratch._put_byte 34
+			92 -> self.scratch._put_byte 92
+			47 -> self.scratch._put_byte 47
+			98 -> self.scratch._put_byte 8
+			102 -> self.scratch._put_byte 12
+			110 -> self.scratch._put_byte 10
+			114 -> self.scratch._put_byte 13
+			116 -> self.scratch._put_byte 9
+			117
+				code self._hex (at + 2)
+				if code < 0
+					drop (self._bad at "four hexadecimal digits are needed after \\u")
+					ret -1
+				if code < 0xD800 or code > 0xDFFF
+					self.scratch._put_code code
+					ret at + 6
+				second -1
+				if code < 0xDC00 and at + 7 < self.size and (_load (_at self.data (at + 6))) == 92 and (_load (_at self.data (at + 7))) == 117
+					second = self._hex (at + 8)
+				if second < 0xDC00 or second > 0xDFFF
+					drop (self._bad at "half of a surrogate pair stands alone")
+					ret -1
+				self.scratch._put_code (0x10000 + (code - 0xD800) * 1024 + (second - 0xDC00))
+				ret at + 12
+			_
+				drop (self._bad at "unknown escape code")
+				ret -1
+		ret at + 2
+
+	fn _hex self:ref from(int) -> int
+		if self.size - from < 4
+			ret -1
+		code 0
+		at from
+		while at < from + 4
+			digit _hex_digit (_load (_at self.data at))
+			if digit < 0
+				ret -1
+			code = code * 16 + digit
+			at += 1
+		ret code
+
+	fn _number self:mut -> bool
+		start self.at
+		at start
+		isNegative (_load (_at self.data at)) == 45
+		if isNegative
+			at += 1
+		first at
+		digits(u64) 0
+		while at < self.size
+			digit _wrap_sub (_load (_at self.data at)) 48
+			if digit > 9
+				break
+			digits = _wrap_add (_wrap_mul digits 10) (_cast<u64, u8> digit)
+			at = _wrap_add at 1
+		count at - first
+		if count == 0
+			self.at = at
+			ret self._unexpected "a digit"
+		if count > 1 and (_load (_at self.data first)) == 48
+			ret self._bad start "an extra zero at the start of a number"
+		byte(u8) 0
+		if at < self.size
+			byte = _load (_at self.data at)
+		if byte != 46 and (_or byte 32) != 101
+			self.at = at
+			if count > 19 or digits > 9223372036854775808 or (digits == 9223372036854775808 and !isNegative)
+				ret self._bad start "the integer does not fit in an int"
+			if isNegative and digits == 0
+				self.values._push (JsonValue.Number (-0.0))
+			elif isNegative
+				self.values._push (JsonValue.Integer (_cast<int, u64> (_wrap_sub 0 digits)))
+			else
+				self.values._push (JsonValue.Integer (_cast<int, u64> digits))
+			ret true
+		exponent 0
+		if byte == 46
+			at += 1
+			from at
+			while at < self.size
+				digit _wrap_sub (_load (_at self.data at)) 48
+				if digit > 9
+					break
+				digits = _wrap_add (_wrap_mul digits 10) (_cast<u64, u8> digit)
+				at = _wrap_add at 1
+			if at == from
+				self.at = at
+				ret self._unexpected "a digit"
+			exponent = from - at
+			count += at - from
+			byte = 0
+			if at < self.size
+				byte = _load (_at self.data at)
+		if (_or byte 32) == 101
+			at += 1
+			isDown false
+			if at < self.size
+				sign _load (_at self.data at)
+				if sign == 45 or sign == 43
+					isDown = sign == 45
+					at += 1
+			from at
+			power 0
+			while at < self.size
+				digit _wrap_sub (_load (_at self.data at)) 48
+				if digit > 9
+					break
+				if power < 1000000000000
+					power = power * 10 + (_cast<int, u8> digit)
+				at += 1
+			if at == from
+				self.at = at
+				ret self._unexpected "a digit"
+			if isDown
+				power = -power
+			exponent += power
+		self.at = at
+		value 0.0
+		isSure count <= 19
+		if isSure
+			near, isExact _json_nearest digits exponent
+			value = near
+			isSure = isExact
+		if !isSure
+			value = _parse_float:safe (_view (_at self.data first) (at - first)) or 0.0
+		if value - value != 0.0
+			ret self._bad start "the number does not fit in a float"
+		if isNegative
+			value = -value
+		self.values._push (JsonValue.Number value)
+		ret true
+
+fn _json_nearest digits(u64) exponent(int) -> float, bool
+	if digits == 0
+		ret 0.0, true
+	near, isSure _nearest digits exponent
+	ret near, isSure
+
+fn:inline _key_bit key(str):ref -> u64
+	if key.len == 0
+		ret 1
+	mixed (_cast<int, u8> (key._byte 0)) * 7 + (_cast<int, u8> (key._byte (key.len - 1))) * 31 + key.len * 5
+	ret _shl 1 (_cast<u64, int> (mixed % 64))
+
+fn _hex_digit byte(u8) -> int
+	if byte >= 48 and byte <= 57
+		ret (_cast<int, u8> byte) - 48
+	low _or byte 32
+	if low >= 97 and low <= 102
+		ret (_cast<int, u8> low) - 87
+	ret -1
+
+// The shortest text. NaN, an infinity and too deep a nesting are errors: JSON has no way to write them.
+fn:pub:safe to_text value(JsonValue):ref -> str
+	ret _to_text:pass value (-1)
+
+// The same with line breaks and two spaces for every level.
+fn:pub:safe pretty value(JsonValue):ref -> str
+	ret _to_text:pass value 2
+
+fn:safe _to_text value(JsonValue):ref step(int) -> str
+	out _str_new 256
+	if _json_put out:mut value step 0
+		ret out
+	fail Error.Encode "JSON: the value has a NaN, an infinity or nesting deeper than {_DATA_DEPTH}"

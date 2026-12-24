@@ -1,0 +1,431 @@
+// Strings: valid UTF-8 that owns its memory. With `cap` 0 the bytes belong to the program itself or to another
+// string that outlives this one: they are read, never freed.
+struct:pub str
+	data(ptr<u8>)
+	len(int)
+	cap(int)
+
+fn _str_new size(int) -> str
+	ret str (_alloc<u8> size) 0 size
+
+fn _str_put into(str):mut text(str):ref
+	into._put text.data text.len
+
+fn _str_of from(ptr<u8>) size(int) -> str
+	if size == 0
+		ret ""
+	data _alloc<u8> size
+	_copy_mem data from size
+	ret str data size size
+
+// Bytes that stay where they are: only for as long as their owner lives.
+fn:inline _view from(ptr<u8>) size(int) -> str
+	ret str from size 0
+
+// The characters of ASCII one after another: a string of one such character needs no memory of its own.
+_ASCII:const "\u{0}\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}\u{8}\u{9}\u{A}\u{B}\u{C}\u{D}\u{E}\u{F}\u{10}\u{11}\u{12}\u{13}\u{14}\u{15}\u{16}\u{17}\u{18}\u{19}\u{1A}\u{1B}\u{1C}\u{1D}\u{1E}\u{1F} !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{{|}}~\u{7F}"
+
+// The character of `size` bytes at this place.
+fn:inline _char_at from(ptr<u8>) size(int) -> str
+	if size == 1
+		ascii _addr _ASCII
+		table _ref ascii
+		ret _view (_at table.data (_cast<int, u8> (_load from))) 1
+	ret _str_of from size
+
+// The length of a character by its first byte.
+fn:inline _width first(u8) -> int
+	if first < 0x80
+		ret 1
+	if first < 0xE0
+		ret 2
+	if first < 0xF0
+		ret 3
+	ret 4
+
+fn _code_at from(ptr<u8>) -> int
+	first _cast<int, u8> (_load from)
+	if first < 0x80
+		ret first
+	a (_cast<int, u8> (_load (_at from 1))) - 0x80
+	if first < 0xE0
+		ret (first - 0xC0) * 64 + a
+	b (_cast<int, u8> (_load (_at from 2))) - 0x80
+	if first < 0xF0
+		ret ((first - 0xE0) * 64 + a) * 64 + b
+	c (_cast<int, u8> (_load (_at from 3))) - 0x80
+	ret (((first - 0xF0) * 64 + a) * 64 + b) * 64 + c
+
+fn _is_space code(int) -> bool
+	if code <= 32
+		ret code == 32 or (code >= 9 and code <= 13)
+	if code < 0x1680
+		ret code == 0x85 or code == 0xA0
+	if code >= 0x2000 and code <= 0x200A
+		ret true
+	ret code == 0x1680 or code == 0x2028 or code == 0x2029 or code == 0x202F or code == 0x205F or code == 0x3000
+
+impl Drop for str
+	fn drop self:mut
+		if self.cap > 0
+			_free self.data self.cap
+
+impl Clone for str
+	fn clone self:ref -> str
+		if self.cap == 0
+			ret str self.data self.len 0
+		ret _str_of self.data self.len
+
+impl Eq for str
+	fn eq self:ref other(str):ref -> bool
+		ret self.len == other.len and (_compare_mem self.data other.data self.len) == 0
+
+impl Ord for str
+	fn cmp self:ref other(str):ref -> int
+		found _compare_mem self.data other.data (self.len min other.len)
+		if found != 0
+			ret found
+		ret self.len - other.len
+
+impl Hash for str
+	fn hash self:ref state(Hasher):mut
+		at 0
+		size self.len
+		while size - at >= 8
+			state._mix (_load64 (_at self.data at))
+			at += 8
+		rest(u64) 0
+		while at < size
+			rest = _or (_shl rest 8) (_cast<u64, u8> (self._byte at))
+			at += 1
+		state._mix rest
+		state._mix (_cast<u64, int> size)
+
+impl Display for str
+	fn fmt self:ref out(str):mut
+		out._put self.data self.len
+
+impl Default for str
+	fn default -> str
+		ret ""
+
+impl str
+	fn:inline _byte self:ref at(int) -> u8
+		ret _load (_at self.data at)
+
+	fn _tail self:ref from(int) -> str
+		ret _view (_at self.data from) (self.len - from)
+
+	fn:inline _reserve self:mut more(int)
+		if self.cap - self.len < more
+			self._grow (self.len + more)
+
+	fn:cold _grow self:mut need(int)
+		cap ((self.cap * 2) max need) max 16
+		if self.cap == 0
+			data _alloc<u8> cap
+			_copy_mem data self.data self.len
+			self.data = data
+		else
+			self.data = _realloc self.data self.cap cap
+		self.cap = cap
+
+	fn _put self:mut from(ptr<u8>) size(int)
+		self._reserve size
+		_copy_mem (_at self.data self.len) from size
+		self.len += size
+
+	fn:inline _put_byte self:mut byte(u8)
+		self._reserve 1
+		_store (_at self.data self.len) byte
+		self.len += 1
+
+	fn _insert_byte self:mut at(int) byte(u8)
+		self._reserve 1
+		place _at self.data at
+		_copy_mem (_at place 1) place (self.len - at)
+		_store place byte
+		self.len += 1
+
+	fn _put_code self:mut code(int)
+		if code < 0x80
+			self._put_byte (_cast<u8, int> code)
+			ret
+		if code < 0x800
+			self._put_byte (_cast<u8, int> (0xC0 + code / 64))
+		else
+			if code < 0x10000
+				self._put_byte (_cast<u8, int> (0xE0 + code / 4096))
+			else
+				self._put_byte (_cast<u8, int> (0xF0 + code / 262144))
+				self._put_byte (_cast<u8, int> (0x80 + code / 4096 % 64))
+			self._put_byte (_cast<u8, int> (0x80 + code / 64 % 64))
+		self._put_byte (_cast<u8, int> (0x80 + code % 64))
+
+	// The byte where the character with this number begins; the end of the text when there are fewer.
+	fn _offset self:ref from(int) count(int) -> int
+		at from
+		left count
+		while left > 0 and at < self.len
+			at += _width (self._byte at)
+			left -= 1
+		if left > 0
+			ret -1
+		ret at
+
+	// The place of the first occurrence at or after `from`, or -1.
+	fn _search self:ref part(str):ref from(int) -> int
+		if part.len == 0
+			ret from
+		last self.len - part.len
+		first part._byte 0
+		at from
+		while at <= last
+			if (self._byte at) == first and (_compare_mem (_at self.data at) part.data part.len) == 0
+				ret at
+			at += 1
+		ret -1
+
+	fn:pub add self:mut text(str):ref
+		self._put text.data text.len
+
+	fn:pub clear self:mut
+		if self.cap == 0
+			self.data = _alloc<u8> 0
+		self.len = 0
+
+	// Counts characters, not bytes.
+	fn:pub len self:ref -> int
+		count 0
+		at 0
+		while at < self.len
+			// Every byte but those that continue a character.
+			if (_bit_cast<i8, u8> (self._byte at)) >= -64
+				count += 1
+			at += 1
+		ret count
+
+	fn:pub bytes self:ref -> int
+		ret self.len
+
+	fn:pub is_empty self:ref -> bool
+		ret self.len == 0
+
+	fn:pub get self:ref at(int) -> option<str>
+		if at < 0
+			ret none
+		from self._offset 0 at
+		if from < 0 or from >= self.len
+			ret none
+		ret some (_char_at (_at self.data from) (_width (self._byte from)))
+
+	// `count` characters from the one with the number `start`; none when the text is shorter.
+	fn:pub slice self:ref start(int) count(int) -> option<str>
+		if start < 0 or count < 0
+			ret none
+		from self._offset 0 start
+		if from < 0
+			ret none
+		to self._offset from count
+		if to < 0
+			ret none
+		ret some (_str_of (_at self.data from) (to - from))
+
+	// Both ends are included.
+	fn:pub span self:ref from(int) to(int) -> option<str>
+		if to < from
+			ret none
+		ret self.slice from (to - from + 1)
+
+	fn:pub has self:ref part(str):ref -> bool
+		ret (self._search part 0) >= 0
+
+	fn:pub starts self:ref part(str):ref -> bool
+		ret part.len <= self.len and (_compare_mem self.data part.data part.len) == 0
+
+	fn:pub ends self:ref part(str):ref -> bool
+		from self.len - part.len
+		ret from >= 0 and (_compare_mem (_at self.data from) part.data part.len) == 0
+
+	fn:pub trim self:ref -> str
+		from 0
+		to self.len
+		while from < to and (_is_space (_code_at (_at self.data from)))
+			from += _width (self._byte from)
+		while to > from
+			before to - 1
+			while (_bit_cast<i8, u8> (self._byte before)) < -64
+				before -= 1
+			if !(_is_space (_code_at (_at self.data before)))
+				break
+			to = before
+		ret _str_of (_at self.data from) (to - from)
+
+	fn:pub:track replace self:ref old(str):ref new(str):ref -> str
+		if old.len == 0
+			_trap "replace: empty pattern"
+		out _str_new self.len
+		at 0
+		loop
+			found self._search old at
+			if found < 0
+				break
+			out._put (_at self.data at) (found - at)
+			out add new
+			at = found + old.len
+		out._put (_at self.data at) (self.len - at)
+		ret out
+
+	fn:pub:track split self:ref separator(str):ref -> list<str>
+		if separator.len == 0
+			_trap "split: empty separator"
+		parts(list<str>) []
+		at 0
+		loop
+			found self._search separator at
+			if found < 0
+				break
+			parts add (_str_of (_at self.data at) (found - at))
+			at = found + separator.len
+		parts add (_str_of (_at self.data at) (self.len - at))
+		ret parts
+
+	fn:pub:track repeat self:ref count(int) -> str
+		if count < 0
+			_trap "repeat: negative count"
+		out _str_new (self.len * count)
+		left count
+		while left > 0
+			out add self
+			left -= 1
+		ret out
+
+	fn:pub upper self:ref -> str
+		ret _recase self true
+
+	fn:pub lower self:ref -> str
+		ret _recase self false
+
+	fn _iter self:ref -> _Chars:ref<self>
+		ret _Chars self 0
+
+// Goes over a text character by character.
+struct _Chars
+	text(ref str)
+	at(int)
+
+impl _Chars
+	fn _next self:mut -> option<str>
+		if self.at >= self.text.len
+			ret none
+		from _at self.text.data self.at
+		size _width (_load from)
+		self.at += size
+		ret some (_char_at from size)
+
+fn _recase text(str):ref isUpper(bool) -> str
+	out _str_new text.len
+	at 0
+	while at < text.len
+		byte text._byte at
+		if byte < 0x80
+			if isUpper and byte >= 97 and byte <= 122
+				out._put_byte (byte - 32)
+			elif !isUpper and byte >= 65 and byte <= 90
+				out._put_byte (byte + 32)
+			else
+				out._put_byte byte
+			at += 1
+			next
+		code _code_at (_at text.data at)
+		if code == 0x3A3 and !isUpper and (_is_last_sigma text at)
+			out._put_code 0x3C2
+		elif isUpper
+			_put_case out:mut code _UPPER _UPPER_LONG
+		else
+			_put_case out:mut code _LOWER _LOWER_LONG
+		at += _width byte
+	ret out
+
+fn _put_case out(str):mut code(int) runs(str):ref long(str):ref
+	low 0
+	high long.len / 16
+	while low < high
+		middle (low + high) / 2
+		at middle * 16
+		found _decode long at 4
+		if found == code
+			part at + 4
+			while part < at + 16
+				letter _decode long part 4
+				if letter > 0
+					out._put_code letter
+				part += 4
+			ret
+		if found < code
+			low = middle + 1
+		else
+			high = middle
+	low = 0
+	high = runs.len / 16
+	while low < high
+		middle (low + high) / 2
+		at middle * 16
+		first _decode runs at 4
+		if code < first
+			high = middle
+		elif code > (_decode runs (at + 4) 4)
+			low = middle + 1
+		else
+			step _decode runs (at + 8) 4
+			shift 0
+			if (code - first) % step == 0
+				shift = (_decode runs (at + 12) 4) - 0x800000
+			out._put_code (code + shift)
+			ret
+	out._put_code code
+
+fn _is_letter code(int) -> bool
+	if code < 0x80
+		ret (code >= 65 and code <= 90) or (code >= 97 and code <= 122)
+	probe _str_new 8
+	probe._put_code code
+	ret (_recase probe true) != probe or (_recase probe false) != probe
+
+// The Greek sigma has a form of its own at the end of a word: after a letter and before none, whatever marks and
+// dots stand between them.
+fn _is_last_sigma text(str):ref at(int) -> bool
+	after at + 2
+	while after < text.len
+		code _code_at (_at text.data after)
+		if !(_is_in_steps _CASE_IGNORED code)
+			if _is_letter code
+				ret false
+			break
+		after += _width (text._byte after)
+	before at
+	while before > 0
+		before -= 1
+		while (_bit_cast<i8, u8> (text._byte before)) < -64
+			before -= 1
+		code _code_at (_at text.data before)
+		if !(_is_in_steps _CASE_IGNORED code)
+			ret _is_letter code
+	ret false
+
+// Whether the character is in one of the runs of `_unicode.synd`, whose tag is a step.
+fn _is_in_steps runs(str) code(int) -> bool
+	low 0
+	high runs.len / 8
+	while low < high
+		middle (low + high) / 2
+		if code < (_decode runs (middle * 8) 4)
+			high = middle
+		else
+			low = middle + 1
+	if low == 0
+		ret false
+	at (low - 1) * 8
+	step _decode runs (at + 7) 1
+	from code - (_decode runs at 4)
+	ret from % step == 0 and from / step < (_decode runs (at + 4) 3)

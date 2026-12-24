@@ -1,0 +1,387 @@
+// Dates of the wall clock, always counted in UTC, and the monotonic stopwatch.
+
+// A moment: seconds of Unix time, the nanoseconds after them, and the offset its fields are shown in.
+struct:pub:copy DateTime
+	secs(int)
+	nanos(int)
+	offset(int)
+
+struct:pub:copy Stopwatch
+	from(int)
+
+// The first second of year 1 and the last one of year 9999.
+_TIME_LOW:const -62135596800
+_TIME_HIGH:const 253402300799
+_TIME_SECOND:const 1000000000
+
+fn _time_floor value(int) by(int) -> int
+	found value / by
+	if value % by < 0
+		found -= 1
+	ret found
+
+// Days since 1970-01-01 of a date of the Gregorian calendar (Hinnant).
+fn _time_days year(int) month(int) day(int) -> int
+	y year
+	m month
+	if month <= 2
+		y -= 1
+		m += 12
+	era _time_floor y 400
+	inYear (153 * (m - 3) + 2) / 5 + day - 1
+	within y - era * 400
+	ofEra within * 365 + within / 4 - within / 100 + inYear
+	ret era * 146097 + ofEra - 719468
+
+struct:copy _TimeDate
+	year(int)
+	month(int)
+	day(int)
+
+fn _time_date days(int) -> _TimeDate
+	z days + 719468
+	era _time_floor z 146097
+	ofEra z - era * 146097
+	within (ofEra - ofEra / 1460 + ofEra / 36524 - ofEra / 146096) / 365
+	inYear ofEra - (365 * within + within / 4 - within / 100)
+	shifted (5 * inYear + 2) / 153
+	day inYear - (153 * shifted + 2) / 5 + 1
+	month shifted + 3
+	if shifted >= 10
+		month = shifted - 9
+	year within + era * 400
+	if month <= 2
+		year += 1
+	ret _TimeDate year month day
+
+fn _time_month_days year(int) month(int) -> int
+	if month == 2
+		if year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+			ret 29
+		ret 28
+	if month == 4 or month == 6 or month == 9 or month == 11
+		ret 30
+	ret 31
+
+fn:track _time_at secs(int) nanos(int) offset(int) -> DateTime
+	if secs < _TIME_LOW or secs > _TIME_HIGH
+		_trap "time: date outside the years 1..9999"
+	ret DateTime secs nanos offset
+
+fn:pub now -> DateTime
+	ns _os_clock
+	secs _time_floor ns _TIME_SECOND
+	ret DateTime secs (ns - secs * _TIME_SECOND) 0
+
+// Seconds since 1970-01-01 00:00:00 UTC.
+fn:pub unix -> int
+	ret _time_floor _os_clock _TIME_SECOND
+
+fn:pub:track from_unix seconds(int) -> DateTime
+	ret _time_at seconds 0 0
+
+fn:pub:track from_unix_ms millis(int) -> DateTime
+	secs _time_floor millis 1000
+	ret _time_at secs ((millis - secs * 1000) * 1000000) 0
+
+// How far the local clock of the system is ahead of UTC now.
+fn:pub local_offset -> duration
+	ret duration ((_os_time_offset unix) * _TIME_SECOND)
+
+impl DateTime
+	fn:pub:safe of year(int) month(int) day(int) -> DateTime
+		ret DateTime.of:pass:safe year month day 0 0 0
+
+	fn:pub:safe of year(int) month(int) day(int) hour(int) minute(int) second(int) -> DateTime
+		isDate year >= 1 and year <= 9999 and month >= 1 and month <= 12 and day >= 1
+		if !isDate or day > (_time_month_days year month)
+			fail Error.Range "there is no such date: {year}-{month}-{day}"
+		if hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 59
+			fail Error.Range "there is no such time: {hour}:{minute}:{second}"
+		ret DateTime ((_time_days year month day) * 86400 + hour * 3600 + minute * 60 + second) 0 0
+
+	// Seconds of the day as the offset shows it, and the number of that day.
+	fn _local_day self -> int
+		ret _time_floor (self.secs + self.offset) 86400
+
+	fn _second_of_day self -> int
+		ret self.secs + self.offset - self._local_day * 86400
+
+	fn:pub year self -> int
+		date _time_date self._local_day
+		ret date.year
+
+	fn:pub month self -> int
+		date _time_date self._local_day
+		ret date.month
+
+	fn:pub day self -> int
+		date _time_date self._local_day
+		ret date.day
+
+	fn:pub hour self -> int
+		ret self._second_of_day / 3600
+
+	fn:pub minute self -> int
+		ret self._second_of_day / 60 % 60
+
+	fn:pub second self -> int
+		ret self._second_of_day % 60
+
+	fn:pub nanosecond self -> int
+		ret self.nanos
+
+	// Monday is 1, Sunday is 7.
+	fn:pub weekday self -> int
+		days self._local_day + 3
+		ret days - (_time_floor days 7) * 7 + 1
+
+	fn:pub unix self -> int
+		ret self.secs
+
+	fn:pub unix_ms self -> int
+		ret self.secs * 1000 + self.nanos / 1000000
+
+	fn:pub offset self -> duration
+		ret duration (self.offset * _TIME_SECOND)
+
+	// The same moment with its fields counted this far from UTC.
+	fn:pub:track in_offset self offset(duration) -> DateTime
+		seconds offset.ns / _TIME_SECOND
+		if seconds < -64800 or seconds > 64800 or seconds % 60 != 0 or offset.ns % _TIME_SECOND != 0
+			_trap "time: an offset is whole minutes within 18 hours"
+		ret DateTime self.secs self.nanos seconds
+
+	// The same moment as the clock of this system shows it.
+	fn:pub local self -> DateTime
+		ret DateTime self.secs self.nanos (_os_time_offset self.secs)
+
+	fn:pub:track add self span(duration) -> DateTime
+		secs _time_floor span.ns _TIME_SECOND
+		nanos self.nanos + (span.ns - secs * _TIME_SECOND)
+		if nanos >= _TIME_SECOND
+			nanos -= _TIME_SECOND
+			secs += 1
+		ret _time_at (self.secs + secs) nanos self.offset
+
+	fn:pub:track sub self span(duration) -> DateTime
+		secs -(_time_floor span.ns _TIME_SECOND)
+		nanos self.nanos - (span.ns - (_time_floor span.ns _TIME_SECOND) * _TIME_SECOND)
+		if nanos < 0
+			nanos += _TIME_SECOND
+			secs -= 1
+		ret _time_at (self.secs + secs) nanos self.offset
+
+	// The time that has passed from `other` to this moment.
+	fn:pub:track since self other(DateTime) -> duration
+		ret duration ((self.secs - other.secs) * _TIME_SECOND + (self.nanos - other.nanos))
+
+	fn:track _add self span(duration) -> DateTime
+		ret self add span
+
+	fn:track _sub self span(duration) -> DateTime
+		ret self sub span
+
+	fn:track _sub self other(DateTime) -> duration
+		ret self since other
+
+	fn:pub:track format self pattern(str):ref -> str
+		out _str_new 32
+		if !(_time_format self pattern out:mut)
+			_trap "time: unknown letters in the date pattern"
+		ret out
+
+	fn:pub:safe format self pattern(str):ref -> str
+		out _str_new 32
+		if !(_time_format self pattern out:mut)
+			fail Error.Convert "invalid date pattern `{pattern}`: there are YYYY MM DD HH mm ss SSS"
+		ret out
+
+	// ISO 8601 with as many digits of the second as the moment needs.
+	fn:pub to_iso self -> str
+		out _str_new 32
+		_time_iso self out:mut
+		ret out
+
+fn _time_number out(str):mut value(int) width(int)
+	_put_padded out:mut (_cast<u64, int> value) width
+
+// False when a letter of the pattern belongs to no field.
+fn _time_format time(DateTime) pattern(str):ref out(str):mut -> bool
+	date _time_date time._local_day
+	at 0
+	while at < pattern.len
+		letter pattern._byte at
+		run 1
+		while at + run < pattern.len and (pattern._byte (at + run)) == letter
+			run += 1
+		// Y M D H m s S h y d
+		if letter == 89 and run == 4
+			_time_number out:mut date.year 4
+		elif letter == 77 and run == 2
+			_time_number out:mut date.month 2
+		elif letter == 68 and run == 2
+			_time_number out:mut date.day 2
+		elif letter == 72 and run == 2
+			_time_number out:mut time.hour 2
+		elif letter == 109 and run == 2
+			_time_number out:mut time.minute 2
+		elif letter == 115 and run == 2
+			_time_number out:mut time.second 2
+		elif letter == 83 and run == 3
+			_time_number out:mut (time.nanos / 1000000) 3
+		elif letter == 89 or letter == 77 or letter == 68 or letter == 72 or letter == 109 or letter == 115 or letter == 83 or letter == 104 or letter == 121 or letter == 100
+			ret false
+		else
+			out._put (_at pattern.data at) run
+		at += run
+	ret true
+
+fn _time_iso time(DateTime) out(str):mut
+	drop (_time_format time "YYYY-MM-DD" out:mut)
+	out add "T"
+	drop (_time_format time "HH:mm:ss" out:mut)
+	if time.nanos != 0
+		out add "."
+		if time.nanos % 1000000 == 0
+			_time_number out:mut (time.nanos / 1000000) 3
+		elif time.nanos % 1000 == 0
+			_time_number out:mut (time.nanos / 1000) 6
+		else
+			_time_number out:mut time.nanos 9
+	if time.offset == 0
+		out add "Z"
+		ret
+	ahead time.offset
+	if ahead < 0
+		out add "-"
+		ahead = -ahead
+	else
+		out add "+"
+	_time_number out:mut (ahead / 3600) 2
+	out add ":"
+	_time_number out:mut (ahead / 60 % 60) 2
+
+impl Display for DateTime
+	fn fmt self:ref out(str):mut
+		_time_iso (DateTime self.secs self.nanos self.offset) out:mut
+
+// Two moments are equal when they are the same instant, whatever offset shows them.
+impl Eq for DateTime
+	fn eq self:ref other(DateTime):ref -> bool
+		ret self.secs == other.secs and self.nanos == other.nanos
+
+impl Ord for DateTime
+	fn cmp self:ref other(DateTime):ref -> int
+		found self.secs.cmp other.secs
+		if found != 0
+			ret found
+		ret self.nanos.cmp other.nanos
+
+impl Hash for DateTime
+	fn hash self:ref state(Hasher):mut
+		self.secs.hash state:mut
+		self.nanos.hash state:mut
+
+// Reads digits and signs of a fixed shape; `isGood` falls at the first thing out of place.
+struct _TimeReader
+	text(ref str)
+	at(int)
+	isGood(bool)
+
+impl _TimeReader
+	fn _peek self:ref -> int
+		if self.at >= self.text.len
+			ret -1
+		ret _cast<int, u8> (self.text._byte self.at)
+
+	fn _skip self:mut code(int) -> bool
+		if self._peek != code
+			ret false
+		self.at += 1
+		ret true
+
+	fn _expect self:mut code(int)
+		if !(self._skip code)
+			self.isGood = false
+
+	fn _digit self -> bool
+		code self._peek
+		ret code >= 48 and code <= 57
+
+	fn _number self:mut width(int) -> int
+		found 0
+		left width
+		while left > 0
+			if !self._digit
+				self.isGood = false
+				ret 0
+			found = found * 10 + self._peek - 48
+			self.at += 1
+			left -= 1
+		ret found
+
+// `YYYY-MM-DD`, then optionally `THH:mm[:ss[.fraction]]` and `Z` or an offset; without one the time is UTC.
+fn:pub:safe parse text(str):ref -> DateTime
+	reader _TimeReader text 0 true
+	year reader._number 4
+	reader._expect 45
+	month reader._number 2
+	reader._expect 45
+	day reader._number 2
+	hour 0
+	minute 0
+	second 0
+	nanos 0
+	offset 0
+	if (reader._skip 84) or (reader._skip 116) or (reader._skip 32)
+		hour = reader._number 2
+		reader._expect 58
+		minute = reader._number 2
+		if reader._skip 58
+			second = reader._number 2
+			if (reader._skip 46) or (reader._skip 44)
+				scale 100000000
+				if !reader._digit
+					reader.isGood = false
+				while reader._digit
+					nanos += (reader._peek - 48) * scale
+					scale = scale / 10
+					reader.at += 1
+		if !(reader._skip 90) and !(reader._skip 122)
+			sign 0
+			if reader._skip 43
+				sign = 1
+			elif reader._skip 45
+				sign = -1
+			if sign != 0
+				ahead (reader._number 2) * 3600
+				if (reader._skip 58) or reader._digit
+					part reader._number 2
+					if part > 59
+						reader.isGood = false
+					ahead += part * 60
+				if ahead > 64800
+					reader.isGood = false
+				offset = sign * ahead
+	if !reader.isGood or reader.at != text.len
+		fail Error.Convert "`{text}` is not an ISO 8601 date"
+	found DateTime.of:pass:safe year month day hour minute second
+	ret DateTime (found.secs - offset) nanos offset
+
+// Starts a stopwatch that the wall clock cannot disturb.
+fn:pub start -> Stopwatch
+	ret Stopwatch _os_now
+
+impl Stopwatch
+	fn:pub elapsed self -> duration
+		ret duration (_os_now - self.from)
+
+	fn:pub elapsed_us self -> int
+		ret (_os_now - self.from) / 1000
+
+	fn:pub elapsed_ms self -> float
+		ret (_cast<float, int> (_os_now - self.from)) / 1000000.0
+
+	fn:pub restart self:mut
+		self.from = _os_now

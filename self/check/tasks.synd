@@ -1,0 +1,607 @@
+// Tasks: `task`, `await`, `select`, `every`, `fs.watch` and the handlers of `on`. The scheduler is in
+// std/core/_task.synd.
+use diag
+use table
+use parse/ast
+use parse/walk
+use sema/defs as d
+use sema/hir
+use sema/program as p
+use sema/solve
+use sema/types as t
+use check/calls
+use check/cx
+use check/flow
+use check/paths
+use check/results
+use check/values
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+fn outcome s(p.Program) -> t.Type
+	ret results.result_of s t.Type.Unit
+
+fn expect_run_time s(p.Program) span(diag.Span) message(str) -> result<unit, diag.Wrong>
+	if (cx.is_build_time s)
+		ret err (wrong "E4001" span (message clone))
+	ret ok
+
+fn is_parallel s(p.Program) markers(list<ast.Marker>) span(diag.Span) -> result<bool, diag.Wrong>
+	expect_run_time:pass s span "there are no tasks at build time: `task` cannot run here"
+	for marker:ref in markers
+		if marker.name != "parallel"
+			ret err (wrong "E1101" marker.span "`task` has no `:{marker.name}` marker, only `:parallel`")
+	ret ok (markers.len > 0)
+
+// What the body gives away with `:own` moves into the task; at everything else it only looks.
+
+fn given_name it(ast.Expr) names(list<ast.Ident>):mut -> bool
+	match it.kind
+		ast.ExprKind.Marked base markers
+			match base.kind
+				ast.ExprKind.Name name
+					for marker:ref in markers
+						if marker.name == "own"
+							names add (ast.Ident (name clone) base.span)
+							break
+				_ -> pass
+		_ -> pass
+	ret false
+
+fn asked_by s(p.Program):mut names(list<ast.Ident>) -> list<p.Asked>
+	asked(list<p.Asked>) []
+	for name:ref in names
+		match (cx.lookup_local s name.name)
+			some id
+				type cx.local_type s id
+				if !(t.is_ref type) and !(cx.is_copy s:mut type)
+					asked add (p.Asked id hir.CaptureMode.Own name.span)
+			none -> pass
+	ret asked
+
+fn asked_in s(p.Program):mut stmts(list<ast.Stmt>) -> list<p.Asked>
+	names(list<ast.Ident>) []
+	seen fn capture [names:mut] it(ref ast.Expr) => given_name it names:mut
+	look walk.Look ((table.at s.trees s.cx.types.module) clone) (fn _it(ref ast.Stmt) => false) seen:own
+	walk.in_stmts look stmts
+	drop look:own
+	ret asked_by s:mut names
+
+fn asked_in_call s(p.Program):mut call(ast.Expr) -> list<p.Asked>
+	names(list<ast.Ident>) []
+	seen fn capture [names:mut] it(ref ast.Expr) => given_name it names:mut
+	look walk.Look ((table.at s.trees s.cx.types.module) clone) (fn _it(ref ast.Stmt) => false) seen:own
+	walk.in_expr look call
+	drop look:own
+	ret asked_by s:mut names
+
+// Handles.
+
+fn handles_of s(p.Program) frame(int) -> list<p.Handle>
+	ret (table.at s.cx.frames frame).handles clone or []
+
+fn after made(list<hir.Hir>):own value(hir.Hir):own -> hir.Hir
+	if made.is_empty
+		ret value:own
+	type value.type clone
+	span value.span
+	ret hir.make (hir.HirKind.Block made:own (some (shared value:own))) type:own span
+
+// The copies of channels and the like that the task gets are made before it starts.
+fn with_handles s(p.Program) frame(int) value(hir.Hir):own -> hir.Hir
+	made(list<hir.Hir>) []
+	for one:ref in (handles_of s frame)
+		made add (hir.make (hir.HirKind.Let one.local (some (one.value clone))) t.Type.Unit one.value.span)
+	ret after made:own value:own
+
+// The body takes what it was given out of the closure first.
+fn with_given s(p.Program):mut frame(int) value(hir.Hir):own -> result<hir.Hir, diag.Wrong>
+	span value.span
+	made(list<hir.Hir>) []
+	for one:ref in (handles_of s frame)
+		match one.real
+			some real
+				type cx.local_type s one.source
+				from cx.borrow:pass s:mut (cx.read_local s:mut one.inner span) true
+				made add (cx.let_of real (values.call_hook s "_take_given" [type:own] [from:own] span) span)
+			none -> pass
+	ret ok (after made:own value:own)
+
+// What goes to another thread must be safe there.
+fn expect_send s(p.Program):mut frame(int) gives(t.Type) span(diag.Span) -> result<unit, diag.Wrong>
+	captures (table.at s.cx.frames frame).captures clone
+	for one in captures
+		isRef one.mode == hir.CaptureMode.Ref or one.mode == hir.CaptureMode.Mut
+		type t.deref_type (cx.local_type s one.outer)
+		lang "send"
+		what "cannot be passed to another thread"
+		if isRef
+			lang = "sync"
+			what = "cannot be read from two threads at once"
+		if !(cx.has s:mut type lang)
+			ret err (wrong "E3101" one.span "`{(cx.local_at s one.outer).name}` (`{cx.show s type}`) {what}: `task:parallel` will not take it")
+	if !(cx.has s:mut gives "send")
+		ret err (wrong "E3101" span "a result of type `{cx.show s gives}` cannot be passed from another thread")
+	ret ok
+
+fn closure_of frame(int) params(list<int>):own takes(list<t.Type>):own body(hir.Hir):own gives(t.Type):own span(diag.Span) -> hir.Hir
+	ret hir.make (hir.HirKind.Closure frame params:own (shared body:own)) (t.fn_type takes:own gives:own) span
+
+// `job task load "a"`: a value that owns the task.
+fn:pub task_expr s(p.Program):mut markers(list<ast.Marker>) call(ast.Expr) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	isParallel is_parallel:pass s markers span
+	asked asked_in_call s:mut call
+	aside cx.enter_frame s:mut (p.plain_owner "task") asked:own (some [])
+	got(result<hir.Hir, diag.Wrong>) settled s:mut call
+	frame cx.leave_frame s:mut aside:own
+	body with_given:pass s:mut frame got:pass
+	type body.type clone
+	if (t.is_error type)
+		ret err (diag.quiet span)
+	if (t.is_ref type)
+		ret err (wrong "E3002" span "the task returns a reference: return a copy with `… clone`")
+	if (t.is_never type)
+		type = t.Type.Unit
+	if isParallel
+		expect_send:pass s:mut frame type span
+	hook "_spawn"
+	inner type clone
+	if (t.is_result type)
+		hook = "_spawn_safe"
+		inner = t.arg_at type 0
+	run closure_of frame [] [] body:own type:own span
+	made values.call_hook s hook [inner:own] [run:own, (cx.bool_at isParallel span)] span
+	ret ok (with_handles s frame made:own)
+
+fn settled s(p.Program):mut it(ast.Expr) -> result<hir.Hir, diag.Wrong>
+	found p.expr:pass s:mut it none
+	ret cx.settle s:mut found:own
+
+// What a statement of a function has started lies in variables next to the statement and is released with them.
+
+// Gives back what `release` puts in its place again.
+fn:pub own_children s(p.Program):mut -> option<p.Children>
+	outer s.cx.children
+	s.cx.children = some (p.Children none none)
+	ret outer
+
+// `made` with the variables in front of it; `waited` gets the one that the end of the function waits for.
+fn:pub release s(p.Program):mut outer(option<p.Children>) made(list<hir.Hir>):own waited(list<int>):mut span(diag.Span) -> list<hir.Hir>
+	found s.cx.children or (p.Children none none)
+	s.cx.children = outer
+	all(list<hir.Hir>) []
+	match found.local
+		some local -> all add (cx.let_of local (values.call_hook s "_children_new" [] [] span) span)
+		none -> pass
+	match found.listeners
+		some listeners
+			waited add listeners
+			all add (cx.let_of listeners (values.call_hook s "_listeners_new" [] [] span) span)
+		none -> pass
+	all add made:own
+	ret all
+
+// The function has come to its end and waits until its handlers have nothing more to hear.
+fn:pub listen_out s(p.Program):mut listeners(int) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	canFail s.cx.owner.isSafe and !s.cx.owner.isTest
+	into cx.borrow:pass s:mut (cx.read_local s:mut listeners span) true
+	if !canFail
+		ret ok (values.call_hook s "_listen_on" [] [into:own] span)
+	ret results.unwrap_pass s:mut (values.call_hook s "_listen_out" [] [into:own] span) span
+
+// A block that runs as a task of the function around it: whoever enters it makes its body and leaves it again.
+
+fn enter_child s(p.Program):mut asked(list<p.Asked>):own span(diag.Span) -> result<cx.Outside, diag.Wrong>
+	if s.cx.children.is_none or s.cx.deferDepth > 0
+		ret err (wrong "E1101" span "no tasks are started in `defer`: it already runs on the way out")
+	owner p.plain_owner "task"
+	owner.gives = outcome s
+	owner.isSafe = true
+	ret ok (cx.enter_frame s:mut owner:own asked:own (some []))
+
+fn leave_child s(p.Program):mut aside(cx.Outside):own got(result<hir.Hir, diag.Wrong>):own isParallel(bool) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	frame cx.leave_frame s:mut aside:own
+	inside got:pass
+	if isParallel
+		expect_send:pass s:mut frame t.Type.Unit span
+	children s.cx.children or (p.Children none none)
+	local children.local or -1
+	if local < 0
+		local = cx.hidden s:mut "tasks" (cx.lang_type s "_children" []) span
+		s.cx.children = some (p.Children (some local) children.listeners)
+	run closure_of frame [] [] (with_given:pass s:mut frame inside:own) (outcome s) span
+	into cx.borrow:pass s:mut (cx.read_local s:mut local span) true
+	made values.call_hook s "_adopt" [] [into:own, run:own, (cx.bool_at isParallel span)] span
+	ret ok (with_handles s frame made:own)
+
+// A `task` block has no handle, so nobody can take its error: it stops the program.
+fn:pub task_stmt s(p.Program):mut markers(list<ast.Marker>) body(list<ast.Stmt>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	isParallel is_parallel:pass s markers span
+	aside enter_child:pass s:mut (asked_in s:mut body) span
+	got(result<hir.Hir, diag.Wrong>) p.body s:mut body (outcome s) span
+	ret leave_child s:mut aside:own got:own isParallel span
+
+// The body of a task that repeats a block. What the block starts belongs to this task and lives as long as its loop.
+fn rounds s(p.Program):mut outer(option<p.Children>) got(result<list<hir.Hir>, diag.Wrong>):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	waited(list<int>) []
+	steps(list<hir.Hir>) []
+	failed(option<diag.Wrong>) none
+	match got:own
+		ok made -> steps = made:own
+		err why -> failed = some why:own
+	all release s:mut outer steps:own waited:mut span
+	match failed:own
+		some why -> ret err why:own
+		_ -> pass
+	if all.len > 0 and (t.is_never (table.at all (all.len - 1)).type)
+		ret ok (cx.block_of all:own none span)
+	for one in waited
+		all add (listen_out:pass s:mut one span)
+	all add (flow.finish s (cx.unit_at span) span)
+	ret ok (cx.block_of all:own none span)
+
+// `every 1000`: a task that repeats the block. A round that has missed its time is skipped.
+fn:pub every_stmt s(p.Program):mut time(ast.Expr) body(list<ast.Stmt>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	expect_run_time:pass s span "there are no tasks at build time: `every` cannot run here"
+	length nanoseconds:pass s:mut time "every"
+	period cx.hidden s:mut "period" t.int_type span
+	start cx.let_of period length:own span
+	aside enter_child:pass s:mut (asked_in s:mut body) span
+	outer own_children s:mut
+	got(result<list<hir.Hir>, diag.Wrong>) ticking s:mut period body span
+	whole(result<hir.Hir, diag.Wrong>) rounds s:mut outer got:own span
+	run leave_child:pass s:mut aside:own whole:own false span
+	ret ok (cx.block_of [start:own, run:own] none span)
+
+fn ticking s(p.Program):mut period(int) body(list<ast.Stmt>) span(diag.Span) -> result<list<hir.Hir>, diag.Wrong>
+	clock cx.hidden s:mut "clock" (cx.lang_type s "_clock" []) span
+	length cx.take:pass s:mut (cx.reach:pass s:mut period span)
+	start cx.let_of clock (values.call_hook s "_clock_new" [] [length:own] span) span
+	labels flow.start_loop s:mut
+	into cx.borrow:pass s:mut (cx.read_local s:mut clock span) true
+	wait values.call_hook s "_clock_wait" [] [into:own] span
+	round flow.next_label s labels (p.block s:mut body span)
+	ret ok [start:own, (flow.end_loop s:mut labels [wait:own, round:own] span)]
+
+// The function behind `fs.watch`, when that is what the name of the module means.
+fn:pub watch_fn s(p.Program):mut module(ast.Expr) -> result<option<int>, diag.Wrong>
+	match (paths.path_def:pass s:mut module)
+		some def
+			match (d.def_at s.defs def).kind
+				d.DefKind.Module id
+					if (d.module_at s.defs id).path == "std/fs"
+						ret ok (some (d.std_fn s.defs "std/fs" "_fs_watching"))
+				_ -> pass
+		none -> pass
+	ret ok none
+
+// `fs.watch "src" event`: a task that runs the block for every change. The folder is watched from this line on, not
+// from the moment the task gets its turn.
+fn:pub watch_stmt s(p.Program):mut module(ast.Expr) path(ast.Expr) event(ast.Ident) body(list<ast.Stmt>) onFail(option<ast.OnFail>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	expect_run_time:pass s span "there are no tasks at build time: `fs.watch` cannot run here"
+	open (watch_fn:pass s:mut module) or -1
+	if open < 0
+		p.expr:pass s:mut module none
+		at span
+		if body.len > 0
+			at = (table.at body 0).span
+		ret err (wrong "E1101" at "only the std/fs module has a block under `name.watch`")
+	found p.expr:pass s:mut path (some (cx.str_type s))
+	folder cx.fit:pass s:mut found:own (t.ref_of (cx.str_type s) false) "fs.watch"
+	watching values.call_of s open [] [folder:own, (cx.bool_at true span)] span
+	watcher cx.hidden s:mut "watcher" (watching.type clone) span
+	start cx.let_of watcher watching:own span
+	asked asked_in s:mut body
+	asked add (p.Asked watcher hir.CaptureMode.Own span)
+	aside enter_child:pass s:mut asked:own span
+	outer own_children s:mut
+	got(result<list<hir.Hir>, diag.Wrong>) watching_loop s:mut watcher event body onFail span
+	whole(result<hir.Hir, diag.Wrong>) rounds s:mut outer got:own span
+	run leave_child:pass s:mut aside:own whole:own false span
+	ret ok (cx.block_of [start:own, run:own] none span)
+
+fn watching_loop s(p.Program):mut watcher(int) event(ast.Ident) body(list<ast.Stmt>) onFail(option<ast.OnFail>) span(diag.Span) -> result<list<hir.Hir>, diag.Wrong>
+	from cx.reach:pass s:mut watcher span
+	labels flow.start_loop s:mut
+	cx.open_scope s:mut
+	site calls.plain_site "wait" [] span
+	site.receiver = some (calls.Receiver from:own "mut")
+	change calls.call_method:pass s:mut site:own span
+	value one_change:pass s:mut change:own onFail labels span
+	local cx.declare:pass s:mut event (value.type clone) cx.plain
+	note_declared s:mut event local
+	round flow.next_label s labels (p.block s:mut body span)
+	cx.close_scope s:mut
+	turn cx.block_of [(cx.let_of local value:own span), round:own] none span
+	ret ok [(flow.end_loop s:mut labels [turn:own] span)]
+
+// A name from the source is reported when nobody reads it.
+fn note_declared s(p.Program):mut name(ast.Ident) local(int)
+	if !(name.name starts "_")
+		s.cx.declared add local
+
+// The change inside; after a failure there is nothing more to wait for.
+fn one_change s(p.Program):mut change(hir.Hir):own onFail(option<ast.OnFail>) labels(p.Loop) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	match onFail
+		none -> ret results.unwrap_pass s:mut change:own span
+		some handler
+			subject cx.take:pass s:mut (cx.strip change:own)
+			ret or_handled s:mut subject:own handler labels.end span
+
+// The value inside. A failure goes to the handler, and then the program goes on behind the label.
+fn:pub or_handled s(p.Program):mut subject(hir.Hir):own handler(ast.OnFail) after_(int) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	value t.arg_at subject.type 0
+	opened results.open s:mut subject:own span
+	good results.value_in:pass s:mut opened span
+	cause (results.error_in:pass s:mut opened span) or (results.missing_error s handler.span)
+	cx.open_scope s:mut
+	local cx.declare:pass s:mut handler.error (cause.type clone) cx.plain
+	made [(cx.let_of local cause:own handler.span)]
+	body p.block s:mut handler.body handler.span
+	isOver t.is_never body.type
+	made add body:own
+	if !isOver
+		made add (cx.leave s:mut after_ none span)
+	cx.close_scope s:mut
+	ret ok (results.close s:mut opened:own good:own (cx.block_of made:own none handler.span) value:own span)
+
+// `on sock.message msg`: a task that calls the block at every event. The type of the value says which events it has:
+// they are its operations `_on_<event>`. A function that comes to its end waits for all its handlers.
+fn:pub on_stmt s(p.Program):mut event(ast.Expr) name(option<ast.Ident>) body(list<ast.Stmt>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	expect_run_time:pass s span "there are no events at build time: `on` cannot run here"
+	if s.cx.children.is_none or s.cx.deferDepth > 0
+		ret err (wrong "E1101" span "no handlers are set up in `defer`: it already runs on the way out")
+	match event.kind
+		ast.ExprKind.Field base word -> ret heard s:mut base word name body span
+		_ -> ret err (wrong "E1101" event.span "a handler is written `on socket.message text`")
+
+// What the handler takes, when the operation is one that hears events.
+fn taken_by one(d.Fn) -> option<t.Type>
+	match one.params.2
+		some param
+			match param.type
+				t.Type.Fn params _ -> ret some (params get_clone 0 or t.Type.Unit)
+				_ -> pass
+		none -> pass
+	ret none
+
+fn no_event s(p.Program):mut type(t.Type) word(ast.Ident) -> diag.Wrong
+	events(list<str>) []
+	for known:ref in (solve.method_names s.facts:mut s.defs type)
+		if known starts "_on_"
+			events add (known slice 4 (known.len - 4) or "")
+	advice "it has no events"
+	if events.len > 0
+		advice = "there are: {events join ", "}"
+	elif (t.is_adt type t.Lang.Chan)
+		advice = "a channel is read with `recv`, `for` or `select`"
+	ret wrong "E2001" word.span "`{cx.show s type}` has no event `{word.name}`; {advice}"
+
+fn heard s(p.Program):mut base(ast.Expr) word(ast.Ident) name(option<ast.Ident>) body(list<ast.Stmt>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	source cx.strip (p.expr:pass s:mut base none)
+	type source.type clone
+	if (t.is_error type)
+		ret err (diag.quiet span)
+	fns calls.methods_named s:mut type "_on_{word.name}"
+	if fns.is_empty
+		ret err (no_event s:mut type word)
+	one (table.at fns 0) clone
+	given t.Type.Unit
+	match (taken_by one)
+		some known -> given = known clone
+		none -> ret err (no_event s:mut type word)
+	owner p.plain_owner "on {word.name}"
+	owner.isSafe = s.cx.owner.isSafe
+	owner.isTest = s.cx.owner.isTest
+	if owner.isSafe
+		owner.gives = outcome s
+	aside cx.enter_frame s:mut owner:own [] (some [])
+	got(result<Handler, diag.Wrong>) handler_of s:mut given name body span
+	frame cx.leave_frame s:mut aside:own
+	inside got:pass
+	children s.cx.children or (p.Children none none)
+	listeners children.listeners or -1
+	if listeners < 0
+		listeners = cx.hidden s:mut "listeners" (cx.lang_type s "_listeners" []) span
+		s.cx.children = some (p.Children children.local (some listeners))
+	into cx.borrow:pass s:mut (cx.read_local s:mut listeners span) true
+	match inside:own
+		Handler param run
+			act closure_of frame [param] [given:own] run:own (outcome s) span
+			call values.call_of s one.id [] [(cx.look s:mut source:own), into:own, act:own] span
+			ret ok (with_handles s frame call:own)
+
+struct Handler
+	param(int)
+	body(hir.Hir)
+
+fn handler_of s(p.Program):mut given(t.Type) name(option<ast.Ident>) body(list<ast.Stmt>) span(diag.Span) -> result<Handler, diag.Wrong>
+	param -1
+	match name
+		some one
+			param = cx.declare:pass s:mut one (given clone) cx.plain
+			note_declared s:mut one param
+		none -> param = cx.hidden s:mut "event" (given clone) span
+	gives s.cx.owner.gives clone
+	made p.body:pass s:mut body gives span
+	if s.cx.owner.isSafe or (t.is_never made.type)
+		ret ok (Handler param made:own)
+	done hir.make (hir.HirKind.Make 0 [(cx.unit_at span)]) (outcome s) span
+	ret ok (Handler param (cx.block_of [made:own] (some done:own) span))
+
+// `select`.
+
+// An arm: the label where it goes on when it has won. `seat` is its place in the line of its channel, which `timeout`
+// has not.
+struct Way
+	label(int)
+	seat(option<int>)
+	item(t.Type)
+
+// What the arms of one `select` share.
+struct:copy Choice
+	pick(int)
+	turn(int)
+
+fn into_pick s(p.Program):mut choice(Choice) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	ret cx.borrow s:mut (cx.read_local s:mut choice.pick span) true
+
+fn timeout_of event(ast.Expr) -> option<shared<ast.Expr>>
+	match event.kind
+		ast.ExprKind.Seq head args
+			match head.kind
+				ast.ExprKind.Name name
+					if name == "timeout" and args.len == 1
+						ret some ((table.at args 0).value clone)
+				_ -> pass
+		_ -> pass
+	ret none
+
+fn channel_of event(ast.Expr) -> result<shared<ast.Expr>, diag.Wrong>
+	match event.kind
+		ast.ExprKind.Field base name
+			if name.name == "recv"
+				ret ok (base clone)
+		_ -> pass
+	ret err (wrong "E1101" event.span "a `select` branch is `on channel.recv name` or `on timeout 1000`")
+
+// The task sits in the lines of all the channels until one of them has something for it. The arm that wins gets the
+// result only after the seats in the other lines have been given up.
+fn:pub select_stmt s(p.Program):mut arms(list<ast.SelectArm>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	expect_run_time:pass s span "there are no tasks at build time: `select` cannot run here"
+	end cx.new_label s:mut t.Type.Unit
+	pick cx.hidden s:mut "pick" (cx.lang_type s "_pick" []) span
+	turn cx.hidden s:mut "turn" t.int_type span
+	choice Choice pick turn
+	before [(cx.let_of pick (values.call_hook s "_pick_new" [] [(cx.int_at arms.len span)] span) span)]
+	before add (cx.let_of turn (values.call_hook s "_pick_turn" [] [(into_pick:pass s:mut choice span)] span) span)
+	ways(list<Way>) []
+	late -1
+	for at, arm:ref in arms
+		match (timeout_of arm.event)
+			some time
+				if late >= 0
+					ret err (wrong "E1101" arm.span "`select` has only one `timeout`")
+				late = at
+				into into_pick:pass s:mut choice span
+				length nanoseconds:pass s:mut time "timeout"
+				before add (values.call_hook s "_pick_time" [] [into:own, length:own] span)
+				ways add (Way (cx.new_label s:mut t.Type.Unit) none t.Type.Unit)
+			none
+				source channel_of:pass arm.event
+				bus cx.strip (p.expr:pass s:mut source none)
+				if (t.is_error bus.type)
+					ret err (diag.quiet span)
+				if !(t.is_adt bus.type t.Lang.Chan)
+					ret err (wrong "E2101" source.span "`select` waits for a channel, but this is `{cx.show s bus.type}`")
+				item t.arg_at bus.type 0
+				seat cx.hidden s:mut "arm" (cx.lang_type s "_arm" [(item clone)]) arm.span
+				given [(cx.look s:mut bus:own), (into_pick:pass s:mut choice span), (cx.int_at at span)]
+				before add (cx.let_of seat (values.call_hook s "_arm_new" [(item clone)] given:own arm.span) span)
+				ways add (Way (cx.new_label s:mut (results.result_of s item)) (some seat) item:own)
+	winner cx.hidden s:mut "winner" t.int_type span
+	before add (cx.let_of winner (winner_of:pass s:mut ways choice late span) span)
+	for at, way:ref in ways
+		value(option<hir.Hir>) none
+		match way.seat
+			some seat -> value = some (values.call_hook s "_arm_result" [(way.item clone)] [(cx.borrow:pass s:mut (cx.read_local s:mut seat span) true)] span)
+			none -> pass
+		go cx.leave s:mut way.label value:own span
+		isWinner flow.compare ast.BinaryOp.Eq (flow.read s:mut winner span) (cx.int_at at span) span
+		if at == ways.len - 1
+			before add go:own
+		else
+			before add (cx.if_of isWinner:own go:own none t.Type.Unit span)
+	whole cx.block_of before:own none span
+	for at, way:ref in ways
+		whole = arm_after:pass s:mut (table.at arms at) way whole:own end span
+	if !(cx.is_used s end)
+		ret ok whole:own
+	ret ok (cx.label_of end whole:own t.Type.Unit span)
+
+// The number of the arm that wins: every channel is asked once, from the one whose turn it is, and then the task waits.
+fn winner_of s(p.Program):mut ways(list<Way>) choice(Choice) late(int) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	won cx.new_label s:mut t.int_type
+	tries(list<hir.Hir>) []
+	for op in [ast.BinaryOp.Le, ast.BinaryOp.Gt]
+		for at, way:ref in ways
+			match way.seat
+				some seat
+					isTurn flow.compare op (flow.read s:mut choice.turn span) (cx.int_at at span) span
+					into cx.borrow:pass s:mut (cx.read_local s:mut seat span) true
+					tried values.call_hook s "_arm_try" [(way.item clone)] [into:own] span
+					cond hir.make (hir.HirKind.Both (shared isTurn:own) (shared tried:own)) t.Type.Bool span
+					go cx.leave s:mut won (some (cx.int_at at span)) span
+					tries add (cx.if_of cond:own go:own none t.Type.Unit span)
+				none -> pass
+	waited values.call_hook s "_pick_wait" [] [(into_pick:pass s:mut choice span), (cx.int_at late span)] span
+	ret ok (cx.label_of won (cx.block_of tries:own (some waited:own) span) t.int_type span)
+
+// `whole` ends with a jump to the label of the arm that has won: the body of the arm stands behind this label.
+fn arm_after s(p.Program):mut arm(ast.SelectArm) way(Way) whole(hir.Hir):own end(int) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	type (table.at s.cx.labels way.label).type clone
+	got cx.label_of way.label whole:own (type clone) arm.span
+	cx.open_scope s:mut
+	made(list<hir.Hir>) []
+	match arm.name
+		some name
+			local cx.declare:pass s:mut name type:own cx.plain
+			note_declared s:mut name local
+			made add (cx.let_of local got:own span)
+		none -> made add got:own
+	body cx.arm_body s:mut arm.body
+	isOver t.is_never body.type
+	made add body:own
+	if !isOver
+		made add (cx.leave s:mut end none span)
+	cx.close_scope s:mut
+	ret ok (cx.block_of made:own none span)
+
+// `await job` and `await job timeout 1000`.
+fn:pub await_expr s(p.Program):mut job(shared<ast.Expr>) timeout(option<shared<ast.Expr>>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	match job.kind
+		ast.ExprKind.Marked base markers
+			others(list<ast.Marker>) []
+			for marker:ref in markers
+				if marker.name != "pass"
+					others add (marker clone)
+			// `await job:pass`: what is passed up is the error of the task.
+			if others.len < markers.len
+				inner base clone
+				if others.len > 0
+					inner = shared (ast.Expr job.span (ast.ExprKind.Marked (base clone) others:own) false)
+				ret results.unwrap_pass s:mut (await_expr:pass s:mut inner timeout span) span
+		_ -> pass
+	expect_run_time:pass s span "there are no tasks at build time: `await` cannot run here"
+	place cx.strip (p.expr:pass s:mut job none)
+	type place.type clone
+	if (t.is_error type)
+		ret err (diag.quiet span)
+	if !(t.is_adt type t.Lang.Task)
+		ret err (wrong "E2101" job.span "`await` waits for a task (`job task …`), but this is `{cx.show s type}`: an ordinary call runs to the end anyway")
+	made t.arg_at type 0
+	given [(cx.take:pass s:mut place:own)]
+	hook "_await"
+	match timeout
+		some time
+			hook = "_await_for"
+			given add (nanoseconds:pass s:mut time "timeout")
+		none -> pass
+	waited values.call_hook s hook [(made clone)] given:own span
+	if (t.is_result made)
+		ret ok (values.call_hook s "_flat" [(t.arg_at made 0)] [waited:own] span)
+	ret ok waited:own
+
+// A time: milliseconds or a value with a unit, `1_s`.
+fn nanoseconds s(p.Program):mut it(ast.Expr) what(str) -> result<hir.Hir, diag.Wrong>
+	found p.expr:pass s:mut it (some t.int_type)
+	time cx.settle:pass s:mut found:own
+	if (t.is_error time.type)
+		ret err (diag.quiet it.span)
+	if (t.is_adt time.type t.Lang.Duration)
+		ret ok (values.call_hook s "_time_to_ns" [] [time:own] it.span)
+	if !(t.is_int time.type)
+		ret err (wrong "E2101" it.span "{what}: expected a time, 500 (ms) or 2_s, but this is `{cx.show s time.type}`")
+	whole cx.fit:pass s:mut time:own t.int_type what
+	ret ok (values.call_hook s "_ms_to_ns" [] [whole:own] it.span)

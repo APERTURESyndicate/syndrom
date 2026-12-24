@@ -1,0 +1,1509 @@
+// Ogg Vorbis I, https://xiph.org/vorbis/doc/Vorbis_I_spec.html. Arithmetic is not checked in the core, so every number
+// of a file is tested here before it becomes a size or a place.
+use std/math
+
+// The most entries of codebooks and numbers in their vectors that one stream may have together.
+_VORBIS_ROOM:const 16777216
+_VORBIS_PACKET:const 67108864
+// Codes up to this length are found at once.
+_VORBIS_FAST:const 10
+_VORBIS_POINTS:const 65
+
+// ---- Bits ----
+
+// The packet has eight spare zero bytes after its end. Past the end every number is zero and `pos` is above `size`.
+struct _vorbis_Bits
+	data(ptr<u8>)
+	size(int)
+	pos(int)
+
+impl _vorbis_Bits
+	// Up to 32 bits.
+	fn:inline _take self:mut count(int) -> int
+		if self.pos + count > self.size
+			self.pos = self.size + 1
+			ret 0
+		word _shr (_load64 (_at self.data (self.pos / 8))) (_cast<u64, int> (_and self.pos 7))
+		self.pos += count
+		ret _bit_cast<int, u64> (_and word ((_shl 1 (_cast<u64, int> count)) - 1))
+
+	fn:inline _flag self:mut -> bool
+		ret (self._take 1) != 0
+
+	fn:inline _is_out self:ref -> bool
+		ret self.pos > self.size
+
+	fn:inline _left self:ref -> int
+		ret self.size - self.pos
+
+// How many bits a number takes.
+fn:inline _vorbis_width value(int) -> int
+	ret 64 - (_leading_zeros (_cast<u64, int> value))
+
+fn _vorbis_mirror word(u32) -> u32
+	x(u32) word
+	x = _or (_and (_shr x 1) 0x55555555) (_shl (_and x 0x55555555) 1)
+	x = _or (_and (_shr x 2) 0x33333333) (_shl (_and x 0x33333333) 2)
+	x = _or (_and (_shr x 4) 0x0F0F0F0F) (_shl (_and x 0x0F0F0F0F) 4)
+	x = _or (_and (_shr x 8) 0x00FF00FF) (_shl (_and x 0x00FF00FF) 8)
+	ret _or (_shr x 16) (_shl x 16)
+
+fn _vorbis_float bits(int) -> float
+	mantissa _cast<float, int> (_and bits 0x1FFFFF)
+	power _bit_cast<float, u64> (_shl (_cast<u64, int> ((_and (_shr bits 21) 0x3FF) - 788 + 1023)) 52)
+	value mantissa * power
+	if (_and bits 0x80000000) != 0
+		ret -value
+	ret value
+
+fn:inline _vorbis_short value(float) -> f32
+	ret _cast<f32, float> ((value max -1.0e30) min 1.0e30)
+
+// ---- Codebooks ----
+
+struct _vorbis_Book
+	dims(int)
+	entries(int)
+	// The entry * 64 + the length of its code for the next bits of the packet, -1 when the code is longer.
+	fast(list<i32>)
+	// The other codes in their order, each as the code * 2^30 + the entry * 64 + the length.
+	long(list<int>)
+	// The vectors of the entries, empty when they have none.
+	values(list<f32>)
+
+impl _vorbis_Book
+	// The next entry, or -1 when the packet is over or the code belongs to nobody.
+	fn:inline _next self:ref bits(_vorbis_Bits):mut -> int
+		if bits.pos >= bits.size
+			bits.pos = bits.size + 1
+			ret -1
+		word _shr (_load64 (_at bits.data (bits.pos / 8))) (_cast<u64, int> (_and bits.pos 7))
+		mark _cast<int, i32> (_load (_at self.fast.data (_bit_cast<int, u64> (_and word 1023))))
+		if mark < 0
+			mark = self._next_long word
+			if mark < 0
+				bits.pos = bits.size + 1
+				ret -1
+		bits.pos += _and mark 63
+		if bits.pos > bits.size
+			ret -1
+		ret _shr mark 6
+
+	fn _next_long self:ref word(u64) -> int
+		code _cast<int, u32> (_vorbis_mirror (_cast<u32, u64> (_and word 0xFFFFFFFF)))
+		key _or (_shl code 30) 0x3FFFFFFF
+		low 0
+		high self.long.len
+		while low < high
+			middle (low + high) / 2
+			if (_load (_at self.long.data middle)) <= key
+				low = middle + 1
+			else
+				high = middle
+		if low == 0
+			ret -1
+		mark _and (_load (_at self.long.data (low - 1))) 0x3FFFFFFF
+		found _shr (_load (_at self.long.data (low - 1))) 30
+		size _and mark 63
+		// A tree without gaps has a code for every word; a book with one entry has gaps.
+		if (_xor (_shr code (32 - size)) (_shr found (32 - size))) != 0
+			ret -1
+		ret mark
+
+fn:safe _vorbis_book bits(_vorbis_Bits):mut room(int):mut -> _vorbis_Book
+	if (bits._take 24) != 0x564342
+		fail _audio_wrong "there is other data where a Vorbis codebook should be"
+	dims bits._take 16
+	entries bits._take 24
+	if dims == 0 or entries == 0 or (_vorbis_width dims) + (_vorbis_width entries) > 24
+		fail _audio_wrong "impossible size of a Vorbis codebook"
+	room -= entries
+	if room < 0
+		fail _audio_wrong "the Vorbis codebooks are too large"
+	isOrdered bits._flag
+	isSparse false
+	if !isOrdered
+		isSparse = bits._flag
+		each 5
+		if isSparse
+			each = 1
+		if entries * each > bits._left
+			fail _audio_wrong "a Vorbis codebook breaks off"
+	sizes _audio_zeros<u8> entries
+	at 0
+	if isOrdered
+		size (bits._take 5) + 1
+		while at < entries
+			if size > 32 or bits._is_out
+				fail _audio_wrong "the Vorbis code lengths do not add up"
+			count bits._take (_vorbis_width (entries - at))
+			if at + count > entries
+				fail _audio_wrong "the Vorbis code lengths do not add up"
+			until at + count
+			while at < until
+				_store (_at sizes.data at) (_cast<u8, int> size)
+				at += 1
+			size += 1
+	else
+		while at < entries
+			if !isSparse or bits._flag
+				_store (_at sizes.data at) (_cast<u8, int> ((bits._take 5) + 1))
+			at += 1
+	fast _audio_zeros<i32> 1024
+	long(list<int>) []
+	if !(_vorbis_codes sizes fast.data long:mut)
+		fail _audio_wrong "the Vorbis code lengths do not form a tree"
+	values _vorbis_vectors:pass bits:mut dims entries room:mut
+	if bits._is_out
+		fail _audio_wrong "a Vorbis codebook breaks off"
+	ret _vorbis_Book dims entries fast:own long:own values:own
+
+// Gives every entry the first free code of its length; false when the lengths leave gaps or do not fit.
+fn _vorbis_codes sizes(list<u8>):ref fast(ptr<i32>) long(list<int>):mut -> bool
+	at 0
+	while at < 1024
+		_store (_at fast at) -1
+		at += 1
+	// The first free code of every length, zero when there is none; codes begin at the top bit.
+	free(array<int, 33>)
+	places free._first
+	used 0
+	last 0
+	at = 0
+	while at < sizes.len
+		size _cast<int, u8> (_load (_at sizes.data at))
+		if size == 0
+			at += 1
+			next
+		code 0
+		if used == 0
+			one 1
+			while one <= size
+				_store (_at places one) (_shl 1 (32 - one))
+				one += 1
+		else
+			from size
+			while from > 0 and (_load (_at places from)) == 0
+				from -= 1
+			if from == 0
+				ret false
+			code = _load (_at places from)
+			_store (_at places from) 0
+			below size
+			while below > from
+				_store (_at places below) (code + (_shl 1 (32 - below)))
+				below -= 1
+		used += 1
+		last = size
+		mark at * 64 + size
+		if size <= _VORBIS_FAST
+			spot _cast<int, u32> (_vorbis_mirror (_cast<u32, int> code))
+			while spot < 1024
+				_store (_at fast spot) (_cast<i32, int> mark)
+				spot += _shl 1 size
+		else
+			long._push (_or (_shl code 30) mark)
+		at += 1
+	if used == 1 and last == 1
+		// The only code is one bit, whatever that bit is.
+		at = 0
+		while at < 1024
+			if (_load (_at fast at)) < 0
+				_store (_at fast at) (_load fast)
+			at += 1
+		ret true
+	at = 1
+	while at < 33
+		if used > 0 and (_load (_at places at)) != 0
+			ret false
+		at += 1
+	long.sort
+	ret true
+
+fn:safe _vorbis_vectors bits(_vorbis_Bits):mut dims(int) entries(int) room(int):mut -> list<f32>
+	kind bits._take 4
+	if kind == 0
+		ret _list_new<f32> 0
+	if kind > 2
+		fail _audio_wrong "unknown kind of Vorbis vectors"
+	low _vorbis_float (bits._take 32)
+	step _vorbis_float (bits._take 32)
+	width (bits._take 4) + 1
+	isSum bits._flag
+	size entries * dims
+	count size
+	if kind == 1
+		count = _vorbis_side entries dims
+	room -= size
+	if room < 0
+		fail _audio_wrong "the Vorbis codebooks are too large"
+	if count * width > bits._left
+		fail _audio_wrong "a Vorbis codebook breaks off"
+	numbers _list_new<int> count
+	at 0
+	while at < count
+		numbers._push (bits._take width)
+		at += 1
+	values _list_new<f32> size
+	entry 0
+	while entry < entries
+		last 0.0
+		rest entry
+		at = 0
+		while at < dims
+			from entry * dims + at
+			if kind == 1
+				from = rest % count
+				rest = rest / count
+			// Rounded at the same places as in the reference decoder: the sign of a sum near zero decides much.
+			value _vorbis_short ((_cast<float, int> (_load (_at numbers.data from))) * step + low + last)
+			if isSum
+				last = _cast<float, f32> value
+			values._push value
+			at += 1
+		entry += 1
+	ret values
+
+// The greatest number whose power `dims` is not above `entries`.
+fn _vorbis_side entries(int) dims(int) -> int
+	if dims == 1
+		ret entries
+	side 1
+	loop
+		power 1
+		at 0
+		while at < dims and power <= entries
+			power *= side + 1
+			at += 1
+		if power > entries
+			ret side
+		side += 1
+
+// ---- Floors ----
+
+struct _vorbis_Floor
+	kind(int)
+	// Kind 1: the class of every part, and by class - how many points it adds, the bits of its subclass, the book that
+	// tells the subclasses and eight books of the points, -1 for none.
+	parts(list<int>)
+	sizes(list<int>)
+	depths(list<int>)
+	masters(list<int>)
+	books(list<int>)
+	step(int)
+	range(int)
+	// The points: where they are, their order from left to right, the neighbours each was put between.
+	xs(list<int>)
+	order(list<int>)
+	lows(list<int>)
+	highs(list<int>)
+	// Kind 0: numbers of the curve, their books are in `books`.
+	count(int)
+	depth(int)
+	decibels(int)
+	bands(int)
+	// The cosine of the band of every line, for short and long blocks one after another.
+	cosines(list<f32>)
+
+fn _vorbis_floor kind(int) -> _vorbis_Floor
+	ret _vorbis_Floor kind [] [] [] [] [] 1 256 [] [] [] [] 0 0 0 0 []
+
+fn:safe _vorbis_floor_1 bits(_vorbis_Bits):mut books(int) -> _vorbis_Floor
+	made _vorbis_floor 1
+	parts bits._take 5
+	classes 0
+	at 0
+	while at < parts
+		one bits._take 4
+		classes = classes max (one + 1)
+		made.parts._push one
+		at += 1
+	at = 0
+	while at < classes
+		made.sizes._push ((bits._take 3) + 1)
+		depth bits._take 2
+		made.depths._push depth
+		master 0
+		if depth > 0
+			master = bits._take 8
+			if master >= books
+				fail _audio_wrong "a Vorbis curve takes a book that does not exist"
+		made.masters._push master
+		one 0
+		while one < 8
+			book -1
+			if one < (_shl 1 depth)
+				book = (bits._take 8) - 1
+				if book >= books
+					fail _audio_wrong "a Vorbis curve takes a book that does not exist"
+			made.books._push book
+			one += 1
+		at += 1
+	made.step = (bits._take 2) + 1
+	ranges [256, 128, 86, 64]
+	made.range = _load (_at ranges.data (made.step - 1))
+	width bits._take 4
+	made.xs._push 0
+	made.xs._push (_shl 1 width)
+	at = 0
+	while at < parts
+		one 0
+		while one < (_load (_at made.sizes.data (_load (_at made.parts.data at))))
+			made.xs._push (bits._take width)
+			one += 1
+		at += 1
+	count made.xs.len
+	if count > _VORBIS_POINTS or bits._is_out
+		fail _audio_wrong "a Vorbis curve has too many points"
+	at = 0
+	while at < count
+		made.order._push ((_load (_at made.xs.data at)) * 256 + at)
+		at += 1
+	made.order.sort
+	at = 0
+	while at < count
+		one _load (_at made.order.data at)
+		if at > 0
+			if (_load (_at made.xs.data (_load (_at made.order.data (at - 1))))) == one / 256
+				fail _audio_wrong "points of a Vorbis curve coincide"
+		_store (_at made.order.data at) (one % 256)
+		at += 1
+	at = 0
+	while at < count
+		low 0
+		high 1
+		here _load (_at made.xs.data at)
+		one 2
+		while one < at
+			there _load (_at made.xs.data one)
+			if there < here and there > (_load (_at made.xs.data low))
+				low = one
+			if there > here and there < (_load (_at made.xs.data high))
+				high = one
+			one += 1
+		made.lows._push low
+		made.highs._push high
+		at += 1
+	ret made
+
+fn _vorbis_bark x(float) -> float
+	ret 13.1 * (math.atan (0.00074 * x)) + 2.24 * (math.atan (0.0000000185 * x * x)) + 0.0001 * x
+
+fn:safe _vorbis_floor_0 bits(_vorbis_Bits):mut books(list<_vorbis_Book>):ref short(int) long(int) -> _vorbis_Floor
+	made _vorbis_floor 0
+	made.count = bits._take 8
+	rate bits._take 16
+	made.bands = bits._take 16
+	made.depth = bits._take 6
+	made.decibels = bits._take 8
+	count (bits._take 4) + 1
+	if made.count == 0 or rate == 0 or made.bands == 0 or bits._is_out
+		fail _audio_wrong "impossible Vorbis curve"
+	at 0
+	while at < count
+		book bits._take 8
+		if book >= books.len
+			fail _audio_wrong "a Vorbis curve takes a book that does not exist"
+		if (_ref (_at books.data book)).values.len == 0
+			fail _audio_wrong "a Vorbis curve takes a book without vectors"
+		made.books._push book
+		at += 1
+	half (_cast<float, int> rate) / 2.0
+	bands _cast<float, int> made.bands
+	scale bands / (_vorbis_bark half)
+	turn 0
+	while turn < 2
+		lines short / 2
+		if turn == 1
+			lines = long / 2
+		at = 0
+		while at < lines
+			band (_floor ((_vorbis_bark (half / (_cast<float, int> lines) * (_cast<float, int> at))) * scale)) min (bands - 1.0)
+			made.cosines._push (_cast<f32, float> (math.cos (math.pi * band / bands)))
+			at += 1
+		turn += 1
+	ret made
+
+// ---- Residues, mappings, modes ----
+
+struct _vorbis_Residue
+	kind(int)
+	begin(int)
+	end(int)
+	part(int)
+	classes(int)
+	master(int)
+	// Eight books of every class, -1 for none.
+	books(list<int>)
+	passes(int)
+
+fn:safe _vorbis_residue bits(_vorbis_Bits):mut books(list<_vorbis_Book>):ref -> _vorbis_Residue
+	kind bits._take 16
+	begin bits._take 24
+	end bits._take 24
+	part (bits._take 24) + 1
+	classes (bits._take 6) + 1
+	master bits._take 8
+	if kind > 2 or end < begin or master >= books.len or bits._is_out
+		fail _audio_wrong "impossible Vorbis residue"
+	book _ref (_at books.data master)
+	power 1
+	at 0
+	while at < book.dims
+		power *= classes
+		if power > book.entries
+			fail _audio_wrong "a Vorbis class book is too small"
+		if classes == 1
+			break
+		at += 1
+	made _vorbis_Residue kind begin end part classes master [] 0
+	stages(list<int>) []
+	at = 0
+	while at < classes
+		stage bits._take 3
+		if bits._flag
+			stage += (bits._take 5) * 8
+		stages._push stage
+		at += 1
+	at = 0
+	while at < classes * 8
+		one -1
+		if (_and (_shr (_load (_at stages.data (at / 8))) (at % 8)) 1) != 0
+			one = bits._take 8
+			if one >= books.len
+				fail _audio_wrong "a Vorbis residue takes a book that does not exist"
+			if (_ref (_at books.data one)).values.len == 0
+				fail _audio_wrong "a Vorbis residue takes a book without vectors"
+			made.passes = made.passes max (at % 8 + 1)
+		made.books._push one
+		at += 1
+	ret made
+
+struct _vorbis_Mapping
+	// Pairs: the channel of magnitudes and the channel of angles.
+	pairs(list<int>)
+	floors(list<int>)
+	residues(list<int>)
+	// Which floor and residue every channel has.
+	parts(list<int>)
+
+fn:safe _vorbis_mapping bits(_vorbis_Bits):mut channels(int) floors(int) residues(int) -> _vorbis_Mapping
+	if (bits._take 16) != 0
+		fail _audio_wrong "unknown kind of Vorbis mapping"
+	made _vorbis_Mapping [] [] [] []
+	parts 1
+	if bits._flag
+		parts = (bits._take 4) + 1
+	if bits._flag
+		count (bits._take 8) + 1
+		width _vorbis_width (channels - 1)
+		at 0
+		while at < count
+			magnitude bits._take width
+			angle bits._take width
+			if magnitude == angle or magnitude >= channels or angle >= channels
+				fail _audio_wrong "impossible Vorbis channel coupling"
+			made.pairs._push magnitude
+			made.pairs._push angle
+			at += 1
+	if (bits._take 2) != 0
+		fail _audio_wrong "impossible Vorbis mapping"
+	at 0
+	while at < channels
+		part 0
+		if parts > 1
+			part = bits._take 4
+			if part >= parts
+				fail _audio_wrong "impossible Vorbis mapping"
+		made.parts._push part
+		at += 1
+	at = 0
+	while at < parts
+		drop (bits._take 8)
+		floor bits._take 8
+		residue bits._take 8
+		if floor >= floors or residue >= residues
+			fail _audio_wrong "impossible Vorbis mapping"
+		made.floors._push floor
+		made.residues._push residue
+		at += 1
+	ret made
+
+// ---- From lines of the spectrum to samples ----
+
+struct _vorbis_Wave
+	size(int)
+	// The rising half of the window.
+	slope(list<f32>)
+	// Cosines and sines: of the turns before and after the transform, and of the transform itself.
+	turns(list<f32>)
+	wheel(list<f32>)
+
+fn _vorbis_wave size(int) -> _vorbis_Wave
+	made _vorbis_Wave size [] [] []
+	half _cast<float, int> (size / 2)
+	at 0
+	while at < size / 2
+		rise math.sin (((_cast<float, int> at) + 0.5) / half * math.pi / 2.0)
+		made.slope._push (_cast<f32, float> (math.sin (math.pi / 2.0 * rise * rise)))
+		at += 1
+	quarter _cast<float, int> (size / 4)
+	at = 0
+	while at < size / 4
+		turn ((_cast<float, int> at) + 0.125) * math.pi / half
+		made.turns._push (_cast<f32, float> (math.cos turn))
+		made.turns._push (_cast<f32, float> (math.sin turn))
+		angle (_cast<float, int> at) * 2.0 * math.pi / quarter
+		made.wheel._push (_cast<f32, float> (math.cos angle))
+		made.wheel._push (_cast<f32, float> (math.sin angle))
+		at += 1
+	ret made
+
+// A complex Fourier transform with the plus sign: real parts lie before the imaginary ones. Returns where the result is.
+fn _vorbis_fourier count(int) wheel(ptr<f32>) one(ptr<f32>) two(ptr<f32>) -> ptr<f32>
+	x one
+	y two
+	left count
+	step 1
+	while left >= 4
+		quarter left / 4
+		skip step * quarter
+		p 0
+		while p < quarter
+			c1 _load (_at wheel (p * step * 2))
+			s1 _load (_at wheel (p * step * 2 + 1))
+			c2 _load (_at wheel (p * step * 4))
+			s2 _load (_at wheel (p * step * 4 + 1))
+			c3 _load (_at wheel (p * step * 6))
+			s3 _load (_at wheel (p * step * 6 + 1))
+			from _at x (step * p)
+			to _at y (step * p * 4)
+			q 0
+			while q < step
+				ar _load (_at from q)
+				ai _load (_at from (q + count))
+				br _load (_at from (q + skip))
+				bi _load (_at from (q + skip + count))
+				cr _load (_at from (q + skip * 2))
+				ci _load (_at from (q + skip * 2 + count))
+				dr _load (_at from (q + skip * 3))
+				di _load (_at from (q + skip * 3 + count))
+				er ar + cr
+				ei ai + ci
+				fr ar - cr
+				fi ai - ci
+				gr br + dr
+				gi bi + di
+				hr di - bi
+				hi br - dr
+				_store (_at to q) (er + gr)
+				_store (_at to (q + count)) (ei + gi)
+				kr fr + hr
+				ki fi + hi
+				_store (_at to (q + step)) (kr * c1 - ki * s1)
+				_store (_at to (q + step + count)) (kr * s1 + ki * c1)
+				lr er - gr
+				li ei - gi
+				_store (_at to (q + step * 2)) (lr * c2 - li * s2)
+				_store (_at to (q + step * 2 + count)) (lr * s2 + li * c2)
+				mr fr - hr
+				mi fi - hi
+				_store (_at to (q + step * 3)) (mr * c3 - mi * s3)
+				_store (_at to (q + step * 3 + count)) (mr * s3 + mi * c3)
+				q += 1
+			p += 1
+		z x
+		x = y
+		y = z
+		left = quarter
+		step *= 4
+	if left == 2
+		q 0
+		while q < step
+			ar _load (_at x q)
+			ai _load (_at x (q + count))
+			br _load (_at x (q + step))
+			bi _load (_at x (q + step + count))
+			_store (_at y q) (ar + br)
+			_store (_at y (q + count)) (ai + bi)
+			_store (_at y (q + step)) (ar - br)
+			_store (_at y (q + step + count)) (ai - bi)
+			q += 1
+		ret y
+	ret x
+
+// The inverse MDCT of `size / 2` lines: the halves of the block come out apart, before the window.
+fn _vorbis_unfold wave(_vorbis_Wave):ref lines(ptr<f32>) left(ptr<f32>) right(ptr<f32>) one(ptr<f32>) two(ptr<f32>)
+	half wave.size / 2
+	quarter half / 2
+	eighth quarter / 2
+	turns wave.turns.data
+	at 0
+	while at < quarter
+		re _load (_at lines (half - 1 - at * 2))
+		im _load (_at lines (at * 2))
+		c _load (_at turns (at * 2))
+		s _load (_at turns (at * 2 + 1))
+		_store (_at one at) (re * c - im * s)
+		_store (_at one (at + quarter)) (re * s + im * c)
+		at += 1
+	got _vorbis_fourier quarter wave.wheel.data one two
+	at = 0
+	while at < quarter
+		re _load (_at got at)
+		im _load (_at got (at + quarter))
+		c _load (_at turns (at * 2))
+		s _load (_at turns (at * 2 + 1))
+		x re * c - im * s
+		y re * s + im * c
+		if at < eighth
+			_store (_at left (quarter - 1 - at * 2)) (-x)
+			_store (_at left (quarter + at * 2)) x
+			_store (_at right (quarter - 1 - at * 2)) (-y)
+			_store (_at right (quarter + at * 2)) (-y)
+		else
+			spot (at - eighth) * 2
+			_store (_at left spot) y
+			_store (_at left (half - 1 - spot)) (-y)
+			_store (_at right spot) x
+			_store (_at right (half - 1 - spot)) x
+		at += 1
+
+// ---- The decoder ----
+
+fn _vorbis_layout channels(int) -> str
+	match channels
+		3 -> ret "FLC_FR"
+		4 -> ret "FLFRSLSR"
+		5 -> ret "FLC_FRSLSR"
+		6 -> ret "FLC_FRSLSRW_"
+		7 -> ret "FLC_FRSLSRB_W_"
+		_ -> ret "FLC_FRSLSRSLSRW_"
+
+struct _vorbis_Decoder
+	channels(int)
+	rate(int)
+	short(int)
+	long(int)
+	// All of them together with the spectra take this much from what one stream may have.
+	room(int)
+	books(list<_vorbis_Book>)
+	floors(list<_vorbis_Floor>)
+	residues(list<_vorbis_Residue>)
+	mappings(list<_vorbis_Mapping>)
+	// The mapping * 2, one more for long blocks.
+	modes(list<int>)
+	waves(list<_vorbis_Wave>)
+	// By channel, half of a long block each: the spectrum, the halves of the block and the right half of the last one.
+	lines(list<f32>)
+	lefts(list<f32>)
+	rights(list<f32>)
+	tails(list<f32>)
+	ready(list<f32>)
+	spare(list<f32>)
+	// The points of the curves or their coefficients.
+	fits(list<int>)
+	curves(list<f32>)
+	// The loudness of the curve, zero for a silent channel.
+	louds(list<float>)
+	heard(list<int>)
+	classes(list<int>)
+	decibels(list<f32>)
+	gains(list<f32>)
+	// The size of the last block, zero before the first one.
+	before(int)
+
+fn:safe _vorbis_begin head(ptr<u8>) size(int) -> _vorbis_Decoder
+	if size < 30
+		fail _audio_wrong "the Vorbis header breaks off"
+	version _audio_le (_at head 7) 4
+	channels _cast<int, u8> (_load (_at head 11))
+	rate _audio_le (_at head 12) 4
+	blocks _cast<int, u8> (_load (_at head 28))
+	short _shl 1 (_and blocks 15)
+	long _shl 1 (_shr blocks 4)
+	if version != 0
+		fail Error.Decode "unknown Vorbis version: {version}"
+	if channels == 0 or short < 64 or long > 8192 or short > long or (_and (_audio_le (_at head 29) 1) 1) == 0
+		fail _audio_wrong "impossible Vorbis header"
+	_audio_test_format:pass channels rate
+	gains(list<f32>) []
+	if channels > 2
+		gains = _audio_gains (_vorbis_layout channels)
+	waves(list<_vorbis_Wave>) []
+	waves._push (_vorbis_wave short)
+	waves._push (_vorbis_wave long)
+	half channels * long / 2
+	made _vorbis_Decoder channels rate short long _VORBIS_ROOM [] [] [] [] [] waves:own [] [] [] [] [] [] [] [] [] [] [] [] gains:own 0
+	made.lines = _audio_zeros<f32> half
+	made.lefts = _audio_zeros<f32> half
+	made.rights = _audio_zeros<f32> half
+	made.tails = _audio_zeros<f32> half
+	made.ready = _audio_zeros<f32> half
+	made.spare = _audio_zeros<f32> long
+	made.fits = _audio_zeros<int> (channels * _VORBIS_POINTS)
+	made.curves = _audio_zeros<f32> (channels * 256)
+	made.louds = _audio_zeros<float> channels
+	made.heard = _audio_zeros<int> channels
+	made.classes = _audio_zeros<int> half
+	at 0
+	while at < 256
+		power ((_cast<float, int> (at - 255)) * 140.0) / 256.0 / 20.0
+		made.decibels._push (_cast<f32, float> (math.pow 10.0 power))
+		at += 1
+	ret made
+
+impl _vorbis_Decoder
+	// The setup header after its first seven bytes.
+	fn:safe _set_up self:mut bits(_vorbis_Bits):mut
+		count (bits._take 8) + 1
+		while self.books.len < count
+			self.books._push (_vorbis_book:pass bits:mut self.room:mut)
+		count = (bits._take 6) + 1
+		at 0
+		while at < count
+			if (bits._take 16) != 0
+				fail _audio_wrong "unknown Vorbis transform"
+			at += 1
+		count = (bits._take 6) + 1
+		while self.floors.len < count
+			kind bits._take 16
+			if kind > 1
+				fail _audio_wrong "unknown kind of Vorbis curve"
+			if kind == 1
+				self.floors._push (_vorbis_floor_1:pass bits:mut self.books.len)
+			else
+				self.floors._push (_vorbis_floor_0:pass bits:mut self.books self.short self.long)
+		count = (bits._take 6) + 1
+		while self.residues.len < count
+			self.residues._push (_vorbis_residue:pass bits:mut self.books)
+		count = (bits._take 6) + 1
+		while self.mappings.len < count
+			self.mappings._push (_vorbis_mapping:pass bits:mut self.channels self.floors.len self.residues.len)
+		count = (bits._take 6) + 1
+		while self.modes.len < count
+			long bits._take 1
+			kinds bits._take 32
+			mapping bits._take 8
+			if kinds != 0 or mapping >= self.mappings.len
+				fail _audio_wrong "impossible Vorbis mode"
+			self.modes._push (mapping * 2 + long)
+		if !bits._flag or bits._is_out
+			fail _audio_wrong "the Vorbis header breaks off"
+
+	fn:inline _side self:ref -> int
+		ret self.channels min 2
+
+	// Decodes a packet and adds what it completes to `out`: one or two channels, frame by frame.
+	fn:safe _play self:mut bits(_vorbis_Bits):mut out(list<f32>):mut
+		// Packets of other kinds are to be passed over.
+		if bits.size == 0 or bits._flag
+			ret
+		number bits._take (_vorbis_width (self.modes.len - 1))
+		if number >= self.modes.len
+			fail _audio_wrong "unknown Vorbis block mode"
+		mode _load (_at self.modes.data number)
+		size self.short
+		isLong _and mode 1
+		if isLong == 1
+			size = self.long
+			drop (bits._take 2)
+		if bits._is_out
+			fail _audio_wrong "a Vorbis block breaks off"
+		half size / 2
+		stride self.long / 2
+		mapping _ref (_at self.mappings.data (mode / 2))
+		at 0
+		while at < self.channels
+			floor _ref (_at self.floors.data (_load (_at mapping.floors.data (_load (_at mapping.parts.data at)))))
+			loud self._read_curve floor at bits:mut
+			_store (_at self.louds.data at) loud
+			_store (_at self.heard.data at) 0
+			if loud > 0.0
+				_store (_at self.heard.data at) 1
+			_zero_mem (_at self.lines.data (at * stride)) half
+			at += 1
+		at = 0
+		while at < mapping.pairs.len
+			one _at self.heard.data (_load (_at mapping.pairs.data at))
+			two _at self.heard.data (_load (_at mapping.pairs.data (at + 1)))
+			if (_load one) + (_load two) > 0
+				_store one 1
+				_store two 1
+			at += 2
+		at = 0
+		while at < mapping.residues.len
+			residue _ref (_at self.residues.data (_load (_at mapping.residues.data at)))
+			if residue.kind == 2
+				self._read_woven mapping at residue half bits:mut
+			else
+				self._read_residue mapping at residue half bits:mut
+			at += 1
+		at = mapping.pairs.len - 2
+		while at >= 0
+			_vorbis_part (_at self.lines.data ((_load (_at mapping.pairs.data at)) * stride)) (_at self.lines.data ((_load (_at mapping.pairs.data (at + 1))) * stride)) half
+			at -= 2
+		wave _ref (_at self.waves.data isLong)
+		at = 0
+		while at < self.channels
+			lines _at self.lines.data (at * stride)
+			left _at self.lefts.data (at * stride)
+			right _at self.rights.data (at * stride)
+			loud _load (_at self.louds.data at)
+			if loud > 0.0
+				floor _ref (_at self.floors.data (_load (_at mapping.floors.data (_load (_at mapping.parts.data at)))))
+				if floor.kind == 1
+					self._bend_by_points floor at lines half
+				else
+					self._bend_by_curve floor at lines half isLong loud
+				_vorbis_unfold wave lines left right self.spare.data (_at self.spare.data stride)
+			else
+				_zero_mem left half
+				_zero_mem right half
+			at += 1
+		if self.before > 0
+			self._join size out:mut
+		_copy_mem self.tails.data self.rights.data self.tails.len
+		self.before = size
+
+	// The amplitude of the curve, zero when the channel is silent.
+	fn _read_curve self:mut floor(_vorbis_Floor):ref channel(int) bits(_vorbis_Bits):mut -> float
+		if floor.kind == 1
+			if self._read_points floor (_at self.fits.data (channel * _VORBIS_POINTS)) bits:mut
+				ret 1.0
+			ret 0.0
+		// The amplitude may take up to 63 bits.
+		low floor.depth min 32
+		amplitude _cast<float, int> (bits._take low)
+		amplitude += (_cast<float, int> (bits._take (floor.depth - low))) * 4294967296.0
+		if amplitude == 0.0 or bits._is_out
+			ret 0.0
+		number bits._take (_vorbis_width floor.books.len)
+		if number >= floor.books.len
+			ret 0.0
+		book _ref (_at self.books.data (_load (_at floor.books.data number)))
+		curve _at self.curves.data (channel * 256)
+		last(f32) 0.0
+		at 0
+		while at < floor.count
+			entry book._next bits:mut
+			if entry < 0
+				ret 0.0
+			vector _at book.values.data (entry * book.dims)
+			angle last
+			one 0
+			while one < book.dims
+				angle = (_load (_at vector one)) + last
+				if at < floor.count
+					_store (_at curve at) angle
+				at += 1
+				one += 1
+			last = angle
+		// Cosines are what the curve is made of.
+		at = 0
+		while at < floor.count
+			_store (_at curve at) (_vorbis_short (math.cos (_cast<float, f32> (_load (_at curve at)))))
+			at += 1
+		ret amplitude
+
+	fn _read_points self:ref floor(_vorbis_Floor):ref fits(ptr<int>) bits(_vorbis_Bits):mut -> bool
+		if !bits._flag
+			ret false
+		width _vorbis_width (floor.range - 1)
+		_store fits (bits._take width)
+		_store (_at fits 1) (bits._take width)
+		to 2
+		at 0
+		while at < floor.parts.len
+			class _load (_at floor.parts.data at)
+			depth _load (_at floor.depths.data class)
+			choice 0
+			if depth > 0
+				choice = (_ref (_at self.books.data (_load (_at floor.masters.data class))))._next bits:mut
+				if choice < 0
+					ret false
+			until to + (_load (_at floor.sizes.data class))
+			while to < until
+				book _load (_at floor.books.data (class * 8 + (_and choice ((_shl 1 depth) - 1))))
+				choice = _shr choice depth
+				value 0
+				if book >= 0
+					value = (_ref (_at self.books.data book))._next bits:mut
+					if value < 0
+						ret false
+				_store (_at fits to) value
+				to += 1
+			at += 1
+		if bits._is_out
+			ret false
+		// From differences to heights; the points that lie on the line between their neighbours become -1 - the height.
+		xs floor.xs.data
+		at = 2
+		while at < floor.xs.len
+			low _load (_at floor.lows.data at)
+			high _load (_at floor.highs.data at)
+			lowY _vorbis_height (_load (_at fits low))
+			highY _vorbis_height (_load (_at fits high))
+			lowX _load (_at xs low)
+			run (_load (_at xs high)) - lowX
+			rise highY - lowY
+			shift (rise max (-rise)) * ((_load (_at xs at)) - lowX) / run
+			guess lowY + shift
+			if rise < 0
+				guess = lowY - shift
+			value _load (_at fits at)
+			above floor.range - guess
+			if value == 0
+				_store (_at fits at) (-1 - guess)
+			else
+				_store (_at fits low) lowY
+				_store (_at fits high) highY
+				height guess
+				if value >= (above min guess) * 2
+					if above > guess
+						height = value
+					else
+						height = floor.range - 1 - value
+				elif value % 2 == 1
+					height = guess - (value + 1) / 2
+				else
+					height = guess + value / 2
+				// A forged height may be anything; the line itself is kept within the table.
+				_store (_at fits at) (_and height 0x7FFF)
+			at += 1
+		ret true
+
+	// Multiplies the lines by the curve that goes through the points.
+	fn _bend_by_points self:ref floor(_vorbis_Floor):ref channel(int) lines(ptr<f32>) count(int)
+		fits _at self.fits.data (channel * _VORBIS_POINTS)
+		table self.decibels.data
+		x 0
+		y ((_load fits) * floor.step) min 255
+		at 1
+		while at < floor.order.len and x < count
+			point _load (_at floor.order.data at)
+			height _load (_at fits point)
+			at += 1
+			if height < 0
+				next
+			toX _load (_at floor.xs.data point)
+			toY (height * floor.step) min 255
+			run toX - x
+			rise toY - y
+			whole rise / run
+			step whole + 1
+			if rise < 0
+				step = whole - 1
+			rest (rise max (-rise)) - (whole max (-whole)) * run
+			debt 0
+			until toX min count
+			while x < until
+				_store (_at lines x) ((_load (_at lines x)) * (_load (_at table y)))
+				x += 1
+				debt += rest
+				if debt >= run
+					debt -= run
+					y += step
+				else
+					y += whole
+			x = toX
+			y = toY
+		while x < count
+			_store (_at lines x) ((_load (_at lines x)) * (_load (_at table y)))
+			x += 1
+
+	fn _bend_by_curve self:ref floor(_vorbis_Floor):ref channel(int) lines(ptr<f32>) count(int) isLong(int) loud(float)
+		curve _at self.curves.data (channel * 256)
+		cosines floor.cosines.data
+		if isLong == 1
+			cosines = _at cosines (self.short / 2)
+		full (math.exp2 (_cast<float, int> floor.depth)) - 1.0
+		decibels _cast<float, int> floor.decibels
+		order floor.count
+		x 0
+		while x < count
+			band _load (_at cosines x)
+			w _cast<float, f32> band
+			p 1.0
+			q 1.0
+			at 0
+			while at + 1 < order
+				even 2.0 * ((_cast<float, f32> (_load (_at curve at))) - w)
+				odd 2.0 * ((_cast<float, f32> (_load (_at curve (at + 1)))) - w)
+				q *= even * even
+				p *= odd * odd
+				at += 2
+			if at < order
+				even 2.0 * ((_cast<float, f32> (_load (_at curve at))) - w)
+				q *= even * even / 4.0
+				p *= 1.0 - w * w
+			else
+				p *= (1.0 - w) / 2.0
+				q *= (1.0 + w) / 2.0
+			power 0.11512925 * (loud * decibels / (full * (_sqrt (p + q))) - decibels)
+			height _vorbis_short (math.exp (power min 60.0))
+			// Lines of the same band share the height.
+			while x < count and (_load (_at cosines x)) == band
+				_store (_at lines x) ((_load (_at lines x)) * height)
+				x += 1
+
+	// Kinds 0 and 1: every channel on its own.
+	fn _read_residue self:mut mapping(_vorbis_Mapping):ref number(int) residue(_vorbis_Residue):ref half(int) bits(_vorbis_Bits):mut
+		stride self.long / 2
+		begin residue.begin min half
+		parts ((residue.end min half) - begin) / residue.part
+		master _ref (_at self.books.data residue.master)
+		pass_at 0
+		while pass_at < residue.passes
+			part 0
+			while part < parts
+				if pass_at == 0
+					channel 0
+					while channel < self.channels
+						if (_load (_at self.heard.data channel)) != 0 and (_load (_at mapping.parts.data channel)) == number
+							if !(_vorbis_classes master residue.classes (_at self.classes.data (channel * stride)) part parts bits:mut)
+								ret
+						channel += 1
+				until (part + master.dims) min parts
+				while part < until
+					channel 0
+					while channel < self.channels
+						if (_load (_at self.heard.data channel)) != 0 and (_load (_at mapping.parts.data channel)) == number
+							class _load (_at self.classes.data (channel * stride + part))
+							one _load (_at residue.books.data (class * 8 + pass_at))
+							if one >= 0
+								lines _at self.lines.data (channel * stride + begin + part * residue.part)
+								if !(_vorbis_add (_ref (_at self.books.data one)) lines residue.part residue.kind bits:mut)
+									ret
+						channel += 1
+					part += 1
+			pass_at += 1
+
+	// Kind 2: the channels are woven into one long vector.
+	fn _read_woven self:mut mapping(_vorbis_Mapping):ref number(int) residue(_vorbis_Residue):ref half(int) bits(_vorbis_Bits):mut
+		places(array<int, 8>)
+		count 0
+		isHeard false
+		at 0
+		while at < self.channels
+			if (_load (_at mapping.parts.data at)) == number
+				_store (_at places._first count) (at * (self.long / 2))
+				count += 1
+				if (_load (_at self.heard.data at)) != 0
+					isHeard = true
+			at += 1
+		if !isHeard
+			ret
+		begin residue.begin min (half * count)
+		parts ((residue.end min (half * count)) - begin) / residue.part
+		master _ref (_at self.books.data residue.master)
+		pass_at 0
+		while pass_at < residue.passes
+			part 0
+			while part < parts
+				if pass_at == 0
+					if !(_vorbis_classes master residue.classes self.classes.data part parts bits:mut)
+						ret
+				until (part + master.dims) min parts
+				while part < until
+					class _load (_at self.classes.data part)
+					one _load (_at residue.books.data (class * 8 + pass_at))
+					if one >= 0
+						from begin + part * residue.part
+						if !(_vorbis_add_woven (_ref (_at self.books.data one)) self.lines.data places._first count from residue.part bits:mut)
+							ret
+					part += 1
+			pass_at += 1
+
+	// Lays the new block over the last one and gives what is complete.
+	fn _join self:mut size(int) out(list<f32>):mut
+		stride self.long / 2
+		frames (self.before + size) / 4
+		slope (_ref self.waves.data).slope.data
+		common self.short / 2
+		if self.before == self.long and size == self.long
+			slope = (_ref (_at self.waves.data 1)).slope.data
+			common = stride
+		// What stands before the crossing comes from one block, what stands after it - from the other.
+		ahead (self.before / 2 - common) / 2
+		skip (size / 2 - common) / 2
+		at 0
+		while at < self.channels
+			tail _at self.tails.data (at * stride)
+			left _at self.lefts.data (at * stride)
+			ready _at self.ready.data (at * stride)
+			_copy_mem ready tail ahead
+			one 0
+			while one < common
+				down (_load (_at tail (ahead + one))) * (_load (_at slope (common - 1 - one)))
+				up (_load (_at left (skip + one))) * (_load (_at slope one))
+				_store (_at ready (ahead + one)) (down + up)
+				one += 1
+			_copy_mem (_at ready (ahead + common)) (_at left (skip + common)) (frames - ahead - common)
+			at += 1
+		_audio_weave self.ready.data stride frames self.channels self.gains out:mut
+
+fn:inline _vorbis_height value(int) -> int
+	if value < 0
+		ret -1 - value
+	ret value
+
+// The classes of the next parts, one code for several of them.
+fn _vorbis_classes master(_vorbis_Book):ref classes(int) to(ptr<int>) part(int) parts(int) bits(_vorbis_Bits):mut -> bool
+	rest master._next bits:mut
+	if rest < 0
+		ret false
+	at master.dims - 1
+	while at >= 0
+		if part + at < parts
+			_store (_at to (part + at)) (rest % classes)
+		rest = rest / classes
+		at -= 1
+	ret true
+
+fn _vorbis_add book(_vorbis_Book):ref lines(ptr<f32>) count(int) kind(int) bits(_vorbis_Bits):mut -> bool
+	dims book.dims
+	if kind == 0
+		step count / dims
+		at 0
+		while at < step
+			entry book._next bits:mut
+			if entry < 0
+				ret false
+			vector _at book.values.data (entry * dims)
+			one 0
+			while one < dims
+				place _at lines (at + one * step)
+				_store place ((_load place) + (_load (_at vector one)))
+				one += 1
+			at += 1
+		ret true
+	at 0
+	while at < count
+		entry book._next bits:mut
+		if entry < 0
+			ret false
+		vector _at book.values.data (entry * dims)
+		size dims min (count - at)
+		one 0
+		while one < size
+			place _at lines (at + one)
+			_store place ((_load place) + (_load (_at vector one)))
+			one += 1
+		at += dims
+	ret true
+
+fn _vorbis_add_woven book(_vorbis_Book):ref lines(ptr<f32>) places(ptr<int>) channels(int) from(int) count(int) bits(_vorbis_Bits):mut -> bool
+	dims book.dims
+	channel from % channels
+	line from / channels
+	at 0
+	while at < count
+		entry book._next bits:mut
+		if entry < 0
+			ret false
+		vector _at book.values.data (entry * dims)
+		size dims min (count - at)
+		one 0
+		while one < size
+			place _at lines ((_load (_at places channel)) + line)
+			_store place ((_load place) + (_load (_at vector one)))
+			channel += 1
+			if channel == channels
+				channel = 0
+				line += 1
+			one += 1
+		at += dims
+	ret true
+
+// Magnitudes and angles become the two channels.
+fn _vorbis_part magnitudes(ptr<f32>) angles(ptr<f32>) count(int)
+	at 0
+	while at < count
+		m _load (_at magnitudes at)
+		a _load (_at angles at)
+		x m
+		y m
+		if m > 0.0
+			if a > 0.0
+				y = m - a
+			else
+				x = m + a
+		elif a > 0.0
+			y = m + a
+		else
+			x = m - a
+		_store (_at magnitudes at) x
+		_store (_at angles at) y
+		at += 1
+
+// ---- Ogg ----
+
+_OGG_START:const 2
+_OGG_END:const 4
+
+struct _ogg_Track
+	bytes(_audio_Bytes)
+	sums(list<u32>)
+	// Where the next page begins.
+	at(int)
+	serial(int)
+	number(int)
+	// The page being read: the sizes of its pieces, its data and how far they have been read.
+	pieces(list<u8>)
+	body(list<u8>)
+	piece(int)
+	spot(int)
+	// The last piece of the page that ends a packet, -1 when there is none.
+	ending(int)
+	mark(int)
+	isLast(bool)
+	packet(list<u8>)
+	decoder(_vorbis_Decoder)
+	// How many frames have been given, or -1 while the first mark has not been met.
+	frames(int)
+	// Where the sound of the first link begins, and how many links there have been.
+	start(int)
+	startNumber(int)
+	links(int)
+
+fn _ogg_sums -> list<u32>
+	table _list_new<u32> 256
+	while table.len < 256
+		sum(u32) _shl (_cast<u32, int> table.len) 24
+		bit 0
+		while bit < 8
+			if (_and sum 0x80000000) != 0
+				sum = _xor (_shl sum 1) 0x04C11DB7
+			else
+				sum = _shl sum 1
+			bit += 1
+		table._push sum
+	ret table
+
+fn:safe _ogg_open bytes(_audio_Bytes):take -> _ogg_Track
+	head(list<u8>) _vorbis_silence
+	decoder _vorbis_begin:pass head.data head.len
+	track _ogg_Track bytes:own _ogg_sums 0 0 0 [] [] 0 0 -1 0 false [] decoder:own -1 0 0 0
+	track._link:pass
+	ret track:own
+
+// A header that is good for a decoder nobody will use.
+fn _vorbis_silence -> list<u8>
+	head _audio_zeros<u8> 30
+	_store (_at head.data 11) 1
+	_store (_at head.data 13) 0x7D
+	_store (_at head.data 28) 0x66
+	_store (_at head.data 29) 1
+	ret head
+
+fn _ogg_sum sums(list<u32>):ref data(ptr<u8>) size(int) -> int
+	table sums.data
+	sum(u32) 0
+	at 0
+	while at < size
+		byte(u32) 0
+		// The sum itself counts as zeros.
+		if at < 22 or at > 25
+			byte = _cast<u32, u8> (_load (_at data at))
+		sum = _xor (_shl sum 8) (_load (_at table (_cast<int, u32> (_xor (_shr sum 24) byte))))
+		at += 1
+	ret _cast<int, u32> sum
+
+impl _ogg_Track
+	fn:inline channels self:ref -> int
+		ret self.decoder._side
+
+	fn:inline rate self:ref -> int
+		ret self.decoder.rate
+
+	// Reads the next page of the track, or of any track when `isAny`. False when the track is over.
+	fn:safe _page self:mut isAny(bool) -> bool
+		if self.isLast and !isAny
+			ret false
+		loop
+			left self.bytes.size - self.at
+			if left == 0
+				ret false
+			if left < 27
+				fail _audio_wrong "an Ogg page breaks off"
+			head self.bytes._look:pass self.at 27
+			if !(_audio_is head "OggS")
+				fail _audio_wrong "there is other data where an Ogg page should be"
+			if (_load (_at head 4)) != 0
+				fail _audio_wrong "unknown Ogg version"
+			flags _cast<int, u8> (_load (_at head 5))
+			mark _audio_le (_at head 6) 8
+			serial _audio_le (_at head 14) 4
+			number _audio_le (_at head 18) 4
+			sum _audio_le (_at head 22) 4
+			pieces _cast<int, u8> (_load (_at head 26))
+			if left < 27 + pieces
+				fail _audio_wrong "an Ogg page breaks off"
+			head = self.bytes._look:pass self.at (27 + pieces)
+			size 27 + pieces
+			at 0
+			while at < pieces
+				size += _cast<int, u8> (_load (_at head (27 + at)))
+				at += 1
+			if left < size
+				fail _audio_wrong "an Ogg page breaks off"
+			head = self.bytes._look:pass self.at size
+			if (_ogg_sum self.sums head size) != sum
+				fail _audio_wrong "the checksum of an Ogg page does not match"
+			isStart (_and flags _OGG_START) != 0
+			if !isAny and isStart and serial != self.serial and self.number > 1
+				// The next link of a chain, though this one has not said that it is over.
+				self.isLast = true
+				ret false
+			self.at += size
+			if !isAny and serial != self.serial
+				next
+			if !isAny and number != self.number
+				fail _audio_wrong "an Ogg page is missing"
+			isOpen self.pieces.len > 0 and (_load (_at self.pieces.data (self.pieces.len - 1))) == 255
+			if !isAny and ((_and flags 1) != 0) != isOpen
+				fail _audio_wrong "the Ogg pages do not continue one another"
+			self.serial = serial
+			self.number = _and (number + 1) 0xFFFFFFFF
+			self.pieces.len = 0
+			self.pieces._reserve pieces
+			_copy_mem self.pieces.data (_at head 27) pieces
+			self.pieces.len = pieces
+			self.body.len = 0
+			self.body._reserve (size - 27 - pieces)
+			_copy_mem self.body.data (_at head (27 + pieces)) (size - 27 - pieces)
+			self.body.len = size - 27 - pieces
+			self.piece = 0
+			self.spot = 0
+			self.ending = pieces - 1
+			while self.ending >= 0 and (_load (_at self.pieces.data self.ending)) == 255
+				self.ending -= 1
+			self.mark = mark
+			self.isLast = (_and flags _OGG_END) != 0
+			if isAny and !isStart
+				fail Error.Decode "there is no Vorbis track in the file"
+			ret true
+
+	// Puts the next packet together. False when the track is over.
+	fn:safe _next_packet self:mut -> bool
+		self.packet.len = 0
+		isBegun false
+		loop
+			while self.piece < self.pieces.len
+				size _cast<int, u8> (_load (_at self.pieces.data self.piece))
+				self.packet._reserve (size + 16)
+				_copy_mem (_at self.packet.data self.packet.len) (_at self.body.data self.spot) size
+				self.packet.len += size
+				self.spot += size
+				self.piece += 1
+				isBegun = true
+				if size < 255
+					_zero_mem (_at self.packet.data self.packet.len) 16
+					ret true
+			if self.packet.len > _VORBIS_PACKET
+				fail _audio_wrong "an Ogg packet is too large"
+			if !(self._page:pass false)
+				if isBegun
+					fail _audio_wrong "the last Ogg packet breaks off"
+				ret false
+
+	fn:inline _bits self:ref from(int) -> _vorbis_Bits
+		ret _vorbis_Bits self.packet.data (self.packet.len * 8) (from * 8)
+
+	// Finds the track of the next link and reads its headers.
+	fn:safe _link self:mut
+		loop
+			self.pieces.len = 0
+			if !(self._page:pass true)
+				fail Error.Decode "there is no Vorbis track in the file"
+			body self.body.data
+			if self.body.len >= 7 and (_audio_is body "\u{1}vorbis")
+				break
+			if self.body.len >= 8 and (_audio_is body "OpusHead")
+				fail Error.Decode "this is Opus, not Vorbis: such sound is not supported"
+		if !(self._next_packet:pass)
+			fail _audio_wrong "there is no Vorbis header"
+		self.decoder = _vorbis_begin:pass self.packet.data self.packet.len
+		if !(self._next_packet:pass) or self.packet.len < 7 or !(_audio_is self.packet.data "\u{3}vorbis")
+			fail _audio_wrong "there is no Vorbis header"
+		if !(self._next_packet:pass) or self.packet.len < 7 or !(_audio_is self.packet.data "\u{5}vorbis")
+			fail _audio_wrong "there is no Vorbis header"
+		bits self._bits 7
+		self.decoder._set_up:pass bits:mut
+		if self.piece != self.pieces.len
+			fail _audio_wrong "the Vorbis sound does not start on a new page"
+		self.frames = -1
+		self.links += 1
+		if self.links == 1
+			self.start = self.at
+			self.startNumber = self.number
+
+	// Goes back to the beginning.
+	fn:safe _rewind self:mut
+		if self.links > 1
+			self.at = 0
+			self.links = 0
+			self._link:pass
+			ret
+		self.at = self.start
+		self.number = self.startNumber
+		self.pieces.len = 0
+		self.piece = 0
+		self.isLast = false
+		self.decoder.before = 0
+		self.frames = -1
+
+	// Whether another link follows; its sound must be of the same kind.
+	fn:safe _follow_link self:mut -> bool
+		if self.bytes.size - self.at < 27
+			ret false
+		head self.bytes._look:pass self.at 27
+		if !(_audio_is head "OggS")
+			// After the last page there may be something of no concern to sound.
+			ret false
+		channels self.channels
+		rate self.rate
+		self._link:pass
+		if self.channels != channels or self.rate != rate
+			fail Error.Decode "the parts of the Ogg file differ in rate or number of channels"
+		ret true
+
+	// Adds the frames of the next page to `out`, one or two samples each. False when the sound is over.
+	fn:safe _read self:mut out(list<f32>):mut -> bool
+		from out.len
+		side self.channels
+		loop
+			if !(self._next_packet:pass)
+				if out.len > from
+					ret true
+				if !(self._follow_link:pass)
+					ret false
+				next
+			bits self._bits 0
+			self.decoder._play:pass bits:mut out:mut
+			if self.piece != self.ending + 1
+				next
+			// The mark of a page tells how many frames there are up to its end.
+			got (out.len - from) / side
+			if self.mark >= 0
+				if self.frames < 0
+					extra ((got - self.mark) max 0) min got
+					if extra > 0 and !self.isLast
+						_move_down out.data from (extra * side) out.len
+						out.len -= extra * side
+					elif self.isLast
+						out.len -= extra * side
+				elif self.isLast
+					out.len -= (((self.frames + got - self.mark) max 0) min got) * side
+				self.frames = self.mark
+			elif self.frames >= 0
+				self.frames += got
+			if out.len > from
+				ret true
+
+fn _move_down data(ptr<f32>) to(int) by(int) until(int)
+	at to
+	while at + by < until
+		_store (_at data at) (_load (_at data (at + by)))
+		at += 1

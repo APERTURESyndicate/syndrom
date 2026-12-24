@@ -1,0 +1,225 @@
+// Noise in layers for games: hills, clouds, caves and cells. It stands on `Noise` of std/math, which gives one layer:
+// the same seed always gives the same world.
+use std/math
+
+// How layers are put together. Every next one is `lacunarity` times finer and `gain` times weaker.
+struct:pub:copy Layers
+	count(int)<1..16>:pub
+	lacunarity(float):pub
+	gain(float):pub
+
+// Five layers, each twice as fine and half as strong: good for hills.
+fn:pub layers count(int)<1..16> 5 lacunarity(float) 2.0 gain(float) 0.5 -> Layers
+	ret Layers count lacunarity gain
+
+// Every layer lies elsewhere, or all of them would have a common middle at (0, 0).
+SHIFT:const 137.31
+
+// Hills, clouds, coasts: large shapes with small ones on them. From -1 to 1.
+fn:pub fractal from(math.Noise) x(float) y(float) how(Layers) (layers) -> float
+	sum 0.0
+	all 0.0
+	power 1.0
+	step 1.0
+	for at in 0..(how.count - 1)
+		shift at.to_float * SHIFT
+		sum += power * (from simplex (x * step + shift) (y * step - shift))
+		all += power.abs
+		power = power * how.gain
+		step = step * how.lacunarity
+	ret sum / all
+
+// The same in three dimensions: clouds that change with time, or caves.
+fn:pub fractal_3d from(math.Noise) x(float) y(float) z(float) how(Layers) (layers) -> float
+	sum 0.0
+	all 0.0
+	power 1.0
+	step 1.0
+	for at in 0..(how.count - 1)
+		shift at.to_float * SHIFT
+		sum += power * (from simplex (x * step + shift) (y * step - shift) (z * step + shift))
+		all += power.abs
+		power = power * how.gain
+		step = step * how.lacunarity
+	ret sum / all
+
+// Sharp ridges: mountains, rivers, lightning. From 0 to 1, and 1 is the top of a ridge.
+fn:pub ridged from(math.Noise) x(float) y(float) how(Layers) (layers) -> float
+	sum 0.0
+	all 0.0
+	power 1.0
+	step 1.0
+	weight 1.0
+	for at in 0..(how.count - 1)
+		shift at.to_float * SHIFT
+		edge 1.0 - (from simplex (x * step + shift) (y * step - shift)).abs
+		high edge * edge * weight
+		// Small ridges grow only on the large ones, and valleys stay smooth.
+		weight = (high * 2.0) min 1.0
+		sum += power * high
+		all += power
+		power = power * how.gain.abs
+		step = step * how.lacunarity
+	ret sum / all
+
+// Round lumps: smoke, stone, foam. From 0 to 1.
+fn:pub billow from(math.Noise) x(float) y(float) how(Layers) (layers) -> float
+	sum 0.0
+	all 0.0
+	power 1.0
+	step 1.0
+	for at in 0..(how.count - 1)
+		shift at.to_float * SHIFT
+		sum += power * (from simplex (x * step + shift) (y * step - shift)).abs
+		all += power
+		power = power * how.gain.abs
+		step = step * how.lacunarity
+	ret sum / all
+
+// `fractal` whose place is moved by two other noises first: marble, coasts with bays, alien ground. `strength` says how
+// far it is moved. From -1 to 1.
+fn:pub warped from(math.Noise) x(float) y(float) strength(float) 1.0 how(Layers) (layers) -> float
+	right fractal from (x + 5.2) (y + 1.3) how
+	down fractal from (x + 9.7) (y - 8.3) how
+	ret fractal from (x + strength * right) (y + strength * down) how
+
+// The cell that a place belongs to: how far its middle is, how far the middle of the next one is, and a number from 0
+// to 1 that all the places of the cell have in common.
+struct:pub:copy Cell
+	near(float):pub
+	second(float):pub
+	id(float):pub
+
+// The number of a corner of the lattice, from 0 to 1.
+fn at_corner from(math.Noise) x(float) y(float) which(float) -> float
+	ret ((from value x y which) + 1.0) / 2.0
+
+// Cells around scattered points: stones, scales, cracks, borders of lands. `near` grows from the middle of a cell, and
+// `second - near` is 0 on the border between two of them.
+fn:pub cells from(math.Noise) x(float) y(float) -> Cell
+	left x.floor
+	top y.floor
+	found Cell 9.0 9.0 0.0
+	for i in -2..2
+		for j in -2..2
+			column left + i.to_float
+			row top + j.to_float
+			dx column + (at_corner from column row 11.0) - x
+			dy row + (at_corner from column row 23.0) - y
+			far math.sqrt (dx * dx + dy * dy)
+			if far < found.near
+				found.second = found.near
+				found.near = far
+				found.id = at_corner from column row 37.0
+			elif far < found.second
+				found.second = far
+	ret found
+
+fn turn_of value(float) size(float) -> float
+	ret value - size * (value / size).floor
+
+fn slope from(math.Noise) x(float) y(float) dx(float) dy(float) -> float
+	angle (from value x y 53.0) * math.pi
+	ret (math.cos angle) * dx + (math.sin angle) * dy
+
+fn smooth t(float) -> float
+	ret t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+
+// A pattern that goes on without a seam: the right edge meets the left one after `width` steps, and the bottom the top
+// after `height`. For textures and for worlds that one can walk around. From -1 to 1.
+fn:pub tiled from(math.Noise) x(float) y(float) width(int)<1..1000000> height(int)<1..1000000> -> float
+	wide width.to_float
+	high height.to_float
+	left x.floor
+	top y.floor
+	dx x - left
+	dy y - top
+	x0 turn_of left wide
+	x1 turn_of (left + 1.0) wide
+	y0 turn_of top high
+	y1 turn_of (top + 1.0) high
+	across smooth dx
+	upper math.lerp (slope from x0 y0 dx dy) (slope from x1 y0 (dx - 1.0) dy) across
+	lower math.lerp (slope from x0 y1 dx (dy - 1.0)) (slope from x1 y1 (dx - 1.0) (dy - 1.0)) across
+	// The largest value of such noise is the half of the root of two.
+	ret (math.lerp upper lower (smooth dy)) * 1.4142135623730951
+
+// A map of heights row by row, stretched to go from 0 to 1. `scale` is how many places one large hill takes.
+fn:pub height_map from(math.Noise) width(int)<1..16384> height(int)<1..16384> scale(float) 64.0 how(Layers) (layers) -> list<float>
+	out(list<float>) []
+	out reserve (width * height)
+	least math.inf
+	most 0.0 - math.inf
+	for row in 0..(height - 1)
+		for column in 0..(width - 1)
+			value fractal from (column.to_float / scale) (row.to_float / scale) how
+			least = least min value
+			most = most max value
+			out add value
+	if most <= least
+		ret [0.0] repeat (width * height)
+	ret out:own map (fn value(float) => (value - least) / (most - least))
+
+fn spread values(list<float>) -> tuple<float, float>
+	least math.inf
+	most 0.0 - math.inf
+	for value in values
+		least = least min value
+		most = most max value
+	ret least, most
+
+fn many make(func<float, float, float>) -> list<float>
+	out(list<float>) []
+	for i in 0..79
+		for j in 0..79
+			out add (make (i.to_float * 0.137 - 4.0) (j.to_float * 0.211 - 7.0))
+	ret out
+
+test "every kind stays in its bounds and fills them"
+	n math.Noise.new 7
+	hills spread (many (fn x(float) y(float) => fractal n x y))
+	assert hills.0 >= -1.0 and hills.1 <= 1.0 and hills.0 < -0.4 and hills.1 > 0.4
+	peaks spread (many (fn x(float) y(float) => ridged n x y))
+	assert peaks.0 >= 0.0 and peaks.1 <= 1.0 and peaks.1 > 0.7
+	smoke spread (many (fn x(float) y(float) => billow n x y))
+	assert smoke.0 >= 0.0 and smoke.1 <= 1.0 and smoke.1 > 0.4
+	marble spread (many (fn x(float) y(float) => warped n x y 2.0))
+	assert marble.0 >= -1.0 and marble.1 <= 1.0
+	flat spread (many (fn x(float) y(float) => tiled n x y 8 8))
+	assert flat.0 >= -1.0 and flat.1 <= 1.0 and flat.0 < -0.4 and flat.1 > 0.4
+
+test "a seed is a world"
+	a fractal (math.Noise.new 1) 3.3 4.4
+	assert a == (fractal (math.Noise.new 1) 3.3 4.4)
+	assert a != (fractal (math.Noise.new 2) 3.3 4.4)
+	assert (fractal_3d (math.Noise.new 1) 3.3 4.4 0.5) != (fractal_3d (math.Noise.new 1) 3.3 4.4 0.9)
+
+test "one layer is the plain noise"
+	n math.Noise.new 3
+	assert (fractal n 0.7 0.2 (layers 1)) == (n simplex 0.7 0.2)
+
+test "no seam"
+	n math.Noise.new 9
+	for i in 0..40
+		at i.to_float * 0.1 + 0.05
+		assert ((tiled n at 0.3 4 3) - (tiled n (at + 4.0) 3.3 4 3)).abs < 0.000001
+		assert ((tiled n 0.0 at 4 3) - (tiled n 3.999999 at 4 3)).abs < 0.0001
+		assert ((tiled n (at - 8.0) at 4 3) - (tiled n at at 4 3)).abs < 0.000001
+
+test "cells"
+	n math.Noise.new 5
+	for i in 0..200
+		x i.to_float * 0.31 - 20.0
+		y i.to_float * 0.17 - 9.0
+		here cells n x y
+		assert here.near >= 0.0 and here.near <= here.second and here.near < 1.5
+		assert here.id >= 0.0 and here.id <= 1.0
+		beside cells n (x + 0.0001) y
+		assert (here.near - beside.near).abs < 0.001
+
+test "a map"
+	map_ height_map (math.Noise.new 4) 32 16 8.0
+	assert map_.len == 512
+	bounds spread map_
+	assert bounds.0 == 0.0 and bounds.1 == 1.0
+	assert (height_map (math.Noise.new 4) 1 1) == [0.0]

@@ -1,0 +1,691 @@
+// Everything in one module of LLVM: each function once for every set of types it is used with, the constants, and the
+// declarations of what comes from outside.
+use std/text as texts
+use diag
+use table
+use llvm/cuts
+use llvm/layout as lay
+use sema/defs as d
+use sema/program as p
+use sema/types as t
+use sir/glue as g
+use sir/resolve
+use sir/sir as mid
+use system as sys
+
+// A function as it is called: with all types known.
+struct:pub Signature
+	params(list<t.Type>):pub
+	gives(t.Type):pub
+	// Gets the place of the call as a last hidden argument.
+	isTracked(bool):pub
+	// Follows the rules of C for this system instead of our own.
+	isForeign(bool):pub
+
+struct:pub Target
+	symbol(str):pub
+	// Its number in `Cuts`; -1 when nobody looks for cuts.
+	node(int):pub
+	signature(Signature):pub
+
+enum:pub Callee
+	Symbol to(shared<Target>)
+	// An operation of a `dyn`: its number in the table.
+	Virtual index(int) node(int) signature(Signature)
+	// An operation of a COM object, which is its first argument.
+	Com slot(int) signature(Signature)
+	Intrinsic name(str) typeArgs(list<t.Type>)
+
+struct Use
+	callee(int)
+	typeArgs(list<t.Type>)
+
+// What code is written for.
+enum Wanted
+	Fn id(int) typeArgs(list<t.Type>)
+	Glue what(g.Glue) type(t.Type)
+	Closure id(int) typeArgs(list<t.Type>)
+	Shim id(int) typeArgs(list<t.Type>)
+	Slot id(int)
+
+struct:pub Instance
+	sir(shared<mid.SirFn>):pub
+	typeArgs(list<t.Type>):pub
+	to(shared<Target>):pub
+
+// The type comes first, then what stands for the parameters of the contract.
+struct TableOf
+	contract(int)
+	types(list<t.Type>)
+
+struct:copy Spot
+	file(int)
+	line(int)
+	col(int)
+
+// Names of foreign functions by library, in the order in which they are met.
+struct:pub Import
+	library(str):pub
+	names(list<str>):pub
+
+// A line that may still change: from this byte of the text up to that one.
+struct:pub:copy Mark
+	from(int):pub
+	to(int):pub
+	site(int):pub
+	kind(MarkKind):pub
+
+enum:pub:copy MarkKind
+	// Around a call that has to end before the task can be cancelled: 1 in front of it, -1 behind it.
+	Whole by(int)
+	// The end of a block that a call has filled.
+	Check to(int) unwind(int)
+
+struct:pub Part
+	text(str):pub
+	marks(list<Mark>):pub
+
+// The function that is being written.
+struct:pub Code
+	to(shared<Target>):pub
+	typeArgs(list<t.Type>):pub
+	subst(t.Subst):pub
+	lines(str):pub
+	allocas(str):pub
+	marks(list<Mark>):pub
+	// The types of the variables, and the names of the places where they are.
+	types(list<t.Type>):pub
+	places(list<str>):pub
+	names(int):pub
+	// In the core of the library numbers wrap silently; only what speaks for its caller is checked there.
+	isChecked(bool):pub
+	// The last function called in this block, as the search for cuts knows it.
+	lastCall(option<int>):pub
+
+struct:pub Emitter
+	system(sys.System):pub
+	layouts(lay.Layouts):pub
+	// Without tasks and `exit` there is nothing to cut.
+	hasCuts(bool):pub
+	cuts(cuts.Cuts):pub
+	code(Code):pub
+	parts(list<Part>):pub
+	constants(str):pub
+	declarations(str)
+	imports(list<Import>):pub
+	// `next_` is the first of them that is not written yet.
+	queue(list<Instance>):pub
+	next_(int):pub
+	// The functions `:hot` by their number in the table, as long as calls go through it.
+	slots(map<int, int>):pub
+	// The first mistake: after it nothing that is written matters.
+	wrong(option<diag.Wrong>):pub
+	symbols(map<Wanted, shared<Target>>)
+	callees(map<Use, shared<Callee>>)
+	symbolCount(int)
+	tables(map<TableOf, int>)
+	tableCount(int)
+	texts(map<str, int>)
+	strs(map<str, int>)
+	spots(map<Spot, int>)
+	statics(map<int, int>)
+	declared(set<str>)
+	// The functions that the runtime already defines or declares.
+	known(set<str>)
+	// Libraries that need not be there, by the functions that are taken from them.
+	late(map<str, str>)
+
+fn:pub new_emitter s(p.Program) system(sys.System):own runtime(str) -> Emitter
+	made Emitter
+		system system:own
+		layouts lay.no_layouts
+		hasCuts s.defs.hasTasks or s.defs.canQuit
+		cuts cuts.no_cuts
+		code (empty_code)
+		known (names_in runtime)
+	ret made
+
+fn empty_code -> Code
+	ret Code (shared (Target "" -1 (Signature [] t.Type.Unit false false))) [] t.no_subst "" "" [] [] [] 0 true none
+
+// Signatures.
+
+fn:pub signature_of defs(d.Defs) sir(mid.SirFn) typeArgs(list<t.Type>) -> Signature
+	subst t.subst_of sir.typeParams typeArgs
+	params(list<t.Type>) []
+	for at in 1..sir.paramCount
+		params add (t.substitute (table.at sir.locals at).type subst)
+	isTracked false
+	match sir.decl
+		some id -> isTracked = d.is_tracked (d.fn_at defs id)
+		none -> pass
+	ret Signature params (t.substitute (table.at sir.locals 0).type subst) isTracked false
+
+fn signature_of_fn defs(d.Defs) it(d.Fn) typeArgs(list<t.Type>) -> Signature
+	subst t.subst_of it.typeParams typeArgs
+	params(list<t.Type>) []
+	for param:ref in it.params
+		params add (t.substitute param.passed subst)
+	ret Signature params (t.substitute it.gives subst) (d.is_tracked it) it.foreign.is_some
+
+// What comes back from a call: one number, a pair of them, or nothing.
+fn:pub return_type layout(lay.Layout) -> str
+	if layout.size == 0
+		ret "void"
+	match layout.pieces
+		some pieces
+			if pieces.is_empty
+				ret "void"
+			if pieces.len == 1
+				ret (table.at pieces 0).ll clone
+			ret "{{ {(table.at pieces 0).ll}, {(table.at pieces 1).ll} }}"
+		none -> ret "void"
+
+// Symbols.
+
+fn node_for e(Emitter):mut -> int
+	if e.hasCuts
+		ret cuts.add_node e.cuts:mut
+	ret -1
+
+// A name that is given and not made up here.
+fn:pub named_target e(Emitter):mut symbol(str) signature(Signature):own -> shared<Target>
+	ret shared (Target (symbol clone) (node_for e:mut) signature:own)
+
+fn:pub new_target e(Emitter):mut defs(d.Defs) name(str) typeArgs(list<t.Type>) signature(Signature):own -> shared<Target>
+	of ""
+	if !typeArgs.is_empty
+		of = "<{d.show_all defs typeArgs}>"
+	symbol "@\"{escape "{name}{of}#{e.symbolCount}"}\""
+	e.symbolCount += 1
+	ret shared (Target symbol (node_for e:mut) signature:own)
+
+fn:pub ask e(Emitter):mut sir(shared<mid.SirFn>):own typeArgs(list<t.Type>) to(shared<Target>)
+	e.queue add (Instance sir:own (typeArgs clone) (to clone))
+
+// Finds what a call means once the types are known.
+fn:pub callee_of e(Emitter):mut s(p.Program):mut callee(int) typeArgs(list<t.Type>):own -> shared<Callee>
+	use_ Use callee typeArgs:own
+	match e.callees.(use_)
+		some known -> ret known clone
+		none -> pass
+	made shared (find_callee e:mut s:mut callee use_.typeArgs)
+	e.callees set use_:own (made clone)
+	ret made
+
+fn find_callee e(Emitter):mut s(p.Program):mut callee(int) typeArgs(list<t.Type>) -> Callee
+	it d.fn_of s.defs callee
+	match (resolve.resolve_call s:mut callee typeArgs)
+		resolve.Resolved.Intrinsic name -> ret Callee.Intrinsic (name clone) (typeArgs clone)
+		resolve.Resolved.Foreign
+			signature signature_of_fn s.defs it typeArgs
+			match it.foreign
+				some foreign
+					match foreign.slot
+						some slot -> ret Callee.Com slot signature
+						none -> pass
+					if foreign.library.is_empty
+						why "`{it.name}` does not name the library to take it from: extern \"c\" \"library name\""
+						stop e:mut (diag.wrong "E6001" it.span why:own)
+					import_fn e:mut it.name foreign.library
+					symbol foreign_symbol e:mut s.defs it foreign.library
+					ret Callee.Symbol (shared (Target symbol -1 signature))
+				none -> ret Callee.Com 0 signature
+		resolve.Resolved.Fn id args -> ret Callee.Symbol (instance e:mut s:mut id args)
+		resolve.Resolved.Virtual index
+			node -1
+			if e.hasCuts
+				node = cuts.method_node e.cuts:mut callee
+			ret Callee.Virtual index node (signature_of_fn s.defs it typeArgs)
+		resolve.Resolved.Glue what type -> ret Callee.Symbol (glue e:mut s:mut what type)
+
+// Functions that JavaScript gives belong to modules, and two of these may have the same names.
+fn foreign_symbol e(Emitter):mut defs(d.Defs) it(d.Fn) library(str) -> str
+	if e.system.files == "plugin" and !it.isStd
+		why "a plugin has no external functions, but this is `{it.name}`: the host only gives it what is in the standard library"
+		stop e:mut (diag.wrong "E1101" it.span why:own)
+	if e.system.family == sys.Family.Wasm and library != "runtime"
+		ret "@\"{escape "{library}.{it.name}"}\""
+	ret "@{it.name}"
+
+fn stop e(Emitter):mut why(diag.Wrong):own
+	if e.wrong.is_none
+		e.wrong = some why:own
+
+fn import_fn e(Emitter):mut name(str) named(str)
+	// The runtime is a part of the program itself.
+	if named == "runtime"
+		ret unit
+	library e.system.libraries get_clone named or (named clone)
+	if library starts "?"
+		e.late set (name clone) (library cut 1 (library.bytes) or "")
+		ret unit
+	for one:mut in e.imports
+		if one.library == library
+			if !(one.names has name)
+				one.names add (name clone)
+			ret unit
+	e.imports add (Import library:own [(name clone)])
+
+fn:pub instance e(Emitter):mut s(p.Program):mut callee(int) typeArgs(list<t.Type>) -> shared<Target>
+	it d.fn_of s.defs callee
+	match e.slots.(callee)
+		some slot -> ret slot_of e:mut s.defs it slot
+		none -> pass
+	key Wanted.Fn callee (typeArgs clone)
+	match e.symbols.(key)
+		some known -> ret known clone
+		none -> pass
+	owner ""
+	match it.owner
+		d.Owner.Impl id -> owner = "{d.show s.defs (d.impl_at s.defs id).type}."
+		_ -> pass
+	made new_target e:mut s.defs "{owner}{it.name}" typeArgs (signature_of_fn s.defs it typeArgs)
+	e.symbols set key:own (made clone)
+	match (p.sir_of s:mut callee):own
+		ok sir -> ask e:mut sir:own typeArgs made
+		err why -> stop e:mut why:own
+	ret made
+
+fn:pub glue e(Emitter):mut s(p.Program):mut what(g.Glue) type(t.Type) -> shared<Target>
+	key Wanted.Glue what (type clone)
+	match e.symbols.(key)
+		some known -> ret known clone
+		none -> pass
+	sir g.make_glue s:mut what type
+	made new_target e:mut s.defs (g.glue_name what) [(type clone)] (signature_of s.defs sir [])
+	e.symbols set key:own (made clone)
+	ask e:mut (shared sir:own) [] made
+	ret made
+
+fn:pub closure e(Emitter):mut defs(d.Defs) sir(shared<mid.SirFn>) typeArgs(list<t.Type>) -> shared<Target>
+	key Wanted.Closure sir.id (typeArgs clone)
+	match e.symbols.(key)
+		some known -> ret known clone
+		none -> pass
+	made new_target e:mut defs sir.name typeArgs (signature_of defs sir typeArgs)
+	e.symbols set key:own (made clone)
+	ask e:mut (sir clone) typeArgs made
+	ret made
+
+// The code of a named function in the form of a closure without captures.
+fn:pub shim e(Emitter):mut s(p.Program):mut callee(int) typeArgs(list<t.Type>) type(t.Type) span(diag.Span) -> shared<Target>
+	key Wanted.Shim callee (typeArgs clone)
+	match e.symbols.(key)
+		some known -> ret known clone
+		none -> pass
+	params(list<t.Type>) []
+	gives t.Type.Unit
+	match type
+		t.Type.Fn takes to
+			params = t.list_of takes
+			gives = t.copy to
+		_ -> pass
+	sir g.make_shim s:mut callee typeArgs params gives span
+	made new_target e:mut s.defs "{(d.fn_at s.defs callee).name}.value" typeArgs (signature_of s.defs sir [])
+	e.symbols set key:own (made clone)
+	ask e:mut (shared sir:own) [] made
+	ret made
+
+// What the program calls instead of a function `:hot`.
+fn slot_of e(Emitter):mut defs(d.Defs) it(d.Fn) slot(int) -> shared<Target>
+	key Wanted.Slot it.id
+	match e.symbols.(key)
+		some known -> ret known clone
+		none -> pass
+	made new_target e:mut defs "{it.name}.hot" [] (signature_of_fn defs it [])
+	e.symbols set key:own (made clone)
+	takes(list<str>) []
+	result lay.of e.layouts:mut defs made.signature.gives
+	if result.size > 0 and result.pieces.is_none
+		takes add "ptr sret([{result.size} x i8]) align {result.align} %to"
+	count 0
+	for type:ref in made.signature.params
+		layout lay.of e.layouts:mut defs type
+		if layout.size == 0
+			next
+		match layout.pieces
+			some pieces
+				for piece:ref in pieces
+					takes add "{piece.ll} %a{count}"
+					count += 1
+			none
+				takes add "ptr %a{count}"
+				count += 1
+	all takes join ", "
+	type return_type result
+	text "define internal {type} {made.symbol}({all}) nounwind noinline {{\n"
+	text add "  %table = call ptr @syn_hot_now()\n"
+	text add "  %at = getelementptr inbounds i8, ptr %table, i64 {8 * (2 + 3 * slot + 2)}\n"
+	text add "  %code = load ptr, ptr %at\n"
+	if type == "void"
+		text add "  call void %code({all})\n  ret void\n}}"
+	else
+		text add "  %made = call {type} %code({all})\n  ret {type} %made\n}}"
+	add_text e:mut text:own
+	// Nobody knows what the next version will wait for.
+	if e.hasCuts
+		cuts.add_wait e.cuts:mut made.node
+	ret made
+
+fn:pub add_text e(Emitter):mut text(str):own
+	e.parts add (Part text:own [])
+
+// Forgets who is called by what name: from here on everything is written anew.
+fn:pub start_anew e(Emitter):mut
+	e.slots clear
+	e.symbols clear
+	e.callees clear
+	e.tables clear
+
+// Constants.
+
+fn:pub add_constant e(Emitter):mut line(str)
+	if !e.constants.is_empty
+		e.constants add "\n"
+	e.constants add line
+
+// The operations of a type behind `dyn<Trait>`: its release first, then those of the contract.
+fn:pub table_of e(Emitter):mut s(p.Program):mut type(t.Type) contract(int) args(list<t.Type>) -> str
+	all [(type clone)]
+	all add (args clone)
+	key TableOf contract (all clone)
+	match e.tables.(key)
+		some known -> ret "@table{known}"
+		none -> pass
+	name "@table{e.tableCount}"
+	e.tables set key:own e.tableCount
+	e.tableCount += 1
+	defs s.defs clone
+	types(list<str>) []
+	values(list<str>) []
+	add_slot e types:mut values:mut (glue e:mut s:mut g.Glue.Release type).symbol
+	for method:ref in (d.trait_at defs contract).methods
+		found callee_of e:mut s:mut method.fn_id (all clone)
+		match (target_of found)
+			some to
+				add_slot e types:mut values:mut to.symbol
+				if to.node >= 0
+					cuts.add_call e.cuts:mut (cuts.method_node e.cuts:mut method.fn_id) to.node
+			none -> add_slot e types:mut values:mut "null"
+	add_constant e:mut "{name} = private unnamed_addr constant <{{ {types join ", "} }}> <{{ {values join ", "} }}>, align 8"
+	ret name
+
+fn target_of found(Callee) -> option<shared<Target>>
+	match found
+		Callee.Symbol to -> ret some (to clone)
+		_ -> ret none
+
+// An address takes 8 bytes in a value, even where it has only 4.
+fn add_slot e(Emitter) types(list<str>):mut values(list<str>):mut address(str)
+	type "ptr"
+	value address clone
+	if e.system.pointer != 8
+		type = "<{{ ptr, i32 }}>"
+		value = "<{{ ptr {address}, i32 0 }}>"
+	values add "{type} {value}"
+	types add type:own
+
+// The bytes of a text; an empty one has an address too.
+fn:pub text_of e(Emitter):mut text(str) -> str
+	match e.texts.(text)
+		some known -> ret "@text{known}"
+		none -> pass
+	name "@text{e.texts.len}"
+	e.texts set (text clone) e.texts.len
+	bytes text
+	if text.is_empty
+		bytes = "\u{0}"
+	add_constant e:mut "{name} = private unnamed_addr constant {bytes_in bytes}"
+	ret name
+
+// A whole `str` that lies in the program.
+fn:pub str_of e(Emitter):mut text(str) -> str
+	bytes text_of e:mut text
+	match e.strs.(text)
+		some known -> ret "@str{known}"
+		none -> pass
+	number e.strs.len + e.spots.len
+	name "@str{number}"
+	e.strs set (text clone) number
+	add_constant e:mut "{name} = private unnamed_addr constant {{ ptr, i64, i64 }} {{ ptr {bytes}, i64 {text.bytes}, i64 0 }}"
+	ret name
+
+// `file:line:col` with its length in front, for the messages of traps.
+fn:pub spot_of e(Emitter):mut files(diag.Files) span(diag.Span) -> str
+	key Spot span.file span.line span.col
+	match e.spots.(key)
+		some known -> ret "@at{known}"
+		none -> pass
+	number e.strs.len + e.spots.len
+	name "@at{number}"
+	e.spots set key number
+	text "{files.names get_clone span.file or ""}:{span.line}:{span.col}"
+	add_constant e:mut "{name} = private unnamed_addr constant {{ i64, [{text.bytes} x i8] }} {{ i64 {text.bytes}, {bytes_in text} }}"
+	ret name
+
+// A value that was computed at build time.
+fn:pub static_of e(Emitter):mut statics(list<p.StaticData>) id(int) -> str
+	match e.statics.(id)
+		some known -> ret "@static{known}"
+		none -> pass
+	name "@static{e.statics.len}"
+	e.statics set id e.statics.len
+	data table.at statics id
+	types(list<str>) []
+	values(list<str>) []
+	from 0
+	for link in data.links
+		add_plain types:mut values:mut data.bytes from link.at
+		add_slot e types:mut values:mut (static_of e:mut statics link.to)
+		from = link.at + 8
+	add_plain types:mut values:mut data.bytes from data.bytes.len
+	add_constant e:mut "{name} = private unnamed_addr constant <{{ {types join ", "} }}> <{{ {values join ", "} }}>, align {data.align}"
+	ret name
+
+fn add_plain types(list<str>):mut values(list<str>):mut bytes(list<u8>) from(int) to(int)
+	if to == from
+		ret unit
+	type "[{to - from} x i8]"
+	value "{type} c\""
+	isZero true
+	for at in from..(to - 1)
+		byte table.at bytes at
+		isZero = isZero and byte == 0
+		value add (escaped byte)
+	value add "\""
+	if isZero
+		value = "{type} zeroinitializer"
+	types add type:own
+	values add value:own
+
+// Declarations.
+
+fn:pub declare e(Emitter):mut name(str) line(str)
+	if e.declared has name or e.known has name
+		ret unit
+	e.declared add (name clone)
+	if !e.declarations.is_empty
+		e.declarations add "\n"
+	e.declarations add line
+
+fn:pub declare_foreign e(Emitter):mut symbol(str) gives(str) params(list<str>)
+	name bare_name symbol
+	if e.system.family == sys.Family.Wasm
+		line "declare {gives} {symbol}({params join ", "}) nounwind"
+		at last_dot name
+		if at > 0
+			module name cut 0 at or ""
+			line add " \"wasm-import-module\"=\"{module}\" \"wasm-import-name\"=\"{name cut (at + 1) name.bytes or ""}\""
+		declare e:mut name line
+		ret unit
+	match (e.late get_clone name)
+		some library -> declare_late e:mut name library gives params
+		none
+			mark ""
+			if e.system.family == sys.Family.Windows
+				mark = "dllimport "
+			declare e:mut name "declare {mark}{gives} {symbol}({params join ", "})"
+
+// Without `@` and the quotes.
+fn bare_name symbol(str) -> str
+	from 1
+	to symbol.bytes
+	if symbol starts "@\""
+		from = 2
+	if symbol ends "\""
+		to -= 1
+	ret symbol cut from to or ""
+
+fn last_dot name(str) -> int
+	at name.bytes - 1
+	while at >= 0 and (name byte at) != (some 46)
+		at -= 1
+	ret at
+
+// The program starts without the library; the address of the function is looked up at its first call.
+fn declare_late e(Emitter):mut name(str) library(str) gives(str) params(list<str>)
+	if e.declared has name
+		ret unit
+	takes(list<str>) []
+	for at, param:ref in params
+		takes add "{param} %a{at}"
+	all takes join ", "
+	names ""
+	for one:ref in library split "|"
+		names add one
+		names add "\u{0}"
+	names add "\u{0}"
+	call "  call void %address({all})\n  ret void\n}}"
+	if gives != "void"
+		call = "  %made = call {gives} %address({all})\n  ret {gives} %made\n}}"
+	text "@\"late {name}\" = internal global ptr null\n"
+	text add "@\"library {name}\" = private unnamed_addr constant {bytes_in names}\n"
+	text add "@\"name {name}\" = private unnamed_addr constant {bytes_in "{name}\u{0}"}\n"
+	text add "define internal {gives} @{name}({all}) nounwind alwaysinline {{\n"
+	text add "  %known = load atomic ptr, ptr @\"late {name}\" monotonic, align 8\n"
+	text add "  %is_new = icmp eq ptr %known, null\n"
+	text add "  br i1 %is_new, label %find, label %go\n"
+	text add "find:\n"
+	text add "  %found = call ptr @syn_late(ptr @\"library {name}\", ptr @\"name {name}\")\n"
+	text add "  store atomic ptr %found, ptr @\"late {name}\" monotonic, align 8\n"
+	text add "  br label %go\n"
+	text add "go:\n"
+	text add "  %address = phi ptr [ %known, %0 ], [ %found, %find ]\n"
+	text add call
+	declare e:mut name text
+
+// The names after `@` in the heads of functions.
+fn names_in runtime(str) -> set<str>
+	names(set<str>)
+	for line:ref in runtime split "\n"
+		if line starts "declare " or line starts "define "
+			match (function_name line)
+				some name -> names add name:own
+				none -> pass
+	ret names
+
+// The first name in the line that a parenthesis follows.
+fn:pub function_name line(str) -> option<str>
+	at 0
+	while at < line.bytes
+		if (line byte at) != (some 64)
+			at += 1
+			next
+		from at + 1
+		at = from
+		while (is_name_byte (line byte at or 0))
+			at += 1
+		if at > from and (line byte at) == (some 40)
+			ret line cut from at
+	ret none
+
+fn:pub is_name_byte byte(u8) -> bool
+	if byte >= 97 and byte <= 122
+		ret true
+	ret (byte >= 65 and byte <= 90) or (byte >= 48 and byte <= 57) or byte == 95 or byte == 46
+
+// Texts in the form of LLVM.
+
+fn bytes_in text(str) -> str
+	ret "[{text.bytes} x i8] c\"{escape text}\""
+
+// How every byte is written: printable ASCII as it is, but for the quote and the backslash, and all the others as `\XX`.
+ESCAPED:const (escape_bytes)
+
+fn escape_bytes -> list<str>
+	all(list<str>) []
+	digits "0123456789abcdef"
+	for byte in 0..255
+		if byte >= 32 and byte <= 126 and byte != 34 and byte != 92
+			all add (texts.from_code:safe byte or "")
+		else
+			high digits get (byte / 16) or ""
+			low digits get (byte % 16) or ""
+			all add "\\{high}{low}"
+	ret all
+
+fn escaped byte(u8) -> str
+	ret (table.at ESCAPED (byte.to_int or 0)) clone
+
+fn is_plain byte(u8) -> bool
+	ret byte >= 32 and byte <= 126 and byte != 34 and byte != 92
+
+fn:pub escape text(str) -> str
+	out ""
+	from 0
+	for at in 0..(text.bytes - 1)
+		byte text byte at or 0
+		if (is_plain byte)
+			next
+		if at > from
+			out add (text cut from at or "")
+		out add (escaped byte)
+		from = at + 1
+	if from == 0
+		ret text clone
+	out add (text cut from text.bytes or "")
+	ret out
+
+// The whole text.
+
+fn:pub finish e(Emitter):mut runtime(str) -> str
+	out "target triple = \"{e.system.triple}\"\n\n"
+	out add runtime
+	out add "\n\n"
+	out add e.declarations
+	out add "\n\n"
+	out add e.constants
+	if e.hasCuts
+		cuts.settle e.cuts:mut
+	for part:ref in e.parts
+		out add "\n\n"
+		add_part out:mut e.cuts part
+	out add "\n"
+	for at, kind in ["nounwind", "nounwind inlinehint", "nounwind cold noinline"]
+		// Endless recursion ends in a trap with --release as well, not in an endless loop.
+		out add "\nattributes #{at} = {{ {kind} \"disable-tail-calls\"=\"true\" {e.system.attributes} }}"
+	out add "\n"
+	ret out
+
+// Puts code in the place of the marks.
+fn add_part out(str):mut known(cuts.Cuts) part(Part)
+	if part.marks.is_empty
+		out add part.text
+		ret unit
+	from 0
+	for mark in part.marks
+		out add (part.text cut from mark.from or "")
+		from = mark.to
+		isCut cuts.is_cut known mark.site
+		match mark.kind
+			MarkKind.Whole by
+				if isCut
+					out add "  call void @syn_shield(i64 {by})"
+			MarkKind.Check to unwind
+				if isCut
+					out add "  %cut{mark.site} = call i1 @syn_is_cut()\n"
+					out add "  br i1 %cut{mark.site}, label %b{unwind}, label %b{to}, !prof !0"
+				else
+					out add "  br label %b{to}"
+	out add (part.text cut from part.text.bytes or "")

@@ -1,0 +1,86 @@
+// A `fn:comptime` that nobody calls must be one all the same: it only computes. Calls through a contract are not
+// followed, the computation itself stops at them.
+use diag
+use table
+use interp/outside
+use sema/defs as d
+use sema/program as p
+use sir/sir as mid
+
+struct Found
+	reason(str)
+	diag(diag.Diag)
+
+fn:pub find_impure s(p.Program):mut -> result<list<diag.Diag>, diag.Wrong>
+	// What a function does outside, by its number; nothing for a clean one and for one that is being looked at.
+	known(map<int, str>)
+	diags(list<diag.Diag>) []
+	defs s.defs clone
+	for target:ref in defs.fns
+		if target.isStd or !(d.has_marker target "comptime") or (table.at s.bodies target.id) == none
+			next
+		sir p.sir_of:pass s:mut target.id
+		found(list<Found>) []
+		find_in:pass s:mut known:mut sir false found:mut
+		for one:own in found:own
+			match one:own
+				Found _ mistake -> diags add mistake:own
+	ret ok diags
+
+fn reason_of s(p.Program):mut known(map<int, str>):mut fn_id(int) -> result<str, diag.Wrong>
+	target d.fn_of s.defs fn_id
+	if !target.intrinsic.is_empty
+		ret ok (outside.outside_of target.intrinsic)
+	// It does nothing at build time.
+	if (d.module_at s.defs target.module).path == "std/core/_profile"
+		ret ok ""
+	match target.foreign
+		some foreign -> ret ok "the call of `{target.name}` from {foreign.library}"
+		none -> pass
+	match known.(fn_id)
+		some reason -> ret ok (reason clone)
+		none -> pass
+	match target.owner
+		d.Owner.Trait _ -> ret ok ""
+		_ -> pass
+	if !target.hasBody
+		ret ok ""
+	known set fn_id ""
+	sir p.sir_of:pass s:mut fn_id
+	found(list<Found>) []
+	find_in:pass s:mut known:mut sir true found:mut
+	reason ""
+	match found.0
+		some first -> reason = first.reason clone
+		none -> pass
+	known set fn_id (reason clone)
+	ret ok reason
+
+// Fills `found` with the calls that leave the computation, or only with the first of them.
+fn find_in s(p.Program):mut known(map<int, str>):mut sir(mid.SirFn) isFirst(bool) found(list<Found>):mut -> result<unit, diag.Wrong>
+	for block:ref in sir.blocks
+		for stmt:ref in block.stmts
+			callee -1
+			match stmt.kind
+				mid.StmtKind.Call _ target _ _ _ -> callee = target
+				mid.StmtKind.Assign _ value
+					match value
+						mid.Rvalue.Closure body _ -> find_in:pass s:mut known:mut body isFirst found:mut
+						mid.Rvalue.FnValue target _ -> callee = target
+						_ -> pass
+				_ -> pass
+			if isFirst and !found.is_empty
+				ret ok unit
+			if callee < 0
+				next
+			reason reason_of:pass s:mut known:mut callee
+			if reason.is_empty
+				next
+			name (d.fn_at s.defs callee).name clone
+			what reason clone
+			if !(name starts "_")
+				what = "`{name}` — {reason}"
+			found add (Found reason (diag.Diag "E4001" stmt.span "{what}: `fn:comptime` cannot do this, it only computes"))
+			if isFirst
+				ret ok unit
+	ret ok unit

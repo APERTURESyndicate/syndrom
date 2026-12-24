@@ -1,0 +1,316 @@
+// A folder `locales` with everything checked: the same messages with the same parameters in every language.
+use diag
+use locales/file
+use locales/rules
+use locales/text as pieces
+use sema/closest
+
+struct:pub Param
+	name(str):pub
+	type(pieces.ParamType):pub
+
+struct:pub Catalog
+	folder(str):pub
+	isPackage(bool):pub
+	// The tag of the main language.
+	main_(str):pub
+	files(map<str, file.LocaleFile>):pub
+	params(map<str, list<Param>>):pub
+
+// What `i18n.t` may name: `numbers` are those of the messages by `number_key`.
+struct:pub Messages
+	catalogs(list<shared<Catalog>>):pub
+	numbers(map<str, int>):pub
+
+fn:pub no_messages -> Messages
+	numbers(map<str, int>)
+	ret Messages [] numbers
+
+fn:pub number_key catalog(Catalog) key(str) -> str
+	ret "{catalog.folder}\n{key}"
+
+SHOWN:const 5
+MOST_PARAMS:const 60
+
+fn wrong span(diag.Span) message(str):own -> diag.Diag
+	ret diag.Diag "E5001" span message:own
+
+// The first few names of a long list.
+fn some_of names(list<str>) -> str
+	shown (names take SHOWN) join ", "
+	if names.len > SHOWN
+		ret "{shown} and {names.len - SHOWN} more"
+	ret shown
+
+fn perhaps near(option<str>) otherwise(str) -> str
+	match near
+		some one -> ret "; did you mean `{one}`?"
+		none -> ret otherwise clone
+
+// One place in a message where a parameter stands.
+struct Use
+	name(str)
+	type(pieces.ParamType)
+	// Text in braces and not a choice.
+	isPlain(bool)
+	units(list<str>)
+	span(diag.Span)
+
+fn uses_of message(file.Message) -> list<Use>
+	made(list<Use>) []
+	add_uses message.pieces made:mut
+	ret made
+
+fn add_uses all(list<pieces.Piece>) made(list<Use>):mut
+	for piece:ref in all
+		match piece
+			pieces.Piece.Param name format span -> made add (Use (name clone) format.type true (format.units clone) span)
+			pieces.Piece.Choice name mode branches span
+				made add (Use (name clone) (type_of mode branches) false [] span)
+				for branch:ref in branches
+					add_uses branch.body made:mut
+			_ -> pass
+
+fn type_of mode(pieces.Mode) branches(list<pieces.Branch>) -> pieces.ParamType
+	if mode != pieces.Mode.Select
+		ret pieces.ParamType.Number
+	for branch:ref in branches
+		if branch.key == "*"
+			ret pieces.ParamType.Word
+	ret pieces.ParamType.Bool
+
+fn type_name type(pieces.ParamType) -> str
+	match type
+		pieces.ParamType.Any -> ret "any value"
+		pieces.ParamType.Number -> ret "a number"
+		pieces.ParamType.Date -> ret "a date"
+		pieces.ParamType.Bool -> ret "bool"
+		pieces.ParamType.Word -> ret "a word"
+
+fn names_of uses(list<Use>) -> list<str>
+	made(list<str>) []
+	for use_:ref in uses
+		made add (use_.name clone)
+	ret made
+
+struct Checker
+	main_(file.LocaleFile)
+	diags(list<diag.Diag>)
+	warnings(list<diag.Diag>)
+
+// Follows `{fallback}` to a file that has none: that one has to have every message.
+fn check_fallbacks files(map<str, file.LocaleFile>):mut diags(list<diag.Diag>):mut
+	tags files.keys
+	for tag:ref in tags
+		seen [(tag clone)]
+		at next_of files tag
+		loop
+			match at
+				some one
+					if !(files has one.tag)
+						near closest.closest_name one.tag tags
+						diags add (wrong one.span "there is no fallback language `{one.tag}` next to it{perhaps near ", there are: {tags join ", "}"}")
+						break
+					if seen has one.tag
+						diags add (wrong one.span "fallback languages form a cycle: {seen join " → "} → {one.tag}")
+						match files get_mut tag
+							some own -> own.fallback = none
+							none -> pass
+						break
+					seen add (one.tag clone)
+					at = next_of files one.tag
+				none -> break
+
+fn next_of files(map<str, file.LocaleFile>) tag(str) -> option<file.Fallback>
+	match files get tag
+		some one -> ret one.fallback clone
+		none -> ret none
+
+fn check_file c(Checker):mut one(file.LocaleFile)
+	if one.tag == c.main_.tag or one.isRefused or c.main_.isRefused
+		ret
+	missing(list<str>) []
+	messages c.main_.messages clone
+	for key, message:ref in messages
+		if one.broken has key
+			next
+		match one.messages get key
+			some own
+				if own.isEmpty and !message.isEmpty
+					missing add (key clone)
+				else
+					check_params c:mut key message own one.top
+			none -> missing add (key clone)
+	if !missing.is_empty
+		report_missing c:mut one missing
+	for key, message:ref in one.messages
+		if messages has key or c.main_.broken has key
+			next
+		near closest.closest_name key missing
+		c.diags add (wrong message.span "there is no key `{key}` in {c.main_.name}{perhaps near ": add it there or remove it here"}")
+
+fn report_missing c(Checker):mut one(file.LocaleFile) missing(list<str>)
+	what "missing translation"
+	if missing.len > 1
+		what = "missing translations ({missing.len})"
+	match one.fallback
+		some fallback -> c.warnings add (diag.Diag "W5001" fallback.span "{one.name}: {what}, taken from {fallback.tag}: {some_of missing}")
+		none -> c.diags add (wrong one.top "{one.name}: {what}: {some_of missing}; add them, or allow taking them from another language with a `{{fallback}} {c.main_.tag}` line at the top of the file")
+
+fn check_params c(Checker):mut key(str) wanted(file.Message) own(file.Message) top(diag.Span)
+	known uses_of wanted
+	used uses_of own
+	names names_of known
+	mine names_of used
+	for use_:ref in used
+		if !(names has use_.name)
+			near ""
+			match (closest.closest_name use_.name names)
+				some one -> near = "; did you mean `{{{one}}}`?"
+				none -> pass
+			c.diags add (wrong use_.span "`{key}`: there is no parameter {{{use_.name}}} in {c.main_.name}{near}")
+			ret
+	for use_:ref in known
+		if use_.isPlain and !(mine has use_.name)
+			c.diags add (wrong own.span "`{key}`: the translation has lost the parameter {{{use_.name}}}, which {c.main_.name} has")
+			ret
+	for name in mine.unique
+		check_units c:mut key name known used top
+
+fn units_of uses(list<Use>) name(str) -> list<str>
+	made(list<str>) []
+	for use_:ref in uses
+		if use_.isPlain and use_.name == name
+			made add (use_.units clone)
+	made = made.unique
+	made sort
+	ret made
+
+fn show units(list<str>) -> str
+	if units.is_empty
+		ret "without a mode"
+	ret units join " + "
+
+// `{price:currency EUR}` in one language and `{price:currency USD}` in another is a mistake, not a translation.
+fn check_units c(Checker):mut key(str) name(str) known(list<Use>) used(list<Use>) top(diag.Span)
+	wanted units_of known name
+	own units_of used name
+	if wanted == own
+		ret
+	span top
+	for use_:ref in used
+		if use_.isPlain and use_.name == name
+			span = use_.span
+			break
+	c.diags add (wrong span "`{key}`: the parameter {{{name}}} is {show own} here, but {show wanted} in {c.main_.name}")
+
+// The narrowest type that every language asks for, in the order of the main one.
+fn params_of c(Checker):mut files(map<str, file.LocaleFile>) key(str) message(file.Message) -> list<Param>
+	uses uses_of message
+	params(list<Param>) []
+	for name:own in (names_of uses).unique
+		params add (Param name:own pieces.ParamType.Any)
+	for tag, one:ref in files
+		if tag != c.main_.tag
+			match one.messages get key
+				some other -> uses add (uses_of other)
+				none -> pass
+	for use_:ref in uses
+		if use_.type != pieces.ParamType.Any
+			narrow c:mut params:mut key use_
+	if params.len > MOST_PARAMS
+		c.diags add (wrong message.span "`{key}`: more than {MOST_PARAMS} parameters")
+	ret params
+
+fn narrow c(Checker):mut params(list<Param>):mut key(str) use_(Use)
+	for param:mut in params
+		if param.name != use_.name or param.type == use_.type
+			next
+		if param.type == pieces.ParamType.Any
+			param.type = use_.type
+		else
+			c.diags add (wrong use_.span "`{key}`: the parameter {{{use_.name}}} is {type_name use_.type} here, but {type_name param.type} elsewhere")
+
+fn main_of used(str) files(map<str, file.LocaleFile>) -> str
+	main_ used clone
+	for _ in 1..files.len
+		match (next_of files main_)
+			some one
+				if files has one.tag
+					main_ = one.tag clone
+			none -> break
+	ret main_
+
+// Where a file of a language lies: `file` is the number of its name in `diag.Files`.
+struct:pub Source
+	tag(str):pub
+	name(str):pub
+	file(int):pub
+	text(str):pub
+
+struct:pub Opened
+	catalog(option<Catalog>):pub
+	diags(list<diag.Diag>):pub
+	warnings(list<diag.Diag>):pub
+
+// `used` is the tag of the file that the program names in `use`: it leads to the main language.
+fn:pub open_catalog folder(str) isPackage(bool) sources(list<Source>) used(str) languages(shared<map<str, rules.Language>>) -> Opened
+	diags(list<diag.Diag>) []
+	files(map<str, file.LocaleFile>)
+	for source:ref in sources
+		files set (source.tag clone) (file.read_file source.tag source.name source.file source.text languages diags:mut)
+	if !(files has used)
+		ret Opened none diags:own []
+	tag main_of used files
+	check_fallbacks files:mut diags:mut
+	params(map<str, list<Param>>)
+	match (files get_clone tag)
+		some main_
+			c Checker main_:own diags:own []
+			for _, one:ref in files
+				check_file c:mut one
+			messages c.main_.messages clone
+			for key, message:ref in messages
+				params set (key clone) (params_of c:mut files key message)
+			match c:own
+				Checker _ found warnings -> ret Opened (some (Catalog (folder clone) isPackage tag:own files:own params:own)) found:own warnings:own
+		none -> ret Opened none diags:own []
+
+struct:pub Found
+	message(shared<file.Message>):pub
+	tag(str):pub
+
+fn wider tag(str) -> str
+	parts tag split "-"
+	ret (parts take (parts.len - 1)) join "-"
+
+// The text of a message for a language: its own, or that of the nearest language that has one.
+fn:pub message_for catalog(Catalog) tag(str) key(str) -> option<Found>
+	match catalog.files get catalog.main_
+		some main_
+			match main_.messages get_clone key
+				some wanted -> ret some (nearest catalog tag key wanted)
+				none -> pass
+		none -> pass
+	ret none
+
+fn nearest catalog(Catalog) tag(str) key(str) wanted(shared<file.Message>) -> Found
+	files(ref map<str, file.LocaleFile>) catalog.files
+	at tag clone
+	if !(files has at)
+		at = wider tag
+	if !(files has at)
+		at = catalog.main_ clone
+	for _ in 1..files.len
+		match files get at
+			some one
+				match one.messages get_clone key
+					some message
+						if !message.isEmpty or wanted.isEmpty
+							ret Found message:own at:own
+					none -> pass
+				match one.fallback
+					some further -> at = further.tag clone
+					none -> break
+			none -> break
+	ret Found (wanted clone) (catalog.main_ clone)

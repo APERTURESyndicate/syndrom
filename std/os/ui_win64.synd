@@ -1,0 +1,134 @@
+// What std/ui needs of Windows besides the window itself: the clipboard, the theme and the shape of the mouse.
+extern "c" "user32.dll"
+	fn OpenClipboard window(ptr<u8>) -> i32
+	fn CloseClipboard -> i32
+	fn EmptyClipboard -> i32
+	fn GetClipboardData format(u32) -> ptr<u8>
+	fn SetClipboardData format(u32) data(ptr<u8>) -> ptr<u8>
+	fn LoadCursorW program(ptr<u8>) name(int) -> ptr<u8>
+	fn SetCursor cursor(ptr<u8>) -> ptr<u8>
+	fn SetClassLongPtrW window(ptr<u8>) which(i32) value(int) -> int
+	fn GetDoubleClickTime -> u32
+	fn GetCursorPos to(ptr<i32>) -> i32
+	fn WindowFromPoint point(int) -> ptr<u8>
+
+extern "c" "gdi32.dll"
+	fn SelectObject place(ptr<u8>) what(ptr<u8>) -> ptr<u8>
+	fn DeleteObject what(ptr<u8>) -> i32
+	fn GetGlyphOutlineW place(ptr<u8>) glyph(u32) format(u32) about(ptr<i32>) size(u32) to(ptr<u8>) turn(ptr<i32>) -> u32
+
+extern "c" "kernel32.dll"
+	fn GlobalAlloc flags(u32) size(int) -> ptr<u8>
+	fn GlobalLock memory(ptr<u8>) -> ptr<u8>
+	fn GlobalUnlock memory(ptr<u8>) -> i32
+	fn GlobalFree memory(ptr<u8>) -> ptr<u8>
+	fn GlobalSize memory(ptr<u8>) -> int
+
+extern "c" "advapi32.dll"
+	fn RegGetValueW root(int) path(ptr<u16>) name(ptr<u16>) flags(u32) kind(ptr<u32>) to(ptr<u32>) size(ptr<u32>) -> i32
+
+// UTF-16 with a zero at the end.
+_OS_CLIP_TEXT(u32):const 13
+
+// The text in the clipboard, or an empty one. Lines there end with two characters, here with one.
+fn _os_clipboard window(ptr<u8>) -> str
+	if (OpenClipboard window) == 0
+		ret ""
+	text ""
+	memory GetClipboardData _OS_CLIP_TEXT
+	if !(_is_null memory)
+		from _ptr_cast<u16, u8> (GlobalLock memory)
+		if !(_is_null from)
+			// The zero may be missing in what other programs put there.
+			most (GlobalSize memory) / 2
+			size 0
+			while size < most and (_load (_at from size)) != 0
+				size += 1
+			text = _os_narrow from size
+			GlobalUnlock memory
+	CloseClipboard
+	ret text replace "\r\n" "\n"
+
+fn _os_set_clipboard window(ptr<u8>) text(str):ref -> bool
+	lines (text replace "\r\n" "\n") replace "\n" "\r\n"
+	wide _os_wide lines
+	size wide.items.len * 2
+	memory GlobalAlloc 2 size
+	if _is_null memory
+		ret false
+	_copy_mem (_ptr_cast<u16, u8> (GlobalLock memory)) wide.items.data wide.items.len
+	GlobalUnlock memory
+	if (OpenClipboard window) == 0
+		GlobalFree memory
+		ret false
+	EmptyClipboard
+	isDone !(_is_null (SetClipboardData _OS_CLIP_TEXT memory))
+	// From now on the memory belongs to the system.
+	if !isDone
+		GlobalFree memory
+	CloseClipboard
+	ret isDone
+
+// Whether the person has chosen dark programs in the settings of the system.
+fn _os_is_dark -> bool
+	path _os_wide "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+	name _os_wide "AppsUseLightTheme"
+	value(array<u32, 1>)
+	size(array<u32, 1>)
+	_store size._first 4
+	// HKEY_CURRENT_USER, a number of 32 bits.
+	code RegGetValueW (-2147483647) path.items.data name.items.data 0x10 (_null<u32>) value._first size._first
+	ret code == 0 and (_load value._first) == 0
+
+_OS_ARROW:const 32512
+_OS_BEAM:const 32513
+_OS_CLASS_CURSOR(i32):const -12
+
+// The class of the window remembers the shape, otherwise the next move of the mouse would bring the arrow back.
+fn _os_set_cursor window(ptr<u8>) shape(int)
+	cursor LoadCursorW (_null<u8>) shape
+	SetClassLongPtrW window _OS_CLASS_CURSOR (_bit_cast<int, ptr<u8>> cursor)
+	SetCursor cursor
+
+// Two presses closer than this are one double press, in nanoseconds.
+fn _os_double_press -> int
+	ret (_cast<int, u32> GetDoubleClickTime) * 1000000
+
+// Whether the mouse is over this window and not over another one or the desktop.
+fn _os_mouse_is_in window(ptr<u8>) -> bool
+	point(array<i32, 2>)
+	if (GetCursorPos point._first) == 0
+		ret true
+	ret _is_same (WindowFromPoint (_load (_ptr_cast<int, i32> point._first))) window
+
+// So many times wider than it should be is a letter drawn: then it can stand between two pixels.
+_OS_FINE:const 8
+
+// A letter of the interface. Its height is fitted to the pixels, as everywhere in the system, and its width is not: small
+// text stays sharp, and the distances between letters are even.
+fn _os_ui_letter face(_OsFace):mut glyph(int) size(int) -> _OsGlyph
+	if face.smallSize != size
+		fresh _os_font_new face.name face.isBold size
+		SelectObject face.place fresh
+		if !(_is_null face.small)
+			DeleteObject face.small
+		face.small = fresh
+		face.smallSize = size
+	SelectObject face.place face.small
+	about(array<i32, 5>)
+	wide(array<i32, 4>)
+	_store wide._first (_cast<i32, int> (_OS_FINE * 0x10000))
+	_store (_at wide._first 3) 0x10000
+	// By its number, 65 steps of gray.
+	number _cast<u32, int> glyph
+	need _cast<int, u32> (GetGlyphOutlineW face.place number 0x86 about._first 0 (_null<u8>) wide._first)
+	if need == 0 or need == 0xFFFFFFFF
+		ret _OsGlyph 0 0 0 0 (_buf_new<u8> 0)
+	gray _buf_new<u8> need
+	GetGlyphOutlineW face.place number 0x86 about._first (_to_u32 need) gray.items.data wide._first
+	gray.items.len = need
+	width _cast<int, i32> (_load about._first)
+	height _cast<int, i32> (_load (_at about._first 1))
+	left _cast<int, i32> (_load (_at about._first 2))
+	top _cast<int, i32> (_load (_at about._first 3))
+	ret _OsGlyph width height left top gray

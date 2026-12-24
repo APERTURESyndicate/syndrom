@@ -1,0 +1,1329 @@
+// Plugins that nobody has to trust: a package `.syndp` with a program of WebAssembly, which runs in a machine of our own
+// (core/_wasm_run) and reaches nothing but what is written here. compiler/src/check/plugins.ts turns the block under
+// `plugin.load` and the calls `mod.call` into calls of the functions whose names begin with `_plugin_`.
+use std/crypto
+use std/json
+use std/synx
+use std/zip
+
+// What a plugin may be allowed; compiler/src/rights.ts has the same names.
+_PLUGIN_RIGHTS(list<str>):const ["fs_read", "fs_write", "net", "proc", "ui"]
+
+// Changes when a host of one version cannot run the plugins of another.
+_PLUGIN_API:const 1
+_PLUGIN_MANIFEST:const 1048576
+// The most that the list of the files in a package may take, and the longest name of a plugin: it stands before every
+// line that it prints.
+_PLUGIN_DIRECTORY:const 4194304
+_PLUGIN_NAME:const 200
+_PLUGIN_FILES:const 64
+// How many steps pass between two looks at the clock.
+_PLUGIN_PORTION:const 1000000
+// The same in nanoseconds for one that asks the host for something again and again: few steps, and much time.
+_PLUGIN_GLANCE:const 5000000
+// How much a plugin may print during one call.
+_PLUGIN_TALK:const 65536
+_PLUGIN_LINE:const 2000
+_PLUGIN_ERROR:const 8000
+// How far behind the end of a file it may write.
+_PLUGIN_GAP:const 16777216
+// No place in a file lies farther away.
+_PLUGIN_FAR:const 1099511627776
+// About as much memory as a value of JSON takes when it has been read.
+_PLUGIN_VALUE:const 128
+
+// ---- What the host allows ----
+
+struct _PluginFolder
+	right(str)
+	path(str)
+	parts(list<str>)
+	// The open folder; null until the plugin is loaded.
+	root(ptr<u8>)
+
+impl Drop for _PluginFolder
+	fn drop self:mut
+		if !(_is_null self.root)
+			drop (_os_io_close:safe self.root self.path)
+
+struct _PluginRules
+	allowed(list<str>)
+	denied(list<str>)
+	folders(list<_PluginFolder>)
+	memory(int)
+	// 0 - nobody counts them.
+	steps(int)
+	ns(int)
+	digest(option<str>)
+
+fn _plugin_rules -> _PluginRules
+	ret _PluginRules [] [] [] 67108864 0 5000000000 none
+
+fn _plugin_allow rules(_PluginRules):mut right(str):ref
+	rules.allowed add (right clone)
+
+fn _plugin_folder rules(_PluginRules):mut right(str):ref path(str):ref
+	rules.folders add (_PluginFolder (right clone) (path clone) (_plugin_parts path) (_null<u8>))
+	rules.allowed add (right clone)
+
+fn _plugin_deny rules(_PluginRules):mut right(str):ref
+	rules.denied add (right clone)
+
+fn _plugin_memory rules(_PluginRules):mut bytes(int)
+	rules.memory = bytes
+
+fn _plugin_steps rules(_PluginRules):mut count(int)
+	rules.steps = count max 1
+
+fn _plugin_time rules(_PluginRules):mut ms(int)
+	rules.ns = ((ms max 0) min 9000000000000) * 1000000
+
+fn _plugin_time rules(_PluginRules):mut time(duration)
+	rules.ns = time.ns max 0
+
+fn _plugin_digest rules(_PluginRules):mut text(str):ref
+	rules.digest = some (text clone)
+
+impl _PluginRules
+	fn _has self:ref right(str):ref -> bool
+		ret (self.allowed has right) and !(self.denied has right)
+
+// The names on the way of a path, with `.` and `..` resolved. One from the root of a disk begins with `/`.
+fn _plugin_parts path(str):ref -> list<str>
+	found(list<str>) []
+	at 0
+	if path.len > 0 and (_os_fs_is_sep (path._byte 0))
+		found add "/"
+	while at < path.len
+		from at
+		while at < path.len and !(_os_fs_is_sep (path._byte at))
+			at += 1
+		size at - from
+		at += 1
+		part _str_of (_at path.data from) size
+		if size == 0 or part == "."
+			next
+		if part == ".." and found.len > 0
+			above _ref (_at found.data (found.len - 1))
+			if above != ".." and above != "/"
+				_ found pop
+				next
+		found add part:own
+	ret found
+
+// ---- Values that go in and out ----
+
+enum _PluginValue
+	Nothing
+	Data value(SynxValue)
+	Bytes data(buf<u8>)
+	// What could not be turned into a value.
+	Wrong why(Error)
+
+fn _plugin_values -> list<_PluginValue>
+	ret []
+
+fn _plugin_add<T:_Data> to(list<_PluginValue>):mut value(T):ref
+	match value._to_data:safe
+		ok tree -> to add (_PluginValue.Data tree)
+		err wrong -> to add (_PluginValue.Wrong (_end_error wrong ""))
+
+fn _plugin_add_bytes to(list<_PluginValue>):mut value(buf<u8>):ref
+	to add (_PluginValue.Bytes (value clone))
+
+struct _PluginParam
+	name(str)
+	kind(str)
+	// The limit of a number: `<0..100>`.
+	low(option<float>)
+	high(option<float>)
+
+struct _PluginExport
+	name(str)
+	params(list<_PluginParam>)
+	answer(str)
+	// The number of the function in the module.
+	number(int)
+
+_PLUGIN_NUMBERS(list<str>):const ["i64", "i32", "i16", "i8", "u64", "u32", "u16", "u8", "f64", "f32"]
+
+fn _plugin_is_number kind(str):ref -> bool
+	ret _PLUGIN_NUMBERS has kind
+
+// Goes through the memory of the plugin: an address and a size.
+fn _plugin_is_block kind(str):ref -> bool
+	ret kind == "str" or kind == "buf" or kind == "json" or (kind.starts "list:")
+
+fn _plugin_is_kind kind(str):ref -> bool
+	if kind.starts "list:"
+		ret _plugin_is_number (_str_of (_at kind.data 5) (kind.len - 5))
+	ret kind == "bool" or (_plugin_is_block kind) or (_plugin_is_number kind)
+
+// Bytes of a number.
+fn _plugin_width kind(str):ref -> int
+	if kind == "i64" or kind == "u64" or kind == "f64"
+		ret 8
+	if kind == "i32" or kind == "u32" or kind == "f32"
+		ret 4
+	if kind == "i16" or kind == "u16"
+		ret 2
+	ret 1
+
+fn:cold _plugin_wrong_kind kind(str):ref value(_PluginValue):ref -> Error
+	match value
+		_PluginValue.Wrong why -> ret why clone
+		_ -> pass
+	given "nothing"
+	match value
+		_PluginValue.Data tree -> given = _kind_of tree
+		_PluginValue.Bytes _ -> given = "buf<u8>"
+		_ -> pass
+	ret Error.Convert "expected {kind}, given {given}"
+
+// A number of this kind as it lies in a slot.
+fn:safe _plugin_number kind(str):ref value(SynxValue):ref -> u64
+	if kind == "f64" or kind == "f32"
+		number 0.0
+		match value
+			SynxValue.Float one -> number = one
+			SynxValue.Integer one -> number = _cast<float, int> one
+			_ -> fail Error.Convert "expected {kind}, given {_kind_of value}"
+		if kind == "f64"
+			ret _bit_cast<u64, float> number
+		short _cast<f32, float> number
+		if number.is_finite and !(short.is_finite)
+			fail Error.Range "{number} does not fit in an f32"
+		ret _cast<u64, u32> (_bit_cast<u32, f32> short)
+	number 0
+	match value
+		SynxValue.Integer one -> number = one
+		_ -> fail Error.Convert "expected {kind}, given {_kind_of value}"
+	low 0
+	high 9223372036854775807
+	bits (_plugin_width kind) * 8
+	if (kind._byte 0) == 105
+		low = _wrap_sub 0 (_shl 1 (bits - 1))
+		high = _wrap_sub (_shl 1 (bits - 1)) 1
+	elif bits < 64
+		high = (_shl 1 bits) - 1
+	if number < low or number > high
+		fail Error.Range "{number} is outside {low}..{high}"
+	if bits == 64
+		ret _cast<u64, int> number
+	// Narrow signed numbers lie there as whole ones of 32 bits.
+	ret _and (_cast<u64, int> number) 0xFFFFFFFF
+
+fn:safe _plugin_from_slot kind(str):ref slot(u64) -> SynxValue
+	low _cast<u32, u64> (_and slot 0xFFFFFFFF)
+	if kind == "f64"
+		ret SynxValue.Float (_bit_cast<float, u64> slot)
+	if kind == "f32"
+		ret SynxValue.Float (_cast<float, f32> (_bit_cast<f32, u32> low))
+	if kind == "bool"
+		ret SynxValue.Bool ((_and low 1) == 1)
+	if kind == "i64" or kind == "u64"
+		if kind == "u64" and slot > 9223372036854775807
+			fail Error.Range "the plugin's answer {slot} is greater than 9223372036854775807, and such integers do not get through here"
+		ret SynxValue.Integer (_cast<int, u64> slot)
+	if kind == "i32"
+		ret SynxValue.Integer (_cast<int, i32> (_bit_cast<i32, u32> low))
+	if kind == "i16"
+		ret SynxValue.Integer (_cast<int, i16> (_cast<i16, u32> low))
+	if kind == "i8"
+		ret SynxValue.Integer (_cast<int, i8> (_cast<i8, u32> low))
+	bits (_plugin_width kind) * 8
+	ret SynxValue.Integer (_and (_cast<int, u32> low) ((_shl 1 bits) - 1))
+
+// A value as the bytes that the plugin gets.
+fn:safe _plugin_bytes_of kind(str):ref value(_PluginValue):ref -> list<u8>
+	out(list<u8>) []
+	match value
+		_PluginValue.Bytes data
+			if kind != "buf"
+				fail _plugin_wrong_kind kind value
+			out._reserve data.items.len
+			_copy_mem out.data data.items.data data.items.len
+			out.len = data.items.len
+		_PluginValue.Data tree
+			if kind == "json"
+				text _str_new 256
+				tree._to_json:pass text:mut
+				_plugin_put out:mut text
+				ret out
+			match tree
+				SynxValue.Text text
+					if kind != "str"
+						fail _plugin_wrong_kind kind value
+					_plugin_put out:mut text
+				SynxValue.List items
+					if !(kind.starts "list:")
+						fail _plugin_wrong_kind kind value
+					item _str_of (_at kind.data 5) (kind.len - 5)
+					width _plugin_width item
+					out._reserve (items.len * width)
+					for one:ref in items
+						slot _plugin_number:pass item one
+						_copy_mem (_at out.data out.len) (_ptr_cast<u8, u64> (_addr slot)) width
+						out.len += width
+				_ -> fail _plugin_wrong_kind kind value
+		_ -> fail _plugin_wrong_kind kind value
+	ret out
+
+fn _plugin_put out(list<u8>):mut text(str):ref
+	out._reserve text.len
+	_copy_mem (_at out.data out.len) text.data text.len
+	out.len += text.len
+
+// `room`: how many bytes the value may take. A few bytes of a list or of JSON become much more.
+fn:safe _plugin_value_of kind(str):ref bytes(list<u8>):take room(int) -> _PluginValue
+	if kind == "unit"
+		ret _PluginValue.Nothing
+	if kind == "buf"
+		ret _PluginValue.Bytes (buf<u8> bytes)
+	if kind == "str" or kind == "json"
+		if (_utf8_until bytes.data bytes.len) < bytes.len
+			fail Error.Decode "the plugin's answer is not UTF-8"
+		text _str_of bytes.data bytes.len
+		if kind == "str"
+			ret _PluginValue.Data (SynxValue.Text text)
+		tree json.parse:pass text json.MAX_SIZE json.MAX_DEPTH (room / _PLUGIN_VALUE)
+		ret _PluginValue.Data (_as_data tree)
+	isList kind.starts "list:"
+	item kind clone
+	if isList
+		item = _str_of (_at kind.data 5) (kind.len - 5)
+	width _plugin_width item
+	if bytes.len % width != 0 or (!isList and bytes.len != width)
+		fail Error.Decode "the plugin's answer does not look like {kind}"
+	count bytes.len / width
+	if isList and count * (_size_of<SynxValue>) > room
+		fail Error.Range "the plugin's answer does not fit in the memory given to it"
+	items(list<SynxValue>) []
+	items._reserve count
+	at 0
+	while at < bytes.len
+		slot(u64) 0
+		_copy_mem (_ptr_cast<u8, u64> (_addr slot)) (_at bytes.data at) width
+		items._push (_plugin_from_slot:pass item slot)
+		at += width
+	if isList
+		ret _PluginValue.Data (SynxValue.List items)
+	ret _PluginValue.Data (_load items.data)
+
+// ---- What the plugin asks from the host ----
+
+// The functions that a plugin may ask for, with the types of their parameters and results: the only way out of it.
+_PLUGIN_CALLS(list<str>):const ["write iii:i", "leave i:", "refuse ii:", "entropy ii:", "now :d", "clock :d", "sleep d:", "read ii:i", "ask iii:i", "answer i:", "offset d:i", "rest dd:d", "fma ddd:d", "fmaf fff:f", "file_open iii:i", "file_read iii:i", "file_write iii:i", "file_seek ili:l", "file_size i:l", "file_flush i:i", "file_close i:i"]
+
+struct _PluginFile
+	path(str)
+	// Null for a file of the package itself, which is in memory.
+	handle(ptr<u8>)
+	data(shared<list<u8>>)
+	at(int)
+	// Everything goes to the end of the file, wherever its place is.
+	isAdding(bool)
+	isOpen(bool)
+
+// How far behind the end of the file its place is. Windows fills all of that with zeros before it writes anything, and
+// nobody can interrupt it.
+fn:safe _plugin_gap file(_PluginFile):ref -> int
+	place _os_io_seek:pass file.handle file.path 0 1
+	size _os_io_size:pass file.handle file.path
+	ret place - size
+
+impl Drop for _PluginFile
+	fn drop self:mut
+		if self.isOpen and !(_is_null self.handle)
+			drop (_os_io_close:safe self.handle self.path)
+
+struct _PluginHost
+	name(str)
+	rules(_PluginRules)
+	resources(map<str, shared<list<u8>>>)
+	// For every function that the module asks for, its number in _PLUGIN_CALLS.
+	calls(list<int>)
+	files(list<_PluginFile>)
+	// What `answer` gives.
+	kept(str)
+	why(str)
+	steps(int)
+	until(int)
+	// When to look again whether it may go on.
+	look(int)
+	talk(int)
+	// The beginnings of lines that are not whole yet: of the output and of the errors.
+	lines(array<str, 2>)
+	// What the plugin has said about its own end.
+	trap(str)
+	// The code that it has left with, or -1.
+	code(int)
+	refused(option<str>)
+	// The output goes on as it is: for the tests.
+	isPlain(bool)
+
+fn _plugin_i32 args(ptr<u64>) at(int) -> i32
+	ret _bit_cast<i32, u32> (_cast<u32, u64> (_and (_load (_at args at)) 0xFFFFFFFF))
+
+// Sizes have no sign: above 2 GB they would come out below zero.
+fn _plugin_size args(ptr<u64>) at(int) -> int
+	ret _cast<int, u64> (_and (_load (_at args at)) 0xFFFFFFFF)
+
+fn _plugin_f64 args(ptr<u64>) at(int) -> float
+	ret _bit_cast<float, u64> (_load (_at args at))
+
+fn _plugin_f32 args(ptr<u64>) at(int) -> f32
+	ret _bit_cast<f32, u32> (_cast<u32, u64> (_and (_load (_at args at)) 0xFFFFFFFF))
+
+fn:inline _plugin_word value(int) -> u64
+	ret _cast<u64, int> value
+
+impl _WasmHost for _PluginHost
+	fn _more self:mut wasm(_Wasm):mut -> int
+		if !(self._look wasm:mut)
+			ret 0
+		if self.rules.steps == 0
+			ret _PLUGIN_PORTION
+		if self.steps <= 0
+			wasm._stop "out of steps: {self.rules.steps}"
+			ret 0
+		part self.steps min _PLUGIN_PORTION
+		self.steps -= part
+		ret part
+
+	fn _call self:mut which(int) args(ptr<u64>) wasm(_Wasm):mut -> u64
+		number (self.calls.get which) or -1
+		// Three of them only count: `rest`, `fma`, `fmaf`.
+		if (number < 11 or number > 13) and _os_now > self.look and !(self._look wasm:mut)
+			ret 0
+		match number
+			0 -> ret _plugin_word (self._write (_plugin_i32 args 0) (self._memory args 1 wasm:mut) (_plugin_size args 2))
+			1
+				self.code = _cast<int, i32> (_plugin_i32 args 0)
+				wasm._stop "exit"
+			2
+				from self._memory args 0 wasm:mut
+				if !(_is_null from) and self.refused.is_none
+					self.refused = some (_plugin_plain (_clean_text from ((_plugin_size args 1) min _PLUGIN_LINE)))
+			3
+				to self._memory args 0 wasm:mut
+				size _plugin_size args 1
+				if size > 65536
+					wasm._stop "no more than 65536 random bytes are given at once"
+				elif !(_is_null to)
+					match _os_crypto_random:safe to size
+						ok _ -> pass
+						err wrong -> wasm._stop "{wrong}"
+			4 -> ret _bit_cast<u64, float> ((_cast<float, int> _os_clock) / 1000000.0)
+			5 -> ret _bit_cast<u64, float> ((_cast<float, int> _os_now) / 1000000.0)
+			6 -> self._sleep (_plugin_f64 args 0) wasm:mut
+			7 -> ret 0
+			8
+				if (_plugin_i32 args 0) != 3
+					ret _plugin_word (-1)
+				self.kept = self.why clone
+				ret _plugin_word self.kept.len
+			9
+				to wasm._piece (_wasm_low args) (_plugin_word self.kept.len)
+				if _is_null to
+					wasm._stop _VM_BOUNDS
+				else
+					_copy_mem to self.kept.data self.kept.len
+			10
+				seconds _plugin_f64 args 0
+				if seconds > -1.0e15 and seconds < 1.0e15
+					ret _plugin_word (_os_time_offset (_cast<int, float> seconds))
+				ret 0
+			11 -> ret _bit_cast<u64, float> ((_plugin_f64 args 0) % (_plugin_f64 args 1))
+			12 -> ret _bit_cast<u64, float> (_fma (_plugin_f64 args 0) (_plugin_f64 args 1) (_plugin_f64 args 2))
+			13 -> ret _cast<u64, u32> (_bit_cast<u32, f32> (_fma (_plugin_f32 args 0) (_plugin_f32 args 1) (_plugin_f32 args 2)))
+			14
+				from self._memory args 0 wasm:mut
+				if !(_is_null from)
+					size _plugin_size args 1
+					if size > _PLUGIN_LINE * 4
+						self.why = "the path is too long"
+						ret 0
+					path _clean_text from size
+					ret _plugin_word (self._open path (_cast<int, i32> (_plugin_i32 args 2)) wasm:mut)
+			15 -> ret _plugin_word (self._read args wasm:mut)
+			16 -> ret _plugin_word (self._write_file args wasm:mut)
+			17 -> ret _plugin_word (self._seek args)
+			18 -> ret _plugin_word (self._size args)
+			19 -> ret _plugin_word (self._flush args)
+			20 -> ret _plugin_word (self._close args)
+			_ -> wasm._stop "the host has no such function"
+		ret 0
+
+impl _PluginHost
+	// Lets the other tasks go on and says whether the plugin may.
+	fn _look self:mut wasm(_Wasm):mut -> bool
+		if _has_tasks
+			_step_aside
+			if _must_leave
+				wasm._stop "the task is cancelled"
+				ret false
+		now _os_now
+		if now > self.until
+			wasm._stop "out of time: {self.rules.ns / 1000000} ms"
+			ret false
+		self.look = (now + _PLUGIN_GLANCE) min self.until
+		ret true
+
+	// The piece that lies at argument `at` and has the size of the next one; null outside of the memory, and that is a trap.
+	fn _memory self:ref args(ptr<u64>) at(int) wasm(_Wasm):mut -> ptr<u8>
+		found wasm._piece (_wasm_low (_at args at)) (_wasm_low (_at args (at + 1)))
+		if _is_null found
+			wasm._stop _VM_BOUNDS
+		ret found
+
+	fn _write self:mut which(i32) from(ptr<u8>) count(int) -> int
+		if _is_null from
+			ret 0
+		if self.isPlain
+			if which == 1
+				_stdout_put from count
+				_stdout_flush
+			else
+				_stderr_put from count
+			ret count
+		line 0
+		if which != 1
+			line = 1
+		part (_clean_text from (count min (_PLUGIN_TALK * 2)))
+		for piece, rest in (part.split "\n")
+			if piece > 0
+				self._say line
+			self._keep line rest
+		ret count
+
+	fn _keep self:mut line(int) text(str):ref
+		all _addr_mut self.lines:mut
+		one _ref_mut (_at (_ptr_cast<str, array<str, 2>> all) line)
+		one add text
+		if one.len > _PLUGIN_LINE
+			self._say line
+
+	// A line of the plugin among the errors of the program, with the name of the plugin. What it says about its own end
+	// becomes a part of the error.
+	fn _say self:mut line(int)
+		all _addr_mut self.lines:mut
+		one _ref_mut (_at (_ptr_cast<str, array<str, 2>> all) line)
+		text one clone
+		one.len = 0
+		if line == 1 and (text.starts "trap: ")
+			self.trap = _plugin_plain text
+			ret
+		if self.talk <= 0
+			ret
+		// The name counts too: there may be many short lines.
+		self.talk -= self.name.len + text.len + 4
+		if self.talk <= 0
+			text = "… the rest of the output is not shown"
+		shown "[{self.name}] {_plugin_plain text}\n"
+		_stderr_put shown.data shown.len
+
+	fn _end_lines self:mut
+		at 0
+		while at < 2
+			all _addr_mut self.lines:mut
+			one _ref (_at (_ptr_cast<str, array<str, 2>> all) at)
+			if one.len > 0
+				self._say at
+			at += 1
+
+	fn _sleep self:mut ms(float) wasm(_Wasm):mut
+		until _os_now
+		// Not a number is no time at all, and a hundred years are as good as forever.
+		if ms > 0.0
+			until += _cast<int, float> ((ms min 4.0e12) * 1000000.0)
+		loop
+			now _os_now
+			if now >= until
+				ret
+			if now > self.until
+				wasm._stop "out of time: {self.rules.ns / 1000000} ms"
+				ret
+			if _has_tasks and _must_leave
+				wasm._stop "the task is cancelled"
+				ret
+			_nap ((until min (self.until + 1)) - now)
+
+	// ---- Files ----
+
+	fn _refuse self:mut why(Error):ref -> int
+		self._explain why.message
+		ret -1
+
+	// Keeps the reason for the plugin, which puts the path in front of it itself.
+	fn _explain self:mut why(str):ref
+		at 0
+		while at < why.len - 1 and !((why._byte at) == 58 and (why._byte (at + 1)) == 32)
+			at += 1
+		if at < why.len - 1
+			self.why = _str_of (_at why.data (at + 2)) (why.len - at - 2)
+		else
+			self.why = why clone
+
+	// Asking for a file that is not allowed is the end of the plugin; one that is allowed may still be missing.
+	fn _open self:mut path(str):ref how(int) wasm(_Wasm):mut -> int
+		number 0
+		while number < self.files.len and (_ref (_at self.files.data number)).isOpen
+			number += 1
+		if number >= _PLUGIN_FILES
+			self.why = "there are already {_PLUGIN_FILES} open files"
+			ret 0
+		opened(result<_PluginFile, Error>) self._opened:safe path how
+		match opened:own
+			ok file
+				if number < self.files.len
+					drop (self.files.set_at:safe number file:own)
+				else
+					self.files add file:own
+				ret number + 1
+			err wrong
+				if wrong.code == "Plugin"
+					wasm._stop wrong.message
+				self._explain wrong.message
+				ret 0
+
+	fn:safe _opened self:mut path(str):ref how(int) -> _PluginFile
+		// Another number would pass for writing when the rights are looked at, and for reading when the file is opened.
+		if how < 0 or how > 2
+			fail Error.IO "a file is opened for reading, writing or appending, not `{how}`"
+		if path.starts "plugin:"
+			name _str_of (_at path.data 7) (path.len - 7)
+			if how != 0
+				fail Error.IO "the plugin's own files are read-only"
+			match self.resources get name
+				some data -> ret _PluginFile (path clone) (_null<u8>) (data clone) 0 false true
+				none -> fail Error.IO "there is no such file in the plugin package"
+		right "fs_read"
+		what "reading"
+		if how != 0
+			right = "fs_write"
+			what = "writing"
+		parts _plugin_parts path
+		best -1
+		if self.rules._has right
+			for at, one:ref in self.rules.folders
+				if one.right == right and (_plugin_is_inside parts one.parts) and (best < 0 or one.parts.len > (_ref (_at self.rules.folders.data best)).parts.len)
+					best = at
+		if best < 0
+			fail Error.Plugin "asks for {_plugin_plain path} {what}, but has no permission {right} for that"
+		folder _ref (_at self.rules.folders.data best)
+		rest(list<str>) []
+		at folder.parts.len
+		while at < parts.len
+			rest add ((_ref (_at parts.data at)) clone)
+			at += 1
+		if rest.len == 0
+			fail Error.IO "this is a folder"
+		for one:ref in rest
+			if !(_os_plugin_is_name one)
+				fail Error.Plugin "asks for {_plugin_plain path}: a file cannot have such a name"
+		handle _os_plugin_open:pass folder.root rest how
+		ret _PluginFile (path clone) handle (shared.new []) 0 (how == 2) true
+
+	// The open file with the number that stands first among the arguments, or null.
+	fn _file self:mut args(ptr<u64>) -> ptr<_PluginFile>
+		at (_cast<int, i32> (_plugin_i32 args 0)) - 1
+		if at >= 0 and at < self.files.len
+			found _at self.files.data at
+			if (_ref found).isOpen
+				ret found
+		self.why = "the file is already closed"
+		ret _null<_PluginFile>
+
+	fn _read self:mut args(ptr<u64>) wasm(_Wasm):mut -> int
+		to self._memory args 1 wasm:mut
+		found self._file args
+		if (_is_null to) or (_is_null found)
+			ret -1
+		size _plugin_size args 2
+		file _ref_mut found
+		if _is_null file.handle
+			bytes(ref list<u8>) file.data
+			part size min ((bytes.len - file.at) max 0)
+			_copy_mem to (_at bytes.data (file.at min bytes.len)) part
+			file.at += part
+			ret part
+		match _os_io_read:safe file.handle file.path to size
+			ok got -> ret got
+			err wrong -> ret self._refuse wrong
+
+	fn _write_file self:mut args(ptr<u64>) wasm(_Wasm):mut -> int
+		from self._memory args 1 wasm:mut
+		found self._file args
+		if (_is_null from) or (_is_null found)
+			ret -1
+		size _plugin_size args 2
+		file _ref found
+		if _is_null file.handle
+			self.why = "the plugin's own files are read-only"
+			ret -1
+		if !file.isAdding
+			match (_plugin_gap:safe file)
+				ok gap
+					if gap > _PLUGIN_GAP
+						self.why = "you can write no further than {_PLUGIN_GAP / 1048576} MiB past the end of the file"
+						ret -1
+				err wrong -> ret self._refuse wrong
+		match _os_io_write:safe file.handle file.path from size
+			ok _ -> ret size
+			err wrong -> ret self._refuse wrong
+
+	fn _seek self:mut args(ptr<u64>) -> int
+		found self._file args
+		if _is_null found
+			ret -1
+		distance _cast<int, u64> (_load (_at args 1))
+		from _plugin_i32 args 2
+		file _ref_mut found
+		if from < 0 or from > 2
+			self.why = "a place in a file is counted from the start, the current place or the end"
+			ret -1
+		if !(_is_null file.handle)
+			match _os_io_seek:safe file.handle file.path distance (_cast<u32, i32> from)
+				ok place -> ret place
+				err wrong -> ret self._refuse wrong
+		base 0
+		if from == 1
+			base = file.at
+		elif from == 2
+			base = file.data.len
+		if distance < -base or distance > _PLUGIN_FAR - base
+			self.why = "there is no such place in the file"
+			ret -1
+		file.at = base + distance
+		ret file.at
+
+	fn _size self:mut args(ptr<u64>) -> int
+		found self._file args
+		if _is_null found
+			ret -1
+		file _ref found
+		if _is_null file.handle
+			ret file.data.len
+		match _os_io_size:safe file.handle file.path
+			ok size -> ret size
+			err wrong -> ret self._refuse wrong
+
+	fn _flush self:mut args(ptr<u64>) -> int
+		found self._file args
+		if _is_null found
+			ret -1
+		file _ref found
+		if _is_null file.handle
+			ret 0
+		match _os_io_flush:safe file.handle file.path
+			ok _ -> ret 0
+			err wrong -> ret self._refuse wrong
+
+	fn _close self:mut args(ptr<u64>) -> int
+		found self._file args
+		if _is_null found
+			ret -1
+		file _ref_mut found
+		file.isOpen = false
+		if _is_null file.handle
+			file.data = shared.new []
+			ret 0
+		match _os_io_close:safe file.handle file.path
+			ok _ -> ret 0
+			err wrong -> ret self._refuse wrong
+
+// Signs that a console obeys are shown and not sent.
+fn _plugin_plain text(str):ref -> str
+	out _str_new text.len
+	at 0
+	while at < text.len
+		from _at text.data at
+		code _code_at from
+		size _width (_load from)
+		at += size
+		// Controls, and what turns the direction of a line around.
+		if (code < 32 and code != 9) or (code >= 127 and code < 160) or (code >= 0x202A and code <= 0x202E) or (code >= 0x2066 and code <= 0x2069)
+			out add "?"
+		else
+			out._put from size
+	ret out
+
+// The same for an error, which nobody expects to be megabytes long.
+fn _plugin_quoted text(str):ref -> str
+	if text.len <= _PLUGIN_ERROR
+		ret _plugin_plain text
+	size _utf8_until text.data _PLUGIN_ERROR
+	ret "{_plugin_plain (_str_of text.data size)}…"
+
+fn _plugin_is_inside parts(list<str>):ref folder(list<str>):ref -> bool
+	if parts.len < folder.len
+		ret false
+	for at, one:ref in folder
+		if !(_os_fs_is_one (_ref (_at parts.data at)) one)
+			ret false
+	// `.` has no names of its own, and a path from the root of a disk does not begin in it.
+	ret folder.len > 0 or parts.len == 0 or (_ref (_at parts.data 0)) != "/"
+
+// ---- The plugin ----
+
+// `call` runs one function of it. A plugin that has broken a rule or has fallen is over: every later call says why.
+struct:pub Plugin
+	name(str):pub
+	version(str):pub
+	digest(str):pub
+	wasm(_Wasm)
+	host(_PluginHost)
+	exports(list<_PluginExport>)
+	// Why it is over.
+	over(str)
+
+// What stands in the manifest.
+struct _PluginManifest
+	name(str)
+	version(str)
+	code(str)
+	hasMain(bool)
+	needs(list<str>)
+	exports(list<_PluginExport>)
+	files(list<str>)
+
+// The digest of a package for the line `digest` under `plugin.load`: `sha256:…` of its manifest, which has the digests of
+// everything else in it.
+fn:pub:safe digest path(str):ref -> str
+	archive _plugin_archive:pass path
+	text _plugin_manifest_text:pass archive:mut path
+	ret "sha256:{crypto.sha256 text}"
+
+fn:pub:safe:cut load path(str):ref -> Plugin
+	ret _plugin_load:pass path _plugin_rules
+
+fn:safe:cut _plugin_load path(str):ref rules(_PluginRules):take -> Plugin
+	ret _plugin_load_as:pass path rules false
+
+// `isPlain`: what it prints goes on as it is, for the tests.
+fn:safe:cut _plugin_load_as path(str):ref rules(_PluginRules):take isPlain(bool) -> Plugin
+	match _plugin_loaded:safe path rules isPlain
+		ok made -> ret made
+		err wrong
+			if wrong.code == "TaskCancelled"
+				fail wrong
+			// Much of it may be the plugin's own words: names out of its package, for example.
+			if wrong.code == "Plugin"
+				fail Error.Plugin (_plugin_quoted wrong.message)
+			fail Error.Plugin (_plugin_quoted "{path}: {wrong}")
+
+// Two entries of one name are refused: other programs may show the one that is not used here.
+fn:safe _plugin_archive path(str):ref -> zip.Archive
+	archive zip._zip_open:pass path _PLUGIN_DIRECTORY
+	if archive.names.len != archive.entries.len
+		fail Error.Decode "the package has two records with the same name"
+	ret archive
+
+fn:safe _plugin_manifest_text archive(zip.Archive):mut path(str):ref -> str
+	if !(archive.has "manifest.synx") or !(archive.has "plugin.wasm")
+		fail Error.Decode "this is not a plugin package: it has no manifest.synx and plugin.wasm"
+	if ((size:pass archive "manifest.synx") max (archive._packed:pass "manifest.synx")) > _PLUGIN_MANIFEST
+		fail Error.Range "manifest.synx is too large"
+	ret archive.read_text:pass "manifest.synx"
+
+fn:safe:cut _plugin_loaded path(str):ref rules(_PluginRules):take isPlain(bool) -> Plugin
+	archive _plugin_archive:pass path
+	text _plugin_manifest_text:pass archive:mut path
+	seal "sha256:{crypto.sha256 text}"
+	match rules.digest
+		some wanted
+			if wanted != seal
+				fail Error.Plugin "{path}: this is a different package: digest {seal}, but `{wanted}` is expected"
+		none -> pass
+	about _plugin_manifest:pass text
+	for need:ref in about.needs
+		if !(_PLUGIN_RIGHTS has need)
+			fail Error.Plugin "{path}: the plugin asks for the permission {need}, which the host does not know"
+		if !(rules._has need)
+			fail Error.Plugin "{path}: the plugin needs the permission {need}, and it is not given"
+	room rules.memory
+	code _plugin_part:pass archive:mut "plugin.wasm" about.code room:mut
+	resources(map<str, shared<list<u8>>>)
+	for line:ref in about.files
+		if line.len < 66
+			fail Error.Decode "manifest.synx: files"
+		name _str_of (_at line.data 65) (line.len - 65)
+		resources set (name clone) (shared.new (_plugin_part:pass archive:mut "files/{name}" (_str_of line.data 64) room:mut))
+	archive.close:pass
+	wasm _wasm_read:pass code:own room
+	// The code that the machine runs is ours, but it is the plugin that has made it so long.
+	room -= wasm._weight
+	wasm.most = wasm.most min room
+	if room < 0 or (wasm.hasMemory and wasm.size > wasm.most)
+		fail Error.Plugin "{path}: the plugin does not fit in {rules.memory} bytes of memory"
+	calls _plugin_imports:pass wasm
+	exports about.exports clone
+	_plugin_bind:pass wasm exports:mut about.hasMain
+	for folder:mut in rules.folders
+		folder.root = _os_plugin_folder:pass folder.path
+	lines(array<str, 2>) ["", ""]
+	host _PluginHost (about.name clone) rules resources calls [] "" "" 0 0 0 0 lines "" -1 none isPlain
+	made Plugin (about.name clone) (about.version clone) seal wasm:own host exports ""
+	made._begin:pass about.hasMain
+	ret made
+
+// A file of the package, which has to be the one that the manifest promises. Its bytes count as memory of the plugin.
+fn:safe _plugin_part archive(zip.Archive):mut name(str):ref seal(str):ref room(int):mut -> list<u8>
+	// What is packed has to be read whole, however little comes out of it.
+	plain size:pass archive name
+	bytes plain max (archive._packed:pass name)
+	// Nobody packs like that, unless to keep the host busy.
+	if bytes - plain > plain / 8 + 1024
+		fail Error.Decode "{name}: takes more in the archive than unpacked"
+	if bytes > room
+		fail Error.Range "{name}: does not fit in the memory given to the plugin"
+	room -= bytes
+	data archive.read:pass name
+	if (crypto.sha256 data) != seal
+		fail Error.Decode "{name}: the digest does not match the one in manifest.synx"
+	ret data
+
+impl Clone for _PluginExport
+	fn clone self:ref -> _PluginExport
+		params(list<_PluginParam>) []
+		for one:ref in self.params
+			params add (_PluginParam (one.name clone) (one.kind clone) one.low one.high)
+		ret _PluginExport (self.name clone) params (self.answer clone) self.number
+
+fn:safe _plugin_text tree(SynxValue):ref key(str):ref -> str
+	match tree.get key
+		some value
+			match value.as_text
+				some text -> ret text clone
+				none -> pass
+		none -> pass
+	fail Error.Decode "manifest.synx: there is no {key} line"
+
+fn:safe _plugin_texts tree(SynxValue):ref key(str):ref -> list<str>
+	found(list<str>) []
+	match tree.get key
+		some value
+			match value.as_list
+				some items
+					for item:ref in items
+						match item.as_text
+							some text -> found add (text clone)
+							none -> fail Error.Decode "manifest.synx: {key}"
+				none -> fail Error.Decode "manifest.synx: {key} is not a list"
+		none -> pass
+	ret found
+
+fn:safe _plugin_manifest text(str):ref -> _PluginManifest
+	reader _synx_reader text
+	if !reader._read
+		fail _synx_wrong reader:mut
+	// An active document reads the environment of the program.
+	if reader.flags.isActive
+		fail Error.Decode "manifest.synx: it cannot have `!active`"
+	tree reader._whole
+	api 0
+	match tree.get "api"
+		some value -> api = value.as_int or 0
+		none -> pass
+	if api != _PLUGIN_API
+		fail Error.Version "the plugin was built for host version {api}, but this one is {_PLUGIN_API}"
+	hasMain false
+	match tree.get "has_main"
+		some value -> hasMain = value.as_bool or false
+		none -> pass
+	exports(list<_PluginExport>) []
+	match tree.get "exports"
+		some value
+			match value.as_record
+				some all
+					for one:ref in all
+						match one.value.as_text
+							some line -> exports add (_plugin_export:pass one.key line)
+							none -> fail Error.Decode "manifest.synx: {one.key}"
+				none -> fail Error.Decode "manifest.synx: exports"
+		none -> pass
+	name _plugin_text:pass tree "name"
+	version _plugin_text:pass tree "version"
+	code _plugin_text:pass tree "code"
+	if name.len > _PLUGIN_NAME
+		fail Error.Range "manifest.synx: the plugin name is longer than {_PLUGIN_NAME} bytes"
+	ret _PluginManifest (_plugin_plain name) (_plugin_plain version) code hasMain (_plugin_texts:pass tree "needs") exports (_plugin_texts:pass tree "files")
+
+fn:safe _plugin_side name(str):ref text(str):ref -> option<float>
+	if text.len == 0
+		ret none
+	number(result<float, Error>) text.to_float:safe
+	match number
+		ok one -> ret some one
+		err _ -> fail Error.Decode "manifest.synx: {name}: limit {text}"
+
+// `a:i64<0..100> b:list:u8 -> str`
+fn:safe _plugin_export name(str):ref line(str):ref -> _PluginExport
+	if (_plugin_plain name) != name
+		fail Error.Decode "manifest.synx: a control character in the function name {name}"
+	params(list<_PluginParam>) []
+	ret_kind ""
+	isRet false
+	for word in (line.split " ")
+		if isRet
+			ret_kind = word clone
+			next
+		if word == "->"
+			isRet = true
+			next
+		at 0
+		while at < word.len and (word._byte at) != 58
+			at += 1
+		if at >= word.len
+			fail Error.Decode "manifest.synx: {name}"
+		kind _str_of (_at word.data (at + 1)) (word.len - at - 1)
+		low(option<float>) none
+		high(option<float>) none
+		if kind.ends ">"
+			angle 0
+			while angle < kind.len and (kind._byte angle) != 60
+				angle += 1
+			sides (_str_of (_at kind.data angle) (kind.len - angle)).split ".."
+			if sides.len != 2 or angle == 0
+				fail Error.Decode "manifest.synx: {name}: limit {kind}"
+			low = _plugin_side:pass name (_str_of (_at (_ref sides.data).data 1) ((_ref sides.data).len - 1))
+			last _ref (_at sides.data 1)
+			high = _plugin_side:pass name (_str_of last.data (last.len - 1))
+			kind = _str_of kind.data angle
+			if !(_plugin_is_number kind)
+				fail Error.Decode "manifest.synx: {name}: only a number can have a limit"
+		if !(_plugin_is_kind kind)
+			fail Error.Decode "manifest.synx: {name}: kind {kind} is unknown"
+		params add (_PluginParam (_str_of word.data at) kind low high)
+	isSafe ret_kind.starts "safe:"
+	plain ret_kind clone
+	if isSafe
+		plain = _str_of (_at ret_kind.data 5) (ret_kind.len - 5)
+	if plain != "unit" and !(_plugin_is_kind plain)
+		fail Error.Decode "manifest.synx: {name}: kind {plain} is unknown"
+	ret _PluginExport (name clone) params ret_kind -1
+
+fn _plugin_type_sign type(u8) -> str
+	if type == _WASM_I32
+		ret "i"
+	if type == _WASM_I64
+		ret "l"
+	if type == _WASM_F32
+		ret "f"
+	if type == _WASM_F64
+		ret "d"
+	ret ""
+
+fn _plugin_signature type(_WasmType):ref -> str
+	out ""
+	for one in type.params
+		out add (_plugin_type_sign one)
+	out add ":"
+	out add (_plugin_type_sign type.result)
+	ret out
+
+// Which function of the host stands behind every one that the module asks for.
+fn:safe _plugin_imports wasm(_Wasm):ref -> list<int>
+	calls(list<int>) []
+	for one:ref in wasm.imports
+		wanted "{one.name} {_plugin_signature (_ref (_at wasm.types.data one.type))}"
+		found -1
+		if one.module == "syndrom"
+			for at, known:ref in _PLUGIN_CALLS
+				if known == wanted
+					found = at
+		if found < 0
+			fail Error.Plugin "the plugin asks for the function {_plugin_plain one.module}.{_plugin_plain one.name}, which the host does not give"
+		calls add found
+	ret calls
+
+fn _plugin_param_sign kind(str):ref -> str
+	if _plugin_is_block kind
+		ret "ii"
+	if kind == "i64" or kind == "u64"
+		ret "l"
+	if kind == "f64"
+		ret "d"
+	if kind == "f32"
+		ret "f"
+	if kind == "unit"
+		ret ""
+	ret "i"
+
+fn:safe _plugin_function wasm(_Wasm):ref name(str):ref signature(str):ref -> int
+	number wasm._find name
+	if number < 0
+		fail Error.Decode "plugin.wasm has no function {name}"
+	if (_plugin_signature (wasm._type_of number)) != signature
+		fail Error.Decode "in plugin.wasm the function {name} does not take what manifest.synx promises"
+	ret number
+
+// The manifest is only a promise: everything that will be called must be there and take what is going to be given.
+fn:safe _plugin_bind wasm(_Wasm):ref exports(list<_PluginExport>):mut hasMain(bool)
+	_plugin_function:pass wasm "$begin" ":"
+	if hasMain
+		_plugin_function:pass wasm "$main" ":i"
+	if exports.len > 0
+		_plugin_function:pass wasm "$take" "i:i"
+		_plugin_function:pass wasm "$free" "i:"
+	for one:mut in exports
+		signature ""
+		for param:ref in one.params
+			signature add (_plugin_param_sign param.kind)
+		signature add ":"
+		if (one.answer.starts "safe:") or (_plugin_is_block one.answer)
+			signature add "i"
+		else
+			signature add (_plugin_param_sign one.answer)
+		one.number = _plugin_function:pass wasm one.name signature
+
+impl Plugin
+	// The names of its functions.
+	fn:pub exports self:ref -> list<str>
+		found(list<str>) []
+		for one:ref in self.exports
+			found add (one.name clone)
+		ret found
+
+	fn:pub has self:ref name(str):ref -> bool
+		ret (self._index name) >= 0
+
+	// False after it has fallen or has broken a rule.
+	fn:pub is_alive self:ref -> bool
+		ret self.over.len == 0
+
+	// Ends the plugin and gives back everything that it has held.
+	fn:pub close self:mut
+		if self.over.len == 0
+			self._end "the program closed it"
+
+	fn _index self:ref name(str):ref -> int
+		for at, one:ref in self.exports
+			if one.name == name
+				ret at
+		ret -1
+
+	fn _end self:mut why(str):ref
+		self.over = why clone
+		self.wasm = _wasm_none
+		self.host.files = []
+		self.host.rules.folders = []
+		self.host.resources = _map_new<str, shared<list<u8>>> 1
+
+	// A new measure of time, steps and output for one call from outside.
+	fn _allow self:mut
+		self.host.steps = self.host.rules.steps
+		self.host.until = _os_now + (self.host.rules.ns min 4000000000000000000)
+		self.host.look = 0
+		self.wasm.spare = 0
+		self.host.talk = _PLUGIN_TALK
+		self.host.trap = ""
+		self.host.code = -1
+		self.host.refused = none
+
+	fn:safe:cut _begin self:mut hasMain(bool)
+		self._allow
+		slots _zeros<u64> 1
+		if self.wasm.start >= 0
+			self._run:pass self.wasm.start slots:mut
+		self._run:pass (self.wasm._find "$begin") slots:mut
+		if hasMain
+			self._run:pass (self.wasm._find "$main") slots:mut
+			code _load slots.data
+			if code != 0
+				self._end "its `main` returned {code}"
+				fail Error.Plugin "plugin `{self.name}`: its `main` returned {code}"
+
+	// Runs a function of the module; the answer is in the first of the arguments.
+	fn:safe:cut _run self:mut number(int) args(list<u64>):mut
+		kept self.wasm.globals clone
+		isDone _wasm_run self.wasm:mut self.host:mut number args.data
+		self.host._end_lines
+		refused self.host.refused take
+		// Whoever says no is done, by itself or by `unreachable`. If something else has stopped it, it has broken a rule.
+		if isDone or (self.wasm.trap == _VM_UNREACHABLE and self.host.code < 0)
+			match refused:own
+				some text
+					// It can be called again. If it said so by a trap, its stack is where it was.
+					if !isDone
+						self.wasm.globals = kept
+						self.wasm.trap = ""
+					fail Error.Convert text
+				none -> pass
+		if isDone
+			ret
+		why self.wasm.trap clone
+		if self.host.code >= 0
+			why = "exited with code {self.host.code}"
+			if self.host.trap.len > 0
+				why = self.host.trap clone
+		elif !(_plugin_is_ours why)
+			why = "trap: {why}"
+		self._end why
+		if _has_tasks
+			_cut_here
+		fail Error.Plugin "plugin `{self.name}` is stopped: {why}"
+
+	// Puts bytes into the memory of the plugin.
+	fn:safe:cut _give self:mut bytes(list<u8>):ref args(list<u64>):mut
+		// Something of its own is there too, so all of the memory would never do; and it counts to 4 GB, not further.
+		if bytes.len >= self.wasm.most
+			fail Error.Range "the value does not fit in the memory of the plugin"
+		place _zeros<u64> 1
+		_store place.data (_cast<u64, int> bytes.len)
+		self._run:pass (self.wasm._find "$take") place:mut
+		at _wasm_low place.data
+		to self.wasm._piece at (_cast<u64, int> bytes.len)
+		if _is_null to
+			ret self._broken:pass
+		_copy_mem to bytes.data bytes.len
+		args._push at
+		args._push (_cast<u64, int> bytes.len)
+
+	fn:cold:safe _broken self:mut
+		self._end "it returned an address outside of its memory"
+		fail Error.Plugin "plugin `{self.name}` is stopped: it returned an address outside of its memory"
+
+	// The bytes of a result, which begins with its size and says whether it is an error.
+	fn:safe:cut _taken self:mut at(u64) -> list<u8>
+		head self.wasm._piece at 16
+		if _is_null head
+			self._broken:pass
+		size _load (_ptr_cast<u64, u8> head)
+		isWrong (_load (_ptr_cast<u64, u8> (_at head 8))) != 0
+		from _null<u8>
+		if size < 4294967296
+			from = self.wasm._piece (at + 16) size
+		if _is_null from
+			self._broken:pass
+		count _cast<int, u64> size
+		if self.wasm.size + count > self.wasm.most + _WASM_PAGE
+			fail Error.Range "the plugin's answer does not fit in the memory given to it"
+		made(list<u8>) []
+		made._reserve count
+		_copy_mem made.data from count
+		made.len = count
+		place _zeros<u64> 1
+		_store place.data at
+		self._run:pass (self.wasm._find "$free") place:mut
+		if isWrong
+			fail Error.Custom (_clean_text made.data made.len)
+		ret made
+
+	fn:safe:cut _ask self:mut name(str):ref values(list<_PluginValue>):ref -> _PluginValue
+		match self._asked:safe name values
+			ok answer -> ret answer
+			err wrong
+				if wrong.code == "TaskCancelled"
+					fail wrong
+				// It may be the plugin that has said this.
+				fail Error (wrong.code clone) (_plugin_quoted wrong.message) none
+
+	fn:safe:cut _asked self:mut name(str):ref values(list<_PluginValue>):ref -> _PluginValue
+		if self.over.len > 0
+			fail Error.Plugin "plugin `{self.name}` is already stopped: {self.over}"
+		index self._index name
+		if index < 0
+			fail Error.Missing "plugin `{self.name}` has no function {name}"
+		found (_ref (_at self.exports.data index)) clone
+		if found.params.len != values.len
+			fail Error.Convert "{name}: wrong number of arguments: expected {found.params.len}, found {values.len}"
+		// First everything that may be refused, and only then what takes memory.
+		ready(list<list<u8>>) []
+		slots(list<u64>) []
+		for at, param:ref in found.params
+			value _ref (_at values.data at)
+			blob(list<u8>) []
+			slot(u64) 0
+			match _plugin_prepare:safe param value blob:mut
+				ok one -> slot = one
+				err wrong -> fail Error (wrong.code clone) "{name}: {param.name}: {wrong.message}" none
+			ready add blob:own
+			slots add slot
+		self._allow
+		args(list<u64>) []
+		for at, param:ref in found.params
+			if _plugin_is_block param.kind
+				self._give:pass (_ref (_at ready.data at)) args:mut
+			else
+				args._push (_load (_at slots.data at))
+		if args.len == 0
+			args._push 0
+		self._run:pass found.number args:mut
+		answer _load args.data
+		kind found.answer clone
+		isSafe kind.starts "safe:"
+		if isSafe
+			kind = _str_of (_at found.answer.data 5) (found.answer.len - 5)
+		if isSafe or (_plugin_is_block kind)
+			bytes self._taken:pass answer
+			room self.wasm.most + _WASM_PAGE - self.wasm.size - bytes.len
+			ret _plugin_value_of:pass kind bytes room
+		if kind == "unit"
+			ret _PluginValue.Nothing
+		ret _PluginValue.Data (_plugin_from_slot:pass kind answer)
+
+	// `n(int) mod.call:safe "area" 3 4`
+	fn:safe:cut _call_data<R:_Data> self:mut name(str):ref values(list<_PluginValue>):take -> R
+		answer self._ask:pass name values
+		match answer:own
+			_PluginValue.Data tree
+				match R._from_data:safe tree
+					ok made -> ret made
+					err wrong -> fail Error.Convert (_plugin_quoted "{name}: {(_bare_error wrong).message}")
+			_ -> pass
+		fail Error.Convert "{name}: the plugin's answer is not what the program expects"
+
+	fn:safe:cut _call_bytes self:mut name(str):ref values(list<_PluginValue>):take -> buf<u8>
+		answer self._ask:pass name values
+		match answer:own
+			_PluginValue.Bytes data -> ret data
+			_ -> pass
+		fail Error.Convert "{name}: the plugin's answer is not a buf<u8>"
+
+	fn:safe:cut _call_unit self:mut name(str):ref values(list<_PluginValue>):take
+		drop (self._ask:pass name values)
+
+// Whether the words are the host's own: those of the machine itself are in English.
+fn _plugin_is_ours why(str):ref -> bool
+	ret why.len > 0 and (why._byte 0) >= 128
+
+// A number the way it is written; nothing for a side without a limit.
+fn _plugin_shown number(option<float>) -> str
+	match number
+		some one
+			if one > -9.0e15 and one < 9.0e15 and (_cast<float, int> (_cast<int, float> one)) == one
+				ret "{_cast<int, float> one}"
+			ret "{one}"
+		none -> ret ""
+
+fn _plugin_float tree(SynxValue):ref -> float
+	match tree
+		SynxValue.Integer one -> ret _cast<float, int> one
+		SynxValue.Float one -> ret one
+		_ -> ret 0.0
+
+fn:safe _plugin_prepare param(_PluginParam):ref value(_PluginValue):ref blob(list<u8>):mut -> u64
+	kind param.kind clone
+	if _plugin_is_block kind
+		blob = _plugin_bytes_of:pass kind value
+		ret 0
+	match value
+		_PluginValue.Data tree
+			if kind != "bool"
+				slot _plugin_number:pass kind tree
+				if param.low.is_some or param.high.is_some
+					number _plugin_float tree
+					// Not a number is outside too: it is not between anything.
+					if !(number >= (param.low or number) and number <= (param.high or number))
+						fail Error.Range "{_plugin_shown (some number)} is outside {_plugin_shown param.low}..{_plugin_shown param.high}"
+				ret slot
+			match tree
+				SynxValue.Bool isSet
+					if isSet
+						ret 1
+					ret 0
+				_ -> pass
+		_ -> pass
+	fail _plugin_wrong_kind kind value

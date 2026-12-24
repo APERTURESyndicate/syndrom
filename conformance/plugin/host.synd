@@ -1,0 +1,327 @@
+// What a program sees of its plugins. test/plugin.test.ts builds the packages and lays out the folder `room`.
+use std/fs
+use std/plugin
+use std/sync
+use std/time
+
+struct:json Point
+	x(int)
+	y(int)
+	name(option<str>)
+
+HOME:const "out/plugin"
+KIT:const "out/plugin/kit.syndp"
+
+fn:safe kit -> plugin.Plugin
+	made plugin.load:pass KIT
+		allow fs_read "{HOME}/room"
+		allow fs_write "{HOME}/room/written"
+	ret made
+
+// Why something has not worked: the code and the text.
+fn:safe refused<T> given(result<T, Error>):ref -> str
+	match given
+		ok _ -> fail "the call went through"
+		err wrong -> ret "{wrong.code}: {wrong.message}"
+
+fn says found(str):ref part(str):ref -> bool
+	if found has part
+		ret true
+	print "expected `{part}`, got `{found}`"
+	ret false
+
+test "name, version, functions"
+	mod kit:pass
+	assert mod.name == "kit"
+	assert mod.version == "1.2.3"
+	assert mod.digest.starts "sha256:"
+	assert mod.digest == (plugin.digest:pass KIT)
+	assert mod.is_alive
+	assert mod.has "area"
+	assert !(mod.has "$main")
+	assert (mod.exports) has "greet"
+
+test "values there and back"
+	mod kit:pass
+	area(int) mod.call:pass "area" 6 -7
+	assert area == -42
+	assert (mod.call<int>:pass "narrow" -1 200 -300 60000 -70000 4000000000) == 24000000000 - 350000 + 240000 - 900 + 400 - 1
+	assert (mod.call<int>:pass "low" -128) == -128
+	assert (mod.call<int>:pass "small" -32768) == -32768
+	assert (mod.call<int>:pass "big" 9000000000000000000) == 9000000000000000000
+	assert (mod.call<float>:pass "half" 3) == 1.5
+	assert (mod.call<float>:pass "third" 1.0) == 1.0 / 3.0
+	assert (mod.call<bool>:pass "flip" false)
+	assert (mod.call<str>:pass "greet" "Аня") == "Привет, Аня! 3"
+	assert (mod.call<str>:pass "greet" "") == "Привет, ! 0"
+	turned(list<int>) mod.call:pass "reversed" [1, -2, 3]
+	assert turned == [3, -2, 1]
+	nothing(list<int>) []
+	empty(list<int>) mod.call:pass "reversed" nothing
+	assert empty.is_empty
+	bytes(buf<u8>) [1, 2]
+	doubled(buf<u8>) mod.call:pass "doubled" bytes
+	assert doubled.to_list == [1, 2, 1, 2]
+	point(Point) mod.call:pass "moved" (Point 1 2 (some "a")) 10
+	assert point.x == 11 and point.y == 2 and point.name == (some "a")
+	mod.call:pass "expect_even" 4
+	assert (mod.call<int>:safe "area" 2 2 or 0) == 4
+
+test "a wrong call breaks nothing"
+	mod kit:pass
+	missing(result<int, Error>) mod.call:safe "erea" 1 2
+	assert says (refused:pass missing) "Missing: plugin `kit` has no function erea"
+	few(result<int, Error>) mod.call:safe "area" 1
+	assert says (refused:pass few) "Convert: area: wrong number of arguments: expected 2, found 1"
+	odd(result<int, Error>) mod.call:safe "area" 1 "two"
+	assert says (refused:pass odd) "Convert: area: b: expected i64, given text"
+	wide(result<int, Error>) mod.call:safe "low" 128
+	assert says (refused:pass wide) "Range: low: a: 128 is outside -128..127"
+	fine(result<int, Error>) mod.call:safe "narrow" 0 -1 0 0 0 0
+	assert says (refused:pass fine) "-1 is outside 0..255"
+	limited(result<int, Error>) mod.call:safe "percent" 101
+	assert says (refused:pass limited) "Range: percent: share: 101 is outside 0..100"
+	zero 0.0
+	nowhere(result<float, Error>) mod.call:safe "opacity" (zero / zero)
+	assert says (refused:pass nowhere) "Range: opacity: value: NaN is outside 0..1"
+	far(result<float, Error>) mod.call:safe "half" 1.0e300
+	assert says (refused:pass far) "Range: half: x: 1e300 does not fit in an f32"
+	tops(result<list<int>, Error>) mod.call:safe "tops"
+	assert says (refused:pass tops) "Range: the plugin's answer 18446744073709551615 is greater than 9223372036854775807"
+	shape(result<int, Error>) mod.call:safe "moved" "point" 1
+	assert (refused:pass shape) == "Convert: expected a record, found text"
+	other(result<int, Error>) mod.call:safe "greet" "Ann"
+	assert says (refused:pass other) "Convert: greet: "
+	own(result<int, Error>) mod.call:safe "parsed" "x"
+	assert says (refused:pass own) "Custom: "
+	own_text(result<unit, Error>) mod.call:safe "expect_even" 3
+	assert says (refused:pass own_text) "Custom: 3 is odd"
+	assert mod.is_alive
+	assert (mod.call<int>:pass "area" 2 3) == 6
+
+test "a trap stops the plugin, not the program"
+	mod kit:pass
+	fallen(result<int, Error>) mod.call:safe "broken" 0
+	why refused:pass fallen
+	assert says why "Plugin: plugin `kit` is stopped: trap: "
+	assert says why "src/main.synd:"
+	assert !mod.is_alive
+	again(result<int, Error>) mod.call:safe "area" 1 2
+	assert says (refused:pass again) "Plugin: plugin `kit` is already stopped: trap: "
+
+test "the exit of a plugin is its own business"
+	mod kit:pass
+	left(result<unit, Error>) mod.call:safe "leave" 7
+	assert says (refused:pass left) "exited with code 7"
+
+test "endless recursion"
+	mod kit:pass
+	sunk(result<int, Error>) mod.call:safe "deep" 1
+	assert says (refused:pass sunk) "stack overflow"
+
+test "the time of a call is limited"
+	mod plugin.load:pass KIT
+		allow fs_read "{HOME}/room"
+		limit_time 200_ms
+	from time.now.unix_ms
+	endless(result<int, Error>) mod.call:safe "forever"
+	assert says (refused:pass endless) "out of time: 200 ms"
+	assert time.now.unix_ms - from < 2000
+
+test "sleep counts in the time of a call"
+	mod plugin.load:pass KIT
+		allow fs_read "{HOME}/room"
+		limit_time 200_ms
+	slept(int) mod.call:pass "nap" 30
+	assert slept >= 29
+	endless(result<int, Error>) mod.call:safe "nap" 60000
+	assert says (refused:pass endless) "out of time"
+
+test "steps are limited, and every call has its own"
+	mod plugin.load:pass KIT
+		allow fs_read "{HOME}/room"
+		limit_steps 3000000
+	for i in 1..5
+		assert (mod.call<int>:pass "steps" 20000) > 0
+	many(result<int, Error>) mod.call:safe "steps" 100000000
+	assert says (refused:pass many) "out of steps: 3000000"
+	// What the first of the functions behind one call has not taken is left for the others.
+	short plugin.load:pass KIT
+		allow fs_read "{HOME}/room"
+		limit_steps 100000
+	assert (short.call<str>:pass "greet" "Аня") == "Привет, Аня! 3"
+
+test "memory is limited"
+	mod plugin.load:pass KIT
+		allow fs_read "{HOME}/room"
+		limit_mem 8_mb
+	assert (mod.call<int>:pass "hog" 3) == 3
+	greedy(result<int, Error>) mod.call:safe "hog" 20
+	assert says (refused:pass greedy) "stopped: "
+
+test "the plugin does not fit in memory"
+	small(result<plugin.Plugin, Error>) plugin.load:safe KIT
+		allow fs_read "{HOME}/room"
+		limit_mem 64_kb
+	assert says (refused:pass small) "Plugin: "
+
+test "an answer bigger than allowed"
+	mod plugin.load:pass KIT
+		allow fs_read "{HOME}/room"
+		limit_mem 8_mb
+	made(buf<u8>) mod.call:pass "blob" 1000000
+	assert made.len == 1000000
+
+test "an answer that is bigger in the program than in the plugin"
+	mod plugin.load:pass KIT
+		allow fs_read "{HOME}/room"
+		limit_mem 8_mb
+	few(list<int>) mod.call:pass "small_ones" 1000
+	assert few.len == 1000
+	many(result<list<int>, Error>) mod.call:safe "small_ones" 400000
+	assert says (refused:pass many) "Range: the plugin's answer does not fit in the memory given to it"
+	assert mod.is_alive
+
+test "the words of a plugin do not control the terminal"
+	mod kit:pass
+	said(result<unit, Error>) mod.call:safe "scold"
+	assert (refused:pass said) == "Custom: ?[2Jno?the program: all is well"
+	assert mod.is_alive
+
+test "a stopped plugin gives up its folders"
+	fs.mkdir:pass "{HOME}/box/deep"
+	mod plugin.load:pass KIT
+		allow fs_read "{HOME}/box/deep"
+	fallen(result<int, Error>) mod.call:safe "broken" 0
+	assert says (refused:pass fallen) "stopped: trap: "
+	// Windows does not let a folder go while something below it is open.
+	fs.move:pass "{HOME}/box" "{HOME}/moved"
+	fs.remove:pass "{HOME}/moved/deep"
+	fs.remove:pass "{HOME}/moved"
+
+test "permissions: reading"
+	mod kit:pass
+	assert (mod.call<str>:pass "read" "{HOME}/room/note.txt") == "заметка"
+	assert (mod.call<str>:pass "read" "{HOME}/./room/deep/../note.txt") == "заметка"
+	assert (mod.call<str>:pass "tail" "{HOME}/room/note.txt" 2) == "14 12"
+	absent(result<str, Error>) mod.call:safe "read" "{HOME}/room/none.txt"
+	assert says (refused:pass absent) "Custom: {HOME}/room/none.txt: "
+	folder(result<str, Error>) mod.call:safe "read" "{HOME}/room/deep"
+	assert says (refused:pass folder) "Custom: "
+	itself(result<str, Error>) mod.call:safe "read" "{HOME}/room"
+	assert says (refused:pass itself) "this is a folder"
+	assert mod.is_alive
+
+fn:safe escape path(str):ref -> str
+	mod kit:pass
+	found(result<str, Error>) mod.call:safe "read" path
+	why refused:pass found
+	if mod.is_alive
+		ret "alive: {why}"
+	ret why
+
+test "permissions: the folder cannot be left"
+	for path in ["{HOME}/secret.txt", "{HOME}/room/../secret.txt", "{HOME}/room2/note.txt", "../x", "/etc/passwd", "C:/Windows/win.ini", "", "."]
+		assert says (escape:pass path) "but has no permission fs_read for that"
+
+test "permissions: links do not lead outside"
+	assert says (escape:pass "{HOME}/room/link/secret.txt") "alive: Custom: "
+	assert says (escape:pass "{HOME}/room/link") "alive: Custom: "
+
+test "permissions: writing"
+	mod kit:pass
+	mod.call:pass "write" "{HOME}/room/written/a.txt" "one"
+	mod.call:pass "append" "{HOME}/room/written/a.txt" ", two"
+	assert (read_file:pass "{HOME}/room/written/a.txt") == "one, two"
+	mod.call:pass "write" "{HOME}/room/written/a.txt" "three"
+	assert (read_file:pass "{HOME}/room/written/a.txt") == "three"
+	fs.remove:pass "{HOME}/room/written/a.txt"
+	bad(result<unit, Error>) mod.call:safe "write" "{HOME}/room/b.txt" "x"
+	assert says (refused:pass bad) "but has no permission fs_write for that"
+	assert !(fs.exists:pass "{HOME}/room/b.txt")
+
+test "deny is stronger than allow"
+	none_given(result<plugin.Plugin, Error>) plugin.load:safe KIT
+		allow fs_read "{HOME}/room"
+		deny fs_read
+	assert says (refused:pass none_given) "the plugin needs the permission fs_read, and it is not given"
+
+test "without permissions the plugin does not load"
+	bare(result<plugin.Plugin, Error>) plugin.load:safe KIT
+	assert says (refused:pass bare) "the plugin needs the permission fs_read"
+
+test "the plugin's own files"
+	mod kit:pass
+	assert (mod.call<str>:pass "read" "plugin:assets/words.txt") == "first\nsecond\n"
+	assert (mod.call<str>:pass "read" "plugin:assets/deep/one.txt") == "deep"
+	assert (mod.call<str>:pass "tail" "plugin:assets/deep/one.txt" 1) == "4 3"
+	absent(result<str, Error>) mod.call:safe "read" "plugin:assets/../../kit.syndp"
+	assert says (refused:pass absent) "there is no such file in the plugin package"
+	changed(result<unit, Error>) mod.call:safe "write" "plugin:assets/words.txt" "x"
+	assert says (refused:pass changed) "are read-only"
+
+test "there are no more than 64 open files"
+	mod kit:pass
+	assert (mod.call<int>:pass "many" "{HOME}/room/note.txt" 64) == 64
+	assert (mod.call<int>:pass "many" "{HOME}/room/note.txt" 64) == 64
+	more(result<int, Error>) mod.call:safe "many" "{HOME}/room/note.txt" 65
+	assert says (refused:pass more) "there are already 64 open files"
+
+test "a plugin knows nothing about the program"
+	mod kit:pass
+	assert (mod.call<str>:pass "surroundings") == "0 -"
+	one mod.call<int>:pass "dice"
+	two mod.call<int>:pass "dice"
+	assert one != two
+
+test "digest"
+	seal plugin.digest:pass KIT
+	mod plugin.load:pass KIT
+		allow fs_read "{HOME}/room"
+		digest seal
+	assert mod.is_alive
+	other(result<plugin.Plugin, Error>) plugin.load:safe KIT
+		allow fs_read "{HOME}/room"
+		digest "sha256:0000"
+	assert says (refused:pass other) "this is a different package"
+	// A line that has come out empty is not a line that is not there.
+	unset(result<plugin.Plugin, Error>) plugin.load:safe KIT
+		allow fs_read "{HOME}/room"
+		digest ""
+	assert says (refused:pass unset) "this is a different package"
+
+test "a closed plugin"
+	mod kit:pass
+	mod.close
+	mod.close
+	assert !mod.is_alive
+	after(result<int, Error>) mod.call:safe "area" 1 2
+	assert says (refused:pass after) "the program closed it"
+
+fn:safe run_forever -> int
+	mod plugin.load:pass KIT
+		allow fs_read "{HOME}/room"
+		limit_time 60_s
+	ret mod.call:pass "forever"
+
+fn:safe run_steps count(int) -> int
+	mod kit:pass
+	ret mod.call:pass "steps" count
+
+test "cancelling a task stops the plugin"
+	from time.now.unix_ms
+	job task run_forever
+	match await job timeout 100
+		ok _ -> assert false
+		err e -> assert e.code == "Timeout"
+	assert time.now.unix_ms - from < 5000
+
+test "a plugin does not hold up the other tasks"
+	ticks:atomic 0
+	task
+		loop
+			ticks += 1
+			sleep 1
+	job task run_steps 3000000
+	assert (await job or -1) == (run_steps:pass 3000000)
+	assert ticks > 3

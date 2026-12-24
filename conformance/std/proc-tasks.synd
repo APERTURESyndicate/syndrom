@@ -1,0 +1,143 @@
+use std/proc
+use std/fs
+use std/time
+
+// Waiting for another program holds only the task that waits.
+
+// The library does not tell the system, but its paths do.
+fn is_windows -> bool
+	ret (fs.join ["a", "b"]) == "a\\b"
+
+fn waiter -> str
+	if is_windows
+		ret "ping"
+	ret "sleep"
+
+// `ping` waits a second between two tries.
+fn seconds count(int) -> list<str>
+	if is_windows
+		ret ["-n", "{count + 1}", "127.0.0.1"]
+	ret ["{count}"]
+
+fn:safe waits count(int) -> int
+	found proc.run:pass:safe waiter (seconds count)
+	ret found.code
+
+fn:safe held ids(chan<int>):own
+	child proc.spawn:pass:safe waiter (seconds 30)
+	ids send:pass:safe (child id)
+	drop (child wait:pass:safe)
+
+fn is_running id(int) -> bool
+	if !is_windows
+		if fs.exists:safe "/proc/self" or false
+			ret fs.exists:safe "/proc/{id}" or true
+		// A signal that does nothing.
+		match proc.shell:safe "kill -0 {id}"
+			ok asked -> ret asked.code == 0
+			err _ -> ret true
+	match proc.shell:safe "tasklist /NH /FI \"PID eq {id}\""
+		ok found -> ret found.out.lower has "ping"
+		err _ -> ret false
+
+test "the other tasks run while a program works"
+	sw time.start
+	a task waits 1
+	b task waits 1
+	c task waits 1
+	ticks 0
+	while ticks < 20
+		sleep 10
+		ticks += 1
+	// Twenty steps take a fifth of a second, each of the programs a whole one.
+	assert sw.elapsed_ms < 900.0
+	assert (await a or -1) == 0
+	assert (await b or -1) == 0
+	assert (await c or -1) == 0
+	assert sw.elapsed_ms < 2500.0
+
+test "cancelling a task stops the program"
+	ids chan<int>
+	sw time.start
+	job task held (ids clone)
+	id ids recv:pass:safe
+	assert id > 0
+	assert (is_running id)
+	match await job timeout 50
+		ok _ -> assert false
+		err e -> assert e.code == "Timeout"
+	assert !(is_running id)
+	assert sw.elapsed_ms < 10000.0
+
+test "cancelling in the middle of a start and in the middle of run"
+	i 0
+	while i < 8
+		job task waits 30
+		match await job timeout (i * 3)
+			ok _ -> assert false
+			err e -> assert e.code == "Timeout"
+		i += 1
+
+test "the lines of a spawned program arrive while other tasks run"
+	program "cat"
+	args(list<str>) []
+	if is_windows
+		program = "bun"
+		args = ["-e", raw "process.stdin.pipe(process.stdout)"]
+	child proc.spawn:pass:safe program args
+	heard:atomic 0
+	task
+		loop
+			heard += 1
+			sleep 0
+	child write:pass:safe "one\n"
+	assert (child read_line:pass:safe) == "one"
+	child write:pass:safe "two\n"
+	assert (child read_line:pass:safe) == "two"
+	assert (child wait:pass:safe) == 0
+	assert heard > 1
+
+test "its own time limit"
+	o proc.options
+	o.timeout = 100_ms
+	ticks task waits 0
+	match proc.run:safe waiter (seconds 30) o
+		ok _ -> assert false
+		err e -> assert e.message has "did not finish"
+	assert (await ticks or -1) == 0
+
+fn:safe echo_of number(int) -> int
+	found proc.shell:pass:safe "echo {number}&& exit {number}"
+	if found.out.trim != "{number}"
+		ret -1
+	ret found.code
+
+test "many programs at once"
+	jobs(list<task<result<int, Error>>>) []
+	for i in 1..32
+		jobs add (task echo_of i)
+	sum 0
+	for job in jobs:own
+		sum += await job or -1000
+	assert sum == 528
+
+fn:safe hear seen(chan<int>):own
+	child proc.spawn:pass:safe waiter (seconds 30)
+	seen send:pass:safe (child id)
+	loop
+		drop (child read_line:pass:safe)
+
+test "cancelling during a read leaves neither programs nor open files"
+	if is_windows
+		ret
+	seen chan<int>
+	before 0
+	for round in 0..20
+		job task hear (seen clone)
+		id seen recv:pass:safe
+		assert (await job timeout (round % 4)).is_err
+		assert !(is_running id)
+		if round == 0
+			before = (fs.list:pass:safe "/dev/fd").len
+	// Meanwhile one more thread may have come with files of its own, but a lost file of every round would be twenty.
+	assert (fs.list:pass:safe "/dev/fd").len < before + 20

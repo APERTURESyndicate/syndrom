@@ -1,0 +1,240 @@
+// Operators: both sides are brought to one type, a literal takes the type of the other side.
+use diag
+use wide
+use parse/ast
+use sema/defs as d
+use sema/hir
+use sema/program as p
+use sema/types as t
+use check/calls
+use check/cx
+use check/results
+use check/values
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+struct Sides
+	left(hir.Hir)
+	right(hir.Hir)
+
+fn method_of op(ast.BinaryOp) -> str
+	match op
+		ast.BinaryOp.Add -> ret "_add"
+		ast.BinaryOp.Sub -> ret "_sub"
+		ast.BinaryOp.Mul -> ret "_mul"
+		ast.BinaryOp.Div -> ret "_div"
+		ast.BinaryOp.Rem -> ret "_rem"
+		_ -> ret ""
+
+fn:pub unary s(p.Program):mut op(ast.UnaryOp) arg(ast.Expr) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	if op == ast.UnaryOp.Not
+		inner values.condition:pass s:mut arg "the operand of `!`"
+		ret ok (hir.make (hir.HirKind.Not (shared inner:own)) t.Type.Bool span)
+	found p.expr:pass s:mut arg want
+	place cx.bare s:mut found:own
+	type place.type clone
+	if (t.is_error type)
+		ret err (diag.quiet span)
+	if (t.adt_id type).is_some and (calls.has_method s:mut type "_neg")
+		ret method s:mut "_neg" place:own [] span
+	if !(cx.is_numeric s:mut type)
+		ret err (bad_operand s "-" place)
+	match type
+		t.Type.Int _ isSigned
+			if !isSigned
+				ret err (wrong "E2101" span "`{cx.show s type}` has no sign: `-` cannot be applied")
+		_ -> pass
+	value cx.take:pass s:mut place:own
+	ret ok (hir.make (hir.HirKind.Negate (shared value:own)) type:own span)
+
+fn method s(p.Program):mut name(str) receiver(hir.Hir):own args(list<calls.CallArg>):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	site calls.plain_site name args:own span
+	site.receiver = some (calls.Receiver receiver:own "")
+	ret calls.call_method s:mut site:own span
+
+fn bad_operand s(p.Program) op(str) it(hir.Hir) -> diag.Wrong
+	match (cx.reject_wrapped s it "`{op}` needs the value itself")
+		err failed -> ret failed clone
+		_ -> pass
+	type t.deref_type it.type
+	advice ""
+	if op == "+" and (t.is_str type)
+		advice = "; interpolation joins texts: \"{{a}}{{b}}\""
+	if op == "+" and (t.is_adt type t.Lang.List)
+		advice = "; `add` appends to a list: `xs add 5` or `xs add ys:own`"
+	ret wrong "E2101" it.span "`{op}` works with numbers, but this is `{cx.show s type}`{advice}"
+
+fn side s(p.Program):mut it(ast.Expr) want(option<t.Type>) -> result<hir.Hir, diag.Wrong>
+	found p.expr:pass s:mut it want
+	ret ok (cx.bare s:mut found:own)
+
+fn pair s(p.Program):mut left(ast.Expr) right(ast.Expr) want(option<t.Type>) -> result<Sides, diag.Wrong>
+	isLeftFree calls.is_flexible left
+	if isLeftFree and !(calls.is_flexible right)
+		second side:pass s:mut right want
+		first side:pass s:mut left (some (second.type clone))
+		ret ok (Sides first:own second:own)
+	wish want clone
+	if isLeftFree and want.is_none and ((values.has_float left) or (values.has_float right))
+		wish = some (t.float_type)
+	first side:pass s:mut left wish
+	second side:pass s:mut right (some (first.type clone))
+	ret ok (Sides first:own second:own)
+
+// Brings two numbers to the wider of their types.
+fn join s(p.Program):mut left(hir.Hir):own right(hir.Hir):own op(str) span(diag.Span) -> result<Sides, diag.Wrong>
+	if left.type == right.type
+		a cx.take:pass s:mut left:own
+		b cx.take:pass s:mut right:own
+		ret ok (Sides a:own b:own)
+	isNumbers (cx.is_numeric s:mut left.type) and (cx.is_numeric s:mut right.type)
+	isAlike is_same_kind left.type right.type
+	if isNumbers and isAlike
+		if (is_wider right.type left.type)
+			a cx.fit:pass s:mut left:own right.type "`{op}`"
+			b cx.take:pass s:mut right:own
+			ret ok (Sides a:own b:own)
+		if (is_wider left.type right.type)
+			b cx.fit:pass s:mut right:own left.type "`{op}`"
+			a cx.take:pass s:mut left:own
+			ret ok (Sides a:own b:own)
+	advice cx.twins s left.type right.type
+	if isNumbers and !isAlike
+		advice = "; convert the integer explicitly: {cx.to_float right.type}"
+		if (t.is_float left.type)
+			advice = "; convert the integer explicitly: {cx.to_float left.type}"
+	ret err (wrong "E2101" span "`{op}` works with values of one type, but this is `{cx.show s left.type}` and `{cx.show s right.type}`{advice}")
+
+fn is_same_kind a(t.Type) b(t.Type) -> bool
+	ret ((t.is_int a) and (t.is_int b)) or ((t.is_float a) and (t.is_float b)) or ((t.is_param a) and (t.is_param b))
+
+fn is_wider to(t.Type) from(t.Type) -> bool
+	match to
+		t.Type.Float bits
+			match from
+				t.Type.Float less -> ret bits > less
+				_ -> ret false
+		t.Type.Int bits isSigned
+			match from
+				t.Type.Int less isBelow -> ret bits > less and (isSigned or !isBelow)
+				_ -> ret false
+		_ -> ret false
+
+fn:pub binary s(p.Program):mut op(ast.BinaryOp) left(shared<ast.Expr>) right(shared<ast.Expr>) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	match op
+		ast.BinaryOp.And
+			first values.condition:pass s:mut left "an operand of `and`"
+			second values.condition:pass s:mut right "an operand of `and`"
+			ret ok (hir.make (hir.HirKind.Both (shared first:own) (shared second:own)) t.Type.Bool span)
+		ast.BinaryOp.Or -> ret results.or_else s:mut left right want span
+		ast.BinaryOp.Has -> ret by_word s:mut "has" left right span
+		ast.BinaryOp.Starts -> ret by_word s:mut "starts" left right span
+		ast.BinaryOp.Ends -> ret by_word s:mut "ends" left right span
+		ast.BinaryOp.Matches -> ret by_word s:mut "matches" left right span
+		ast.BinaryOp.HasNot
+			found by_word:pass s:mut "has" left right span
+			ret ok (hir.make (hir.HirKind.Not (shared found:own)) t.Type.Bool span)
+		_ -> pass
+	if (method_of op) == ""
+		ret compare s:mut op left right span
+	wish(option<t.Type>) none
+	match want
+		some type
+			if (cx.is_numeric s:mut (t.deref_type type))
+				wish = some (t.deref_type type)
+		none -> pass
+	sides pair:pass s:mut left right wish
+	if (t.is_error sides.left.type) or (t.is_error sides.right.type)
+		ret err (diag.quiet span)
+	match sides:own
+		Sides a b -> ret math s:mut op a:own b:own span
+
+fn by_word s(p.Program):mut name(str) left(shared<ast.Expr>) right(shared<ast.Expr>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	receiver p.expr:pass s:mut left none
+	arg calls.split_mark (ast.Arg none (right clone))
+	ret method s:mut name receiver:own [arg:own] span
+
+fn:pub math s(p.Program):mut op(ast.BinaryOp) left(hir.Hir):own right(hir.Hir):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	name method_of op
+	if (t.adt_id left.type).is_some and (calls.has_method s:mut left.type name)
+		ret method s:mut name left:own [(calls.given right:own)] span
+	if op == ast.BinaryOp.Mul and (cx.is_numeric s:mut left.type) and (scales s:mut right.type)
+		ret scaled s:mut left:own right:own span
+	word ast.op_text op
+	if !(cx.is_numeric s:mut left.type)
+		ret err (bad_operand s word left)
+	if !(cx.is_numeric s:mut right.type)
+		ret err (bad_operand s word right)
+	sides join:pass s:mut left:own right:own word span
+	type sides.left.type clone
+	match sides:own
+		Sides a b -> ret ok (hir.make (hir.HirKind.Math op (shared a:own) (shared b:own) false) type:own span)
+
+// Whether a number may stand on either side of its `*`, as with vectors.
+fn scales s(p.Program):mut type(t.Type) -> bool
+	if (t.adt_id type).is_none
+		ret false
+	for one:ref in (calls.methods_named s:mut type "_mul")
+		match one.params.(1)
+			some by
+				if (cx.is_numeric s:mut by.type)
+					ret true
+			none -> pass
+	ret false
+
+// `2.0 * v` is `v * 2.0`, but what stands on the left is still computed first.
+fn scaled s(p.Program):mut left(hir.Hir):own right(hir.Hir):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	op ast.BinaryOp.Mul
+	if (cx.is_shader s) or (is_literal left)
+		ret math s:mut op right:own left:own span
+	by cx.hidden s:mut "by" (left.type clone) span
+	init cx.let_of by (cx.take:pass s:mut left:own) span
+	value math:pass s:mut op right:own (cx.read_local s:mut by span) span
+	ret ok (cx.block_of [init:own] (some value:own) span)
+
+fn is_literal it(hir.Hir) -> bool
+	match it.kind
+		hir.HirKind.Int _ -> ret true
+		hir.HirKind.Float _ -> ret true
+		_ -> ret false
+
+fn is_plain s(p.Program):mut type(t.Type) isEquality(bool) -> bool
+	ret (cx.is_numeric s:mut type) or (isEquality and (t.is_bool type))
+
+fn compare s(p.Program):mut op(ast.BinaryOp) leftExpr(ast.Expr) rightExpr(ast.Expr) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	match (pair:pass s:mut leftExpr rightExpr none)
+		Sides left right -> ret compared s:mut op left:own right:own span
+
+fn compared s(p.Program):mut op(ast.BinaryOp) left(hir.Hir):own right(hir.Hir):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	if (t.is_error left.type) or (t.is_error right.type)
+		ret err (diag.quiet span)
+	word ast.op_text op
+	isEquality op == ast.BinaryOp.Eq or op == ast.BinaryOp.Ne
+	if (is_plain s:mut left.type isEquality) and (is_plain s:mut right.type isEquality)
+		match (join:pass s:mut left:own right:own word span)
+			Sides a b -> ret ok (hir.make (hir.HirKind.Compare op (shared a:own) (shared b:own)) t.Type.Bool span)
+	if left.type != right.type
+		cx.reject_wrapped:pass s left "`{word}` needs the value itself"
+		cx.reject_wrapped:pass s right "`{word}` needs the value itself"
+		join:pass s:mut (hir.copy left) (hir.copy right) word span
+	lang "ord"
+	made "cmp"
+	if isEquality
+		lang = "eq"
+		made = "eq"
+	if (t.is_unit left.type)
+		ret err (wrong "E2101" span "`{word}` cannot be applied: `unit` values cannot be compared")
+	if !(cx.has s:mut left.type lang)
+		name (d.trait_at s.defs (d.lang_trait s.defs lang)).name clone
+		ret err (wrong "E2101" span "`{word}` cannot be applied: `{cx.show s left.type}` does not implement `{name}`{calls.bound_advice s left.type name}")
+	id d.lang_method s.defs lang made
+	type left.type clone
+	given [(cx.look s:mut left:own)]
+	given add (cx.look s:mut right:own)
+	call hir.make (hir.HirKind.Call id [type:own] given:own) ((d.fn_at s.defs id).gives clone) span
+	if op == ast.BinaryOp.Eq
+		ret ok call:own
+	if op == ast.BinaryOp.Ne
+		ret ok (hir.make (hir.HirKind.Not (shared call:own)) t.Type.Bool span)
+	ret ok (hir.make (hir.HirKind.Compare op (shared call:own) (shared (cx.int_at 0 span))) t.Type.Bool span)

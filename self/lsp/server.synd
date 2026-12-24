@@ -1,0 +1,290 @@
+// The language server: `synd lsp` speaks with an editor over standard input and output.
+use std/io
+use std/json
+use std/time
+use driver/library as lib
+use lsp/complete
+use lsp/desk
+use lsp/meaning
+use lsp/rename
+use lsp/signature
+use lsp/texts
+use lsp/tokens
+use lsp/positions
+use lsp/wire
+
+// The check waits until nobody has typed for so long, in milliseconds.
+PAUSE(int):const 200
+
+NO_JSON(int):const -32700
+NO_REQUEST(int):const -32600
+NO_METHOD(int):const -32601
+NO_PARAMS(int):const -32602
+NOT_READY(int):const -32002
+// The question is right, but the answer is no.
+REFUSED(int):const -32803
+
+enum:copy Phase
+	New
+	Ready
+	Closing
+
+struct Server
+	desk(desk.Desk)
+	phase(Phase)
+	// Since the last change of a text.
+	quiet(time.Stopwatch)
+	isUrgent(bool)
+	isOver(bool)
+
+// JSON with ' in place of ".
+ABILITIES:const "'textDocumentSync':{{'openClose':true,'change':2}},'hoverProvider':true,'definitionProvider':true,'referencesProvider':true,'renameProvider':{{'prepareProvider':true}},'documentSymbolProvider':true,'documentFormattingProvider':true,'completionProvider':{{'triggerCharacters':['.',' ',':']}},'signatureHelpProvider':{{'triggerCharacters':[' ','(']}}"
+
+fn text_in it(JsonValue) path(str) -> option<str>
+	match it at path
+		some value
+			match value.as_text
+				some text -> ret some (text clone)
+				none -> pass
+		none -> pass
+	ret none
+
+fn int_in it(JsonValue) path(str) -> option<int>
+	match it at path
+		some value -> ret value.as_int
+		none -> ret none
+
+fn place_in it(JsonValue) path(str) -> option<positions.Place>
+	line int_in it "{path}.line" or -1
+	character int_in it "{path}.character" or -1
+	if line < 0 or character < 0
+		ret none
+	ret some (positions.Place line character)
+
+// The first counting of columns that both sides know, as the editor prefers them.
+fn choose_encoding params(JsonValue) -> positions.Encoding
+	match params at "capabilities.general.positionEncodings"
+		some value
+			match value.as_list
+				some names
+					for name:ref in names
+						match name.as_text
+							some text
+								if text == "utf-8"
+									ret positions.Encoding.Utf8
+								if text == "utf-16"
+									ret positions.Encoding.Utf16
+							none -> pass
+				none -> pass
+		none -> pass
+	ret positions.Encoding.Utf16
+
+fn begin s(Server):mut id(str) params(JsonValue)
+	s.phase = Phase.Ready
+	s.desk.encoding = choose_encoding params
+	name "utf-16"
+	if s.desk.encoding == positions.Encoding.Utf8
+		name = "utf-8"
+	names(str) tokens.legend
+	kinds "\"{(names split " ") join "\",\""}\""
+	colours "\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[{kinds}],\"tokenModifiers\":[]}},\"full\":true}}"
+	able "\"positionEncoding\":\"{name}\",{ABILITIES replace "'" "\""},{colours}"
+	wire.answer id "{{\"capabilities\":{{{able}}},\"serverInfo\":{{\"name\":\"synd\",\"version\":\"1.0.0\"}}}}"
+
+// A new text, or a piece of it with the place that it is put in.
+fn changed_text s(Server) before(str) params(JsonValue) -> str
+	source before clone
+	match params at "contentChanges"
+		some value
+			match value.as_list
+				some changes
+					for one:ref in changes
+						put text_in one "text" or ""
+						match (place_in one "range.start")
+							some start
+								text positions.new_text (source clone)
+								from positions.offset_at text start s.desk.encoding
+								to (positions.offset_at text (place_in one "range.end" or start) s.desk.encoding) max from
+								source = "{source.cut 0 from or ""}{put}{source.cut to source.bytes or ""}"
+							none -> source = put:own
+				none -> pass
+		none -> pass
+	ret source
+
+fn wait_anew s(Server):mut
+	s.quiet restart
+
+fn hear s(Server):mut method(str) params(JsonValue)
+	uri text_in params "textDocument.uri" or ""
+	match method
+		"textDocument/didOpen"
+			match (text_in params "textDocument.text")
+				some text
+					language text_in params "textDocument.languageId" or ""
+					version int_in params "textDocument.version" or 0
+					desk.open s.desk:mut uri text version (uri ends ".synd" or language == "syndrom")
+					s.isUrgent = true
+				none -> pass
+		"textDocument/didChange"
+			key desk.key_of_uri s.desk uri
+			match s.desk.documents get_clone key
+				some doc
+					version int_in params "textDocument.version" or (doc.version + 1)
+					desk.change s.desk:mut key (changed_text s doc.text.source params) version
+					s.isUrgent = false
+					wait_anew s:mut
+				none -> pass
+		"textDocument/didClose" -> desk.close s.desk:mut (desk.key_of_uri s.desk uri)
+		"workspace/didChangeWatchedFiles" -> desk.touch_all s.desk:mut
+		_ -> pass
+
+fn is_known method(str) -> bool
+	names "hover definition references rename prepareRename completion signatureHelp documentSymbol formatting semanticTokens/full"
+	if !(method starts "textDocument/")
+		ret false
+	ret (names split " ") has (method replace "textDocument/" "")
+
+// Questions about names go to the program that the file belongs to.
+fn ask_program s(Server):mut method(str) doc(desk.Document) params(JsonValue) -> result<str, rename.Refusal>
+	desk.settle s.desk:mut
+	at desk.home_of s.desk doc.key
+	if at < 0
+		ret ok "null"
+	desk.freshen s.desk:mut at (method == "rename")
+	known desk.taken s.desk:mut at
+	good(option<desk.Good>) known.good take
+	made(result<str, rename.Refusal>) ok "null"
+	match good:own
+		some found
+			inner found:own
+			made = answer_with s:mut method doc params known.entry known.isBroken inner:mut
+			known.good = some inner:own
+		none -> pass
+	desk.bring_back s.desk:mut at known:own
+	ret made
+
+fn answer_with s(Server):mut method(str) doc(desk.Document) params(JsonValue) entry(str) isBroken(bool) good(desk.Good):mut -> result<str, rename.Refusal>
+	if method == "semanticTokens/full"
+		ret ok (tokens.tokens good:mut doc s.desk.encoding)
+	offset 0
+	match (place_in params "position")
+		some place -> offset = positions.offset_at doc.text place s.desk.encoding
+		none -> ret err (rename.Refusal "the request has no position")
+	match method
+		"completion"
+			isBySpace (text_in params "context.triggerCharacter" or "") == " "
+			ret ok (complete.completion s.desk good:mut doc offset isBySpace)
+		"signatureHelp" -> ret ok (signature.signature good:mut doc offset)
+		_ -> pass
+	if method == "rename" and isBroken
+		ret err (rename.Refusal "the program has errors, and some of the names would stay old: fix the errors first")
+	match (meaning.meaning_under good:mut doc offset)
+		some found
+			match method
+				"hover" -> ret ok (meaning.hover s.desk good:mut found doc offset)
+				"definition" -> ret ok (meaning.definition s.desk good:mut found)
+				"references"
+					hasDeclaration true
+					match params at "context.includeDeclaration"
+						some value -> hasDeclaration = value.as_bool or true
+						none -> pass
+					ret ok (meaning.references s.desk good:mut found hasDeclaration)
+				"prepareRename" -> ret rename.prepare s.desk good:mut found doc offset
+				"rename" -> ret rename.rename s.desk:mut entry good:mut found (text_in params "newName" or "")
+				_ -> ret ok "null"
+		none
+			if method == "rename"
+				ret err (rename.Refusal "there is no name here that can be changed")
+			ret ok "null"
+
+fn answer s(Server):mut method(str) id(str) params(JsonValue)
+	if !(is_known method)
+		wire.refuse id NO_METHOD "synd does not know the request `{method}`"
+		ret
+	uri text_in params "textDocument.uri" or ""
+	if uri.is_empty
+		wire.refuse id NO_PARAMS "the request has no textDocument.uri"
+		ret
+	match s.desk.documents get_clone (desk.key_of_uri s.desk uri)
+		some doc
+			short method replace "textDocument/" ""
+			match short
+				"documentSymbol" -> wire.answer id (texts.symbols doc s.desk.encoding)
+				"formatting" -> wire.answer id (texts.formatted doc s.desk.encoding)
+				_
+					match (ask_program s:mut short doc params)
+						ok result_ -> wire.answer id result_
+						err why -> wire.refuse id REFUSED why.why
+		none -> wire.answer id "null"
+
+fn receive s(Server):mut message(JsonValue)
+	id ""
+	match message get "id"
+		some value -> id = "{value}"
+		none -> pass
+	params message get "params" or JsonValue.Null
+	match (text_in message "method")
+		some method
+			if method == "exit"
+				s.isOver = true
+			elif id.is_empty
+				if s.phase == Phase.Ready
+					hear s:mut method params
+			elif s.phase == Phase.Closing
+				wire.refuse id NO_REQUEST "the server is already stopped"
+			elif method == "initialize"
+				if s.phase == Phase.New
+					begin s:mut id params
+				else
+					wire.refuse id NO_REQUEST "`initialize` was already sent"
+			elif s.phase == Phase.New
+				wire.refuse id NOT_READY "`initialize` is needed first"
+			elif method == "shutdown"
+				s.phase = Phase.Closing
+				wire.answer id "null"
+			else
+				answer s:mut method id params
+		none
+			// An answer to a question of ours has no method; the server asks nothing that it waits for.
+			if !(message has "result") and !(message has "error")
+				if id.is_empty
+					id = "null"
+				wire.refuse id NO_REQUEST "the message has no method"
+
+fn take_message s(Server):mut
+	match wire.receive
+		wire.Arrived.Over -> s.isOver = true
+		wire.Arrived.Damaged why -> wire.refuse "null" NO_JSON why
+		wire.Arrived.Message text
+			match json.parse:safe text
+				ok message -> receive s:mut message
+				err why -> wire.refuse "null" NO_JSON "{why}"
+
+fn send_news s(Server):mut
+	for params:ref in s.desk.outbox
+		wire.notify "textDocument/publishDiagnostics" params
+	s.desk.outbox clear
+
+fn passed_ms s(Server) -> int
+	ret s.quiet.elapsed_us / 1000
+
+// Messages always come first; the check goes on between them, and only when the typing has stopped.
+fn:pub run library(lib.Library):own -> int
+	s Server (desk.new_desk (shared library:own)) Phase.New (time.start) false false
+	while !s.isOver
+		if s.phase == Phase.Ready and (desk.has_work s.desk)
+			wait 0
+			if !s.isUrgent
+				wait = (PAUSE - (passed_ms s)) max 0
+			if io.has_input wait
+				take_message s:mut
+			else
+				desk.step s.desk:mut
+		else
+			take_message s:mut
+			if s.phase == Phase.Ready and !(io.has_input 0)
+				desk.settle s.desk:mut
+		send_news s:mut
+	if s.phase == Phase.Closing
+		ret 0
+	ret 1

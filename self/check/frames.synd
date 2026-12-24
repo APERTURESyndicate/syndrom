@@ -1,0 +1,437 @@
+// The loop of a window: `frame` is the loop, and all `on` and `fixed_step` above it in the same block, up to the
+// `frame` before it, are its parts. The hooks are in std/gpu.synd and start with `_gpu_`.
+use diag
+use table
+use wide
+use parse/ast
+use sema/closest
+use sema/defs as d
+use sema/hir
+use sema/program as p
+use sema/types as t
+use check/cx
+use check/flow
+use check/inputs
+use check/values
+
+// Any key or button.
+ANY(int):const -1
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+// All that one loop consists of: the numbers of its statements in the block. `errors` is `on gpu.error err`.
+struct:pub Game
+	at(int):pub
+	steps(list<int>)
+	events(list<int>)
+	errors(option<int>)
+
+// The loops of a block and the statements that are parts of them.
+struct:pub Loops
+	games(list<Game>):pub
+	parts(list<int>):pub
+
+struct WindowEvent
+	// The number in std/os/window_win64.synd.
+	kind(int)
+	shape(str)
+	// What the first word chooses among: "key", "button" or nothing.
+	choice(str)
+	given(list<str>)
+
+EVENTS:const:words [key_press, key_repeat, key_release, mouse_click, mouse_release, mouse_move, mouse_wheel, text_input, resize, close]
+
+fn window_event name(str) -> option<WindowEvent>
+	match name
+		"key_press" -> ret some (WindowEvent 1 "`on key_press \"Escape\"` or `on key_press key`" "key" [])
+		"key_repeat" -> ret some (WindowEvent 2 "`on key_repeat \"Left\"` or `on key_repeat key`" "key" [])
+		"key_release" -> ret some (WindowEvent 3 "`on key_release \"Space\"` or `on key_release key`" "key" [])
+		"mouse_click" -> ret some (WindowEvent 4 "on mouse_click left x y" "button" ["x", "y"])
+		"mouse_release" -> ret some (WindowEvent 5 "on mouse_release left x y" "button" ["x", "y"])
+		"mouse_move" -> ret some (WindowEvent 6 "on mouse_move x y" "" ["x", "y"])
+		"mouse_wheel" -> ret some (WindowEvent 7 "on mouse_wheel dy" "" ["y"])
+		"text_input" -> ret some (WindowEvent 8 "on text_input text" "" ["text"])
+		"resize" -> ret some (WindowEvent 9 "on resize w h" "" ["width", "height"])
+		"close" -> ret some (WindowEvent 10 "on close" "" [])
+		_ -> ret none
+
+// The word after `on` when it is not an event of some value.
+fn event_word event(ast.Expr) -> option<ast.Ident>
+	head event
+	match event.kind
+		ast.ExprKind.Seq first _ -> head = first
+		_ -> pass
+	match head.kind
+		ast.ExprKind.Name name -> ret some (ast.Ident (name clone) head.span)
+		_ -> ret none
+
+// `on gpu.error err`: the event of the module itself.
+fn is_error_of s(p.Program):mut event(ast.Expr) -> bool
+	match event.kind
+		ast.ExprKind.Field base name
+			if name.name != "error"
+				ret false
+			match base.kind
+				ast.ExprKind.Name word
+					if (cx.lookup s word).is_some
+						ret false
+					match (cx.find s:mut word)
+						some id
+							match (d.def_at s.defs id).kind
+								d.DefKind.Module module -> ret (d.module_at s.defs module).path == inputs.LIBRARY
+								_ -> pass
+						none -> pass
+				_ -> pass
+		_ -> pass
+	ret false
+
+fn is_part s(p.Program):mut stmt(ast.Stmt) -> bool
+	match stmt.kind
+		ast.StmtKind.FixedStep _ _ _ -> ret true
+		ast.StmtKind.On event _ _ -> ret (event_word event).is_some or (is_error_of s:mut event)
+		_ -> ret false
+
+fn is_frame stmt(ast.Stmt) -> bool
+	match stmt.kind
+		ast.StmtKind.Frame _ _ -> ret true
+		_ -> ret false
+
+// Puts every loop together; most blocks have none.
+fn:pub gather s(p.Program):mut stmts(list<ast.Stmt>) -> Loops
+	made Loops [] []
+	last -1
+	for at, stmt:ref in stmts
+		if (is_frame stmt)
+			last = at
+	if last < 0
+		ret made
+	parts(list<int>) []
+	for at in 0..last
+		stmt(ref ast.Stmt) table.at stmts at
+		if (is_frame stmt)
+			made.games add (loop_of s:mut stmts at parts)
+			parts = []
+		elif (is_part s:mut stmt)
+			parts add at
+			made.parts add at
+	ret made
+
+fn loop_of s(p.Program):mut stmts(list<ast.Stmt>) at(int) parts(list<int>) -> Game
+	game Game at [] [] none
+	isTwice false
+	for one in parts
+		stmt(ref ast.Stmt) table.at stmts one
+		match stmt.kind
+			ast.StmtKind.On event _ _
+				if (event_word event).is_some
+					game.events add one
+				elif game.errors.is_none
+					game.errors = some one
+				elif !isTwice
+					isTwice = true
+					line (table.at stmts (game.errors or 0)).span.line
+					p.report s:mut (wrong "E7001" stmt.span "one frame has one `on gpu.error`: the first one is on line {line}")
+			_ -> game.steps add one
+	ret game
+
+// A part of the loop that has no `frame` below it.
+fn:pub reject_loose s(p.Program):mut stmt(ast.Stmt) -> result<unit, diag.Wrong>
+	name "fixed_step"
+	advice ""
+	match stmt.kind
+		ast.StmtKind.On event _ _
+			match (event_word event)
+				some word
+					event_of:pass s:mut word
+					name = "on {word.name}"
+				none
+					if !(is_error_of s:mut event)
+						ret ok
+					name = "on gpu.error"
+					advice = "; for the whole program there is `gpu.on_error`"
+		_ -> inputs.gpu_module:pass s:mut stmt.span name
+	ret err (wrong "E7001" stmt.span "`{name}` is a part of the window loop: below it, in the same block, `frame dt` is needed{advice}")
+
+fn event_of s(p.Program):mut word(ast.Ident) -> result<WindowEvent, diag.Wrong>
+	inputs.gpu_module:pass s:mut word.span "the window event `{word.name}`"
+	match (window_event word.name)
+		some event -> ret ok event
+		_ -> pass
+	advice "; there are: {EVENTS join ", "}"
+	match (closest.closest_name word.name EVENTS)
+		some near -> advice = "; did you mean `{near}`?"
+		none -> pass
+	ret err (wrong "E7001" word.span "a window has no event `{word.name}`{advice}")
+
+fn gpu_type s(p.Program) gpu(int) name(str) -> t.Type
+	id (d.module_at s.defs gpu).scope get_clone name or 0
+	match (d.def_at s.defs id).kind
+		d.DefKind.Adt adt -> ret d.adt_type (d.adt_at s.defs adt) []
+		_ -> ret t.Type.Error
+
+fn gpu_call s(p.Program) name(str) args(list<hir.Hir>):own span(diag.Span) -> hir.Hir
+	ret values.call_in s inputs.LIBRARY "_gpu_{name}" [] args:own span
+
+fn bind local(int) value(hir.Hir):own -> hir.Hir
+	span value.span
+	ret cx.let_of local value:own span
+
+fn when cond(hir.Hir):own then(hir.Hir):own -> hir.Hir
+	span cond.span
+	ret cx.if_of cond:own then:own none t.Type.Unit span
+
+// A reference to a hidden variable: with `isMut` its value changes.
+fn part s(p.Program):mut local(int) isMut(bool) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	ret cx.borrow s:mut (cx.read_local s:mut local span) isMut
+
+// The interface hears everything first and passes on what it does not need.
+fn has_ui s(p.Program) -> bool
+	for module:ref in s.defs.modules
+		if module.isStd and module.path == "std/ui"
+			ret true
+	ret false
+
+// Loops. Repeats while `isMore` holds; without it only `labels.end` ends the loop.
+
+fn new_labels s(p.Program):mut -> p.Loop
+	next_ cx.new_label s:mut t.Type.Unit
+	end cx.new_label s:mut t.Type.Unit
+	ret p.Loop next_ end
+
+fn round s(p.Program):mut labels(p.Loop) isMore(option<hir.Hir>):own made(list<hir.Hir>):own span(diag.Span) -> hir.Hir
+	body(list<hir.Hir>) []
+	match isMore:own
+		some cond
+			exit_ cx.leave s:mut labels.end none span
+			body add (cx.if_of cond:own (cx.block_of made:own none span) (some exit_:own) t.Type.Unit span)
+		_ -> body = made:own
+	endless hir.make (hir.HirKind.Loop (shared (flow.steps body:own span))) t.Type.Never span
+	ret cx.label_of labels.end endless:own t.Type.Unit span
+
+// A block of the loop: `next` ends the block and `break` the whole loop.
+fn inside s(p.Program):mut body(list<ast.Stmt>) outer(p.Loop) span(diag.Span) -> hir.Hir
+	next_ cx.new_label s:mut t.Type.Unit
+	s.cx.loops add (p.Loop next_ outer.end)
+	made p.block s:mut body span
+	drop (s.cx.loops pop)
+	if !(cx.is_used s next_)
+		ret made:own
+	ret cx.label_of next_ made:own t.Type.Unit span
+
+struct:copy Clock
+	at(int)
+	local(int)
+
+fn:pub game_stmt s(p.Program):mut stmts(list<ast.Stmt>) game(Game) -> result<hir.Hir, diag.Wrong>
+	span (table.at stmts game.at).span
+	if (cx.is_build_time s)
+		ret err (wrong "E4001" span "there are no windows at build time: a `frame` cannot run here")
+	gpu inputs.gpu_module:pass s:mut span "frame"
+	cx.open_scope s:mut
+	run cx.hidden s:mut "run" (gpu_type s gpu "_GpuLoop") span
+	start [(bind run (gpu_call s "loop_new" [(cx.bool_at game.errors.is_some span)] span))]
+	clocks(list<Clock>) []
+	for at in game.steps
+		at_ (table.at stmts at).span
+		clock cx.hidden s:mut "steps" (gpu_type s gpu "_GpuSteps") at_
+		rate rate_of:pass s:mut (table.at stmts at)
+		start add (bind clock (gpu_call s "steps_new" [rate:own] at_))
+		clocks add (Clock at clock)
+	turn cx.hidden s:mut "turn" t.int_type span
+	labels new_labels s:mut
+	made [(bind turn (gpu_call s "turn" [(part:pass s:mut run true span)] span))]
+	made add (when (is_turn s:mut turn 0 span) (cx.leave s:mut labels.end none span))
+	if (has_ui s)
+		made add (values.call_hook s "_ui_wake" [] [(flow.read s:mut turn span)] span)
+	made add (hearing:pass s:mut stmts game run labels span)
+	seen(list<hir.Hir>) []
+	for clock in clocks
+		seen add (steps_of:pass s:mut (table.at stmts clock.at) clock.local run labels)
+	seen add (drawn:pass s:mut (table.at stmts game.at) run labels)
+	made add (when (is_turn s:mut turn 1 span) (cx.block_of seen:own none span))
+	start add (round s:mut labels none made:own span)
+	cx.close_scope s:mut
+	ret ok (cx.block_of start:own none span)
+
+fn is_turn s(p.Program):mut turn(int) value(int) span(diag.Span) -> hir.Hir
+	ret flow.compare ast.BinaryOp.Eq (flow.read s:mut turn span) (cx.int_at value span) span
+
+fn rate_of s(p.Program):mut step(ast.Stmt) -> result<hir.Hir, diag.Wrong>
+	match step.kind
+		ast.StmtKind.FixedStep rate _ _
+			found p.expr:pass s:mut rate (some (t.float_type))
+			value cx.settle:pass s:mut found:own
+			known 1.0
+			match value.kind
+				hir.HirKind.Int whole -> known = wide.to_float whole
+				hir.HirKind.Float number -> known = number
+				_ -> pass
+			if !(known > 0.0)
+				ret err (wrong "E7001" rate.span "the rate of `fixed_step` is greater than zero: it is the number of steps per second")
+			if !(t.is_int value.type)
+				ret cx.fit s:mut value:own t.float_type "fixed_step"
+			whole cx.fit:pass s:mut value:own t.int_type "fixed_step"
+			ret ok (gpu_call s "rate" [whole:own] rate.span)
+		_ -> ret err (diag.quiet step.span)
+
+// Everything that has happened since the last frame, in its own order; then failures of the card.
+fn hearing s(p.Program):mut stmts(list<ast.Stmt>) game(Game) run(int) outer(p.Loop) span(diag.Span) -> result<list<hir.Hir>, diag.Wrong>
+	more [(part:pass s:mut run true span)]
+	isMore cx.unit_at span
+	if (has_ui s)
+		isMore = values.call_hook s "_ui_hear" [] more:own span
+	else
+		isMore = gpu_call s "hear" more:own span
+	labels new_labels s:mut
+	arms(list<hir.Hir>) []
+	for at in game.events
+		depth flow.depth s
+		got(result<hir.Hir, diag.Wrong>) event_arm s:mut (table.at stmts at) run outer
+		match (p.keep s:mut got:own)
+			some arm -> arms add arm:own
+			_ -> flow.rewind s:mut depth
+	heard [(round s:mut labels (some isMore:own) arms:own span)]
+	match game.errors
+		some at -> heard add (failures:pass s:mut (table.at stmts at) outer span)
+		none -> pass
+	ret ok heard
+
+fn failures s(p.Program):mut stmt(ast.Stmt) outer(p.Loop) frame(diag.Span) -> result<hir.Hir, diag.Wrong>
+	span stmt.span
+	match stmt.kind
+		ast.StmtKind.On _ name body
+			isMore gpu_call s "has_error" [] frame
+			labels new_labels s:mut
+			cx.open_scope s:mut
+			value gpu_call s "next_error" [] span
+			error -1
+			match name
+				some one -> error = cx.declare:pass s:mut one (value.type clone) cx.plain
+				none -> error = cx.hidden s:mut "error" (value.type clone) span
+			made [(bind error value:own)]
+			made add (inside s:mut body outer span)
+			cx.close_scope s:mut
+			ret ok (round s:mut labels (some isMore:own) [(cx.block_of made:own none span)] span)
+		_ -> ret err (diag.quiet span)
+
+struct Given
+	name(ast.Ident)
+	what(str)
+
+fn event_arm s(p.Program):mut stmt(ast.Stmt) run(int) outer(p.Loop) -> result<hir.Hir, diag.Wrong>
+	span stmt.span
+	match stmt.kind
+		ast.StmtKind.On written name body
+			match (event_word written)
+				some word
+					event event_of:pass s:mut word
+					words words_of written name
+					ret arm_of s:mut event word.name words:own body run outer span
+				none -> pass
+		_ -> pass
+	ret err (diag.quiet span)
+
+// All that stands after the word of the event.
+fn words_of event(ast.Expr) name(option<ast.Ident>) -> list<shared<ast.Expr>>
+	words(list<shared<ast.Expr>>) []
+	match event.kind
+		ast.ExprKind.Seq _ args
+			for arg:ref in args
+				words add (arg.value clone)
+		_ -> pass
+	match name
+		some one -> words add (shared (ast.Expr one.span (ast.ExprKind.Name (one.name clone)) false))
+		none -> pass
+	ret words
+
+fn arm_of s(p.Program):mut event(WindowEvent) word(str) words(list<shared<ast.Expr>>):own body(list<ast.Stmt>) run(int) outer(p.Loop) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	code ANY
+	extra(option<Given>) none
+	if event.choice != ""
+		if words.is_empty
+			ret err (wrong "E7001" span "write it as: {event.shape}")
+		chosen (table.at words 0) clone
+		drop (words remove_at 0)
+		code = code_of:pass s:mut event.choice chosen
+		match chosen.kind
+			ast.ExprKind.Name name
+				if code == ANY and event.choice == "key"
+					extra = some (Given (ast.Ident (name clone) chosen.span) "key")
+			_ -> pass
+	if (words.len > 0 or event.choice == "") and words.len != event.given.len
+		ret err (wrong "E7001" span "write it as: {event.shape}")
+	asked [(part:pass s:mut run false span), (cx.int_at event.kind span), (cx.int_at code span)]
+	cond gpu_call s "event_is" asked:own span
+	given(list<Given>) []
+	for at, one:ref in words
+		match one.kind
+			ast.ExprKind.Name name -> given add (Given (ast.Ident (name clone) one.span) ((table.at event.given at) clone))
+			_ -> ret err (wrong "E7001" one.span "names go here: {event.shape}")
+	match extra:own
+		some key -> given add key:own
+		_ -> pass
+	cx.open_scope s:mut
+	made(list<hir.Hir>) []
+	for one:ref in given
+		value gpu_call s "event_{one.what}" [(part:pass s:mut run false span)] span
+		local cx.declare:pass s:mut one.name (value.type clone) cx.plain
+		made add (bind local value:own)
+	before s.cx.loopPart clone
+	s.cx.loopPart = some (p.LoopPart "on {word}" s.cx.frame)
+	made add (inside s:mut body outer span)
+	s.cx.loopPart = before:own
+	cx.close_scope s:mut
+	ret ok (when cond:own (cx.block_of made:own none span))
+
+// The number of a key or a button.
+fn code_of s(p.Program):mut choice(str) word(ast.Expr) -> result<int, diag.Wrong>
+	if choice == "button"
+		match word.kind
+			ast.ExprKind.Name name
+				if name == "any"
+					ret ok ANY
+				ret inputs.input_code s:mut false name word.span
+			_ -> ret err (wrong "E7001" word.span "a mouse event is followed by a button: `on mouse_click left x y`")
+	match word.kind
+		ast.ExprKind.Name _ -> ret ok ANY
+		_ -> pass
+	match (inputs.text_in word)
+		some text -> ret inputs.input_code s:mut true text word.span
+		none -> ret err (wrong "E7001" word.span "a key is a name in quotes without interpolation, or a variable for it: `on key_press \"Escape\"`")
+
+// The steps that this frame owes, one after another.
+fn steps_of s(p.Program):mut step(ast.Stmt) clock(int) run(int) outer(p.Loop) -> result<hir.Hir, diag.Wrong>
+	span step.span
+	match step.kind
+		ast.StmtKind.FixedStep _ name body
+			add_ gpu_call s "steps_add" [(part:pass s:mut clock true span), (part:pass s:mut run false span)] span
+			isMore gpu_call s "step" [(part:pass s:mut clock true span)] span
+			labels new_labels s:mut
+			length gpu_call s "steps_dt" [(part:pass s:mut clock false span)] span
+			before s.cx.loopPart clone
+			s.cx.loopPart = some (p.LoopPart "fixed_step" s.cx.frame)
+			got(result<hir.Hir, diag.Wrong>) timed s:mut name body length:own outer span
+			s.cx.loopPart = before:own
+			ret ok (cx.block_of [add_:own, (round s:mut labels (some isMore:own) [got:pass] span)] none span)
+		_ -> ret err (diag.quiet span)
+
+fn drawn s(p.Program):mut stmt(ast.Stmt) run(int) outer(p.Loop) -> result<hir.Hir, diag.Wrong>
+	span stmt.span
+	match stmt.kind
+		ast.StmtKind.Frame name body
+			length gpu_call s "loop_dt" [(part:pass s:mut run false span)] span
+			ret timed s:mut name body length:own outer span
+		_ -> ret err (diag.quiet span)
+
+// The block with the time in a variable; whatever waits in there holds the picture.
+fn timed s(p.Program):mut name(ast.Ident) body(list<ast.Stmt>) value(hir.Hir):own outer(p.Loop) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	cx.open_scope s:mut
+	local cx.declare:pass s:mut name (t.Type.Float 32) cx.plain
+	made [(bind local value:own)]
+	before s.cx.timedIn
+	s.cx.timedIn = some s.cx.frame
+	made add (inside s:mut body outer span)
+	s.cx.timedIn = before
+	cx.close_scope s:mut
+	ret ok (cx.block_of made:own none span)

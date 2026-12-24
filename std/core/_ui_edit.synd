@@ -1,0 +1,508 @@
+// std/ui: fields with text. Keys and letters wait in `edits` until the field is written down, because only there the text
+// of the program can be changed; the mouse works with the text as it was drawn last.
+use std/gpu
+
+_UI_LETTER:const 0
+_UI_KEY:const 1
+_UI_CHANGED:const 1
+_UI_SUBMITTED:const 2
+// So many changes can be taken back.
+_UI_UNDO:const 200
+_UI_BULLET:const "•"
+_UI_BLINK:const 530000000
+
+// Codes of keys.
+_UI_BACKSPACE:const 8
+_UI_TAB:const 9
+_UI_ENTER:const 13
+_UI_ESCAPE:const 27
+_UI_BLANK:const 32
+_UI_PAGE_UP:const 33
+_UI_PAGE_DOWN:const 34
+_UI_LAST:const 35
+_UI_HOME:const 36
+_UI_LEFT:const 37
+_UI_UP:const 38
+_UI_RIGHT:const 39
+_UI_DOWN:const 40
+_UI_DELETE:const 46
+
+// Whether this key types something: a letter, a digit, a sign.
+fn _ui_is_sign code(int) -> bool
+	isLetter (code >= 48 and code <= 57) or (code >= 65 and code <= 90) or code == _UI_BLANK
+	ret isLetter or (code >= 96 and code <= 111) or (code >= 186 and code <= 192) or (code >= 219 and code <= 226)
+
+fn _ui_edit_new text(str):ref -> _UiEdit
+	ret _UiEdit text.len text.len -1.0 (text clone) [] [] false _os_now false
+
+// The kind of a character for the walk by words: 0 - a space, 1 - a sign, 2 - a part of a word.
+fn _ui_word_class code(int) -> int
+	if code == 32 or code == 9 or code == 10 or code == 0xA0
+		ret 0
+	isDigit code >= 48 and code <= 57
+	isLetter (code >= 65 and code <= 90) or (code >= 97 and code <= 122)
+	if isDigit or isLetter or code == 95 or code >= 128
+		ret 2
+	ret 1
+
+fn _ui_class_at text(str):ref at(int) -> int
+	ret _ui_word_class (_code_at (_at text.data at))
+
+fn _ui_word_after text(str):ref from(int) -> int
+	at from
+	if at >= text.len
+		ret text.len
+	kind _ui_class_at text at
+	while at < text.len and kind != 0 and (_ui_class_at text at) == kind
+		at = _ui_after text at
+	while at < text.len and (_ui_class_at text at) == 0
+		at = _ui_after text at
+	ret at
+
+fn _ui_word_before text(str):ref from(int) -> int
+	at from
+	while at > 0 and (_ui_class_at text (_ui_before text at)) == 0
+		at = _ui_before text at
+	if at == 0
+		ret 0
+	kind _ui_class_at text (_ui_before text at)
+	while at > 0 and (_ui_class_at text (_ui_before text at)) == kind
+		at = _ui_before text at
+	ret at
+
+fn _ui_count text(str):ref -> int
+	count 0
+	at 0
+	while at < text.len
+		at = _ui_after text at
+		count += 1
+	ret count
+
+fn _ui_part text(str):ref from(int) to(int) -> str
+	made _str_new (to - from)
+	made._put (_at text.data from) (to - from)
+	ret made
+
+// What may stand in a field: no control characters, and in one line no other lines.
+fn _ui_clean text(str):ref hasLines(bool) -> str
+	made _str_new text.len
+	at 0
+	while at < text.len
+		byte text._byte at
+		at += 1
+		if byte == 10 or byte == 9
+			if hasLines
+				made._put_byte byte
+			else
+				made._put_byte 32
+			next
+		if byte >= 32 and byte != 127
+			made._put_byte byte
+	ret made
+
+impl _UiEdit
+	fn _low self:ref -> int
+		ret self.caret min self.anchor
+
+	fn _high self:ref -> int
+		ret self.caret max self.anchor
+
+	fn _go self:mut to(int) isKeeping(bool)
+		self.caret = to
+		if !isKeeping
+			self.anchor = to
+		self.isTyping = false
+		self.goal = -1.0
+		self.isMoved = true
+		self.movedAt = _os_now
+
+	// The program has put another text there: what was typed into the old one cannot be taken back.
+	fn _accept self:mut text(str):ref
+		if self.known == text
+			ret
+		self.undo clear
+		self.redo clear
+		self.known = text clone
+		self.isTyping = false
+		to self.caret min text.len
+		while to > 0 and !(_ui_is_border text to)
+			to = _ui_before text to
+		self.caret = to
+		self.anchor = to
+
+	fn _swap self:mut text(str):mut from(int) to(int) added(str):ref
+		made _str_new (text.len - (to - from) + added.len)
+		made._put text.data from
+		made._put added.data added.len
+		made._put (_at text.data to) (text.len - to)
+		text = made:own
+		self.caret = from + added.len
+		self.anchor = self.caret
+		self.goal = -1.0
+		self.isMoved = true
+		self.movedAt = _os_now
+
+	// Puts `added` in place of a part of the text, so that it can be taken back.
+	fn _change self:mut text(str):mut from(int) to(int) added(str):ref isTyping(bool)
+		if from == to and added.len == 0
+			ret
+		isSame false
+		if isTyping and self.isTyping and from == to and self.undo.len > 0
+			last _ref_mut (_at self.undo.data (self.undo.len - 1))
+			if last.at + last.added.len == from
+				last.added._put added.data added.len
+				isSame = true
+		if !isSame
+			if self.undo.len == _UI_UNDO
+				drop (self.undo._take_at 0)
+			self.undo._push (_UiChange from (_ui_part text from to) (added clone) self.caret)
+		self.redo clear
+		self._swap text:mut from to added
+		self.isTyping = isTyping
+
+	fn _take_back self:mut text(str):mut
+		match self.undo pop
+			some change
+				self._swap text:mut change.at (change.at + change.added.len) change.removed
+				self._go change.caret false
+				self.redo._push change:own
+			none -> pass
+
+	fn _do_again self:mut text(str):mut
+		match self.redo pop
+			some change
+				self._swap text:mut change.at (change.at + change.removed.len) change.added
+				self.isTyping = false
+				self.undo._push change:own
+			none -> pass
+
+impl _Ui
+	// Called for a field when its line is written down; the answer says whether the text has changed and whether Enter was
+	// pressed.
+	fn _field self:mut text(str):mut -> int
+		at self.now
+		node _ref_mut (self._node at)
+		node.isActive = true
+		node.isSolid = true
+		state _ref_mut (self._state_at at)
+		if _is_null state.edit
+			state.edit = _new (_ui_edit_new text)
+		edit _ref_mut state.edit
+		edit._accept text
+		if state.isFresh and node.isEager and !node.isOff
+			self.focus = node.id
+		answer 0
+		if self.edits.len > 0 and self.focus == node.id
+			if !node.isOff
+				answer = self._run_edits at edit:mut text:mut
+			self.edits clear
+			if (_and<int> answer _UI_CHANGED) != 0
+				edit.known = text clone
+		part self._keep_text text
+		it _ref_mut (self._node at)
+		it.text = part
+		ret answer
+
+	fn _run_edits self:mut at(int) edit(_UiEdit):mut text(str):mut -> int
+		answer 0
+		for key in (self.edits clone)
+			before text clone
+			if key.kind == _UI_LETTER
+				made _str_new 4
+				made._put_code key.code
+				self._insert at edit:mut text:mut made true
+			elif key.isCtrl
+				self._run_order at edit:mut text:mut key
+			elif key.code == _UI_ENTER and (_ref (self._node at)).kind == _UI_INPUT
+				answer = _or<int> answer _UI_SUBMITTED
+			else
+				self._run_key at edit:mut text:mut key
+			if before != text
+				answer = _or<int> answer _UI_CHANGED
+		ret answer
+
+	// Instead of what is selected; no more than the field may have.
+	fn _insert self:mut at(int) edit(_UiEdit):mut text(str):mut added(str):ref isTyping(bool)
+		node _ref (self._node at)
+		from edit._low
+		to edit._high
+		size added.len
+		if node.most > 0
+			room node.most - (_ui_count text) + (_ui_count (_ui_part text from to))
+			size = 0
+			while size < added.len and room > 0
+				size = _ui_after added size
+				room -= 1
+			if size == 0
+				ret
+		edit._change text:mut from to (_ui_part added 0 size) isTyping
+		// An accent that was typed joins the letter before it.
+		if !(_ui_is_border text edit.caret)
+			edit._go (_ui_after text edit.caret) false
+
+	// Ctrl and a letter.
+	fn _run_order self:mut at(int) edit(_UiEdit):mut text(str):mut key(_UiKey)
+		node _load (self._node at)
+		code key.code
+		if code == 65
+			edit._go 0 false
+			edit._go text.len true
+			// Selecting everything does not scroll.
+			edit.isMoved = false
+		elif code == 67 or code == 88
+			if node.isSecret or edit.caret == edit.anchor
+				ret
+			self._copy (_ui_part text edit._low edit._high)
+			if code == 88
+				edit._change text:mut edit._low edit._high "" false
+		elif code == 86
+			self._insert at edit:mut text:mut (_ui_clean self._paste (node.kind == _UI_TEXT_AREA)) false
+		elif code == 90 and !key.isShift
+			edit._take_back text:mut
+		elif code == 89 or code == 90
+			edit._do_again text:mut
+		else
+			self._run_key at edit:mut text:mut key
+
+	fn _run_key self:mut at(int) edit(_UiEdit):mut text(str):mut key(_UiKey)
+		code key.code
+		caret edit.caret
+		isPicked edit.caret != edit.anchor
+		if code == _UI_BACKSPACE or code == _UI_DELETE
+			if isPicked
+				edit._change text:mut edit._low edit._high "" false
+			elif code == _UI_BACKSPACE
+				edit._change text:mut (_ui_step text caret false key.isCtrl) caret "" false
+			else
+				edit._change text:mut caret (_ui_step text caret true key.isCtrl) "" false
+			ret
+		if code == _UI_LEFT or code == _UI_RIGHT
+			if isPicked and !key.isShift and !key.isCtrl
+				side edit._low
+				if code == _UI_RIGHT
+					side = edit._high
+				edit._go side false
+				ret
+			edit._go (_ui_step text caret (code == _UI_RIGHT) key.isCtrl) key.isShift
+			ret
+		if (_ref (self._node at)).kind == _UI_INPUT or (key.isCtrl and (code == _UI_HOME or code == _UI_LAST))
+			if code == _UI_HOME
+				edit._go 0 key.isShift
+			elif code == _UI_LAST
+				edit._go text.len key.isShift
+			ret
+		if code == _UI_ENTER
+			self._insert at edit:mut text:mut "\n" false
+			ret
+		self._run_line_key at edit:mut text key
+
+	// Keys that need to know how the text lies in its lines.
+	fn _run_line_key self:mut at(int) edit(_UiEdit):mut text(str):ref key(_UiKey)
+		state _load (_ref (self._node at)).state
+		room state.area.right - state.area.left - self._field_side * 2.0
+		if room <= 0.0
+			ret
+		size self._font_size at
+		from self.lines.len
+		count self._break text size false room
+		row self._row_of from count edit.caret
+		line _load (_at self.lines.data (from + row))
+		if key.code == _UI_HOME
+			edit._go line.from key.isShift
+		elif key.code == _UI_LAST
+			edit._go (self._end_of line (row == count - 1) text) key.isShift
+		else
+			step 1
+			if key.code == _UI_PAGE_UP or key.code == _UI_PAGE_DOWN
+				step = (_cast<int, f32> (state.view / (self._line_height size))) max 1
+			if key.code == _UI_UP or key.code == _UI_PAGE_UP
+				step = -step
+			goal edit.goal
+			if goal < 0.0
+				goal = self._measure (_view (_at text.data line.from) (edit.caret - line.from)) size false
+			to row + step
+			if to < 0
+				edit._go 0 key.isShift
+			elif to >= count
+				edit._go text.len key.isShift
+			else
+				edit._go (self._index_at text (_load (_at self.lines.data (from + to))) (to == count - 1) size goal) key.isShift
+			edit.goal = goal
+		self.lines._truncate from
+
+	// The line that has the caret; between two lines of one paragraph it is at the beginning of the second one.
+	fn _row_of self:ref from(int) count(int) caret(int) -> int
+		row count - 1
+		while row > 0 and (_ref (_at self.lines.data (from + row))).from > caret
+			row -= 1
+		ret row
+
+	// The last place in a line where the caret can be.
+	fn _end_of self:ref line(_UiLine) isLast(bool) text(str):ref -> int
+		if isLast
+			ret text.len
+		if (text._byte (line.to - 1)) == 10
+			ret line.to - 1
+		ret _ui_before text line.to
+
+	// The place in the line that is nearest to `goal` pixels from its beginning.
+	fn _index_at self:ref text(str):ref line(_UiLine) isLast(bool) size(f32) goal(f32) -> int
+		card _ref_mut gpu._gpu_root
+		face card._face _UI_FACE false
+		end self._end_of line isLast text
+		at line.from
+		pen(f32) 0.0
+		while at < end
+			ahead _ui_after text at
+			wide(f32) 0.0
+			from at
+			while from < ahead
+				wide += _ui_advance card:mut face (_code_at (_at text.data from)) size
+				from += _width (text._byte from)
+			if goal < pen + wide * 0.5
+				ret at
+			pen += wide
+			at = ahead
+		ret end
+
+	// What stands in the field for a person to see.
+	fn _shown self:ref at(int) -> str
+		node _ref (self._node at)
+		text self._text node.text
+		if !node.isSecret
+			ret text clone
+		made _str_new text.len
+		for _i in 1..(_ui_count text)
+			made._put _UI_BULLET.data _UI_BULLET.len
+		ret made
+
+	// How far the caret is from the beginning of the only line.
+	fn _caret_x self:ref at(int) caret(int) -> f32
+		node _ref (self._node at)
+		text self._text node.text
+		size self._font_size at
+		before _view text.data (caret min text.len)
+		if node.isSecret
+			ret (self._measure _UI_BULLET size false) * (_to_f32 (_ui_count before))
+		ret self._measure before size false
+
+	// The place in the text under the mouse, by what has been drawn.
+	fn _caret_at self:ref at(int) point(vec2) -> int
+		node _ref (self._node at)
+		text self._text node.text
+		size self._font_size at
+		scroll _ui_near (_ref node.state).scroll
+		x point.x - node.area.left - self._field_side
+		if node.kind == _UI_TEXT_AREA
+			y point.y - node.area.top - self._field_top + (_ui_whole scroll)
+			row _cast<int, f32> (_floor (y / (self._line_height size)))
+			row = (row max 0) min (node.lineCount - 1)
+			ret self._index_at text (_load (_at self.lines.data (node.lineFrom + row))) (row == node.lineCount - 1) size x
+		if node.isSecret
+			steps _cast<int, f32> (_ui_whole ((x + scroll) / (self._measure _UI_BULLET size false)))
+			place 0
+			while steps > 0 and place < text.len
+				place = _ui_after text place
+				steps -= 1
+			ret place
+		ret self._index_at text (_UiLine 0 text.len text.len 0.0) true size (x + scroll)
+
+	// A press in a field: once puts the caret, twice selects a word, three times the whole line.
+	fn _press_text self:mut at(int) point(vec2)
+		node _load (self._node at)
+		state _ref_mut node.state
+		if _is_null state.edit
+			ret
+		edit _ref_mut state.edit
+		text self._text node.text
+		place self._caret_at at point
+		if self.presses == 1
+			edit._go place self.isShift
+			ret
+		from 0
+		to text.len
+		if self.presses == 2 and !node.isSecret and text.len > 0
+			if place == text.len or ((_ui_class_at text place) == 0 and place > 0)
+				place = _ui_before text place
+			kind _ui_class_at text place
+			from = place
+			to = _ui_after text place
+			while from > 0 and (_ui_class_at text (_ui_before text from)) == kind
+				from = _ui_before text from
+			while to < text.len and (_ui_class_at text to) == kind
+				to = _ui_after text to
+		elif node.kind == _UI_TEXT_AREA
+			while place > 0 and (text._byte (place - 1)) != 10
+				place -= 1
+			from = place
+			to = place
+			while to < text.len and (text._byte to) != 10
+				to += 1
+		edit._go from false
+		edit._go to true
+
+	fn _drag_text self:mut at(int) point(vec2)
+		node _load (self._node at)
+		if self.presses > 1 or (_is_null (_ref node.state).edit)
+			ret
+		edit _ref_mut (_ref node.state).edit
+		place self._caret_at at point
+		if place != edit.caret
+			edit._go place true
+
+	// After a move the caret has to be seen; otherwise a long text stays where the wheel has left it.
+	fn _follow_caret self:mut at(int)
+		node _load (self._node at)
+		if _is_null node.state or (_is_null (_ref node.state).edit)
+			ret
+		state _ref_mut node.state
+		edit _ref_mut state.edit
+		if node.kind == _UI_INPUT
+			room node.w - self._field_side * 2.0
+			x self._caret_x at edit.caret
+			whole self._measure (self._shown at) (self._font_size at) false
+			if self.focus != node.id
+				state.scroll = 0.0
+				ret
+			seen (_ui_near state.scroll) min ((whole - room + self._thin) max 0.0)
+			state.scroll = _ui_far ((seen min x) max (x - room + self._thin))
+			ret
+		state.view = node.h - self._field_top * 2.0
+		if edit.isMoved
+			edit.isMoved = false
+			line self._line_height (self._font_size at)
+			top line * (_to_f32 (self._row_of node.lineFrom node.lineCount edit.caret))
+			most _ui_far top
+			least _ui_far (top + line - state.view)
+			state.target = (state.target min most) max least
+			state.scroll = (state.scroll min most) max least
+		self._ease_scroll state:mut
+
+	// The clipboard.
+
+	fn _copy self:mut text(str):ref
+		win (_ref gpu._gpu_root).window
+		if _is_null win or (_ref win).isHidden
+			self.clip = text clone
+		else
+			drop (_os_set_clipboard (_ref win).handle text)
+
+	fn _paste self:ref -> str
+		win (_ref gpu._gpu_root).window
+		if _is_null win or (_ref win).isHidden
+			ret self.clip clone
+		ret _os_clipboard (_ref win).handle
+
+// One character or one word to the side.
+fn _ui_step text(str):ref from(int) isForward(bool) isWord(bool) -> int
+	if isForward
+		if isWord
+			ret _ui_word_after text from
+		ret _ui_after text from
+	if isWord
+		ret _ui_word_before text from
+	ret _ui_before text from
+
+fn _ui_input text(str):mut -> int
+	ui _ref_mut _ui_root
+	ret ui._field text:mut

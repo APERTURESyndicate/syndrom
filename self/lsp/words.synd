@@ -1,0 +1,234 @@
+// The line that is being typed. It is most often not a program yet, so it is read without the parser: every bracket and
+// every string that is closed already becomes one word, and what is still open tells where the cursor is.
+use std/text as letters
+use lsp/positions
+
+enum:pub:copy WordKind
+	Name
+	Number
+	Text
+	// `(…)`, `[…]` or `<…>` as a whole.
+	Group
+	Open
+	Sign
+
+struct:pub:copy Word
+	kind(WordKind):pub
+	// In bytes from the beginning of the text.
+	from(int):pub
+	to(int):pub
+	hasSpace(bool):pub
+
+struct:pub Typed
+	words(list<Word>):pub
+	// The cursor stands in the text of a string or in a comment.
+	isSilent(bool):pub
+
+struct Reader
+	source(str)
+	end(int)
+	at(int)
+	words(list<Word>)
+	// The numbers of open brackets among the words, and of those `{` that stand in strings.
+	open(list<int>)
+	isSilent(bool)
+
+fn byte s(Reader) offset(int) -> int
+	if s.at + offset >= s.end
+		ret 0
+	ret s.source.byte (s.at + offset) or 0
+
+fn push s(Reader):mut kind(WordKind) from(int) hasSpace(bool)
+	s.words add (Word kind from s.at hasSpace)
+
+fn word_text s(Reader) at(int) -> str
+	match s.words.(at)
+		some word -> ret s.source.cut word.from word.to or ""
+		none -> ret ""
+
+// Everything from the open bracket on becomes one word.
+fn close s(Reader):mut
+	from s.open pop or -1
+	if from < 0
+		ret
+	first s.words.(from) or (Word WordKind.Open s.at s.at false)
+	s.words = s.words take from
+	push s:mut WordKind.Group first.from first.hasSpace
+
+// From the quote to the end of the string, or to a `{` that is still open.
+fn read_text s(Reader):mut from(int) hasSpace(bool) isRaw(bool)
+	while s.at < s.end
+		one byte s 0
+		if one == 92 and !isRaw
+			s.at += 2
+			next
+		if one == 34
+			s.at += 1
+			push s:mut WordKind.Text from hasSpace
+			ret
+		if one == 123 and !isRaw
+			if (byte s 1) == 123
+				s.at += 2
+				next
+			s.at += 1
+			depth s.open.len
+			s.open add s.words.len
+			push s:mut WordKind.Open from hasSpace
+			read_words s:mut
+			if s.open.len > depth or s.isSilent
+				ret
+			// The code in the string is read: the string goes on.
+			drop (s.words pop)
+			next
+		s.at += 1
+	s.isSilent = true
+
+fn is_type_open s(Reader) hasSpace(bool) -> bool
+	last s.words.(s.words.len - 1) or (Word WordKind.Sign 0 0 false)
+	ret !hasSpace and last.kind == WordKind.Name and last.to == s.at
+
+fn is_open s(Reader) sign(str) -> bool
+	last s.open.(s.open.len - 1) or -1
+	ret last >= 0 and (word_text s last) == sign
+
+fn read_name s(Reader):mut
+	s.at = (positions.name_end s.source s.at) min s.end
+
+// One word; false at the end of the line.
+fn read_word s(Reader):mut -> bool
+	start s.at
+	while (byte s 0) == 32 or (byte s 0) == 9
+		s.at += 1
+	hasSpace s.at > start or s.words.is_empty
+	if s.at >= s.end
+		ret false
+	from s.at
+	one byte s 0
+	after byte s 1
+	if one == 35 or (one == 47 and after == 47)
+		s.isSilent = true
+		ret false
+	if one == 34
+		s.at += 1
+		isRaw (word_text s (s.words.len - 1)) == "raw"
+		read_text s:mut from hasSpace isRaw
+		ret !s.isSilent
+	if (letters.is_name_start (s.source.code s.at or 0))
+		read_name s:mut
+		push s:mut WordKind.Name from hasSpace
+		ret true
+	if one >= 48 and one <= 57
+		read_name s:mut
+		// `1.5`, but not `1..5` and not `pair.0.name`.
+		if (byte s 0) == 46 and (byte s 1) >= 48 and (byte s 1) <= 57
+			s.at += 1
+			read_name s:mut
+		push s:mut WordKind.Number from hasSpace
+		ret true
+	s.at += 1
+	match one
+		40 -> pass
+		91 -> pass
+		60
+			s.at -= 1
+			isType is_type_open s hasSpace
+			s.at += 1
+			if !isType
+				if (byte s 0) == 61
+					s.at += 1
+				push s:mut WordKind.Sign from hasSpace
+				ret true
+		41
+			close s:mut
+			ret true
+		93
+			close s:mut
+			ret true
+		125
+			// Only code inside a string ends here.
+			close s:mut
+			ret false
+		62
+			if (is_open s "<")
+				close s:mut
+				ret true
+			if (byte s 0) == 61
+				s.at += 1
+			push s:mut WordKind.Sign from hasSpace
+			ret true
+		_
+			// A sign before a value belongs to the value: `f -1 !x`.
+			if (one == 45 or one == 33) and hasSpace and after != 32 and after != 61 and after != 62 and s.at < s.end
+				s.words add (Word WordKind.Sign from from hasSpace)
+				ret true
+			if after == 61 or (after == 62 and (one == 45 or one == 61)) or (one == 46 and after == 46)
+				s.at += 1
+			push s:mut WordKind.Sign from hasSpace
+			ret true
+	s.open add s.words.len
+	push s:mut WordKind.Open from hasSpace
+	ret true
+
+fn read_words s(Reader):mut
+	while (read_word s:mut)
+		pass
+
+// The words of the line up to the cursor.
+fn:pub typed_before text(positions.Text) offset(int) -> Typed
+	from positions.line_start text (positions.line_of text offset)
+	// Inside of a text over many lines nothing is a name.
+	marks (text.source.cut 0 from or "") split "\"\"\""
+	s Reader (text.source clone) offset from [] [] (marks.len % 2 == 0)
+	if !s.isSilent
+		read_words s:mut
+	ret Typed (s.words clone) s.isSilent
+
+// ---- Values side by side ----
+
+// `items.(at)`, `text`, `(a b)`: words that stand together.
+struct:pub:copy Item
+	from(int):pub
+	to(int):pub
+	// Numbers of its words.
+	first(int):pub
+	last(int):pub
+
+SEPARATORS:const "ret fail if elif while for in match and or not has starts ends matches await assert defer recover on_fail use as"
+
+fn is_separator source(str) word(Word) -> bool
+	text source.cut word.from word.to or ""
+	if word.kind == WordKind.Sign
+		ret text != "." and text != ":" and text != ".." and !text.is_empty
+	if word.kind == WordKind.Name and word.hasSpace
+		ret (SEPARATORS split " ") has text
+	ret false
+
+// The values between the last sign or open bracket before the word `to` and that word.
+fn:pub items_before source(str) words(list<Word>) to(int) -> list<Item>
+	from to
+	while from > 0
+		word words.(from - 1) or (Word WordKind.Open 0 0 false)
+		if word.kind == WordKind.Open or (is_separator source word)
+			break
+		from -= 1
+	items(list<Item>) []
+	for at in from..(to - 1)
+		word words.(at) or (Word WordKind.Open 0 0 false)
+		if word.hasSpace or items.is_empty
+			items add (Item word.from word.to at at)
+			next
+		match items get_mut (items.len - 1)
+			some last
+				last.to = word.to
+				last.last = at
+			none -> pass
+	ret items
+
+// The number of the bracket that is open before this word; -1 without one.
+fn:pub open_before words(list<Word>) to(int) -> int
+	at to - 1
+	while at >= 0
+		if (words.(at) or (Word WordKind.Sign 0 0 false)).kind == WordKind.Open
+			ret at
+		at -= 1
+	ret -1

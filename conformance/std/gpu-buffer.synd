@@ -1,0 +1,109 @@
+use std/gpu
+
+struct:copy:repr_c Body
+	at(vec2)
+	speed(vec2)
+	mass(f32)
+	kind(i32)
+
+fn body_of x(f32) speed(f32) kind(i32) -> Body
+	ret Body (vec2 x 0.0) (vec2 speed 1.0) 1.0 kind
+
+test "a buffer: put and take back"
+	some gpu.buffer<i32>:pass 5
+	assert some.len == 5
+	assert (some.download:pass) == [0, 0, 0, 0, 0]
+	some.upload [1, 2, 3, 4, 5]
+	some.upload [30, 40] start 2
+	assert (some.download:pass) == [1, 2, 30, 40, 5]
+	assert !some.is_lost
+	assert (gpu.buffer<f32>:safe 0).is_err
+	colors gpu.buffer<color_linear>:pass 2
+	colors.upload [(color_linear 0.5 0.25 0.125 1.0)]
+	back colors.download:pass
+	assert back.len == 2
+	for light in back
+		assert light.g == light.r / 2.0 and light.b == light.r / 4.0
+	assert (back map (fn one(color_linear) => one.r)) == [0.5, 0.0]
+
+fn:shader:compute double i(int) numbers(Buffer<i32>):mut
+	numbers.set i ((numbers get i) * 2)
+
+fn:shader:compute scale i(int) from(Buffer<f32>) to(Buffer<f32>):mut by(f32) shift(f32)
+	to.set i ((from get i) * by + shift)
+
+test "compute: every number gets its own result"
+	numbers gpu.buffer<i32>:pass 1000
+	first(list<i32>) []
+	for at in 0..999
+		first add ((at to_i32) or 0)
+	numbers.upload first
+	gpu.dispatch (double numbers:mut) 1000
+	gpu.dispatch (double numbers:mut) 1000
+	gpu.dispatch (double numbers:mut) 0
+	done numbers.download:pass
+	for at, one in done
+		assert one == at * 4
+	// Only the first ones: 70 is not a whole number of groups.
+	gpu.dispatch (double numbers:mut) 70
+	part numbers.download:pass
+	assert ((part get 69) or 0) == 552 and ((part get 70) or 0) == 280 and ((part get 999) or 0) == 3996
+	from gpu.buffer<f32>:pass 3
+	from.upload [1.0, 2.0, 3.0]
+	to gpu.buffer<f32>:pass 3
+	gpu.dispatch (scale from to:mut 0.5 10.0) 3
+	assert (to.download:pass) == [10.5, 11.0, 11.5]
+
+fn:shader moved body(Body) step(f32) -> Body
+	next_at body.at + body.speed * step
+	ret Body next_at body.speed body.mass (body.kind + 1)
+
+fn:shader:compute move_all i(int) bodies(Buffer<Body>):mut count(Buffer<u32>):mut step(f32)
+	if i >= bodies.len
+		ret
+	body bodies get i
+	if body.kind < 0
+		ret
+	bodies.set i (moved body step)
+	count.set i 7
+
+fn:shader show_kind uv(vec2) bodies(Buffer<Body>) -> color_linear
+	i (floor (uv.x * 4.0)) to_int
+	body bodies get i
+	if body.kind == 1
+		ret color_linear 0.0 1.0 0.0 1.0
+	ret color_linear 0.0 0.0 body.at.x 1.0
+
+test "structs, conditions and a picture from a buffer"
+	bodies gpu.buffer<Body>:pass 4
+	bodies.upload [(body_of 1.0 2.0 0), (body_of 5.0 5.0 -1), (body_of 3.0 -2.0 0), (body_of 0.0 0.0 0)]
+	marks gpu.buffer<u32>:pass 4
+	gpu.dispatch (move_all bodies:mut marks:mut 0.5) 100
+	after bodies.download:pass
+	assert (after map (fn one(Body) => one.at.x)) == [2.0, 5.0, 2.0, 0.0]
+	assert (after map (fn one(Body) => one.at.y)) == [0.5, 0.0, 0.5, 0.5]
+	assert (after map (fn one(Body) => one.kind)) == [1, -1, 1, 1]
+	assert (after map (fn one(Body) => one.mass)) == [1.0, 1.0, 1.0, 1.0]
+	assert (marks.download:pass) == [7, 0, 7, 7]
+	win gpu.window:pass "Buffer" 40 10 hidden true
+	gpu.clear (color 0 0 0 255)
+	gpu.draw_rect (vec2 0.0 0.0) (vec2 40.0 10.0) (color 255 255 255 255) shader (show_kind bodies)
+	pixels gpu.read_pixels:pass win
+	green(list<int>) []
+	for x in 0..3
+		green add ((pixels get ((5 * 40 + x * 10 + 5) * 4 + 1)) or 0)
+	assert green == [255, 0, 255, 255]
+
+test "the GPU is lost: the buffer says so"
+	some gpu.buffer<i32>:pass 2
+	gpu.on_error (fn _err(Error) => unit)
+	gpu.lose_device
+	gpu.dispatch (double some:mut) 2
+	assert some.is_lost
+	assert (some.download:safe).is_err
+	some.upload [1, 2]
+	gpu.dispatch (double some:mut) 2
+	some = gpu.buffer<i32>:pass 2
+	some.upload [1, 2]
+	gpu.dispatch (double some:mut) 2
+	assert (some.download:pass) == [2, 4]

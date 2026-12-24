@@ -1,0 +1,215 @@
+use std/gpu
+
+test "input, steps and frames go in order, closing ends the loop"
+	win gpu.window:pass "Loop" 320 200 hidden true vsync false
+	seen(list<str>) []
+	frames 0
+	on key_press "Space"
+		seen add "space"
+	on key_press key
+		seen add "press {key}"
+	on key_repeat "Space"
+		seen add "repeat"
+	on key_release key
+		seen add "release {key}"
+	on mouse_move x y
+		seen add "move {x} {y}"
+	on mouse_click left x y
+		seen add "click {x} {y}"
+	on mouse_click any _x _y
+		seen add "any"
+	on mouse_release right
+		seen add "right"
+	on mouse_wheel dy
+		seen add "wheel {dy}"
+	on resize w h
+		seen add "resize {w} {h}"
+	on close
+		seen add "close"
+	frame dt
+		frames += 1
+		assert dt > 0.0 and dt <= 0.25
+		if frames == 1
+			win.send_key "Space"
+			win.send_key "Space"
+			win.send_key "Space" down false
+			win.send_mouse (vec2 10.0 20.0)
+			win.send_button "left" (vec2 11.0 21.0)
+			win.send_button "right" (vec2 -5.0 21.0)
+			win.send_button "right" (vec2 30.0 40.0) down false
+			win.send_wheel -1.5
+		elif frames == 2
+			assert gpu.mouse == (vec2 30.0 40.0)
+			assert gpu.mouse_down "left"
+			assert !(gpu.mouse_down "right")
+			assert !(gpu.key_down "Space")
+			win.set_size 300 150
+		elif frames == 3
+			assert win.width == 300
+			win.send_close
+		gpu.clear (color 0 0 0 255)
+		gpu.present win
+	assert frames == 4
+	assert !win.is_open
+	assert (seen join ", ") == "space, press Space, repeat, release Space, move 10.0 20.0, click 11.0 21.0, any, any, right, wheel -1.5, resize 300 150, close"
+
+test "text arrives letter by letter"
+	_win gpu.window:pass "Text" 200 200 hidden true vsync false
+	got ""
+	frames 0
+	on text_input text
+		got add text
+	frame _dt
+		frames += 1
+		if frames == 1
+			_win.send_text "Жы, 😀!"
+		if frames == 3
+			break
+	assert got == "Жы, 😀!"
+
+test "the picture changes its size together with the window"
+	win gpu.window:pass "Size" 200 200 hidden true vsync false
+	frames 0
+	frame _dt
+		frames += 1
+		gpu.clear (color 255 0 0 255)
+		gpu.draw_rect (vec2 0.0 0.0) win.size (color 0 0 255 255)
+		pixels gpu.read_pixels:pass win
+		assert pixels.len == win.width * win.height * 4
+		assert ((pixels get (pixels.len - 2)) or 0) == 255
+		gpu.present win
+		if frames == 1
+			win.set_size 333 111
+		if frames == 2
+			assert win.width == 333 and win.height == 111
+			break
+	assert win.is_open
+
+test "break, next and ret in a frame and in a handler"
+	win gpu.window:pass "Exit" 200 200 hidden true vsync false
+	frames 0
+	odd 0
+	frame _dt
+		frames += 1
+		if frames % 2 == 0
+			next
+		odd += 1
+		for at in 1..10
+			if at == 3
+				break
+		if frames == 5
+			break
+	assert frames == 5 and odd == 3
+	// A second loop in the same block, leaving from a handler.
+	frames = 0
+	on key_press "Escape"
+		break
+	frame _dt
+		frames += 1
+		if frames == 2
+			win.send_key "Escape"
+	assert frames == 2
+	assert (first_key win) == "Enter"
+	assert win.is_open
+
+fn first_key win(gpu.Window):ref -> str
+	win.send_key "Enter"
+	on key_press key
+		ret key
+	frame _dt
+		pass
+	ret "closed"
+
+test "fixed_step catches up on a lag, but not forever"
+	win gpu.window:pass "Steps" 200 200 hidden true vsync false
+	fast 0
+	slow 0
+	frames 0
+	most 0
+	now 0
+	fixed_step 100 dt
+		assert dt == 0.01
+		fast += 1
+		now += 1
+	fixed_step 12.5 _dt
+		slow += 1
+	frame dt
+		frames += 1
+		most = most max now
+		now = 0
+		assert dt <= 0.25
+		if frames == 1
+			hold 45
+		elif frames == 2
+			// A slow computer has had steps to make in the first frame too, but no more than 8 in each.
+			assert fast >= 5 and fast <= 16
+			hold 300
+		elif frames == 3
+			break
+	assert most == 8
+	// Three frames of a quarter of a second at most, and a step takes 0.08.
+	assert slow >= 3 and slow <= 9
+	assert win.is_open
+
+fn hold ms(int)
+	sleep ms
+
+test "other tasks run while the loop waits for a frame"
+	win gpu.window:pass "Tasks" 200 200 hidden true
+	ticks 0
+	frames 0
+	bus chan<int> 100
+	job task count_up bus.clone
+	frame _dt
+		frames += 1
+		gpu.clear (color 0 0 0 255)
+		gpu.present win
+		loop
+			match bus.try_recv
+				some _ -> ticks += 1
+				none -> break
+		if frames == 12
+			break
+	assert (await job or 0) == 20
+	assert ticks >= 10
+
+fn count_up bus(chan<int>):own -> int
+	for at in 1..20
+		sleep 5
+		bus.send:safe at or unit
+	ret 20
+
+test "a minimised window stands still but hears"
+	win gpu.window:pass "Minimised" 200 200 hidden true vsync false
+	frames 0
+	keys 0
+	on key_press "Space"
+		keys += 1
+		assert win.is_minimized
+		win.restore
+	frame dt
+		frames += 1
+		if frames == 1
+			win.minimize
+			assert win.is_minimized
+			win.send_key "Space"
+		else
+			assert keys == 1
+			assert !win.is_minimized
+			assert dt < 0.1
+			break
+	assert frames == 2
+
+test "the window may be kept"
+	win gpu.window:pass "Stay" 200 200 hidden true vsync false
+	asked 0
+	frames 0
+	on close
+		asked += 1
+		if asked == 1
+			win.keep_open
+	frame _dt
+		frames += 1
+		if frames == 1 or frames == 5
+			win.send_close
+	assert asked == 2 and frames == 6

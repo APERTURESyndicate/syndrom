@@ -1,0 +1,665 @@
+// More of the text than the core knows: what a reader sees as one character, words and lines, padding, hex.
+// Everything is a method, so `line pad_left 8` works as soon as the module is in use.
+use std/_letters
+
+// The tag of the run with this character, 0 when there is none. A run is 8 characters of the table.
+fn _run_of runs(str) code(int) -> int
+	low 0
+	high runs.len / 8
+	while low < high
+		middle (low + high) / 2
+		if code < (_decode runs (middle * 8) 4)
+			high = middle
+		else
+			low = middle + 1
+	if low == 0
+		ret 0
+	at (low - 1) * 8
+	if code < (_decode runs at 4) + (_decode runs (at + 4) 3)
+		ret _decode runs (at + 7) 1
+	ret 0
+
+// Grapheme classes: 1–9 come from the table, the rest are the parts of Korean syllables.
+_CONTROL:const 1
+_EXTEND:const 2
+_SPACING:const 3
+_PREPEND:const 4
+_JOINER:const 5
+_FLAG:const 6
+_PICTOGRAPH:const 7
+_LINKER:const 8
+_CONSONANT:const 9
+_LEAD:const 10
+_VOWEL:const 11
+_TAIL:const 12
+_OPEN:const 13
+_CLOSED:const 14
+
+fn _grapheme_class code(int) -> int
+	if code < 0x300
+		if code < 32 or (code >= 127 and code < 160) or code == 0xAD
+			ret _CONTROL
+		if code == 0xA9 or code == 0xAE
+			ret _PICTOGRAPH
+		ret 0
+	if code >= 0xAC00 and code <= 0xD7A3
+		if (code - 0xAC00) % 28 == 0
+			ret _OPEN
+		ret _CLOSED
+	if (code >= 0x1100 and code < 0x1160) or (code >= 0xA960 and code <= 0xA97C)
+		ret _LEAD
+	if (code >= 0x1160 and code < 0x11A8) or (code >= 0xD7B0 and code <= 0xD7C6) or code == 0x16D63 or (code >= 0x16D67 and code <= 0x16D6A)
+		ret _VOWEL
+	if (code >= 0x11A8 and code < 0x1200) or (code >= 0xD7CB and code <= 0xD7FB)
+		ret _TAIL
+	ret _run_of _GRAPHEMES code
+
+// What the characters since the last border have been, as far as the rules of UAX #29 ask.
+struct:copy _Cluster
+	last(int)
+	// 1 after a pictograph and its marks, 2 when a joiner follows them.
+	picture(int)
+	// 1 after a consonant and its marks, 2 when a linker is among them.
+	conjunct(int)
+	// The number of flag letters in a row is odd.
+	isHalfFlag(bool)
+
+impl _Cluster
+	// Whether a border lies before this character.
+	fn _take self:mut kind(int) isUnjoined(bool) -> bool
+		last self.last
+		joins false
+		if kind == _EXTEND or kind == _JOINER or kind == _LINKER or kind == _SPACING
+			joins = last != _CONTROL
+		elif kind == _CONTROL or last == _CONTROL
+			joins = false
+		elif last == _PREPEND
+			joins = true
+		elif kind == _PICTOGRAPH
+			joins = self.picture == 2
+		elif kind == _FLAG
+			joins = self.isHalfFlag
+		elif kind == _CONSONANT
+			joins = self.conjunct == 2
+		elif kind >= _LEAD
+			if last == _LEAD
+				joins = kind != _TAIL
+			elif last == _VOWEL or last == _OPEN
+				joins = kind == _VOWEL or kind == _TAIL
+			elif last == _TAIL or last == _CLOSED
+				joins = kind == _TAIL
+		self.isHalfFlag = kind == _FLAG and !(joins and last == _FLAG)
+		if kind == _PICTOGRAPH
+			self.picture = 1
+		elif kind == _JOINER and self.picture == 1
+			self.picture = 2
+		elif (kind != _EXTEND and kind != _LINKER) or self.picture == 2
+			self.picture = 0
+		if kind == _CONSONANT
+			self.conjunct = 1
+		elif kind == _LINKER and self.conjunct > 0
+			self.conjunct = 2
+		elif (kind != _EXTEND and kind != _JOINER) or isUnjoined
+			self.conjunct = 0
+		self.last = kind
+		ret !joins
+
+// The characters as a reader counts them: a letter with its marks, a family of emoji, a flag, a Korean syllable.
+fn:pub graphemes text(str):ref -> list<str>
+	parts(list<str>) []
+	state _Cluster _CONTROL 0 0 false
+	from 0
+	at 0
+	while at < text.len
+		byte text._byte at
+		if byte >= 32 and byte < 127 and at + 1 < text.len and (text._byte (at + 1)) < 0x80 and state.last == 0
+			// Two plain characters in a row never belong together.
+			if at > from
+				parts add (_char_at (_at text.data from) (at - from))
+			from = at
+			at += 1
+			next
+		code _code_at (_at text.data at)
+		if code == 10 and at > 0 and (text._byte (at - 1)) == 13
+			at += 1
+			next
+		if (state._take (_grapheme_class code) (code == 0x200C)) and at > from
+			parts add (_char_at (_at text.data from) (at - from))
+			from = at
+		at += _width byte
+	if at > from
+		parts add (_char_at (_at text.data from) (at - from))
+	ret parts
+
+// The place where the characters of the first kind end.
+fn _skip_space text(str) from(int) -> int
+	at from
+	while at < text.len and (_is_space (_code_at (_at text.data at)))
+		at += _width (text._byte at)
+	ret at
+
+// Whether the character at the place is among the signs.
+fn _is_among text(str) at(int) signs(str) -> bool
+	sign _code_at (_at text.data at)
+	other 0
+	while other < signs.len
+		if (_code_at (_at signs.data other)) == sign
+			ret true
+		other += _width (signs._byte other)
+	ret false
+
+fn _skip_signs text(str) signs(str) -> int
+	at 0
+	while at < text.len and (_is_among text at signs)
+		at += _width (text._byte at)
+	ret at
+
+// The place after the last character that is not among the signs.
+fn _before_signs text(str) signs(str) from(int) -> int
+	to text.len
+	while to > from
+		before to - 1
+		while (_bit_cast<i8, u8> (text._byte before)) < -64
+			before -= 1
+		if !(_is_among text before signs)
+			break
+		to = before
+	ret to
+
+fn _skip_word text(str) from(int) -> int
+	at from
+	while at < text.len and !(_is_space (_code_at (_at text.data at)))
+		at += _width (text._byte at)
+	ret at
+
+fn _put_fill out(str):mut fill(str) count(int)
+	left count
+	at 0
+	while left > 0
+		size _width (fill._byte at)
+		out._put (_at fill.data at) size
+		at += size
+		if at == fill.len
+			at = 0
+		left -= 1
+
+fn:track _padded text(str) before(int) after(int) fill(str) -> str
+	if fill.len == 0
+		_trap "pad: empty filling"
+	out _str_new (text.len + (before + after) * 4)
+	_put_fill out:mut fill before
+	out add text
+	_put_fill out:mut fill after
+	ret out
+
+fn _every_char text(str) kind(int) -> bool
+	at 0
+	while at < text.len
+		byte text._byte at
+		isGood false
+		if byte < 0x80
+			isSmall byte >= 97 and byte <= 122
+			isCapital byte >= 65 and byte <= 90
+			isGood = (isSmall and kind != 1) or (isCapital and kind != 2)
+		else
+			code _code_at (_at text.data at)
+			if kind == 0
+				isGood = _is_in_steps _LETTERS code
+			elif kind == 1
+				isGood = _is_in_steps _CAPITALS code
+			else
+				isGood = _is_in_steps _SMALLS code
+		if !isGood
+			ret false
+		at += _width byte
+	ret text.len > 0
+
+fn _hex_of data(ptr<u8>) size(int) -> str
+	out _str_new (size * 2)
+	at 0
+	while at < size
+		byte _load (_at data at)
+		out._put_byte (_hex_digit (byte / 16))
+		out._put_byte (_hex_digit (byte % 16))
+		at += 1
+	ret out
+
+fn:inline _hex_digit value(u8) -> u8
+	if value < 10
+		ret value + 48
+	ret value + 87
+
+// The value of a hexadecimal digit, or -1.
+fn _hex_value byte(u8) -> int
+	if byte >= 48 and byte <= 57
+		ret (_cast<int, u8> byte) - 48
+	low _or byte 32
+	if low >= 97 and low <= 102
+		ret (_cast<int, u8> low) - 87
+	ret -1
+
+impl str
+	fn:pub graphemes self:ref -> list<str>
+		ret graphemes self
+
+	// What stands between the spaces; there are no empty words.
+	fn:pub words self:ref -> list<str>
+		parts(list<str>) []
+		at _skip_space self 0
+		while at < self.len
+			to _skip_word self at
+			parts add (_str_of (_at self.data at) (to - at))
+			at = _skip_space self to
+		ret parts
+
+	// Lines end with \n or \r\n; the last of them may do without.
+	fn:pub lines self:ref -> list<str>
+		parts(list<str>) []
+		from 0
+		while from < self.len
+			to from
+			while to < self.len and (self._byte to) != 10
+				to += 1
+			size to - from
+			if to < self.len and size > 0 and (self._byte (to - 1)) == 13
+				size -= 1
+			parts add (_str_of (_at self.data from) size)
+			from = to + 1
+		ret parts
+
+	// The width is counted in characters, like `len`; a long filling is repeated and cut.
+	fn:pub:track pad_left self:ref width(int) fill(str) " " -> str
+		ret _padded self ((width - (_count_chars self self.len)) max 0) 0 fill
+
+	fn:pub:track pad_right self:ref width(int) fill(str) " " -> str
+		ret _padded self 0 ((width - (_count_chars self self.len)) max 0) fill
+
+	// The odd character goes to the right.
+	fn:pub:track pad_center self:ref width(int) fill(str) " " -> str
+		lack (width - (_count_chars self self.len)) max 0
+		ret _padded self (lack / 2) (lack - lack / 2) fill
+
+	fn:pub trim_start self:ref -> str
+		from _skip_space self 0
+		ret _str_of (_at self.data from) (self.len - from)
+
+	fn:pub trim_end self:ref -> str
+		to self.len
+		while to > 0
+			before to - 1
+			while (_bit_cast<i8, u8> (self._byte before)) < -64
+				before -= 1
+			if !(_is_space (_code_at (_at self.data before)))
+				break
+			to = before
+		ret _str_of self.data to
+
+	// The same for signs of one's own: `word trim ",.!"`.
+	fn:pub trim self:ref signs(str):ref -> str
+		from _skip_signs self signs
+		ret _str_of (_at self.data from) ((_before_signs self signs from) - from)
+
+	fn:pub trim_start self:ref signs(str):ref -> str
+		from _skip_signs self signs
+		ret _str_of (_at self.data from) (self.len - from)
+
+	fn:pub trim_end self:ref signs(str):ref -> str
+		ret _str_of self.data (_before_signs self signs 0)
+
+	// The number of the character where the part begins for the first time.
+	fn:pub index_of self:ref part(str):ref -> option<int>
+		found self._search part 0
+		if found < 0
+			ret none
+		ret some (_count_chars self found)
+
+	// These four ask about every character and are false for an empty text.
+	fn:pub is_digit self:ref -> bool
+		at 0
+		while at < self.len
+			if (self._byte at) < 48 or (self._byte at) > 57
+				ret false
+			at += 1
+		ret self.len > 0
+
+	fn:pub is_letter self:ref -> bool
+		ret _every_char self 0
+
+	fn:pub is_upper self:ref -> bool
+		ret _every_char self 1
+
+	fn:pub is_lower self:ref -> bool
+		ret _every_char self 2
+
+	// The bytes of the text in UTF-8, two digits each.
+	fn:pub to_hex self:ref -> str
+		ret _hex_of self.data self.len
+
+	// These three count in bytes: they are for reading a text from left to right, a parser's work. The byte here.
+	fn:pub:inline byte self:ref at(int) -> option<u8>
+		if at < 0 or at >= self.len
+			ret none
+		ret some (self._byte at)
+
+	// The number in Unicode of the character that begins at this byte; none at the end and inside a character.
+	fn:pub code self:ref at(int) -> option<int>
+		if !(_is_border self at) or at == self.len
+			ret none
+		ret some (_code_at (_at self.data at))
+
+	// From this byte up to that one; none when a character would be torn.
+	fn:pub cut self:ref from(int) to(int) -> option<str>
+		if from > to or !(_is_border self from) or !(_is_border self to)
+			ret none
+		ret some (_str_of (_at self.data from) (to - from))
+
+	// The canonical form of Unicode, NFC: a letter and its mark become one character where there is one.
+	fn:pub normalize self:ref -> str
+		ret _normalized self
+
+	fn:pub:safe from_hex self:ref -> buf<u8>
+		made _buf_new<u8> (self.len / 2)
+		high 0
+		at 0
+		while at < self.len
+			digit _hex_value (self._byte at)
+			if digit < 0
+				fail Error.Decode "hexadecimal: not a digit at position {_count_chars self at}"
+			if at % 2 == 0
+				high = digit
+			else
+				made.items._push (_cast<u8, int> (high * 16 + digit))
+			at += 1
+		if self.len % 2 != 0
+			fail Error.Decode "hexadecimal: an odd number of digits"
+		ret made
+
+fn _is_border text(str) at(int) -> bool
+	if at < 0 or at > text.len
+		ret false
+	ret at == text.len or (_bit_cast<i8, u8> (text._byte at)) >= -64
+
+// The character with this number in Unicode.
+fn:pub:safe from_code code(int) -> str
+	if code < 0 or code > 0x10FFFF or (code >= 0xD800 and code <= 0xDFFF)
+		fail Error.Range "from_code: there is no character number {code}"
+	out _str_new 4
+	out._put_code code
+	ret out
+
+// Whether a name may begin with this character, and whether it may go on with it (XID of Unicode).
+fn:pub is_name_start code(int) -> bool
+	if code < 128
+		low _or_int code 32
+		ret low >= 97 and low <= 122
+	ret _is_in_steps _letters._NAME_STARTS code
+
+fn:pub is_name_part code(int) -> bool
+	if code < 128
+		low _or_int code 32
+		ret (low >= 97 and low <= 122) or (code >= 48 and code <= 57) or code == 95
+	ret _is_in_steps _letters._NAME_PARTS code
+
+fn _or_int a(int) b(int) -> int
+	ret _bit_cast<int, u64> (_or (_bit_cast<u64, int> a) (_bit_cast<u64, int> b))
+
+// The place of the record that begins with this number, or -1; records of `width` characters stand in order.
+fn _record_of table(str) width(int) code(int) -> int
+	low 0
+	high table.len / width
+	while low < high
+		middle (low + high) / 2
+		if (_decode table (middle * width) 4) < code
+			low = middle + 1
+		else
+			high = middle
+	if low * width < table.len and (_decode table (low * width) 4) == code
+		ret low * width
+	ret -1
+
+// What the character falls into, with the class of every part: 0 for a letter, more for a sign.
+fn _put_parts out(list<tuple<int, int>>):mut code(int)
+	if code < 0xC0
+		out add (code, 0)
+		ret
+	if code >= 0xAC00 and code <= 0xD7A3
+		at code - 0xAC00
+		out add (0x1100 + at / 588, 0)
+		out add (0x1161 + at % 588 / 28, 0)
+		if at % 28 > 0
+			out add (0x11A7 + at % 28, 0)
+		ret
+	record _record_of _letters._WHOLES 20 code
+	if record < 0
+		out add (code, (_run_of _letters._SIGNS code))
+		ret
+	for part in 1..4
+		one _decode _letters._WHOLES (record + part * 4) 4
+		if one > 0
+			out add (one, (_run_of _letters._SIGNS one))
+
+// The character that two make, 0 when they stay apart.
+fn _pair_of first(int) second(int) -> int
+	if first >= 0x1100 and first <= 0x1112 and second >= 0x1161 and second <= 0x1175
+		ret 0xAC00 + ((first - 0x1100) * 21 + second - 0x1161) * 28
+	if first >= 0xAC00 and first <= 0xD7A3 and (first - 0xAC00) % 28 == 0 and second > 0x11A7 and second <= 0x11C2
+		ret first + second - 0x11A7
+	at _record_of _letters._PAIRS 12 first
+	while at >= 0 and at < _letters._PAIRS.len and (_decode _letters._PAIRS at 4) == first
+		if (_decode _letters._PAIRS (at + 4) 4) == second
+			ret _decode _letters._PAIRS (at + 8) 4
+		at += 12
+	ret 0
+
+// Puts signs in the order of their classes, of which there are 63 at most. A text can be nothing but signs, so the
+// time must not grow with the square of their number.
+fn _order_signs parts(list<tuple<int, int>>):mut from(int) to(int)
+	places _zeros<int> 65
+	for at in from..(to - 1)
+		slot _at places.data ((_load (_at parts.data at)).1 + 1)
+		_store slot ((_load slot) + 1)
+	for class in 1..64
+		slot _at places.data class
+		_store slot ((_load slot) + (_load (_at places.data (class - 1))))
+	kept(list<tuple<int, int>>) []
+	for at in from..(to - 1)
+		kept add (_load (_at parts.data at))
+	for sign in kept
+		slot _at places.data sign.1
+		_store (_at parts.data (from + (_load slot))) sign
+		_store slot ((_load slot) + 1)
+
+fn _normalized text(str) -> str
+	at 0
+	while at < text.len and (_code_at (_at text.data at)) < 0x300
+		at += _width (text._byte at)
+	if at >= text.len
+		ret _str_of text.data text.len
+	parts(list<tuple<int, int>>) []
+	at = 0
+	while at < text.len
+		_put_parts parts:mut (_code_at (_at text.data at))
+		at += _width (text._byte at)
+	out _str_new text.len
+	at = 0
+	while at < parts.len
+		// A letter with all its signs; those of one class keep their order.
+		start at
+		if (_load (_at parts.data at)).1 == 0
+			start += 1
+		to start
+		highest 0
+		isOrdered true
+		while to < parts.len and (_load (_at parts.data to)).1 > 0
+			class (_load (_at parts.data to)).1
+			isOrdered = isOrdered and class >= highest
+			highest = class
+			to += 1
+		if !isOrdered
+			_order_signs parts:mut start to
+		at = to
+	head 0
+	at = 0
+	last 0
+	for part:ref in parts
+		code part.0
+		class part.1
+		if at > 0
+			first _load (_at parts.data head)
+			// What stands between the two is of a lower class, or they are neighbours.
+			isNear at == head + 1
+			if first.1 == 0 and (isNear or last < class)
+				one _pair_of first.0 code
+				if one > 0
+					_store (_at parts.data head) (one, 0)
+					next
+		if class == 0
+			head = at
+		last = class
+		_store (_at parts.data at) (code, class)
+		at += 1
+	place 0
+	while place < at
+		out._put_code (_load (_at parts.data place)).0
+		place += 1
+	ret out
+
+fn _count_chars text(str) size(int) -> int
+	count 0
+	at 0
+	while at < size
+		if (_bit_cast<i8, u8> (text._byte at)) >= -64
+			count += 1
+		at += 1
+	ret count
+
+impl buf<u8>
+	fn:pub to_hex self:ref -> str
+		ret _hex_of self.items.data self.items.len
+
+// Adds one to the decimal number that begins at `from`; a point may stand inside it.
+fn _round_up out(str):mut from(int)
+	at out.len
+	while at > from
+		at -= 1
+		digit out._byte at
+		if digit == 57
+			_store (_at out.data at) 48
+		elif digit != 46
+			_store (_at out.data at) (digit + 1)
+			ret
+	out._insert_byte from 49
+
+// From 2^-8 to 2^53: 60 binary digits hold the whole of what stands after the point.
+fn _put_fixed out(str):mut size(float) digits(int)
+	from out.len
+	whole _trunc size
+	_put_digits out:mut (_cast<u64, float> whole)
+	if digits > 0
+		out._put_byte 46
+	part _cast<u64, float> ((size - whole) * 1152921504606846976.0)
+	left digits
+	while left > 0
+		part *= 10
+		out._put_byte (_cast<u8, u64> ((_shr part 60) + 48))
+		part = _and part 0xFFFFFFFFFFFFFFF
+		left -= 1
+	if part >= 0x800000000000000
+		_round_up out:mut from
+
+// Drops the lowest `count` binary digits; true when the highest of them was one.
+fn _big_cut big(list<u32>):mut count(int) -> bool
+	limbs count / 32
+	shift _cast<u32, int> (count % 32)
+	border (count - 1) / 32
+	isUp false
+	if border < big.len
+		isUp = (_and (_shr (_load (_at big.data border)) (_cast<u32, int> ((count - 1) % 32))) 1) == 1
+	at limbs
+	while at < big.len
+		part _shr (_load (_at big.data at)) shift
+		if shift > 0 and at + 1 < big.len
+			part = _or part (_shl (_load (_at big.data (at + 1))) (32 - shift))
+		_store (_at big.data (at - limbs)) part
+		at += 1
+	big.len = (big.len - limbs) max 0
+	ret isUp
+
+// Divides by 10^9 and gives the rest.
+fn _big_part big(list<u32>):mut -> u64
+	rest(u64) 0
+	at big.len
+	while at > 0
+		at -= 1
+		place _at big.data at
+		sum (_shl rest 32) + (_cast<u64, u32> (_load place))
+		_store place (_cast<u32, u64> (sum / 1000000000))
+		rest = sum % 1000000000
+	while big.len > 0 and (_load (_at big.data (big.len - 1))) == 0
+		big.len -= 1
+	ret rest
+
+fn:cold _put_fixed_big out(str):mut size(float) digits(int)
+	bits _bit_cast<u64, float> size
+	part _and bits 0xFFFFFFFFFFFFF
+	power _cast<int, u64> (_shr bits 52)
+	if power > 0
+		part = _or part 0x10000000000000
+	else
+		power = 1
+	big(list<u32>) []
+	big add (_cast<u32, u64> (_and part 0xFFFFFFFF))
+	big add (_cast<u32, u64> (_shr part 32))
+	_big_tens big:mut digits
+	if power > 1075
+		_big_twos big:mut (power - 1075)
+	elif power < 1075 and (_big_cut big:mut (1075 - power))
+		_big_step big:mut 1 1
+	// Nine decimal digits to a group, the lowest first.
+	groups(list<u64>) []
+	while big.len > 0
+		groups add (_big_part big:mut)
+	from out.len
+	at groups.len
+	while at > 0
+		at -= 1
+		_put_padded out:mut (_load (_at groups.data at)) 9
+	// Zeros in front: one digit has to stay before the point.
+	zeros 0
+	while zeros < out.len - from and (out._byte (from + zeros)) == 48
+		zeros += 1
+	extra digits + 1 - (out.len - from - zeros)
+	if extra > 0
+		left extra - zeros
+		while left > 0
+			out._insert_byte from 48
+			left -= 1
+		zeros = (zeros - extra) max 0
+	_copy_mem (_at out.data from) (_at out.data (from + zeros)) (out.len - from - zeros)
+	out.len -= zeros
+	if digits > 0
+		out._insert_byte (out.len - digits) 46
+
+// Exactly `digits` of them after the point; the last one is rounded by the true value of the number, halves away
+// from zero.
+fn:pub:track format_float value(float) digits(int) -> str
+	if digits < 0 or digits > 1000
+		_trap "format_float: from 0 to 1000 digits"
+	bits _bit_cast<u64, float> value
+	out _str_new (digits + 24)
+	if (_shr bits 63) == 1 and value == value
+		out._put_byte 45
+	size _abs value
+	if value != value
+		out add "NaN"
+	elif !(value is_finite)
+		out add "inf"
+	elif size >= 0.00390625 and size < 9007199254740992.0
+		_put_fixed out:mut size digits
+	else
+		_put_fixed_big out:mut size digits
+	ret out
+
+impl<T:_Float> T
+	fn:pub:track format_float self digits(int) -> str
+		ret format_float (_cast<float, T> self) digits

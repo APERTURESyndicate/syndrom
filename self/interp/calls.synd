@@ -1,0 +1,83 @@
+// Calls: the arguments go straight into the frame that the other function will have, and its result is taken from there.
+use table
+use interp/code as vm
+use interp/instances
+use interp/places as pl
+use sema/program as p
+use sema/types as t
+use sir/glue as g
+use sir/sir as mid
+
+fn:pub direct s(p.Program):mut c(pl.Maker):mut dest(mid.Place) target(vm.Target):own args(list<mid.Operand>)
+	to result_place s:mut c:mut dest
+	places hand_over s:mut c:mut dest [] args 0
+	site s.machine.code.sites.len
+	s.machine.code.sites add (vm.Site target:own places:own)
+	pl.emit s:mut c (vm.Op.CallNew site c.base)
+	take_result s:mut c:mut to dest
+
+fn:pub invoke s(p.Program):mut c(pl.Maker):mut dest(mid.Place) callee(mid.Operand) args(list<mid.Operand>)
+	to result_place s:mut c:mut dest
+	from pl.slot_of s:mut c:mut callee
+	places hand_over s:mut c:mut dest [(t.ptr_of t.Type.Unit)] args 0
+	pl.emit s:mut c (vm.Op.FindFn from (c.base + (table.at places 1)))
+	pl.emit s:mut c (vm.Op.CallFound c.base)
+	take_result s:mut c:mut to dest
+
+// An operation of a `dyn`: its first argument is a reference to it.
+fn:pub virtual s(p.Program):mut c(pl.Maker):mut dest(mid.Place) index(int) args(list<mid.Operand>)
+	to result_place s:mut c:mut dest
+	from pl.slot_of s:mut c:mut (table.at args 0)
+	places hand_over s:mut c:mut dest [(t.ptr_of t.Type.Unit)] args 1
+	// What releases the value comes before the operations.
+	pl.emit s:mut c (vm.Op.FindOperation from (index + 1) (c.base + (table.at places 1)))
+	pl.emit s:mut c (vm.Op.CallFound c.base)
+	take_result s:mut c:mut to dest
+
+// The function may change the variable with the address of the place, but the result goes where it was before the call.
+fn result_place s(p.Program):mut c(pl.Maker):mut dest(mid.Place) -> pl.Spot
+	to pl.place_at s:mut c:mut dest
+	match to
+		pl.Spot.Via via by
+			if via < c.scratch
+				kept pl.scratch c:mut 8
+				pl.emit s:mut c (vm.Op.Copy8 kept via)
+				ret pl.Spot.Via kept by
+		_ -> pass
+	ret to
+
+fn take_result s(p.Program):mut c(pl.Maker):mut to(pl.Spot) dest(mid.Place)
+	pl.move s:mut c:mut to (pl.Spot.Frame c.base) (pl.size_of s:mut (pl.mono c dest.type))
+
+// Puts the arguments from `first` on where the other function looks for them. `hidden` are the types of what stands
+// before them. The answer is where the result and every argument lie.
+fn hand_over s(p.Program):mut c(pl.Maker):mut dest(mid.Place) hidden(list<t.Type>):own args(list<mid.Operand>) first(int) -> list<int>
+	types [(pl.mono c dest.type)]
+	types add hidden:own
+	before types.len
+	for at in first..(args.len - 1)
+		types add (pl.mono c (table.at args at).type)
+	places, size pl.arrange s:mut types
+	c.passed = c.passed max size
+	for at in first..(args.len - 1)
+		pl.put s:mut c:mut (table.at args at) (pl.Spot.Frame (c.base + (table.at places (before + at - first))))
+	ret places
+
+// Releases the value at the spot; its type owns something.
+fn:pub release s(p.Program):mut c(pl.Maker):mut from(pl.Spot) type(t.Type)
+	at pl.address_of s:mut c:mut from
+	match type
+		t.Type.Fn _ _
+			check s.machine.code.ops.len
+			pl.emit s:mut c (vm.Op.FindRelease at c.base 0)
+			pl.emit s:mut c (vm.Op.CallFound c.base)
+			pl.change s:mut check (vm.Op.FindRelease at c.base s.machine.code.ops.len)
+		t.Type.Dyn _ _
+			pl.emit s:mut c (vm.Op.FindDynRelease at c.base)
+			pl.emit s:mut c (vm.Op.CallFound c.base)
+		_
+			number instances.glue_of s:mut g.Glue.Drop type
+			pl.emit s:mut c (vm.Op.Copy8 c.base at)
+			site s.machine.code.sites.len
+			s.machine.code.sites add (vm.Site (vm.Target.Instance number) [0, 0])
+			pl.emit s:mut c (vm.Op.CallNew site c.base)

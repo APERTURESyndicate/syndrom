@@ -1,0 +1,351 @@
+// Sockets of Windows for std/net. Everything that waits gives an order to the port of the thread and lets other tasks run.
+extern "c" "ws2_32.dll"
+	fn WSAStartup version(u16) data(ptr<u8>) -> i32
+	fn WSAGetLastError -> i32
+	fn WSASocketW family(i32) kind(i32) protocol(i32) info(ptr<u8>) group(u32) flags(u32) -> ptr<u8>
+	fn closesocket socket(ptr<u8>) -> i32
+	fn bind socket(ptr<u8>) address(ptr<u8>) size(i32) -> i32
+	fn listen socket(ptr<u8>) queue(i32) -> i32
+	fn connect socket(ptr<u8>) address(ptr<u8>) size(i32) -> i32
+	fn shutdown socket(ptr<u8>) how(i32) -> i32
+	fn send socket(ptr<u8>) data(ptr<u8>) size(i32) flags(i32) -> i32
+	fn setsockopt socket(ptr<u8>) level(i32) name(i32) value(ptr<u8>) size(i32) -> i32
+	fn getsockopt socket(ptr<u8>) level(i32) name(i32) value(ptr<u8>) size(i32):mut -> i32
+	fn getpeername socket(ptr<u8>) address(ptr<u8>) size(i32):mut -> i32
+	fn getsockname socket(ptr<u8>) address(ptr<u8>) size(i32):mut -> i32
+	fn ioctlsocket socket(ptr<u8>) command(i32) value(u32):mut -> i32
+	fn WSAIoctl socket(ptr<u8>) command(u32) from(ptr<u8>) fromSize(u32) to(ptr<u8>) toSize(u32) got(u32):mut order(ptr<u8>) done(ptr<u8>) -> i32
+	fn WSAPoll waits(ptr<int>) count(u32) ms(i32) -> i32
+	fn WSARecv socket(ptr<u8>) parts(ptr<int>) count(u32) got(u32):mut flags(u32):mut order(ptr<u8>) done(ptr<u8>) -> i32
+	fn WSASend socket(ptr<u8>) parts(ptr<int>) count(u32) got(u32):mut flags(u32) order(ptr<u8>) done(ptr<u8>) -> i32
+	fn WSARecvFrom socket(ptr<u8>) parts(ptr<int>) count(u32) got(u32):mut flags(u32):mut from(ptr<u8>) size(i32):mut order(ptr<u8>) done(ptr<u8>) -> i32
+	fn WSASendTo socket(ptr<u8>) parts(ptr<int>) count(u32) got(u32):mut flags(u32) to(ptr<u8>) size(i32) order(ptr<u8>) done(ptr<u8>) -> i32
+	fn WSAGetOverlappedResult socket(ptr<u8>) order(ptr<u8>) got(u32):mut isWaiting(i32) flags(u32):mut -> i32
+	fn GetAddrInfoW name(ptr<u16>) service(ptr<u16>) hints(ptr<int>) found(ptr<u8>):mut -> i32
+	fn FreeAddrInfoW found(ptr<u8>)
+
+extern "c" "mswsock.dll"
+	fn AcceptEx listener(ptr<u8>) socket(ptr<u8>) data(ptr<u8>) room(u32) own(u32) other(u32) got(u32):mut order(ptr<u8>) -> i32
+
+extern "c" "ntdll.dll"
+	fn NtSetInformationFile file(ptr<u8>) status(ptr<int>) what(ptr<int>) size(u32) kind(u32) -> i32
+
+extern "c" "kernel32.dll"
+	fn SetFileCompletionNotificationModes file(ptr<u8>) flags(u8) -> i32
+	fn SetConsoleCtrlHandler handler(ptr<u8>) isAdded(i32) -> i32
+
+_os_net_V6:const 23
+
+fn:inline _os_net_family address(_os_net_Address):ref -> int
+	ret _cast<int, u8> (_load address._bytes)
+
+fn _os_net_start
+	place _word _NET_READY
+	if (_atomic_load place) != 0
+		ret
+	about _alloc<u8> 512
+	drop (WSAStartup 0x0202 about)
+	_free about 512
+	_atomic_store place 1
+
+fn:cold _os_net_error what(str):ref code(i32) -> Error
+	ret _os_error what (_cast<u32, i32> code)
+
+// All the addresses of a name. This one blocks its thread. `flags` is 0 or one of _NET_….
+fn:safe _os_net_find host(str):ref port(int) flags(int) isDatagram(bool) -> list<_os_net_Address>
+	if host has "\u{0}"
+		fail Error.IO "there is a zero character in the host name"
+	hints(array<int, 6>)
+	kind 1
+	if isDatagram
+		kind = 2
+	_store hints._first flags
+	_store (_at hints._first 1) kind
+	name _os_wide host
+	service _os_wide "{port}"
+	first _null<u8>
+	code GetAddrInfoW name.items.data service.items.data hints._first first:mut
+	if code != 0
+		fail _os_net_error "{host}: address not found" code
+	found(list<_os_net_Address>) []
+	each first
+	while !(_is_null each)
+		words _ptr_cast<int, u8> each
+		size _and<int> (_load (_at words 2)) 0xFFFFFFFF
+		if size > 0 and size <= 28
+			address _os_net_nowhere
+			address.size = size
+			from _bit_cast<ptr<u8>, int> (_load (_at words 4))
+			_copy_mem address._bytes from size
+			found._push address
+		each = _bit_cast<ptr<u8>, int> (_load (_at words 5))
+	FreeAddrInfoW first
+	if found.len == 0
+		fail Error.IO "{host}: address not found"
+	ret found
+
+fn _os_net_option socket(ptr<u8>) level(int) name(int) value(i32)
+	setsockopt socket (_cast<i32, int> level) (_cast<i32, int> name) (_ptr_cast<u8, i32> (_addr value)) 4
+
+// A socket whose orders are reported to this thread. What is done at once is not reported at all.
+fn:safe _os_net_socket address(_os_net_Address):ref isDatagram(bool) -> ptr<u8>
+	family(i32) 2
+	if address._is_v6
+		family = 23
+	kind(i32) 1
+	protocol(i32) 6
+	if isDatagram
+		kind = 2
+		protocol = 17
+	// Overlapped, not for child processes.
+	socket WSASocketW family kind protocol (_null<u8>) 0 0x81
+	if _os_is_absent socket
+		fail _os_net_error "socket" WSAGetLastError
+	ret socket
+
+fn:safe _os_net_adopt socket(ptr<u8>)
+	drop _here
+	SetFileCompletionNotificationModes socket 3
+	if !(_os_port_add (_ref _my_worker).port socket _ORDER)
+		fail _os_net_error "socket" WSAGetLastError
+
+// From now on the orders of the socket are reported to this thread; none may be under way. When the system refuses, they
+// go on being reported where they were, which is slower but right. False when the socket must not be used any more.
+fn _os_net_move socket(ptr<u8>) -> bool
+	status(array<int, 2>)
+	what(array<int, 2>)
+	_store what._first (_bit_cast<int, ptr<u8>> (_ref _my_worker).port)
+	_store (_at what._first 1) _ORDER
+	if (NtSetInformationFile socket status._first what._first 16 61) < 0
+		ret true
+	// Together with the old port the system has forgotten that what is done at once is not to be reported.
+	ret (SetFileCompletionNotificationModes socket 3) != 0
+
+fn _os_net_close socket(ptr<u8>)
+	closesocket socket
+
+// Nothing more will be written.
+fn _os_net_finish socket(ptr<u8>)
+	shutdown socket 1
+
+fn:safe _os_net_begin address(_os_net_Address):ref -> _os_net_Guard
+	guard _os_net_Guard (_os_net_socket:pass address false)
+	isOn(u32) 1
+	ioctlsocket guard.socket (-2147195266) isOn:mut
+	if address._is_near
+		// Nobody listens on a port of this computer: that is known at once, asking again for two seconds helps nobody.
+		rule(u32) 0x00FEFFFF
+		got(u32) 0
+		WSAIoctl guard.socket 0x98000011 (_ptr_cast<u8, u32> (_addr rule)) 4 (_null<u8>) 0 got:mut (_null<u8>) (_null<u8>)
+	if (connect guard.socket address._bytes (_cast<i32, int> address.size)) != 0
+		code WSAGetLastError
+		if code != 10035
+			fail _os_net_error address._text code
+	ret guard
+
+// Waits a little until something becomes of one of them.
+fn _os_net_look tries(list<_os_net_Try>):ref
+	waits(list<int>) []
+	for one in tries
+		waits._push (_bit_cast<int, ptr<u8>> one.guard.socket)
+		// Until it can be written to.
+		waits._push 0x0010
+	WSAPoll waits.data (_cast<u32, int> tries.len) 50
+
+// Zero for a connection, the code of the system for a failure, -1 while nothing is known.
+fn _os_net_outcome one(_os_net_Try):ref -> int
+	wait(array<int, 2>)
+	_store wait._first (_bit_cast<int, ptr<u8>> one.guard.socket)
+	_store (_at wait._first 1) 0x0010
+	if (WSAPoll wait._first 1 0) == 0
+		ret -1
+	code(i32) 0
+	size(i32) 4
+	getsockopt one.guard.socket 0xFFFF 0x1007 (_ptr_cast<u8, i32> (_addr code)) size:mut
+	ret _cast<int, i32> code
+
+fn:safe _os_net_listen host(str):ref port(int) -> ptr<u8>
+	_os_net_start
+	found _os_net_find:pass host port _NET_TO_LISTEN false
+	address found.0 or _os_net_nowhere
+	socket _os_net_socket:pass address false
+	// Another program must not take the same port behind our back.
+	_os_net_option socket 0xFFFF (-5) 1
+	if (bind socket address._bytes (_cast<i32, int> address.size)) != 0 or (listen socket 0x7FFFFFFF) != 0
+		code WSAGetLastError
+		closesocket socket
+		if code == 10048 or code == 10013
+			fail Error.IO "port {port} on {host} is taken"
+		fail _os_net_error "{host}:{port}" code
+	match _os_net_adopt:safe socket
+		ok _ -> ret socket
+		err wrong
+			closesocket socket
+			fail wrong
+
+// The address that the socket itself has.
+fn _os_net_own socket(ptr<u8>) -> _os_net_Address
+	address _os_net_nowhere
+	size(i32) 28
+	getsockname socket address._bytes size:mut
+	ret address
+
+// Waits for what the last call has ordered; `code` is what the call itself has returned. The size of what has gone
+// through is then in the order. `until` is a moment, zero for as long as it takes. Returns zero, the code of the system,
+// or -1 when the time is out.
+fn:cut _os_net_result socket(ptr<u8>) order(_Order):mut code(i32) size(u32) until(int) -> i32
+	worker _ref_mut _my_worker
+	if code == 0
+		_order_free order:mut
+		order.size = _cast<int, u32> size
+		// Whoever never has to wait must not keep the others from running.
+		worker.quick += 1
+		if worker.quick % 32 == 0
+			_step_aside
+		ret 0
+	reason WSAGetLastError
+	if reason != 997
+		_order_free order:mut
+		ret reason
+	timer _Timer until (-1) _here
+	watched _null<_Timer>
+	if until > 0
+		timer._set
+		watched = _addr timer
+	_obey order:mut socket watched _place
+	if (_load order.words._first) == 0
+		ret 0
+	if _is_out watched
+		ret -1
+	got(u32) 0
+	flags(u32) 0
+	WSAGetOverlappedResult socket (_ptr_cast<u8, _Order> (_addr_mut order:mut)) got:mut 0 flags:mut
+	ret WSAGetLastError
+
+fn:safe:cut _os_net_wait socket(ptr<u8>) order(_Order):mut code(i32) size(u32) until(int) what(str):ref
+	reason _os_net_result socket order:mut code size until
+	if reason < 0
+		fail Error.Timeout "{what}: timed out"
+	if reason != 0
+		fail _os_net_error what reason
+
+fn:inline _os_net_order order(_Order):mut -> ptr<u8>
+	ret _ptr_cast<u8, _Order> (_addr_mut order:mut)
+
+fn:inline _os_net_parts data(ptr<u8>) size(int) -> array<int, 2>
+	parts(array<int, 2>)
+	_store parts._first (size min 0x40000000)
+	_store (_at parts._first 1) (_bit_cast<int, ptr<u8>> data)
+	ret parts
+
+// The next connection and the address it comes from.
+fn:safe:cut _os_net_accept listener(ptr<u8>) isV6(bool) -> tuple<ptr<u8>, _os_net_Address>
+	_cut_here
+	peer _os_net_nowhere
+	if isV6
+		_store peer._bytes (_cast<u8, int> _os_net_V6)
+	loop
+		_guard _os_net_Guard (_os_net_socket:pass peer false)
+		socket _guard.socket
+		room(array<int, 16>)
+		order _order_new
+		got(u32) 0
+		code(i32) 0
+		if (AcceptEx listener socket (_ptr_cast<u8, int> room._first) 0 48 48 got:mut (_os_net_order order:mut)) == 0
+			code = 1
+		reason _os_net_result listener order:mut code got 0
+		// The other side has changed its mind while it was waiting.
+		if reason == 64 or reason == 10053 or reason == 10054
+			next
+		if reason != 0
+			fail _os_net_error "accepting connections" reason
+		from listener
+		setsockopt socket 0xFFFF 0x700B (_ptr_cast<u8, ptr<u8>> (_addr from)) 8
+		size(i32) 28
+		getpeername socket peer._bytes size:mut
+		_os_net_option socket 6 1 1
+		_os_net_adopt:pass socket
+		_guard.socket = _null<u8>
+		ret (socket, peer)
+
+// Returns how many bytes have come; zero when the other side has finished.
+fn:safe:cut _os_net_recv socket(ptr<u8>) data(ptr<u8>) size(int) until(int) what(str):ref -> int
+	_cut_here
+	parts _os_net_parts data size
+	order _order_new
+	got(u32) 0
+	flags(u32) 0
+	code WSARecv socket parts._first 1 got:mut flags:mut (_os_net_order order:mut) (_null<u8>)
+	_os_net_wait:pass:safe socket order:mut code got until what
+	ret order.size
+
+fn:safe:cut _os_net_send socket(ptr<u8>) data(ptr<u8>) size(int) until(int) what(str):ref
+	_cut_here
+	done 0
+	while done < size
+		parts _os_net_parts (_at data done) (size - done)
+		order _order_new
+		got(u32) 0
+		code WSASend socket parts._first 1 got:mut 0 (_os_net_order order:mut) (_null<u8>)
+		_os_net_wait:pass:safe socket order:mut code got until what
+		done += order.size
+
+// Sends what the system takes at once, for the last words before the socket is closed.
+fn _os_net_try_send socket(ptr<u8>) data(ptr<u8>) size(int)
+	isOn(u32) 1
+	ioctlsocket socket (-2147195266) isOn:mut
+	send socket data (_cast<i32, int> size) 0
+
+// Whether an idle connection is still good: the other side has neither closed it nor sent anything.
+fn _os_net_is_fresh socket(ptr<u8>) -> bool
+	wait(array<int, 2>)
+	_store wait._first (_bit_cast<int, ptr<u8>> socket)
+	// Until something can be read.
+	_store (_at wait._first 1) 0x0100
+	ret (WSAPoll wait._first 1 0) == 0
+
+fn:safe _os_net_datagrams host(str):ref port(int) -> ptr<u8>
+	_os_net_start
+	found _os_net_find:pass host port _NET_TO_LISTEN true
+	address found.0 or _os_net_nowhere
+	socket _os_net_socket:pass address true
+	_guard _os_net_Guard socket
+	if (bind socket address._bytes (_cast<i32, int> address.size)) != 0
+		code WSAGetLastError
+		if code == 10048 or code == 10013
+			fail Error.IO "port {port} on {host} is taken"
+		fail _os_net_error "{host}:{port}" code
+	// A letter that nobody has received must not break the next reading.
+	isReset(u32) 0
+	ioctlsocket socket (-1744830452) isReset:mut
+	_os_net_adopt:pass socket
+	_guard.socket = _null<u8>
+	ret socket
+
+fn:safe:cut _os_net_recv_from socket(ptr<u8>) data(ptr<u8>) size(int) until(int) -> tuple<int, _os_net_Address>
+	_cut_here
+	parts _os_net_parts data size
+	order _order_new
+	got(u32) 0
+	flags(u32) 0
+	from _os_net_nowhere
+	room(i32) 28
+	code WSARecvFrom socket parts._first 1 got:mut flags:mut from._bytes room:mut (_os_net_order order:mut) (_null<u8>)
+	_os_net_wait:pass:safe socket order:mut code got until "accept"
+	from.size = _cast<int, i32> room
+	ret (order.size, from)
+
+fn:safe:cut _os_net_send_to socket(ptr<u8>) data(ptr<u8>) size(int) to(_os_net_Address):ref
+	_cut_here
+	parts _os_net_parts data size
+	order _order_new
+	got(u32) 0
+	code WSASendTo socket parts._first 1 got:mut 0 to._bytes (_cast<i32, int> to.size) (_os_net_order order:mut) (_null<u8>)
+	_os_net_wait:pass:safe socket order:mut code got 0 to._text
+
+// Ctrl+C calls the function kept in the global word instead of ending the program.
+fn _os_on_break isOn(bool)
+	if isOn
+		SetConsoleCtrlHandler _breaker 1
+	else
+		SetConsoleCtrlHandler _breaker 0

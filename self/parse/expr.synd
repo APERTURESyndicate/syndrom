@@ -1,0 +1,707 @@
+// Reads values: calls, operators, strings with code inside, lambdas.
+use diag
+use wide
+use table
+use lex/token as tok
+use parse/ast
+use parse/cursor as cur
+
+OR:const 1
+AND:const 2
+COMPARE:const 3
+SUM:const 5
+PRODUCT:const 6
+
+// What a call may start with; any other value has to be in brackets for that.
+fn is_receiver expr(ast.Expr) -> bool
+	match expr.kind
+		ast.ExprKind.Name _ -> ret true
+		ast.ExprKind.Field _ _ -> ret true
+		ast.ExprKind.Index _ _ -> ret true
+		ast.ExprKind.At _ _ -> ret true
+		ast.ExprKind.Slice _ _ _ -> ret true
+		ast.ExprKind.Generic _ _ -> ret true
+		ast.ExprKind.Marked _ _ -> ret true
+		ast.ExprKind.List _ -> ret true
+		ast.ExprKind.Str _ _ -> ret true
+		_ -> ret expr.isGrouped
+
+fn is_seq expr(ast.Expr) -> bool
+	match expr.kind
+		ast.ExprKind.Seq _ _ -> ret true
+		_ -> ret false
+
+fn made span(diag.Span) kind(ast.ExprKind):own -> ast.Expr
+	ret ast.Expr span kind:own false
+
+fn wrong span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong "E1101" span message:own
+
+// The whole right side, condition, brackets or `{…}`: the only place where a call needs no grouping.
+fn:pub read_whole p(cur.Cursor):mut -> result<ast.Expr, diag.Wrong>
+	first read_binary:pass p:mut OR true
+	if (cur.sign p 0) != tok.Sign.Pipe
+		ret ok first
+	stages(list<shared<ast.Expr>>) []
+	while cur.take p:mut tok.Sign.Pipe
+		stages add (shared (read_stage:pass p:mut))
+	span cur.join first.span (cur.last_span p)
+	ret ok (made span (ast.ExprKind.Pipe (shared first:own) stages:own))
+
+// After `ret`: `200 "pong"` is an answer of a server, its status goes first.
+fn:pub read_result p(cur.Cursor):mut -> result<ast.Expr, diag.Wrong>
+	body cur.peek p 1
+	isPair (cur.peek p 0).kind == tok.TokenKind.Int
+	if body.kind == tok.TokenKind.End or body.sign == tok.Sign.Or or body.sign == tok.Sign.And
+		isPair = false
+	elif body.kind == tok.TokenKind.Op and body.sign != tok.Sign.Open and body.sign != tok.Sign.OpenList
+		isPair = false
+	if !isPair
+		ret read_whole p:mut
+	head read_atom_slot:pass p:mut
+	value read_atom_slot:pass p:mut
+	span cur.join head.span value.span
+	ret ok (made span (ast.ExprKind.Seq (shared head:own) [(ast.Arg none (shared value:own))]))
+
+fn:pub read_stage p(cur.Cursor):mut -> result<ast.Expr, diag.Wrong>
+	if (cur.peek p 0).kind != tok.TokenKind.Id
+		ret err (wrong (cur.here p) "a stage name is expected after `|`: filter, map, take …")
+	stage read_operand:pass p:mut
+	if (binary_level p) > 0
+		after cur.peek p 0
+		ret err (wrong after.span "`{cur.text p after}` after a pipeline stage: put the pipeline in parentheses")
+	ret ok stage
+
+// One value in a place where a call must be grouped.
+fn:pub read_atom_slot p(cur.Cursor):mut -> result<ast.Expr, diag.Wrong>
+	ret read_prefixed p:mut false
+
+// `x(int)<0..100>:mut 5`; the cursor stands at the name.
+fn:pub read_param p(cur.Cursor):mut -> result<ast.Param, diag.Wrong>
+	if (cur.sign p 0) == tok.Sign.Open
+		ret err (wrong (cur.peek p 0).span "the name first, then its type right against it: `value(int)`; there are no parentheses around them all")
+	open cur.sign p 0
+	if open == tok.Sign.Times or open == tok.Sign.Dot or open == tok.Sign.Range
+		ret err (wrong (cur.peek p 0).span "a list passes any number of values: args(list<int>)")
+	if open == tok.Sign.Gives
+		ret err (wrong (cur.peek p 0).span "the body of a function goes on the lines below, indented with a Tab")
+	name cur.read_ident:pass p:mut "a parameter `name(type)` or `->` is expected"
+	if (cur.sign p 0) != tok.Sign.Open or !(cur.is_glued p 0)
+		ret err (wrong name.span "parameter `{name.name}` needs a type right against it: `{name.name}(int)`")
+	from p.pos
+	type, constraint read_paren_type:pass p:mut
+	markers cur.read_markers:pass p:mut
+	cur.reject_equals:pass p "{name.name}{cur.source p.code from p.pos}"
+	after cur.sign p 0
+	default(option<shared<ast.Expr>>) none
+	if !(cur.at_end p) and after != tok.Sign.Arrow and after != tok.Sign.Gives and after != tok.Sign.Comma and !(cur.is_typed_name p 0)
+		default = some (shared (read_atom_slot:pass p:mut))
+	span name.span
+	ret ok (ast.Param name:own type:own constraint:own markers:own default:own span)
+
+// `(type)` with the limit after it.
+fn:pub read_paren_type p(cur.Cursor):mut -> result<tuple<ast.TypeExpr, option<ast.Constraint>>, diag.Wrong>
+	p.pos += 1
+	type cur.read_type:pass p:mut
+	if (cur.sign p 0) == tok.Sign.Less
+		inner read_constraint:pass p:mut
+		ret err (wrong inner.span "a bound goes after the parenthesis: hp(int)<0..100>")
+	if (cur.sign p 0) == tok.Sign.OpenList
+		ret err (wrong (cur.peek p 0).span "type parameters go in `<…>`: list<int>")
+	cur.expect:pass p:mut tok.Sign.Close "`)` is expected after the type"
+	if (cur.sign p 0) != tok.Sign.Less or !(cur.is_glued p 0)
+		ret ok (type, none)
+	constraint read_constraint:pass p:mut
+	ret ok (type, some constraint)
+
+fn close_constraint p(cur.Cursor):mut open(diag.Span) -> result<diag.Span, diag.Wrong>
+	end cur.expect:pass p:mut tok.Sign.More "`<` is not closed: `>` is expected"
+	ret ok (cur.join open end.span)
+
+fn:pub read_constraint p(cur.Cursor):mut -> result<ast.Constraint, diag.Wrong>
+	open (cur.skip p:mut).span
+	isKey (cur.sign p 1) == tok.Sign.Colon
+	if isKey and (cur.sign p 0) == tok.Sign.Enum
+		p.pos += 2
+		values(list<ast.Ident>) []
+		loop
+			values add (cur.read_ident:pass p:mut "names separated by commas are expected in `enum:`")
+			if !(cur.take p:mut tok.Sign.Comma)
+				break
+		span close_constraint:pass p:mut open
+		ret ok (ast.Constraint span (ast.ConstraintKind.Enum values:own))
+	if isKey
+		min(option<shared<ast.Expr>>) none
+		max(option<shared<ast.Expr>>) none
+		loop
+			key cur.peek p 0
+			isMin cur.is_word p.code key "min"
+			if !(isMin or (cur.is_word p.code key "max")) or (cur.sign p 1) != tok.Sign.Colon
+				ret err (wrong (cur.here p) "a bound only has min:, max: and enum:")
+			if (isMin and min.is_some) or (!isMin and max.is_some)
+				ret err (wrong key.span "`{cur.text p key}:` is repeated")
+			p.pos += 2
+			limit read_binary:pass p:mut SUM false
+			if isMin
+				min = some (shared limit:own)
+			else
+				max = some (shared limit:own)
+			if !(cur.take p:mut tok.Sign.Comma)
+				break
+		span close_constraint:pass p:mut open
+		ret ok (ast.Constraint span (ast.ConstraintKind.Range min:own max:own))
+	low read_binary:pass p:mut SUM false
+	cur.expect:pass p:mut tok.Sign.Range "a bound is written <0..100>, <min:0, max:100> or <enum: a, b>"
+	high read_binary:pass p:mut SUM false
+	span close_constraint:pass p:mut open
+	ret ok (ast.Constraint span (ast.ConstraintKind.Range (some (shared low:own)) (some (shared high:own))))
+
+// After `->`: `int`, `int<0..100>`, `T:ref<xs>`, `int, int`.
+fn:pub read_ret_type p(cur.Cursor):mut -> result<ast.RetType, diag.Wrong>
+	type cur.read_type:pass p:mut
+	if (cur.sign p 0) == tok.Sign.Less and (cur.is_glued p 0)
+		constraint read_constraint:pass p:mut
+		limited cur.read_markers:pass p:mut
+		ret ok (ast.RetType type:own (some constraint:own) limited:own)
+	markers cur.read_markers:pass p:mut
+	if (cur.sign p 0) != tok.Sign.Comma
+		ret ok (ast.RetType type:own none markers:own)
+	start type.span
+	items [type:own]
+	while cur.take p:mut tok.Sign.Comma
+		items add (cur.read_type:pass p:mut)
+	span cur.join start (cur.last_span p)
+	ret ok (ast.RetType (ast.TypeExpr span (ast.TypeKind.Tuple items:own)) none markers:own)
+
+fn no_value p(cur.Cursor) -> diag.Wrong
+	if p.to == p.from
+		ret wrong (cur.last_span p) "a value is expected"
+	word cur.text p (table.at p.code.tokens (p.to - 1))
+	ret wrong (cur.last_span p) "a value is expected after `{word}`"
+
+fn level_of sign(tok.Sign) -> int
+	match sign
+		tok.Sign.Or -> ret OR
+		tok.Sign.And -> ret AND
+		tok.Sign.Same -> ret COMPARE
+		tok.Sign.Differ -> ret COMPARE
+		tok.Sign.Less -> ret COMPARE
+		tok.Sign.More -> ret COMPARE
+		tok.Sign.AtMost -> ret COMPARE
+		tok.Sign.AtLeast -> ret COMPARE
+		tok.Sign.HasNot -> ret COMPARE
+		tok.Sign.Plus -> ret SUM
+		tok.Sign.Minus -> ret SUM
+		tok.Sign.Times -> ret PRODUCT
+		tok.Sign.Over -> ret PRODUCT
+		tok.Sign.Rest -> ret PRODUCT
+		_ -> ret 0
+
+// How tightly the operator that stands next binds, 0 when it is not one.
+fn:pub binary_level p(cur.Cursor) -> int
+	token cur.peek p 0
+	if token.kind == tok.TokenKind.Op
+		if p.angles > 0 and token.sign == tok.Sign.More and !token.hasSpace
+			ret 0
+		ret level_of token.sign
+	if token.kind == tok.TokenKind.Kw
+		ret level_of token.sign
+	if is_word_operator p
+		ret COMPARE
+	ret 0
+
+// `has`, `starts`, `ends` and `matches` are ordinary names unless a value stands on both sides.
+fn is_word_operator p(cur.Cursor) -> bool
+	token cur.peek p 0
+	if token.kind != tok.TokenKind.Id or !token.hasSpace or p.pos == p.from
+		ret false
+	name table.at p.code.names token.value
+	if name != "has" and name != "starts" and name != "ends" and name != "matches"
+		ret false
+	after cur.peek p 1
+	if after.kind == tok.TokenKind.End or !after.hasSpace
+		ret false
+	if after.kind != tok.TokenKind.Op
+		ret true
+	match after.sign
+		tok.Sign.Open -> ret true
+		tok.Sign.OpenList -> ret true
+		tok.Sign.Minus -> ret true
+		tok.Sign.Not -> ret true
+		_ -> ret false
+
+fn operator_of p(cur.Cursor) token(tok.Token) -> ast.BinaryOp
+	match token.sign
+		tok.Sign.Or -> ret ast.BinaryOp.Or
+		tok.Sign.And -> ret ast.BinaryOp.And
+		tok.Sign.Same -> ret ast.BinaryOp.Eq
+		tok.Sign.Differ -> ret ast.BinaryOp.Ne
+		tok.Sign.Less -> ret ast.BinaryOp.Lt
+		tok.Sign.More -> ret ast.BinaryOp.Gt
+		tok.Sign.AtMost -> ret ast.BinaryOp.Le
+		tok.Sign.AtLeast -> ret ast.BinaryOp.Ge
+		tok.Sign.HasNot -> ret ast.BinaryOp.HasNot
+		tok.Sign.Plus -> ret ast.BinaryOp.Add
+		tok.Sign.Minus -> ret ast.BinaryOp.Sub
+		tok.Sign.Times -> ret ast.BinaryOp.Mul
+		tok.Sign.Over -> ret ast.BinaryOp.Div
+		tok.Sign.Rest -> ret ast.BinaryOp.Rem
+		_ -> pass
+	match table.at p.code.names token.value
+		"has" -> ret ast.BinaryOp.Has
+		"starts" -> ret ast.BinaryOp.Starts
+		"ends" -> ret ast.BinaryOp.Ends
+		_ -> ret ast.BinaryOp.Matches
+
+fn read_binary p(cur.Cursor):mut minLevel(int) isWhole(bool) -> result<ast.Expr, diag.Wrong>
+	start p.pos
+	left read_prefixed:pass p:mut true
+	if (is_seq left) and !left.isGrouped
+		if !isWhole
+			ret err (wrong left.span "a call inside an expression goes in parentheses: `({cur.source p.code start p.pos})`")
+		after cur.peek p 0
+		if ((binary_level p) > 0 and after.sign != tok.Sign.Or) or after.sign == tok.Sign.Range
+			ret err (ungrouped p start after)
+	match left.kind
+		ast.ExprKind.Unary op _
+			if !left.isGrouped and (starts_arg p)
+				sign "-"
+				if op == ast.UnaryOp.Not
+					sign = "!"
+				call cur.source p.code (start + 1) (group_end p)
+				ret err (wrong left.span "a call after `{sign}` goes in parentheses: `{sign}({call})`")
+		_ -> pass
+	loop
+		token cur.peek p 0
+		if token.sign == tok.Sign.Range
+			if minLevel > COMPARE + 1
+				ret ok left
+			p.pos += 1
+			if (cur.sign p 0) == tok.Sign.Less or (cur.sign p 0) == tok.Sign.Assign
+				ret err (wrong (cur.peek p 0).span "both ends are part of a range: 0..9; up to the length of a list it is 0..(xs.len - 1)")
+			to read_binary:pass p:mut SUM false
+			span cur.join left.span to.span
+			left = made span (ast.ExprKind.Range (shared left:own) (shared to:own))
+			if (cur.sign p 0) == tok.Sign.Range
+				ret err (wrong (cur.peek p 0).span "a range is two numbers: a..b")
+			next
+		level binary_level p
+		if level == 0 or level < minLevel
+			ret ok left
+		op operator_of p token
+		p.pos += 1
+		if !(cur.at_end p) and (!token.hasSpace or (cur.is_glued p 0))
+			text ast.op_text op
+			isTwice (cur.sign p 0) == token.sign and (cur.is_glued p 0)
+			if isTwice and (text == "+" or text == "-")
+				ret err (wrong token.span "`{text}=` changes a number by one: `a {text}= 1`")
+			if isTwice and text == "*"
+				ret err (wrong token.span "a power is `math.pow` from std/math")
+			ret err (wrong token.span "the binary `{text}` is separated by spaces on both sides: `a {text} b`")
+		right read_binary:pass p:mut (level + 1) false
+		span cur.join left.span right.span
+		left = made span (ast.ExprKind.Binary op (shared left:own) (shared right:own))
+		if level == COMPARE and (binary_level p) == COMPARE
+			ret err (wrong (cur.peek p 0).span "comparisons do not chain: write `a < b and b < c`")
+
+// A value with its sign; `isOperand` when arguments may stand after it.
+fn read_prefixed p(cur.Cursor):mut isOperand(bool) -> result<ast.Expr, diag.Wrong>
+	sign cur.peek p 0
+	isMinus sign.sign == tok.Sign.Minus
+	if !isMinus and sign.sign != tok.Sign.Not
+		if isOperand
+			ret read_operand p:mut
+		ret read_atom p:mut
+	p.pos += 1
+	after cur.peek p 0
+	if after.kind == tok.TokenKind.End
+		ret err (no_value p)
+	text cur.text p sign
+	if after.hasSpace
+		glued "{text}{cur.text p after}"
+		example ""
+		if isMinus
+			example = " (in a declaration: `x {glued}`)"
+		ret err (wrong sign.span "`{text}` is written right against the value: `{glued}`{example}")
+	if isMinus and after.kind == tok.TokenKind.Int
+		number table.at p.code.ints after.value
+		if number.suffix.is_empty
+			p.pos += 1
+			ret ok (made (cur.join sign.span after.span) (ast.ExprKind.Int (wide.negate (wide.of_u64 number.value))))
+	if isMinus and after.kind == tok.TokenKind.Float
+		p.pos += 1
+		value table.at p.code.floats after.value
+		ret ok (made (cur.join sign.span after.span) (ast.ExprKind.Float (-value) "-{cur.text p after}"))
+	arg read_prefixed:pass p:mut false
+	span cur.join sign.span arg.span
+	op ast.UnaryOp.Not
+	if isMinus
+		op = ast.UnaryOp.Neg
+	ret ok (made span (ast.ExprKind.Unary op (shared arg:own)))
+
+// An atom with the values that stand after it.
+fn read_operand p(cur.Cursor):mut -> result<ast.Expr, diag.Wrong>
+	head read_atom:pass p:mut
+	if !(is_receiver head) or !(starts_arg p)
+		ret ok head
+	args(list<ast.Arg>) []
+	while starts_arg p
+		args add (read_arg:pass p:mut)
+	span cur.join head.span (cur.last_span p)
+	ret ok (made span (ast.ExprKind.Seq (shared head:own) args:own))
+
+fn read_arg p(cur.Cursor):mut -> result<ast.Arg, diag.Wrong>
+	token cur.peek p 0
+	if token.sign == tok.Sign.Less
+		ret ok (ast.Arg none (shared (read_angle:pass p:mut)))
+	value cur.peek p 2
+	if token.kind == tok.TokenKind.Id and (cur.sign p 1) == tok.Sign.Colon and (cur.is_glued p 1) and value.kind != tok.TokenKind.End and value.hasSpace
+		p.pos += 2
+		ret ok (ast.Arg (some (cur.ident p token)) (shared (read_atom_slot:pass p:mut)))
+	ret ok (ast.Arg none (shared (read_atom_slot:pass p:mut)))
+
+fn read_angle p(cur.Cursor):mut -> result<ast.Expr, diag.Wrong>
+	open cur.skip p:mut
+	p.angles += 1
+	body read_binary:pass p:mut OR false
+	p.angles -= 1
+	close cur.expect:pass p:mut tok.Sign.More "`<` is not closed: in a filter `>` stands right against the condition, and a comparison needs spaces: a < b"
+	ret ok (made (cur.join open.span close.span) (ast.ExprKind.Angle (shared body:own)))
+
+// An argument is separated from what precedes it; a sign counts only when glued to its value.
+fn:pub starts_arg p(cur.Cursor) -> bool
+	token cur.peek p 0
+	if cur.at_end p or !token.hasSpace
+		ret false
+	match token.kind
+		tok.TokenKind.Int -> ret true
+		tok.TokenKind.Float -> ret true
+		tok.TokenKind.Str -> ret true
+		tok.TokenKind.Id
+			if is_word_operator p
+				ret false
+			ret !(p.isAwaiting and (cur.is_word p.code token "timeout"))
+		_ -> pass
+	match token.sign
+		tok.Sign.Minus -> ret cur.is_glued p 1
+		tok.Sign.Not -> ret cur.is_glued p 1
+		tok.Sign.Less -> ret cur.is_glued p 1
+		tok.Sign.Open -> ret true
+		tok.Sign.OpenList -> ret true
+		tok.Sign.True -> ret true
+		tok.Sign.False -> ret true
+		tok.Sign.None -> ret true
+		tok.Sign.Unit -> ret true
+		tok.Sign.Fn -> ret true
+		tok.Sign.Await -> ret true
+		tok.Sign.Task -> ret true
+		_ -> ret false
+
+fn read_atom p(cur.Cursor):mut -> result<ast.Expr, diag.Wrong>
+	if cur.at_end p
+		ret err (no_value p)
+	token cur.skip p:mut
+	span token.span
+	match token.kind
+		tok.TokenKind.Int
+			number table.at p.code.ints token.value
+			if number.suffix.is_empty
+				ret ok (made span (ast.ExprKind.Int (wide.of_u64 number.value)))
+			ret ok (made span (ast.ExprKind.Measure number.value (number.suffix clone)))
+		tok.TokenKind.Float
+			value table.at p.code.floats token.value
+			ret ok (made span (ast.ExprKind.Float value (cur.text p token)))
+		tok.TokenKind.Str -> ret read_str p token
+		tok.TokenKind.Id -> ret read_path p:mut (made span (ast.ExprKind.Name (cur.text p token)))
+		tok.TokenKind.Kw -> ret read_word_value p:mut token
+		_ -> pass
+	if token.sign == tok.Sign.Open
+		group read_group:pass p:mut token
+		ret read_path p:mut group:own
+	if token.sign == tok.Sign.OpenList
+		ret read_list p:mut token
+	if token.sign == tok.Sign.Dot and (cur.peek p 0).kind == tok.TokenKind.Int and (cur.is_glued p 0)
+		ret err (wrong span "a float has digits on both sides of the point: 0.{cur.text p (cur.peek p 0)}")
+	ret err (wrong span "a value is expected, not `{cur.text p token}`")
+
+fn read_str p(cur.Cursor) token(tok.Token) -> result<ast.Expr, diag.Wrong>
+	parts(list<ast.StrPart>) []
+	string table.at p.code.strings token.value
+	for part:ref in string.parts
+		match part
+			tok.StrPart.Text text source span -> parts add (ast.StrPart.Text (text clone) (source clone) span)
+			tok.StrPart.Code from to span
+				inner cur.begin p.code (p.code.count + from) (p.code.count + to) token.span
+				expr read_whole:pass inner:mut
+				cur.expect_end:pass inner
+				parts add (ast.StrPart.Code (shared expr:own) span)
+	ret ok (made token.span (ast.ExprKind.Str parts:own string.isRaw))
+
+fn read_word_value p(cur.Cursor):mut token(tok.Token) -> result<ast.Expr, diag.Wrong>
+	span token.span
+	match token.sign
+		tok.Sign.True -> ret ok (made span (ast.ExprKind.Bool true))
+		tok.Sign.False -> ret ok (made span (ast.ExprKind.Bool false))
+		tok.Sign.None -> ret ok (made span ast.ExprKind.None)
+		tok.Sign.Unit -> ret ok (made span ast.ExprKind.Unit)
+		tok.Sign.Fn -> ret read_lambda p:mut token
+		tok.Sign.Await
+			outer p.isAwaiting
+			p.isAwaiting = true
+			job read_atom:pass p:mut
+			p.isAwaiting = outer
+			if !(cur.is_word p.code (cur.peek p 0) "timeout")
+				whole cur.join span job.span
+				ret ok (made whole (ast.ExprKind.Await (shared job:own) none))
+			p.pos += 1
+			timeout read_atom_slot:pass p:mut
+			end cur.join span timeout.span
+			ret ok (made end (ast.ExprKind.Await (shared job:own) (some (shared timeout:own))))
+		tok.Sign.Task
+			markers cur.read_markers:pass p:mut
+			if (cur.at_end p) or (is_task_name p markers)
+				ret err (task_name span)
+			call read_operand:pass p:mut
+			whole cur.join span call.span
+			ret ok (made whole (ast.ExprKind.Task markers:own (shared call:own)))
+		_ -> pass
+	word cur.text p token
+	if ["ret", "fail", "next", "break"] has word
+		ret err (wrong span "`{word}` is an action, not a value: you can leave from here in a `match` branch (none -> {word} …) or in `on_fail`")
+	if word == "if" or word == "match"
+		ret err (wrong span (cur.not_value word))
+	ret err (wrong span "a value is expected, but `{word}` is a reserved word")
+
+// `task.done`, `task:mut` and `task == 5` are written by those who have called a variable so.
+fn:pub is_task_name p(cur.Cursor) markers(list<ast.Marker>) -> bool
+	for marker:ref in markers
+		if ["ref", "mut", "own"] has marker.name
+			ret true
+	token cur.peek p 0
+	ret !(cur.at_end p) and token.kind == tok.TokenKind.Op and (cur.text p token) != "("
+
+fn:pub task_name span(diag.Span) -> diag.Wrong
+	ret wrong span "`task` is a reserved word: a call follows it, as in `task load_data`, and a `task` block goes on its own line and has no name; give the variable another name"
+
+fn read_path p(cur.Cursor):mut head(ast.Expr):own -> result<ast.Expr, diag.Wrong>
+	base head:own
+	start base.span
+	while !(cur.at_end p) and (cur.is_glued p 0)
+		sign cur.sign p 0
+		isNamed false
+		match base.kind
+			ast.ExprKind.Name _ -> isNamed = true
+			ast.ExprKind.Field _ _ -> isNamed = true
+			_ -> pass
+		if sign == tok.Sign.Dot and (cur.is_glued p 1) and p.pos + 1 < p.to
+			p.pos += 1
+			base = read_step:pass p:mut base:own start
+		elif sign == tok.Sign.Less and p.pos + 1 < p.to and (cur.is_glued p 1) and isNamed
+			given cur.read_type_args:pass p:mut "; a comparison is written with spaces: a < b"
+			base = made (cur.join start (cur.last_span p)) (ast.ExprKind.Generic (shared base:own) given:own)
+		elif cur.is_marker p
+			markers cur.read_markers:pass p:mut
+			base = made (cur.join start (cur.last_span p)) (ast.ExprKind.Marked (shared base:own) markers:own)
+		else
+			reject_glued:pass p base
+			break
+	ret ok base
+
+// `f(1, 2)` and `items[0]` from other languages.
+fn reject_glued p(cur.Cursor) base(ast.Expr) -> result<unit, diag.Wrong>
+	name ""
+	match base.kind
+		ast.ExprKind.Name word -> name = word clone
+		ast.ExprKind.Field _ word -> name = word.name clone
+		_ -> ret ok unit
+	token cur.peek p 0
+	if token.sign == tok.Sign.OpenList
+		for at in p.pos..(p.to - 1)
+			sign (cur.token_at p.code at).sign
+			if sign == tok.Sign.Range or sign == tok.Sign.Colon
+				ret err (wrong token.span "`take`, `skip` and `slice` give a part of a list or string: `({name} skip 1)`")
+		ret err (wrong token.span "an index is written with a dot: `{name}.0` or `{name}.(i)`")
+	if token.sign != tok.Sign.Open
+		ret ok unit
+	if (cur.sign p 1) == tok.Sign.Close
+		ret err (wrong token.span "no empty parentheses: a call without arguments is written `{cur.source p.code p.from p.pos}`")
+	at p.pos
+	while at < p.to and (cur.token_at p.code at).sign != tok.Sign.Comma and (cur.token_at p.code at).sign != tok.Sign.Close
+		at += 1
+	if at >= p.to or (cur.token_at p.code at).sign != tok.Sign.Comma
+		inner cur.peek p 1
+		if name == "range"
+			ret err (wrong token.span "a range is written with two numbers, and both are included: 0..9")
+		if (cur.sign p 2) == tok.Sign.Close and inner.kind != tok.TokenKind.Op
+			ret err (wrong token.span "an argument follows a space, without parentheses: `{name} {cur.text p inner}`")
+		ret err (wrong token.span "a space is needed between `{name}` and `(`: `{name} (…)`")
+	if name == "print"
+		ret err (wrong token.span "`print` is written without parentheses and prints one value: print \"{{a}} {{b}}\"")
+	ret err (wrong token.span "arguments are separated by spaces, without parentheses or commas: `{name} a b`, and inside an expression `({name} a b)`")
+
+// The step after a dot: a name, a number, a string or a computed key.
+fn read_step p(cur.Cursor):mut base(ast.Expr):own start(diag.Span) -> result<ast.Expr, diag.Wrong>
+	token cur.skip p:mut
+	match token.kind
+		tok.TokenKind.Id
+			name cur.ident p token
+			ret ok (made (cur.join start (cur.last_span p)) (ast.ExprKind.Field (shared base:own) name:own))
+		tok.TokenKind.Int
+			number table.at p.code.ints token.value
+			if number.suffix.is_empty
+				if (cur.sign p 0) != tok.Sign.Range
+					at number.value.to_int or 9223372036854775807
+					ret ok (made (cur.join start (cur.last_span p)) (ast.ExprKind.Index (shared base:own) at))
+				p.pos += 1
+				from made token.span (ast.ExprKind.Int (wide.of_u64 number.value))
+				to read_atom_slot:pass p:mut
+				ret ok (made (cur.join start (cur.last_span p)) (ast.ExprKind.Slice (shared base:own) (shared from:own) (shared to:own)))
+		tok.TokenKind.Str
+			key read_str:pass p token
+			ret ok (made (cur.join start (cur.last_span p)) (ast.ExprKind.At (shared base:own) (shared key:own)))
+		_ -> pass
+	if token.sign != tok.Sign.Open
+		ret err (wrong token.span "a name, a number, a string or `(…)` is expected after `.`")
+	key read_group:pass p:mut token
+	span cur.join start (cur.last_span p)
+	match key.kind
+		ast.ExprKind.Range from to -> ret ok (made span (ast.ExprKind.Slice (shared base:own) (from clone) (to clone)))
+		_ -> pass
+	ret ok (made span (ast.ExprKind.At (shared base:own) (shared key:own)))
+
+fn read_group p(cur.Cursor):mut open(tok.Token) -> result<ast.Expr, diag.Wrong>
+	if (cur.sign p 0) == tok.Sign.Close
+		ret err (wrong open.span "empty parentheses `()`")
+	outer p.angles
+	p.angles = 0
+	first read_whole:pass p:mut
+	rest(list<shared<ast.Expr>>) []
+	while cur.take p:mut tok.Sign.Comma
+		rest add (shared (read_whole:pass p:mut))
+	p.angles = outer
+	odd ""
+	if !(cur.at_end p)
+		odd = cur.text p (cur.peek p 0)
+	close cur.expect:pass p:mut tok.Sign.Close "unexpected `{odd}` after the value"
+	if rest.is_empty
+		first.isGrouped = true
+		ret ok first
+	items [(shared first:own)]
+	items add rest:own
+	ret ok (made (cur.join open.span close.span) (ast.ExprKind.Tuple items:own))
+
+fn read_list p(cur.Cursor):mut open(tok.Token) -> result<ast.Expr, diag.Wrong>
+	items(list<shared<ast.Expr>>) []
+	outer p.angles
+	p.angles = 0
+	while (cur.sign p 0) != tok.Sign.CloseList
+		items add (shared (read_whole:pass p:mut))
+		if !(cur.take p:mut tok.Sign.Comma)
+			break
+	p.angles = outer
+	if (cur.sign p 0) == tok.Sign.For
+		ret err (wrong (cur.peek p 0).span "`map` makes a list out of another: xs | map (fn x(int) => x * 2)")
+	close cur.expect:pass p:mut tok.Sign.CloseList "the elements of a list are separated by commas, and `]` closes the list"
+	ret ok (made (cur.join open.span close.span) (ast.ExprKind.List items:own))
+
+fn read_lambda p(cur.Cursor):mut word(tok.Token) -> result<ast.Expr, diag.Wrong>
+	number p.pos - 1
+	captures(list<ast.Capture>) []
+	if (cur.is_word p.code (cur.peek p 0) "capture") and (cur.sign p 1) == tok.Sign.OpenList
+		p.pos += 2
+		loop
+			name cur.read_ident:pass p:mut "a name with a marker is expected in `capture`: [state:mut]"
+			markers cur.read_markers:pass p:mut
+			if markers.len != 1
+				ret err (wrong name.span "capture `{name.name}` needs one marker: `:ref`, `:mut` or `:own`")
+			match markers pop
+				some marker -> captures add (ast.Capture name:own marker:own)
+				none -> pass
+			if !(cur.take p:mut tok.Sign.Comma)
+				break
+		cur.expect:pass p:mut tok.Sign.CloseList "`]` closes the capture list"
+	params(list<ast.Param>) []
+	while !(cur.at_end p) and (cur.sign p 0) != tok.Sign.Gives and (cur.sign p 0) != tok.Sign.Arrow
+		// In brackets the lines of a block run together, and its first word looks like the default of the parameter.
+		if (cur.peek p 0).span.line > word.span.line and !(cur.is_typed_name p 0)
+			ret err (wrong (cur.peek p 0).span "a lambda in parentheses has the body `=> expression`; a block goes on the line below, and then the lambda is last in the line and has no parentheses")
+		params add (read_param:pass p:mut)
+	gives(option<ast.RetType>) none
+	if cur.take p:mut tok.Sign.Arrow
+		gives = some (read_ret_type:pass p:mut)
+	body ast.LambdaBody.Code number
+	if cur.take p:mut tok.Sign.Gives
+		outer p.angles
+		p.angles = 0
+		body = ast.LambdaBody.Value (shared (read_whole:pass p:mut))
+		p.angles = outer
+	else
+		cur.expect_nothing:pass p "the lambda has no body: `=> expression` or a block on the line below"
+		p.openLambda = some number
+	span cur.join word.span (cur.last_span p)
+	ret ok (made span (ast.ExprKind.Lambda (shared (ast.Lambda captures:own params:own gives:own body:own))))
+
+fn ungrouped p(cur.Cursor) start(int) op(tok.Token) -> diag.Wrong
+	// `Point a.x+b.x`: what stands together was meant together.
+	if !op.hasSpace and op.sign != tok.Sign.Range
+		left cur.source p.code (last_arg_start p start) p.pos
+		end p.pos + 2
+		while end < (group_end p) and !(cur.token_at p.code end).hasSpace
+			end += 1
+		right cur.source p.code (p.pos + 1) (end min (group_end p))
+		sign cur.text p op
+		ret wrong op.span "`{sign}` is separated by spaces, and an expression in an argument goes in parentheses: `({left} {sign} {right})`"
+	call cur.source p.code start p.pos
+	space ""
+	if op.hasSpace
+		space = " "
+	ways "`({call}){space}{cur.source p.code p.pos (group_end p)}`"
+	// The other reading: the operator belongs to the last argument.
+	last last_arg_start p start
+	other "{cur.source p.code start last} ({cur.source p.code last (group_end p)})"
+	// `print a > b`: what `print` gives has nothing to compare.
+	if (cur.source p.code start (start + 1)) == "print"
+		ret wrong op.span "an expression in an argument goes in parentheses: `{other}`"
+	ways add " or `{other}`"
+	ret wrong op.span "a call before `{cur.text p op}` goes in parentheses: {ways}"
+
+// Where the bracket that closes the current group stands.
+fn group_end p(cur.Cursor) -> int
+	depth 0
+	for at in p.pos..(p.to - 1)
+		match (cur.token_at p.code at).sign
+			tok.Sign.Open -> depth += 1
+			tok.Sign.OpenList -> depth += 1
+			tok.Sign.Close
+				if depth == 0
+					ret at
+				depth -= 1
+			tok.Sign.CloseList
+				if depth == 0
+					ret at
+				depth -= 1
+			_ -> pass
+	ret p.to
+
+fn last_arg_start p(cur.Cursor) start(int) -> int
+	at p.pos - 1
+	depth 0
+	while at > start
+		token cur.token_at p.code at
+		match token.sign
+			tok.Sign.Close -> depth += 1
+			tok.Sign.CloseList -> depth += 1
+			tok.Sign.Open -> depth -= 1
+			tok.Sign.OpenList -> depth -= 1
+			_ -> pass
+		if depth == 0 and token.hasSpace
+			break
+		at -= 1
+	ret at
+
+// Reads the tokens as one value and lets nothing remain after it.
+fn:pub parse_expr code(shared<tok.Code>) from(int) to(int) after(diag.Span) -> result<ast.Expr, diag.Wrong>
+	p cur.begin code from to after
+	expr read_whole:pass p:mut
+	cur.expect_end:pass p
+	ret ok expr

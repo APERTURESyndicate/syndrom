@@ -1,0 +1,620 @@
+// `std/db`: the key-value journal and SQLite.
+use std/db
+use std/fs
+use std/io
+use std/proc
+use std/time
+
+struct:synx:debug Player
+	name(str)
+	hp(int)
+	isAlive(bool) true
+	score(float) 0.0
+	note(option<str>)
+	flag(option<bool>)
+	blob(list<u8>)
+
+fn:safe bytes_of path(str) -> buf<u8>
+	file io.open:pass:safe path
+	ret file read:pass:safe 1000000
+
+fn:safe put_bytes path(str) data(buf<u8>):ref
+	file io.create:pass:safe path
+	file write:pass:safe data
+
+fn:safe put_part path(str) data(buf<u8>):ref size(int)
+	nothing ""
+	part data slice 0 size or nothing.to_buf
+	put_bytes:pass:safe path part
+
+fn:safe flip path(str) at(int)
+	data bytes_of:pass:safe path
+	byte data get at or 0
+	data set_at:pass:safe at (255 - byte)
+	put_bytes:pass:safe path data
+
+fn:safe fill path(str)
+	store db.open_kv:pass:safe path
+	store set:pass:safe "a" 1
+	store set:pass:safe "b" "two"
+
+fn:safe number store(db.Store):ref key(str) -> int
+	found store get<int>:pass:safe key
+	ret found or -1
+
+fn:safe kv_values
+	store db.open_kv:pass:safe "v.kv"
+	assert store.len == 0
+	store set:pass:safe "int" -7
+	store set:pass:safe "text" "привет\u{0}мир"
+	list_ [1.5, -0.0, 3.0]
+	store set:pass:safe "floats" list_
+	player Player "Анна" 10
+	store set:pass:safe "player" player
+	store set:pass:safe "int" 8
+	store set:pass:safe "gone" true
+	assert (store del:pass:safe "gone")
+	assert !(store del:pass:safe "gone")
+	assert store.len == 4
+	assert store.keys == ["floats", "int", "player", "text"]
+	assert (store has "int") and !(store has "gone")
+	assert (number:pass:safe store "int") == 8
+	assert (number:pass:safe store "no") == -1
+	match store get<int>:safe "text"
+		ok _ -> assert false
+		err wrong -> assert "{wrong}" == "text: expected an integer, found text"
+	store close:pass:safe
+	assert (store set:safe "int" 1).is_err
+	assert (store get<int>:safe "int").is_err
+	again db.open_kv:pass:safe "v.kv"
+	assert again.len == 4
+	text again get<str>:pass:safe "text"
+	assert (text or "") == "привет\u{0}мир"
+	back again get<Player>:pass:safe "player"
+	match back
+		some found -> assert "{found}" == "Player(name: \"Анна\", hp: 10, isAlive: true, score: 0.0, note: none, flag: none, blob: [])"
+		none -> assert false
+
+test:isolated "kv: values, types, reopening"
+	kv_values:safe
+		on_fail e
+			print e
+			assert false
+
+fn:safe kv_tail
+	fill:pass:safe "full.kv"
+	whole bytes_of:pass:safe "full.kv"
+	store db.open_kv:pass:safe "full.kv"
+	store set:pass:safe "c" "the last record"
+	store set:pass:safe "a" 100
+	store close:pass:safe
+	longer bytes_of:pass:safe "full.kv"
+	store2 db.open_kv:pass:safe "one.kv"
+	store2 close:pass:safe
+	// Every cut inside the last record leaves all that was written before it.
+	at whole.len
+	start db.open_kv:pass:safe "one.kv"
+	start close:pass:safe
+	put_part:pass:safe "cut.kv" longer whole.len
+	middle db.open_kv:pass:safe "cut.kv"
+	middle set:pass:safe "c" "the last record"
+	middle close:pass:safe
+	second (bytes_of:pass:safe "cut.kv").len
+	assert second > whole.len and second < longer.len
+	size second
+	while size < longer.len
+		put_part:pass:safe "cut.kv" longer size
+		torn db.open_kv:pass:safe "cut.kv"
+		assert torn.len == 3
+		assert (number:pass:safe torn "a") == 1
+		torn set:pass:safe "d" 4
+		torn close:pass:safe
+		healed db.open_kv:pass:safe "cut.kv"
+		assert healed.len == 4
+		healed close:pass:safe
+		size += 1
+	size = whole.len
+	while size < second
+		put_part:pass:safe "cut.kv" longer size
+		torn db.open_kv:pass:safe "cut.kv"
+		assert torn.len == 2
+		torn close:pass:safe
+		assert (bytes_of:pass:safe "cut.kv").len == whole.len
+		size += 1
+	// Zeros that a crash has left after the end.
+	padded whole clone
+	at = 0
+	while at < 40
+		padded add 0
+		at += 1
+	put_bytes:pass:safe "cut.kv" padded
+	zeros db.open_kv:pass:safe "cut.kv"
+	assert zeros.len == 2
+	zeros close:pass:safe
+	// The last record is torn in any byte, and zeros fill the length that the file had already got.
+	size = whole.len
+	while size < second
+		torn_ longer slice 0 second or longer.clone
+		// The record may end with a zero of its own.
+		if size == second - 1 and (torn_ get size or 1) == 0
+			break
+		at = size
+		while at < second
+			torn_ set_at:pass:safe at 0
+			at += 1
+		put_bytes:pass:safe "cut.kv" torn_
+		half_ db.open_kv:pass:safe "cut.kv"
+		assert half_.len == 2 and (number:pass:safe half_ "a") == 1
+		half_ close:pass:safe
+		size += 1
+	// A head cut short.
+	size = 0
+	while size < 8
+		put_part:pass:safe "cut.kv" whole size
+		empty db.open_kv:pass:safe "cut.kv"
+		assert empty.len == 0
+		empty close:pass:safe
+		size += 1
+
+test:isolated "kv: a break of the last record at any byte"
+	kv_tail:safe
+		on_fail e
+			print e
+			assert false
+
+fn refused path(str) -> str
+	match db.open_kv:safe path
+		ok _ -> ret "opened"
+		err wrong -> ret "{wrong.code}: {wrong}"
+
+fn:safe kv_damage
+	fill:pass:safe "d.kv"
+	// The first record: its length, its check, its body.
+	at [8, 12, 16, 20, 24]
+	whole bytes_of:pass:safe "d.kv"
+	for place in at
+		put_bytes:pass:safe "d.kv" whole
+		flip:pass:safe "d.kv" place
+		why refused "d.kv"
+		assert (why.starts "Decode: ") and (why has "damaged")
+		assert (bytes_of:pass:safe "d.kv").len == whole.len
+	put_bytes:pass:safe "d.kv" whole
+	flip:pass:safe "d.kv" 6
+	assert ((refused "d.kv").starts "Version: ")
+	write_file:pass:safe "d.kv" "just text, not a store"
+	assert ((refused "d.kv") has "this is not a store file")
+	write_file:pass:safe "d.kv" "abc"
+	assert ((refused "d.kv") has "this is not a store file")
+
+test:isolated "kv: a damaged middle is an error"
+	kv_damage:safe
+		on_fail e
+			print e
+			assert false
+
+fn:safe kv_writer
+	store db.open_kv:pass:safe "w.kv"
+	assert ((refused "w.kv") has "already open for writing")
+	// Reading the file is not forbidden.
+	assert (bytes_of:pass:safe "w.kv").len == 8
+	store close:pass:safe
+	assert !(fs.exists:pass:safe "w.kv.lock")
+	assert (refused "w.kv") == "opened"
+
+test:isolated "kv: a second writer gets an error"
+	kv_writer:safe
+		on_fail e
+			print e
+			assert false
+
+fn:safe dropped store(db.Store):mut
+	_tx store begin:pass:safe
+	store set:pass:safe "a" 50
+	store set:pass:safe "new" 1
+	assert (store del:pass:safe "b")
+	assert (number:pass:safe store "a") == 50
+	assert !(store has "b")
+
+fn:safe kv_transaction
+	fill:pass:safe "t.kv"
+	store db.open_kv:pass:safe "t.kv"
+	before (bytes_of:pass:safe "t.kv").len
+	dropped:pass:safe store:mut
+	assert (number:pass:safe store "a") == 1
+	assert (store has "b") and !(store has "new")
+	assert (bytes_of:pass:safe "t.kv").len == before
+	tx store begin:pass:safe
+	assert (store begin:safe).is_err
+	store set:pass:safe "a" 2
+	store set:pass:safe "c" 3
+	assert (bytes_of:pass:safe "t.kv").len == before
+	assert (store compact:safe).is_err
+	tx commit:pass:safe
+	assert (tx commit:safe).is_err
+	assert (bytes_of:pass:safe "t.kv").len > before
+	other store begin:pass:safe
+	store set:pass:safe "c" 30
+	store commit:pass:safe
+	other rollback
+	assert (number:pass:safe store "c") == 30
+	lost store begin:pass:safe
+	store set:pass:safe "a" 999
+	store close:pass:safe
+	assert (lost commit:safe).is_err
+	again db.open_kv:pass:safe "t.kv"
+	assert (number:pass:safe again "a") == 2
+	assert (number:pass:safe again "c") == 30
+	// A transaction is one record: cut anywhere, none of it is there.
+	again close:pass:safe
+	fill:pass:safe "one.kv"
+	base (bytes_of:pass:safe "one.kv").len
+	one db.open_kv:pass:safe "one.kv"
+	whole_ one begin:pass:safe
+	one set:pass:safe "a" 7
+	one set:pass:safe "z" 8
+	whole_ commit:pass:safe
+	one close:pass:safe
+	data bytes_of:pass:safe "one.kv"
+	put_part:pass:safe "one.kv" data (data.len - 1)
+	cut db.open_kv:pass:safe "one.kv"
+	assert (number:pass:safe cut "a") == 1
+	assert !(cut has "z")
+	assert (bytes_of:pass:safe "one.kv").len == base
+
+test:isolated "kv: a transaction and a rollback"
+	kv_transaction:safe
+		on_fail e
+			print e
+			assert false
+
+fn:safe kv_compact
+	store db.open_kv:pass:safe "c.kv"
+	i 0
+	while i < 200
+		store set:pass:safe "k" i
+		i += 1
+	store set:pass:safe "other" "x"
+	before (bytes_of:pass:safe "c.kv").len
+	store compact:pass:safe
+	after (bytes_of:pass:safe "c.kv").len
+	assert after < before / 20
+	assert !(fs.exists:pass:safe "c.kv.new")
+	store set:pass:safe "more" 1
+	store close:pass:safe
+	write_file:pass:safe "c.kv.new" "what is left after a crash"
+	again db.open_kv:pass:safe "c.kv"
+	assert !(fs.exists:pass:safe "c.kv.new")
+	assert again.len == 3
+	assert (number:pass:safe again "k") == 199
+
+test:isolated "kv: compaction"
+	kv_compact:safe
+		on_fail e
+			print e
+			assert false
+
+test:isolated "kv: compaction does not change the permissions of the file"
+	if (fs.join ["a", "b"]) == "a\\b"
+		ret
+	store db.open_kv:pass:safe "p.kv"
+	store set:pass:safe "a" 1
+	assert (proc.shell:pass:safe "chmod 600 p.kv").code == 0
+	store compact:pass:safe
+	shown proc.shell:pass:safe "stat -c %a p.kv 2>/dev/null || stat -f %Lp p.kv"
+	assert shown.out.trim == "600"
+
+fn:safe ask conn(db.Sql):mut text(str) -> int
+	query db.sql:pass:safe (text clone) []
+	ret conn exec:pass:safe query
+
+fn:safe count conn(db.Sql):mut -> int
+	query db.sql:pass:safe "SELECT count(*) FROM players" []
+	found conn one<int>:pass:safe query
+	ret found or -1
+
+fn:safe add conn(db.Sql):mut name(str) hp(int) -> int
+	params [SynxValue.Text (name clone), SynxValue.Integer hp]
+	query db.sql:pass:safe "INSERT INTO players (name, hp) VALUES (?, ?)" params:own
+	ret conn exec:pass:safe query
+
+fn:safe players path(str) -> db.Sql
+	conn db.open_sql:pass:safe path
+	drop (ask:pass:safe conn:mut "CREATE TABLE players (name TEXT NOT NULL UNIQUE, hp INTEGER NOT NULL, isAlive INTEGER NOT NULL DEFAULT 1, score REAL NOT NULL DEFAULT 0, note TEXT, flag INTEGER, blob BLOB NOT NULL DEFAULT x'')")
+	ret conn
+
+fn:safe sql_types
+	conn players:pass:safe ":memory:"
+	bytes [SynxValue.Integer 0, SynxValue.Integer 255]
+	none_ SynxValue.Null
+	params [SynxValue.Text "Анна", SynxValue.Integer 10, SynxValue.Bool false, SynxValue.Float 1.5, none_:own, SynxValue.Bool true, SynxValue.List bytes:own]
+	query db.sql:pass:safe "INSERT INTO players VALUES (?, ?, ?, ?, ?, ?, ?)" params:own
+	assert (conn exec:pass:safe query) == 1
+	assert conn.last_id == 1
+	assert (add:pass:safe conn:mut "Борис" 1) == 1
+	assert conn.last_id == 2
+	assert (ask:pass:safe conn:mut "UPDATE players SET hp = hp + 1") == 2
+	assert (ask:pass:safe conn:mut "CREATE TABLE other (a)") == 0
+	all db.sql:pass:safe "SELECT * FROM players ORDER BY hp DESC" []
+	rows conn query<Player>:pass:safe all
+	assert rows.len == 2
+	text "{rows}"
+	assert text == "[Player(name: \"Анна\", hp: 11, isAlive: false, score: 1.5, note: none, flag: true, blob: [0, 255]), Player(name: \"Борис\", hp: 2, isAlive: true, score: 0.0, note: none, flag: none, blob: [])]"
+	flags db.sql:pass:safe "SELECT isAlive FROM players ORDER BY hp" []
+	alive conn query<bool>:pass:safe flags
+	assert alive == [true, false]
+	numbers conn query<int>:pass:safe flags
+	assert numbers == [1, 0]
+	nothing db.sql:pass:safe "SELECT hp FROM players WHERE hp > 100" []
+	assert (conn one<int>:pass:safe nothing).is_none
+	assert (conn one<int>:safe flags).is_err
+	wrong_ db.sql:pass:safe "SELECT name AS hp FROM players" []
+	assert (conn query<int>:safe wrong_).is_err
+	two db.sql:pass:safe "SELECT 2 AS isAlive, 'x' AS name, 1 AS hp" []
+	match conn query<Player>:safe two
+		ok _ -> assert false
+		err wrong -> assert "{wrong}" == "isAlive: expected bool, found an integer"
+	same db.sql:pass:safe "SELECT 1 AS a, 2 AS a" []
+	assert (conn query<SynxValue>:safe same).is_err
+	zero 0.0
+	nan [SynxValue.Float (zero / zero)]
+	bad db.sql:pass:safe "SELECT ?" nan:own
+	assert (conn query<SynxValue>:safe bad).is_err
+
+test "sql: types"
+	sql_types:safe
+		on_fail e
+			print e
+			assert false
+
+fn:safe sql_injection
+	conn players:pass:safe ":memory:"
+	evil "x'); DROP TABLE players; --"
+	assert (add:pass:safe conn:mut evil 1) == 1
+	assert (count:pass:safe conn:mut) == 1
+	params [SynxValue.Text "' OR 1=1 --"]
+	query db.sql:pass:safe "SELECT count(*) FROM players WHERE name = ?" params:own
+	found conn one<int>:pass:safe query
+	assert (found or -1) == 0
+	names db.sql:pass:safe "SELECT name FROM players" []
+	stored conn one<str>:pass:safe names
+	assert (stored or "") == evil
+
+fn refused_sql text(str) params(list<SynxValue>):own -> str
+	match db.sql:safe (text clone) params:own
+		ok _ -> ret "ok"
+		err wrong -> ret "{wrong}"
+
+test "sql: injection through a parameter is harmless"
+	sql_injection:safe
+		on_fail e
+			print e
+			assert false
+
+fn:safe sql_marker
+	conn players:pass:safe ":memory:"
+	name "О'Нил"
+	hp(u8) 7
+	ratio(f32) 0.5
+	isAlive true
+	none_(option<str>) none
+	bytes(list<u8>) [1, 2]
+	add_:sql "INSERT INTO players (name, hp) VALUES ({name}, {hp}), ({"a" clone}, {(hp max 9) + 1})"
+	assert (conn exec:pass:safe add_) == 2
+	both:sql "SELECT count(*) FROM players WHERE name = {name} OR hp = {(hp max 9) + 1}"
+	assert (conn one<int>:pass:safe both or 0) == 2
+	kinds:sql "SELECT typeof({ratio}) || typeof({isAlive}) || typeof({none_}) || typeof({bytes}) || typeof({some 5})"
+	assert (conn one<str>:pass:safe kinds or "") == "realintegernullblobinteger"
+	buffer ("ab").to_buf
+	copy_:sql "SELECT {buffer}"
+	assert (conn one<buf<u8>>:pass:safe copy_) == (some buffer)
+	any SynxValue.Text "x"
+	dynamic:sql "SELECT {any}"
+	assert (conn one<str>:pass:safe dynamic or "") == "x"
+	// The value is the one that was there when the query was made, and the query can run again.
+	name = "another"
+	assert (conn one<int>:pass:safe both or 0) == 2
+	assert (conn one<int>:pass:safe "SELECT 5" or 0) == 5
+
+test "sql: the :sql marker"
+	sql_marker:safe
+		on_fail e
+			print e
+			assert false
+
+test "sql: the query builder and names"
+	assert (refused_sql "SELECT ?, '?', \"?\", [?], `?`, 'it''s ?' -- ?\n/* ? */" [SynxValue.Null]) == "ok"
+	assert (refused_sql "SELECT 1; -- the end" []) == "ok"
+	assert (refused_sql "SELECT ';'" []) == "ok"
+	assert (refused_sql "SELECT ?" []) == "SQL: the parameters do not match the `?` places: expected 1, found 0"
+	assert (refused_sql "SELECT 1; DROP TABLE t" []) == "SQL: one statement runs at a time"
+	assert (refused_sql "SELECT ?1" [SynxValue.Null]) != "ok"
+	assert (refused_sql "  -- empty" []) != "ok"
+	assert (refused_sql "CREATE TRIGGER t AFTER INSERT ON a BEGIN DELETE FROM a; END" []) == "ok"
+	match db.name:safe "players_2"
+		ok column -> assert "{column}" == "\"players_2\""
+		err _ -> assert false
+	for bad in ["", "2a", "a b", "a\"", "a;--", "имя"]
+		assert (db.name:safe bad).is_err
+
+fn:safe half conn(db.Sql):mut
+	_tx conn begin:pass:safe
+	drop (add:pass:safe conn:mut "tmp" 1)
+	assert (count:pass:safe conn:mut) == 1
+
+fn:safe sql_transaction
+	conn players:pass:safe ":memory:"
+	half:pass:safe conn:mut
+	assert (count:pass:safe conn:mut) == 0
+	tx conn begin:pass:safe
+	assert (conn begin:safe).is_err
+	drop (add:pass:safe conn:mut "a" 1)
+	tx commit:pass:safe
+	assert (tx commit:safe).is_err
+	assert (count:pass:safe conn:mut) == 1
+	second conn begin:pass:safe
+	assert (add:safe conn:mut "a" 1).is_err
+	drop (add:pass:safe conn:mut "b" 1)
+	second rollback:pass:safe
+	assert (count:pass:safe conn:mut) == 1
+	open conn begin:pass:safe
+	conn close:pass:safe
+	assert (open commit:safe).is_err
+	assert (count:safe conn:mut).is_err
+
+test "sql: transactions"
+	sql_transaction:safe
+		on_fail e
+			print e
+			assert false
+
+fn:safe sql_file
+	conn players:pass:safe "данные.db"
+	drop (add:pass:safe conn:mut "a" 1)
+	conn close:pass:safe
+	again db.open_sql:pass:safe "данные.db"
+	assert (count:pass:safe again:mut) == 1
+	mode db.sql:pass:safe "PRAGMA journal_mode" []
+	found again one<str>:pass:safe mode
+	assert (found or "") == "wal"
+	keys db.sql:pass:safe "PRAGMA foreign_keys" []
+	on_ again one<bool>:pass:safe keys
+	assert on_ or false
+	assert (db.open_sql:safe "нет/такой/папки.db").is_err
+
+test:isolated "sql: a database file"
+	sql_file:safe
+		on_fail e
+			print e
+			assert false
+
+fn:safe keeps_lock ms(int) held(chan<bool>):own
+	conn db.open_sql:pass:safe "tasks.db"
+	tx conn begin:pass:safe
+	drop (add:pass:safe conn:mut "first" 1)
+	held send:pass true
+	sleep ms
+	tx commit:pass:safe
+
+fn:safe adds who(int) times(int)
+	conn db.open_sql:pass:safe "tasks.db"
+	for i in 1..times
+		tx conn begin:pass:safe
+		drop (add:pass:safe conn:mut "{who}-{i}" 1)
+		// The others run now, and all of them want the lock.
+		sleep 1
+		tx commit:pass:safe
+
+// The thread is one for all of them: a wait that kept it would never see the lock go.
+test:isolated "sql: tasks of one thread wait for a busy database in turn"
+	conn players:pass:safe "tasks.db"
+	jobs(list<task<result<unit, Error>>>) []
+	held chan<bool> 1
+	keeper task keeps_lock 100 (held clone)
+	assert (held recv or false)
+	for who in 1..4
+		jobs add (task adds who 5)
+	assert (await keeper).is_ok
+	for job in jobs:own
+		assert (await job).is_ok
+	assert (count:pass:safe conn:mut) == 21
+
+test:isolated "sql: waiting for a busy database is cancelled"
+	conn players:pass:safe "tasks.db"
+	held chan<bool> 1
+	keeper task keeps_lock 200 (held clone)
+	assert (held recv or false)
+	late task adds 1 1
+	match await late timeout 30
+		ok _ -> assert false
+		err wrong -> assert "{wrong}" has "30ms"
+	assert (await keeper).is_ok
+	assert (count:pass:safe conn:mut) == 1
+
+// Counts to a number that nobody will ever see.
+ENDLESS:const:sql "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n"
+
+fn:safe counts_forever
+	conn db.open_sql:pass ":memory:"
+	drop (conn one<int>:pass ENDLESS)
+
+test "sql: a long query ends with its task, and the others go on"
+	began time.start
+	job task counts_forever
+	for _ in 1..10
+		sleep 5
+	match await job timeout 50
+		ok _ -> assert false
+		err wrong -> assert wrong.code == "Timeout"
+	assert began.elapsed < 3_s
+
+test "sql: a query has a deadline, and the connection is alive after it"
+	conn players:pass:safe ":memory:"
+	conn.set_timeout 50_ms
+	began time.start
+	match conn one<int>:safe ENDLESS
+		ok _ -> assert false
+		err wrong -> assert wrong.code == "Timeout"
+	assert began.elapsed < 3_s
+	drop (add:pass:safe conn:mut "a" 1)
+	assert (count:pass:safe conn:mut) == 1
+	conn.set_timeout 0_s
+	assert (count:pass:safe conn:mut) == 1
+
+// SQLite takes the whole transaction back when a change in it has been stopped.
+test "sql: the deadline cuts off a change together with its transaction"
+	conn players:pass:safe ":memory:"
+	tx conn begin:pass:safe
+	drop (add:pass:safe conn:mut "a" 1)
+	conn.set_timeout 50_ms
+	match conn exec:safe "INSERT INTO players (name, hp) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT i, i FROM n"
+		ok _ -> assert false
+		err wrong -> assert wrong.code == "Timeout"
+	match tx commit:safe
+		ok _ -> assert false
+		err wrong -> assert wrong.message has "already finished"
+	assert (count:pass:safe conn:mut) == 0
+
+test:isolated "sql: waiting for a busy database counts in the deadline"
+	conn players:pass:safe "tasks.db"
+	held chan<bool> 1
+	keeper task keeps_lock 400 (held clone)
+	assert (held recv or false)
+	conn.set_timeout 50_ms
+	began time.start
+	match conn begin:safe
+		ok _ -> assert false
+		err wrong -> assert wrong.code == "Timeout"
+	assert began.elapsed < 300_ms
+	assert (await keeper).is_ok
+	conn.set_timeout 5_s
+	assert (count:pass:safe conn:mut) == 1
+
+fn wrong_address text(str) -> str
+	match db.open_sql:safe text
+		ok _ -> ret "?"
+		err wrong
+			assert !("{wrong}" has "secret")
+			ret "{wrong.code}: {wrong}"
+
+test "a PostgreSQL address is checked before connecting, and its pieces do not get into the error"
+	assert (wrong_address "postgres://host/base") has "no user is named"
+	assert (wrong_address "postgres://:secret@host/base") has "no user is named"
+	assert (wrong_address "postgres://user:secret%2@host/base") has "password: `%` is followed"
+	assert (wrong_address "postgres://user:secret%ff@host/base") has "password: `%` is followed"
+	// The rest of a password with a bare sign in it looks like a host or a port.
+	assert (wrong_address "postgres://user:sec/secret@host/base") has "no user is named"
+	assert (wrong_address "postgres://user:x@secret:secret/base") has "port"
+	assert (wrong_address "postgres://user@host:0/base") has "port"
+	assert (wrong_address "postgres://user@host:65536/base") has "port"
+	assert (wrong_address "postgres://user@[secret]/base") has "IPv6"
+	assert (wrong_address "postgres://user@one,two/base") has "there can only be one host"
+	assert (wrong_address "postgres://user@/base") has "no host is named"
+	assert (wrong_address "postgres://user@%2Fvar%2Frun/base") has "Unix socket"
+	assert (wrong_address "postgres://user@host/base#secret") has "`#`"
+	assert (wrong_address "postgres://user@host/base?sslmode=prefer") has "sslmode is"
+	assert (wrong_address "postgres://user@host/base?sslmode=allow&password=secret") has "sslmode is"
+	assert (wrong_address "postgres://user@host/base?password=secret") has "unknown parameter"
+	assert (wrong_address "postgres://user@host/base?connect_timeout=soon") has "whole number of seconds"
+	assert (wrong_address "postgres://user@host/base?channel_binding=require") has "channel_binding"
+	assert (wrong_address "postgres://user@host/base?sslmode=disable&sslrootcert=system") has "verify-full"
+	assert (wrong_address "postgresql://user@host/base?sslrootcert=нет.pem") starts "IO"

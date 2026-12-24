@@ -1,0 +1,1559 @@
+// Zstandard (RFC 8878) both ways. Arithmetic is checked here, so every size from the input is tested first.
+// The deflate file lives in the data part of the core, which only a user of JSON brings in.
+use std/json as _zstd_data
+
+_ZSTD_MAGIC(u64):const 0xFD2FB528
+_ZSTD_SKIP(u64):const 0x184D2A50
+_ZSTD_BLOCK:const 131072
+_ZSTD_HUFF_LOG:const 11
+
+fn:inline _zstd_high value(int) -> int
+	ret 63 - (_leading_zeros (_cast<u64, int> value))
+
+// `count` bytes as a little-endian number.
+fn _zstd_le data(ptr<u8>) count(int) -> u64
+	value(u64) 0
+	at count - 1
+	while at >= 0
+		value = _or (_shl value 8) (_cast<u64, u8> (_load (_at data at)))
+		at -= 1
+	ret value
+
+// Bits of a little-endian stream from `pos`; past the end they are zeros. At most 56 of them.
+fn:inline _zstd_bits data(ptr<u8>) size(int) pos(int) count(int) -> int
+	first _shr pos 3
+	word(u64) 0
+	if first + 8 <= size
+		word = _load64 (_at data first)
+	elif first < size
+		word = _zstd_le (_at data first) (size - first)
+	mask _wrap_sub (_shl 1 (_cast<u64, int> count)) 1
+	ret _cast<int, u64> (_and (_shr word (_cast<u64, int> (_and pos 7))) mask)
+
+// A stream that is read from its end: `left` bits are still unread, below zero it has run out.
+struct _zstd_Back
+	data(ptr<u8>)
+	size(int)
+	left(int)
+
+impl _zstd_Back
+	// False when there is no end mark.
+	fn _open self:mut data(ptr<u8>) size(int) -> bool
+		if size <= 0
+			ret false
+		last _cast<int, u8> (_load (_at data (size - 1)))
+		if last == 0
+			ret false
+		self.data = data
+		self.size = size
+		self.left = (size - 1) * 8 + (_zstd_high last)
+		ret true
+
+	fn:inline _peek self:ref count(int) -> int
+		from self.left - count
+		if from >= 0
+			ret _zstd_bits self.data self.size from count
+		if self.left <= 0
+			ret 0
+		ret _shl (_zstd_bits self.data self.size 0 self.left) (count - self.left)
+
+	fn:inline _take self:mut count(int) -> int
+		value self._peek count
+		self.left -= count
+		ret value
+
+fn _zstd_back -> _zstd_Back
+	ret _zstd_Back (_null<u8>) 0 0
+
+// ---- XXH64 ----
+
+_XXH_1(u64):const 0x9E3779B185EBCA87
+_XXH_2(u64):const 0xC2B2AE3D27D4EB4F
+_XXH_3(u64):const 0x165667B19E3779F9
+_XXH_4(u64):const 0x85EBCA77C2B2AE63
+_XXH_5(u64):const 0x27D4EB2F165667C5
+
+fn:inline _zstd_rotl value(u64) by(u64) -> u64
+	ret _or (_shl value by) (_shr value (64 - by))
+
+fn:inline _zstd_round acc(u64) input(u64) -> u64
+	ret _wrap_mul (_zstd_rotl (_wrap_add acc (_wrap_mul input _XXH_2)) 31) _XXH_1
+
+fn _zstd_merge hash(u64) acc(u64) -> u64
+	mixed _xor hash (_zstd_round 0 acc)
+	ret _wrap_add (_wrap_mul mixed _XXH_1) _XXH_4
+
+fn _zstd_xxh data(ptr<u8>) size(int) -> u64
+	at 0
+	hash(u64) _XXH_5
+	if size >= 32
+		a _wrap_add _XXH_1 _XXH_2
+		b(u64) _XXH_2
+		c(u64) 0
+		d _wrap_sub 0 _XXH_1
+		while at + 32 <= size
+			a = _zstd_round a (_load64 (_at data at))
+			b = _zstd_round b (_load64 (_at data (at + 8)))
+			c = _zstd_round c (_load64 (_at data (at + 16)))
+			d = _zstd_round d (_load64 (_at data (at + 24)))
+			at += 32
+		hash = _wrap_add (_zstd_rotl a 1) (_zstd_rotl b 7)
+		hash = _wrap_add hash (_wrap_add (_zstd_rotl c 12) (_zstd_rotl d 18))
+		hash = _zstd_merge (_zstd_merge hash a) b
+		hash = _zstd_merge (_zstd_merge hash c) d
+	hash = _wrap_add hash (_cast<u64, int> size)
+	while at + 8 <= size
+		hash = _xor hash (_zstd_round 0 (_load64 (_at data at)))
+		hash = _wrap_add (_wrap_mul (_zstd_rotl hash 27) _XXH_1) _XXH_4
+		at += 8
+	if at + 4 <= size
+		hash = _xor hash (_wrap_mul (_zstd_le (_at data at) 4) _XXH_1)
+		hash = _wrap_add (_wrap_mul (_zstd_rotl hash 23) _XXH_2) _XXH_3
+		at += 4
+	while at < size
+		hash = _xor hash (_wrap_mul (_cast<u64, u8> (_load (_at data at))) _XXH_5)
+		hash = _wrap_mul (_zstd_rotl hash 11) _XXH_1
+		at += 1
+	hash = _wrap_mul (_xor hash (_shr hash 33)) _XXH_2
+	hash = _wrap_mul (_xor hash (_shr hash 29)) _XXH_3
+	ret _xor hash (_shr hash 32)
+
+// ---- FSE tables ----
+
+// Counts of the predefined distributions, as letters from "0" after one added: "0" is -1.
+_LL_DEFAULT:const "543333333333322233333333343222220000"
+_ML_DEFAULT:const "25433333322222222222222222222222222222222222220000000"
+_OF_DEFAULT:const "22222233322222222222222200000"
+
+fn _zstd_default text(str):ref -> list<int>
+	made _list_new<int> text.len
+	at 0
+	while at < text.len
+		made._push ((_cast<int, u8> (text._byte at)) - 49)
+		at += 1
+	ret made
+
+// The state table shared by both ways: the symbol of every place.
+fn _zstd_spread norm(list<int>):ref log(int) -> list<u8>
+	size _shl 1 log
+	symbols _zeros<u8> size
+	high size - 1
+	at 0
+	while at < norm.len
+		if (_load (_at norm.data at)) == -1
+			_store (_at symbols.data high) (_cast<u8, int> at)
+			high -= 1
+		at += 1
+	step (_shr size 1) + (_shr size 3) + 3
+	place 0
+	at = 0
+	while at < norm.len
+		left _load (_at norm.data at)
+		while left > 0
+			_store (_at symbols.data place) (_cast<u8, int> at)
+			place = _and (place + step) (size - 1)
+			while place > high
+				place = _and (place + step) (size - 1)
+			left -= 1
+		at += 1
+	ret symbols
+
+// A decoding table; an entry is the symbol, above it the bits to read and above them the base of the next state.
+struct _zstd_Table
+	cells(list<u32>)
+	log(int)
+	isReady(bool)
+
+fn _zstd_table_new -> _zstd_Table
+	ret _zstd_Table (_zeros<u32> 512) 0 false
+
+impl _zstd_Table
+	fn _build self:mut norm(list<int>):ref log(int)
+		size _shl 1 log
+		symbols _zstd_spread norm log
+		next_ _zeros<int> norm.len
+		at 0
+		while at < norm.len
+			count _load (_at norm.data at)
+			if count == -1
+				count = 1
+			_store (_at next_.data at) count
+			at += 1
+		at = 0
+		while at < size
+			symbol _cast<int, u8> (_load (_at symbols.data at))
+			state _load (_at next_.data symbol)
+			_store (_at next_.data symbol) (state + 1)
+			bits log - (_zstd_high state)
+			base (_shl state bits) - size
+			_store (_at self.cells.data at) (_cast<u32, int> (symbol + bits * 256 + base * 65536))
+			at += 1
+		self.log = log
+		self.isReady = true
+
+	fn _single self:mut symbol(int)
+		_store self.cells.data (_cast<u32, int> symbol)
+		self.log = 0
+		self.isReady = true
+
+// Reads a table description. Gives the bytes it took, or -1; `log` and `norm` are filled.
+fn _zstd_counts data(ptr<u8>) size(int) most(int) maxLog(int) norm(list<int>):mut log(int):mut -> int
+	if size < 1
+		ret -1
+	log = (_zstd_bits data size 0 4) + 5
+	if log > maxLog
+		ret -1
+	pos 4
+	left (_shl 1 log) + 1
+	threshold _shl 1 log
+	width log + 1
+	isZero false
+	while left > 1
+		if isZero
+			loop
+				more _zstd_bits data size pos 2
+				pos += 2
+				at 0
+				while at < more
+					norm._push 0
+					at += 1
+				if more != 3 or norm.len > most
+					break
+		if norm.len > most
+			ret -1
+		limit 2 * threshold - 1 - left
+		count _zstd_bits data size pos (width - 1)
+		if count < limit
+			pos += width - 1
+		else
+			count = _zstd_bits data size pos width
+			if count >= threshold
+				count -= limit
+			pos += width
+		count -= 1
+		if count < 0
+			left += count
+		else
+			left -= count
+		norm._push count
+		isZero = count == 0
+		while left < threshold and width > 1
+			width -= 1
+			threshold = _shr threshold 1
+	used (pos + 7) / 8
+	if left != 1 or used > size
+		ret -1
+	ret used
+
+// ---- Repeated offsets ----
+
+struct:copy _zstd_Reps
+	a(int)
+	b(int)
+	c(int)
+
+// The offset that an offset value means after `literals` literals; the history moves. 0 is no offset.
+fn _zstd_offset reps(_zstd_Reps):mut value(int) literals(int) -> int
+	if value > 3
+		reps.c = reps.b
+		reps.b = reps.a
+		reps.a = value - 3
+		ret reps.a
+	which value - 1
+	if literals == 0
+		which += 1
+	if which == 0
+		ret reps.a
+	offset reps.b
+	if which == 2
+		offset = reps.c
+	elif which == 3
+		offset = reps.a - 1
+	if offset == 0
+		ret 0
+	if which != 1
+		reps.c = reps.b
+	reps.b = reps.a
+	reps.a = offset
+	ret offset
+
+// ---- Decoding ----
+
+struct _zstd_Frame
+	literalTable(_zstd_Table)
+	offsetTable(_zstd_Table)
+	matchTable(_zstd_Table)
+	// The symbol and above eight bits the length of its code.
+	huff(list<u32>)
+	huffLog(int)
+	reps(_zstd_Reps)
+	literals(list<u8>)
+
+fn _zstd_frame_new -> _zstd_Frame
+	huff _zeros<u32> 2048
+	ret _zstd_Frame _zstd_table_new _zstd_table_new _zstd_table_new huff 0 (_zstd_Reps 1 4 8) (_list_new<u8> _ZSTD_BLOCK)
+
+fn _zstd_bad what(str):ref -> Error
+	ret Error.Decode "zstd: {what}"
+
+// Weights from the FSE-packed form: two states take turns until the stream runs out.
+fn _zstd_weights data(ptr<u8>) size(int) weights(list<int>):mut -> bool
+	norm(list<int>) []
+	log 0
+	used _zstd_counts data size 12 6 norm:mut log:mut
+	if used < 0
+		ret false
+	table _zstd_table_new
+	table._build norm log
+	from _zstd_back
+	if !(from._open (_at data used) (size - used))
+		ret false
+	first from._take log
+	second from._take log
+	loop
+		if weights.len > 254
+			ret false
+		cell _cast<int, u32> (_load (_at table.cells.data first))
+		weights._push (_and cell 255)
+		first = (_shr cell 16) + (from._take (_and (_shr cell 8) 255))
+		if from.left < 0
+			weights._push (_and (_cast<int, u32> (_load (_at table.cells.data second))) 255)
+			ret true
+		cell = _cast<int, u32> (_load (_at table.cells.data second))
+		weights._push (_and cell 255)
+		second = (_shr cell 16) + (from._take (_and (_shr cell 8) 255))
+		if from.left < 0
+			weights._push (_and (_cast<int, u32> (_load (_at table.cells.data first))) 255)
+			ret true
+	ret false
+
+// Reads a tree description and builds the table. Gives the bytes it took, or -1.
+fn _zstd_tree frame(_zstd_Frame):mut data(ptr<u8>) size(int) -> int
+	if size < 1
+		ret -1
+	head _cast<int, u8> (_load data)
+	weights _list_new<int> 256
+	used 1
+	if head >= 128
+		count head - 127
+		used = 1 + (count + 1) / 2
+		if used > size
+			ret -1
+		at 0
+		while at < count
+			byte _cast<int, u8> (_load (_at data (1 + at / 2)))
+			if at % 2 == 0
+				weights._push (_shr byte 4)
+			else
+				weights._push (_and byte 15)
+			at += 1
+	else
+		used = 1 + head
+		if head == 0 or used > size or !(_zstd_weights (_at data 1) head weights:mut)
+			ret -1
+	if !(_zstd_huff_table frame:mut weights:mut)
+		ret -1
+	ret used
+
+fn _zstd_huff_table frame(_zstd_Frame):mut weights(list<int>):mut -> bool
+	sum 0
+	for weight in weights
+		if weight > _ZSTD_HUFF_LOG
+			ret false
+		if weight > 0
+			sum += _shl 1 (weight - 1)
+	if sum == 0 or weights.len > 255
+		ret false
+	log (_zstd_high sum) + 1
+	rest (_shl 1 log) - sum
+	if log > _ZSTD_HUFF_LOG or (_and rest (rest - 1)) != 0
+		ret false
+	weights._push ((_zstd_high rest) + 1)
+	place 0
+	weight 1
+	while weight <= log
+		for symbol, own in weights
+			if own == weight
+				cell _cast<u32, int> (symbol + (log + 1 - weight) * 256)
+				left _shl 1 (weight - 1)
+				while left > 0
+					_store (_at frame.huff.data place) cell
+					place += 1
+					left -= 1
+		weight += 1
+	frame.huffLog = log
+	ret true
+
+fn _zstd_huff_stream frame(_zstd_Frame):mut data(ptr<u8>) size(int) count(int) -> bool
+	from _zstd_back
+	if !(from._open data size)
+		ret false
+	log frame.huffLog
+	table frame.huff.data
+	to _at frame.literals.data frame.literals.len
+	at 0
+	while at < count
+		cell _cast<int, u32> (_load (_at table (from._peek log)))
+		_store (_at to at) (_cast<u8, int> (_and cell 255))
+		from.left -= _shr cell 8
+		at += 1
+	frame.literals.len += count
+	ret from.left == 0
+
+// The literals section; gives the bytes it took, or -1.
+fn _zstd_literals frame(_zstd_Frame):mut data(ptr<u8>) size(int) -> int
+	frame.literals.len = 0
+	if size < 1
+		ret -1
+	head _cast<int, u8> (_load data)
+	kind _and head 3
+	format _and (_shr head 2) 3
+	if kind >= 2
+		ret _zstd_literals_packed frame:mut data size kind format
+	width 1
+	if format == 1
+		width = 2
+	elif format == 3
+		width = 3
+	if width > size
+		ret -1
+	count _shr head 3
+	if width > 1
+		count = _cast<int, u64> (_shr (_zstd_le data width) 4)
+	if count > _ZSTD_BLOCK
+		ret -1
+	frame.literals._reserve count
+	if kind == 0
+		if width + count > size
+			ret -1
+		_copy_mem frame.literals.data (_at data width) count
+		frame.literals.len = count
+		ret width + count
+	if width >= size
+		ret -1
+	byte _load (_at data width)
+	at 0
+	while at < count
+		_store (_at frame.literals.data at) byte
+		at += 1
+	frame.literals.len = count
+	ret width + 1
+
+fn _zstd_literals_packed frame(_zstd_Frame):mut data(ptr<u8>) size(int) kind(int) format(int) -> int
+	width 3
+	bits 10
+	if format == 2
+		width = 4
+		bits = 14
+	elif format == 3
+		width = 5
+		bits = 18
+	if width > size
+		ret -1
+	all _cast<int, u64> (_zstd_le data width)
+	mask (_shl 1 bits) - 1
+	count _and (_shr all 4) mask
+	packed _and (_shr all (4 + bits)) mask
+	if count > _ZSTD_BLOCK or width + packed > size
+		ret -1
+	at width
+	left packed
+	if kind == 2
+		used _zstd_tree frame:mut (_at data at) left
+		if used < 0
+			ret -1
+		at += used
+		left -= used
+	elif frame.huffLog == 0
+		ret -1
+	frame.literals._reserve count
+	if format == 0
+		if !(_zstd_huff_stream frame:mut (_at data at) left count)
+			ret -1
+		ret width + packed
+	if left < 10
+		ret -1
+	quarter (count + 3) / 4
+	if quarter * 3 > count
+		ret -1
+	start at + 6
+	rest left - 6
+	stream 0
+	while stream < 4
+		length rest
+		part count - quarter * 3
+		if stream < 3
+			length = _cast<int, u64> (_zstd_le (_at data (at + stream * 2)) 2)
+			part = quarter
+		if length > rest or !(_zstd_huff_stream frame:mut (_at data start) length part)
+			ret -1
+		start += length
+		rest -= length
+		stream += 1
+	ret width + packed
+
+// One of the three tables of a sequences section, by its mode. Gives the bytes it took, or -1.
+fn _zstd_mode table(_zstd_Table):mut mode(int) data(ptr<u8>) size(int) most(int) maxLog(int) -> int
+	if mode == 0
+		if most == 35
+			table._build (_zstd_default _LL_DEFAULT) 6
+		elif most == 52
+			table._build (_zstd_default _ML_DEFAULT) 6
+		else
+			table._build (_zstd_default _OF_DEFAULT) 5
+		ret 0
+	if mode == 1
+		if size < 1 or (_cast<int, u8> (_load data)) > most
+			ret -1
+		table._single (_cast<int, u8> (_load data))
+		ret 1
+	if mode == 3
+		if !table.isReady
+			ret -1
+		ret 0
+	norm(list<int>) []
+	log 0
+	used _zstd_counts data size most maxLog norm:mut log:mut
+	if used < 0
+		ret -1
+	table._build norm log
+	ret used
+
+fn:inline _zstd_literal_base code(int) -> int
+	if code < 16
+		ret code
+	if code < 20
+		ret 16 + (code - 16) * 2
+	if code < 22
+		ret 24 + (code - 20) * 4
+	if code < 24
+		ret 32 + (code - 22) * 8
+	if code == 24
+		ret 48
+	ret _shl 1 (code - 19)
+
+fn:inline _zstd_literal_bits code(int) -> int
+	if code < 16
+		ret 0
+	if code < 20
+		ret 1
+	if code < 22
+		ret 2
+	if code < 24
+		ret 3
+	if code == 24
+		ret 4
+	ret code - 19
+
+fn:inline _zstd_match_base code(int) -> int
+	if code < 32
+		ret code + 3
+	if code < 36
+		ret 35 + (code - 32) * 2
+	if code < 38
+		ret 43 + (code - 36) * 4
+	if code < 40
+		ret 51 + (code - 38) * 8
+	if code < 42
+		ret 67 + (code - 40) * 16
+	if code == 42
+		ret 99
+	ret (_shl 1 (code - 36)) + 3
+
+fn:inline _zstd_match_bits code(int) -> int
+	if code < 32
+		ret 0
+	if code < 36
+		ret 1
+	if code < 38
+		ret 2
+	if code < 40
+		ret 3
+	if code < 42
+		ret 4
+	if code == 42
+		ret 5
+	ret code - 36
+
+// Copies a match that may overlap what it writes; there is room for seven bytes more.
+fn:inline _zstd_copy to(ptr<u8>) from(int) offset(int) count(int)
+	done 0
+	if offset >= 8
+		while done < count
+			_copy_mem (_at to (from + done)) (_at to (from + done - offset)) 8
+			done += 8
+	else
+		while done < count
+			_store (_at to (from + done)) (_load (_at to (from + done - offset)))
+			done += 1
+
+// The body of a compressed block, added to `out`. `frameStart` is where the frame began in it.
+fn _zstd_block frame(_zstd_Frame):mut data(ptr<u8>) size(int) out(list<u8>):mut frameStart(int) window(int) -> bool
+	used _zstd_literals frame:mut data size
+	if used < 0 or used >= size
+		ret false
+	at used
+	count _cast<int, u8> (_load (_at data at))
+	at += 1
+	if count >= 128
+		if at >= size
+			ret false
+		if count < 255
+			count = (count - 128) * 256 + (_cast<int, u8> (_load (_at data at)))
+			at += 1
+		else
+			if at + 2 > size
+				ret false
+			count = (_cast<int, u64> (_zstd_le (_at data at) 2)) + 0x7F00
+			at += 2
+	if count == 0
+		if at != size
+			ret false
+		out._reserve frame.literals.len
+		_copy_mem (_at out.data out.len) frame.literals.data frame.literals.len
+		out.len += frame.literals.len
+		ret true
+	if at >= size
+		ret false
+	modes _cast<int, u8> (_load (_at data at))
+	at += 1
+	if (_and modes 3) != 0
+		ret false
+	took _zstd_mode frame.literalTable:mut (_shr modes 6) (_at data at) (size - at) 35 9
+	if took < 0
+		ret false
+	at += took
+	took = _zstd_mode frame.offsetTable:mut (_and (_shr modes 4) 3) (_at data at) (size - at) 31 8
+	if took < 0
+		ret false
+	at += took
+	took = _zstd_mode frame.matchTable:mut (_and (_shr modes 2) 3) (_at data at) (size - at) 52 9
+	if took < 0
+		ret false
+	at += took
+	ret _zstd_sequences frame:mut (_at data at) (size - at) count out:mut frameStart window
+
+fn _zstd_sequences frame(_zstd_Frame):mut data(ptr<u8>) size(int) count(int) out(list<u8>):mut frameStart(int) window(int) -> bool
+	from _zstd_back
+	if !(from._open data size)
+		ret false
+	literalCells frame.literalTable.cells.data
+	offsetCells frame.offsetTable.cells.data
+	matchCells frame.matchTable.cells.data
+	literalState from._take frame.literalTable.log
+	offsetState from._take frame.offsetTable.log
+	matchState from._take frame.matchTable.log
+	out._reserve (_ZSTD_BLOCK + 16)
+	to out.data
+	len out.len
+	stop len + _ZSTD_BLOCK
+	taken 0
+	left count
+	while left > 0
+		literalCell _cast<int, u32> (_load (_at literalCells literalState))
+		offsetCell _cast<int, u32> (_load (_at offsetCells offsetState))
+		matchCell _cast<int, u32> (_load (_at matchCells matchState))
+		offsetCode _and offsetCell 255
+		literalCode _and literalCell 255
+		matchCode _and matchCell 255
+		value (_shl 1 offsetCode) + (from._take offsetCode)
+		length (_zstd_match_base matchCode) + (from._take (_zstd_match_bits matchCode))
+		literals (_zstd_literal_base literalCode) + (from._take (_zstd_literal_bits literalCode))
+		left -= 1
+		if left > 0
+			literalState = (_shr literalCell 16) + (from._take (_and (_shr literalCell 8) 255))
+			matchState = (_shr matchCell 16) + (from._take (_and (_shr matchCell 8) 255))
+			offsetState = (_shr offsetCell 16) + (from._take (_and (_shr offsetCell 8) 255))
+		offset _zstd_offset frame.reps:mut value literals
+		if from.left < 0 or literals > frame.literals.len - taken or len + literals + length > stop
+			ret false
+		_copy_mem (_at to len) (_at frame.literals.data taken) literals
+		len += literals
+		taken += literals
+		if offset == 0 or offset > len - frameStart or offset > window
+			ret false
+		_zstd_copy to len offset length
+		len += length
+	rest frame.literals.len - taken
+	if from.left != 0 or len + rest > stop
+		ret false
+	_copy_mem (_at to len) (_at frame.literals.data taken) rest
+	out.len = len + rest
+	ret true
+
+struct:copy _zstd_Head
+	// Bytes of the header with the magic number.
+	size(int)
+	window(int)
+	// -1 when the frame does not say.
+	content(int)
+	hasChecksum(bool)
+
+fn:safe _zstd_head data(ptr<u8>) size(int) -> _zstd_Head
+	if size < 6
+		fail _zstd_bad "the frame is cut off"
+	flags _cast<int, u8> (_load (_at data 4))
+	if (_and flags 8) != 0
+		fail _zstd_bad "a reserved bit is set in the frame header"
+	isSingle (_and flags 32) != 0
+	at 5
+	window 0
+	if !isSingle
+		byte _cast<int, u8> (_load (_at data at))
+		at += 1
+		base _shl 1 (10 + (_shr byte 3))
+		window = base + base / 8 * (_and byte 7)
+	dictWidth _and flags 3
+	if dictWidth == 3
+		dictWidth = 4
+	contentWidth _shl 1 (_shr flags 6)
+	if contentWidth == 1 and !isSingle
+		contentWidth = 0
+	if at + dictWidth + contentWidth > size
+		fail _zstd_bad "the frame is cut off"
+	dict _zstd_le (_at data at) dictWidth
+	if dict != 0
+		fail _zstd_bad "the frame is compressed with dictionary {dict}, dictionaries are not supported"
+	at += dictWidth
+	content -1
+	if contentWidth > 0
+		said _zstd_le (_at data at) contentWidth
+		if (_shr said 62) != 0
+			fail _zstd_bad "impossible content size"
+		content = _cast<int, u64> said
+		if contentWidth == 2
+			content += 256
+	at += contentWidth
+	if isSingle
+		window = content
+	ret _zstd_Head at window content ((_and flags 4) != 0)
+
+// Adds one frame to `out` and gives the bytes it took.
+fn:safe _zstd_frame data(ptr<u8>) size(int) out(list<u8>):mut limit(int) -> int
+	head _zstd_head:pass data size
+	if head.content > limit - out.len
+		fail Error.Range "zstd: the unpacked data is larger than {limit} bytes"
+	frame _zstd_frame_new
+	start out.len
+	if head.content > 0
+		out._reserve (head.content min 67108864)
+	blockMax head.window min _ZSTD_BLOCK
+	at head.size
+	isLast false
+	while !isLast
+		if at + 3 > size
+			fail _zstd_bad "the frame is cut off"
+		word _cast<int, u64> (_zstd_le (_at data at) 3)
+		at += 3
+		isLast = (_and word 1) == 1
+		kind _and (_shr word 1) 3
+		length _shr word 3
+		if kind == 3 or length > _ZSTD_BLOCK
+			fail _zstd_bad "the block header is damaged"
+		stored length
+		if kind == 1
+			stored = 1
+		if at + stored > size
+			fail _zstd_bad "the frame is cut off"
+		before out.len
+		if kind == 0
+			out._reserve length
+			_copy_mem (_at out.data out.len) (_at data at) length
+			out.len += length
+		elif kind == 1
+			byte _load (_at data at)
+			out._reserve length
+			filled 0
+			while filled < length
+				_store (_at out.data (out.len + filled)) byte
+				filled += 1
+			out.len += length
+		elif !(_zstd_block frame:mut (_at data at) length out:mut start head.window)
+			fail _zstd_bad "a compressed block is damaged"
+		if out.len - before > blockMax
+			fail _zstd_bad "a block is larger than the window"
+		if out.len > limit
+			fail Error.Range "zstd: the unpacked data is larger than {limit} bytes"
+		at += stored
+	if head.content >= 0 and out.len - start != head.content
+		fail _zstd_bad "the size does not match the declared one"
+	if head.hasChecksum
+		if at + 4 > size
+			fail _zstd_bad "there is no checksum"
+		sum _and (_zstd_xxh (_at out.data start) (out.len - start)) 0xFFFFFFFF
+		if sum != (_zstd_le (_at data at) 4)
+			fail _zstd_bad "the checksum does not match"
+		at += 4
+	ret at
+
+// Every frame one after another; skippable ones add nothing.
+fn:safe _zstd_unpack data(ptr<u8>) size(int) limit(int) -> list<u8>
+	out(list<u8>) []
+	at 0
+	if size == 0
+		fail _zstd_bad "empty input"
+	while at < size
+		if size - at < 4
+			fail _zstd_bad "extra bytes after the last frame"
+		magic _zstd_le (_at data at) 4
+		if (_and magic 0xFFFFFFF0) == _ZSTD_SKIP
+			if size - at < 8
+				fail _zstd_bad "the frame is cut off"
+			length _cast<int, u64> (_zstd_le (_at data (at + 4)) 4)
+			if length > size - at - 8
+				fail _zstd_bad "the frame is cut off"
+			at += 8 + length
+			next
+		if magic != _ZSTD_MAGIC
+			fail _zstd_bad "this is not a zstd frame"
+		used _zstd_frame:pass (_at data at) (size - at) out:mut limit
+		at += used
+	ret out
+
+// ---- Encoding ----
+
+struct _zstd_Out
+	bytes(list<u8>)
+	word(u64)
+	held(int)
+
+fn _zstd_out room(int) -> _zstd_Out
+	ret _zstd_Out (_list_new<u8> room) 0 0
+
+impl _zstd_Out
+	// At most 32 bits at once; higher bits of the value are dropped.
+	fn:inline _put self:mut value(int) count(int)
+		mask (_shl 1 count) - 1
+		self.word = _or self.word (_shl (_cast<u64, int> (_and value mask)) (_cast<u64, int> self.held))
+		self.held += count
+		while self.held >= 8
+			self.bytes._push (_cast<u8, u64> (_and self.word 255))
+			self.word = _shr self.word 8
+			self.held -= 8
+
+	fn _align self:mut
+		if self.held > 0
+			self._put 0 (8 - self.held)
+
+	// The mark of the end of a stream that is read backwards.
+	fn _close self:mut
+		self._put 1 1
+		self._align
+
+fn _zstd_put_le out(list<u8>):mut value(int) count(int)
+	at 0
+	while at < count
+		out._push (_cast<u8, int> (_and (_shr value (at * 8)) 255))
+		at += 1
+
+fn _zstd_append out(list<u8>):mut more(list<u8>):ref
+	out._reserve more.len
+	_copy_mem (_at out.data out.len) more.data more.len
+	out.len += more.len
+
+// A table for writing with FSE.
+struct _zstd_Coder
+	states(list<int>)
+	bits(list<int>)
+	finds(list<int>)
+	log(int)
+
+fn _zstd_coder norm(list<int>):ref log(int) -> _zstd_Coder
+	size _shl 1 log
+	symbols _zstd_spread norm log
+	starts _zeros<int> (norm.len + 1)
+	for at, count in norm
+		width count
+		if count == -1
+			width = 1
+		_store (_at starts.data (at + 1)) ((_load (_at starts.data at)) + width)
+	states _zeros<int> size
+	at 0
+	while at < size
+		symbol _cast<int, u8> (_load (_at symbols.data at))
+		place _load (_at starts.data symbol)
+		_store (_at starts.data symbol) (place + 1)
+		_store (_at states.data place) (size + at)
+		at += 1
+	bits _zeros<int> norm.len
+	finds _zeros<int> norm.len
+	total 0
+	for symbol, count in norm
+		if count == 0
+			_store (_at bits.data symbol) ((log + 1) * 65536 - size)
+		elif count == -1 or count == 1
+			_store (_at bits.data symbol) (log * 65536 - size)
+			_store (_at finds.data symbol) (total - 1)
+			total += 1
+		else
+			most log - (_zstd_high (count - 1))
+			_store (_at bits.data symbol) (most * 65536 - (_shl count most))
+			_store (_at finds.data symbol) (total - count)
+			total += count
+	ret _zstd_Coder states bits finds log
+
+// A table of one symbol: nothing is written for it.
+fn _zstd_coder_single symbol(int) -> _zstd_Coder
+	ret _zstd_Coder (_zeros<int> 1) (_zeros<int> (symbol + 1)) (_zeros<int> (symbol + 1)) 0
+
+impl _zstd_Coder
+	// The state that the first symbol to be written starts with.
+	fn _start self:ref symbol(int) -> int
+		if self.log == 0
+			ret 0
+		delta _load (_at self.bits.data symbol)
+		width _shr (delta + 32768) 16
+		value width * 65536 - delta
+		ret _load (_at self.states.data ((_shr value width) + (_load (_at self.finds.data symbol))))
+
+	fn:inline _write self:ref out(_zstd_Out):mut state(int) symbol(int) -> int
+		if self.log == 0
+			ret 0
+		width _shr (state + (_load (_at self.bits.data symbol))) 16
+		out._put state width
+		ret _load (_at self.states.data ((_shr state width) + (_load (_at self.finds.data symbol))))
+
+// How often every symbol is to be taken, so that all together give the size of the table.
+fn _zstd_normalize uses(list<int>):ref total(int) log(int) -> list<int>
+	size _shl 1 log
+	norm _zeros<int> uses.len
+	left size
+	best 0
+	for symbol, used in uses
+		if used == 0
+			next
+		share (used * size + total / 2) / total
+		if used * size < total
+			share = -1
+			left -= 1
+		else
+			share = share max 1
+			left -= share
+		_store (_at norm.data symbol) share
+		if used > (_load (_at uses.data best))
+			best = symbol
+	while left != 0
+		top _load (_at norm.data best)
+		if left > 0 or top + left > 0
+			_store (_at norm.data best) (top + left)
+			break
+		most 0
+		for symbol, share in norm
+			if share > (_load (_at norm.data most))
+				most = symbol
+		_store (_at norm.data most) ((_load (_at norm.data most)) - 1)
+		left += 1
+	while norm.len > 0 and (_load (_at norm.data (norm.len - 1))) == 0
+		norm.len -= 1
+	ret norm
+
+fn _zstd_write_counts out(_zstd_Out):mut norm(list<int>):ref log(int)
+	out._put (log - 5) 4
+	left (_shl 1 log) + 1
+	threshold _shl 1 log
+	width log + 1
+	symbol 0
+	isZero false
+	while left > 1 and symbol < norm.len
+		if isZero
+			start symbol
+			while (_load (_at norm.data symbol)) == 0
+				symbol += 1
+			while symbol >= start + 24
+				start += 24
+				out._put 0xFFFF 16
+			while symbol >= start + 3
+				start += 3
+				out._put 3 2
+			out._put (symbol - start) 2
+		count _load (_at norm.data symbol)
+		symbol += 1
+		limit 2 * threshold - 1 - left
+		if count < 0
+			left += count
+		else
+			left -= count
+		count += 1
+		isZero = count == 1
+		if count >= threshold
+			count += limit
+		if count < limit
+			out._put count (width - 1)
+		else
+			out._put count width
+		while left < threshold
+			width -= 1
+			threshold = _shr threshold 1
+	out._align
+
+// The weights packed with FSE; empty when this way cannot hold them.
+fn _zstd_pack_weights weights(list<int>):ref -> list<u8>
+	uses _zeros<int> 12
+	for weight in weights
+		_store (_at uses.data weight) ((_load (_at uses.data weight)) + 1)
+	kinds 0
+	for used in uses
+		if used > 0
+			kinds += 1
+	nothing(list<u8>) []
+	if weights.len < 3 or kinds < 2
+		ret nothing
+	norm _zstd_normalize uses weights.len 6
+	out _zstd_out 128
+	_zstd_write_counts out:mut norm 6
+	coder _zstd_coder norm 6
+	at weights.len - 1
+	first 0
+	second 0
+	if weights.len % 2 == 1
+		first = coder._start (_load (_at weights.data at))
+		second = coder._start (_load (_at weights.data (at - 1)))
+		first = coder._write out:mut first (_load (_at weights.data (at - 2)))
+		at -= 3
+	else
+		second = coder._start (_load (_at weights.data at))
+		first = coder._start (_load (_at weights.data (at - 1)))
+		at -= 2
+	while at > 0
+		second = coder._write out:mut second (_load (_at weights.data at))
+		first = coder._write out:mut first (_load (_at weights.data (at - 1)))
+		at -= 2
+	out._put second 6
+	out._put first 6
+	out._close
+	packed(list<u8>) []
+	_swap packed:mut out.bytes:mut
+	// The reader stops by running out, which some sets of weights do not do where they should.
+	seen(list<int>) []
+	if packed.len > 127 or !(_zstd_weights packed.data packed.len seen:mut) or seen != weights
+		ret nothing
+	ret packed
+
+// The tree description; empty when there is no way to write it.
+fn _zstd_write_tree weights(list<int>):ref -> list<u8>
+	packed _zstd_pack_weights weights
+	out(list<u8>) []
+	if packed.len > 0 and (weights.len > 128 or packed.len < (weights.len + 1) / 2)
+		out._push (_cast<u8, int> packed.len)
+		_zstd_append out:mut packed
+		ret out
+	if weights.len > 128
+		ret out
+	out._push (_cast<u8, int> (127 + weights.len))
+	at 0
+	while at < weights.len
+		byte (_load (_at weights.data at)) * 16
+		if at + 1 < weights.len
+			byte += _load (_at weights.data (at + 1))
+		out._push (_cast<u8, int> byte)
+		at += 2
+	ret out
+
+struct _zstd_Huff
+	codes(list<int>)
+	lengths(list<int>)
+	tree(list<u8>)
+
+fn _zstd_huff_codes uses(list<int>):ref -> _zstd_Huff
+	lengths _zeros<int> 256
+	_code_lengths uses.data 256 _ZSTD_HUFF_LOG lengths.data
+	log 0
+	last 0
+	for symbol, length in lengths
+		log = log max length
+		if length > 0
+			last = symbol
+	weights _list_new<int> 256
+	for length in lengths
+		if length == 0
+			weights._push 0
+		else
+			weights._push (log + 1 - length)
+	codes _zeros<int> 256
+	place 0
+	weight 1
+	while weight <= log
+		for symbol, own in weights
+			if own == weight
+				_store (_at codes.data symbol) (_shr place (weight - 1))
+				place += _shl 1 (weight - 1)
+		weight += 1
+	weights.len = last
+	ret _zstd_Huff codes lengths (_zstd_write_tree weights)
+
+impl _zstd_Huff
+	fn _stream self:ref data(ptr<u8>) size(int) -> list<u8>
+		out _zstd_out (size + 8)
+		at size - 1
+		while at >= 0
+			byte _cast<int, u8> (_load (_at data at))
+			out._put (_load (_at self.codes.data byte)) (_load (_at self.lengths.data byte))
+			at -= 1
+		out._close
+		packed(list<u8>) []
+		_swap packed:mut out.bytes:mut
+		ret packed
+
+// The header of raw and RLE literals.
+fn _zstd_plain_head out(list<u8>):mut kind(int) count(int)
+	if count < 32
+		out._push (_cast<u8, int> (kind + count * 8))
+	elif count < 4096
+		_zstd_put_le out:mut (kind + 4 + count * 16) 2
+	else
+		_zstd_put_le out:mut (kind + 12 + count * 16) 3
+
+fn _zstd_raw_literals out(list<u8>):mut literals(list<u8>):ref
+	_zstd_plain_head out:mut 0 literals.len
+	_zstd_append out:mut literals
+
+fn _zstd_write_literals out(list<u8>):mut literals(list<u8>):ref
+	count literals.len
+	uses _zeros<int> 256
+	at 0
+	while at < count
+		byte _cast<int, u8> (_load (_at literals.data at))
+		_store (_at uses.data byte) ((_load (_at uses.data byte)) + 1)
+		at += 1
+	if count > 0 and (_load (_at uses.data (_cast<int, u8> (_load literals.data)))) == count
+		_zstd_plain_head out:mut 1 count
+		out._push (_load literals.data)
+		ret
+	if count < 64
+		_zstd_raw_literals out:mut literals
+		ret
+	huff _zstd_huff_codes uses
+	if huff.tree.len == 0
+		_zstd_raw_literals out:mut literals
+		ret
+	body huff.tree clone
+	isSingle count < 1024
+	if isSingle
+		_zstd_append body:mut (huff._stream literals.data count)
+		isSingle = body.len < 1024
+	if !isSingle
+		if count < 256
+			_zstd_raw_literals out:mut literals
+			ret
+		body = huff.tree clone
+		quarter (count + 3) / 4
+		parts(list<u8>) []
+		jumps(list<u8>) []
+		stream 0
+		while stream < 4
+			part (count - quarter * stream) min quarter
+			packed huff._stream (_at literals.data (quarter * stream)) part
+			if stream < 3
+				_zstd_put_le jumps:mut packed.len 2
+			_zstd_append parts:mut packed
+			stream += 1
+		_zstd_append body:mut jumps
+		_zstd_append body:mut parts
+	if body.len + 5 >= count
+		_zstd_raw_literals out:mut literals
+		ret
+	format 0
+	width 3
+	bits 10
+	if !isSingle
+		format = 1
+		if count >= 1024 or body.len >= 1024
+			format = 2
+			width = 4
+			bits = 14
+		if count >= 16384 or body.len >= 16384
+			format = 3
+			width = 5
+			bits = 18
+	_zstd_put_le out:mut (2 + format * 4 + count * 16 + (_shl body.len (4 + bits))) width
+	_zstd_append out:mut body
+
+fn:inline _zstd_literal_code length(int) -> int
+	if length < 16
+		ret length
+	if length >= 64
+		ret (_zstd_high length) + 19
+	if length >= 48
+		ret 24
+	if length >= 32
+		ret 22 + (length - 32) / 8
+	if length >= 24
+		ret 20 + (length - 24) / 4
+	ret 16 + (length - 16) / 2
+
+fn:inline _zstd_match_code length(int) -> int
+	over length - 3
+	if over < 32
+		ret over
+	if over >= 128
+		ret (_zstd_high over) + 36
+	if over >= 96
+		ret 42
+	if over >= 64
+		ret 40 + (over - 64) / 16
+	if over >= 48
+		ret 38 + (over - 48) / 8
+	if over >= 40
+		ret 36 + (over - 40) / 4
+	ret 32 + (over - 32) / 2
+
+// Sixteenths of a bit, roughly.
+fn _zstd_log16 value(int) -> int
+	top _zstd_high value
+	ret top * 16 + (_shr (value * 16) top) - 16
+
+fn _zstd_price uses(list<int>):ref norm(list<int>):ref log(int) -> int
+	total 0
+	for symbol, used in uses
+		if used > 0
+			if symbol >= norm.len or (_load (_at norm.data symbol)) == 0
+				ret 9000000000000
+			share (_load (_at norm.data symbol)) max 1
+			total += used * (log * 16 - (_zstd_log16 share))
+	ret total
+
+struct _zstd_Choice
+	mode(int)
+	head(list<u8>)
+	coder(_zstd_Coder)
+
+// The cheapest way to write one kind of codes: one symbol, the predefined table or an own one.
+fn _zstd_choose codes(list<int>):ref most(int) maxLog(int) text(str):ref defaultLog(int) -> _zstd_Choice
+	uses _zeros<int> (most + 1)
+	for code in codes
+		_store (_at uses.data code) ((_load (_at uses.data code)) + 1)
+	first _load codes.data
+	head(list<u8>) []
+	if (_load (_at uses.data first)) == codes.len
+		head._push (_cast<u8, int> first)
+		ret _zstd_Choice 1 head (_zstd_coder_single first)
+	defaults _zstd_default text
+	price _zstd_price uses defaults defaultLog
+	if codes.len >= 32 or price >= 9000000000000
+		log ((_zstd_high (codes.len - 1)) - 2) max 5
+		log = log min maxLog
+		kinds 0
+		for used in uses
+			if used > 0
+				kinds += 1
+		while (_shl 1 log) < kinds * 2 and log < maxLog
+			log += 1
+		norm _zstd_normalize uses codes.len log
+		out _zstd_out 64
+		_zstd_write_counts out:mut norm log
+		if (_zstd_price uses norm log) + out.bytes.len * 128 < price
+			_swap head:mut out.bytes:mut
+			ret _zstd_Choice 2 head (_zstd_coder norm log)
+	ret _zstd_Choice 0 head (_zstd_coder defaults defaultLog)
+
+// Sequences of one block: the literals before each match, its length and its offset value.
+struct _zstd_Seqs
+	literals(list<int>)
+	lengths(list<int>)
+	offsets(list<int>)
+
+fn _zstd_write_sequences out(list<u8>):mut seqs(_zstd_Seqs):ref
+	count seqs.lengths.len
+	if count < 128
+		out._push (_cast<u8, int> count)
+	elif count < 0x7F00
+		out._push (_cast<u8, int> (128 + (_shr count 8)))
+		out._push (_cast<u8, int> (_and count 255))
+	else
+		out._push 255
+		_zstd_put_le out:mut (count - 0x7F00) 2
+	if count == 0
+		ret
+	literalCodes _list_new<int> count
+	for length in seqs.literals
+		literalCodes._push (_zstd_literal_code length)
+	offsetCodes _list_new<int> count
+	for value in seqs.offsets
+		offsetCodes._push (_zstd_high value)
+	matchCodes _list_new<int> count
+	for length in seqs.lengths
+		matchCodes._push (_zstd_match_code length)
+	literal _zstd_choose literalCodes 35 9 _LL_DEFAULT 6
+	offset _zstd_choose offsetCodes 31 8 _OF_DEFAULT 5
+	matching _zstd_choose matchCodes 52 9 _ML_DEFAULT 6
+	out._push (_cast<u8, int> (literal.mode * 64 + offset.mode * 16 + matching.mode * 4))
+	_zstd_append out:mut literal.head
+	_zstd_append out:mut offset.head
+	_zstd_append out:mut matching.head
+	bits _zstd_out (count * 4 + 16)
+	at count - 1
+	literalState 0
+	offsetState 0
+	matchState 0
+	while at >= 0
+		literalCode _load (_at literalCodes.data at)
+		offsetCode _load (_at offsetCodes.data at)
+		matchCode _load (_at matchCodes.data at)
+		if at == count - 1
+			matchState = matching.coder._start matchCode
+			offsetState = offset.coder._start offsetCode
+			literalState = literal.coder._start literalCode
+		else
+			offsetState = offset.coder._write bits:mut offsetState offsetCode
+			matchState = matching.coder._write bits:mut matchState matchCode
+			literalState = literal.coder._write bits:mut literalState literalCode
+		bits._put (_load (_at seqs.literals.data at)) (_zstd_literal_bits literalCode)
+		bits._put ((_load (_at seqs.lengths.data at)) - (_zstd_match_base matchCode)) (_zstd_match_bits matchCode)
+		bits._put (_load (_at seqs.offsets.data at)) offsetCode
+		at -= 1
+	bits._put matchState matching.coder.log
+	bits._put offsetState offset.coder.log
+	bits._put literalState literal.coder.log
+	bits._close
+	_zstd_append out:mut bits.bytes
+
+// How hard the search for matches is at a level.
+struct:copy _zstd_Level
+	windowLog(int)
+	hashLog(int)
+	depth(int)
+	// How many places ahead are looked at before a match is taken.
+	lazy(int)
+	// A match this long is taken without looking further.
+	enough(int)
+
+fn _zstd_level level(int) -> _zstd_Level
+	if level <= 1
+		ret _zstd_Level 19 15 1 0 16
+	if level == 2
+		ret _zstd_Level 20 16 2 0 24
+	if level == 3
+		ret _zstd_Level 21 17 4 0 32
+	if level == 4
+		ret _zstd_Level 21 17 6 1 32
+	if level == 5
+		ret _zstd_Level 21 17 12 1 48
+	if level == 6
+		ret _zstd_Level 22 18 20 1 64
+	if level == 7
+		ret _zstd_Level 22 18 32 2 64
+	if level == 8
+		ret _zstd_Level 22 18 48 2 96
+	ret _zstd_Level 23 19 96 2 128
+
+struct:copy _zstd_Match
+	length(int)
+	offset(int)
+
+struct _zstd_Finder
+	data(ptr<u8>)
+	size(int)
+	// The last place + 1 by the hash of four bytes, and by the place the one before it.
+	heads(list<u32>)
+	links(list<u32>)
+	level(_zstd_Level)
+	// The places below this one are in the table.
+	filled(int)
+
+fn _zstd_finder data(ptr<u8>) size(int) level(_zstd_Level) -> _zstd_Finder
+	window (_shl 1 level.windowLog) min ((size max 1))
+	links _shl 1 ((_zstd_high window) + 1)
+	ret _zstd_Finder data size (_zeros<u32> (_shl 1 level.hashLog)) (_zeros<u32> links) level 0
+
+fn:inline _zstd_same data(ptr<u8>) a(int) b(int) most(int) -> int
+	length 0
+	while length + 8 <= most
+		marks _xor (_load64 (_at data (a + length))) (_load64 (_at data (b + length)))
+		if marks != 0
+			ret length + (_shr (_trailing_zeros marks) 3)
+		length += 8
+	while length < most and (_load (_at data (a + length))) == (_load (_at data (b + length)))
+		length += 1
+	ret length
+
+impl _zstd_Finder
+	fn:inline _slot self:ref at(int) -> int
+		four _and (_load64 (_at self.data at)) 0xFFFFFFFF
+		mixed _and (_wrap_mul four 0x9E3779B1) 0xFFFFFFFF
+		ret _cast<int, u64> (_shr mixed (_cast<u64, int> (32 - self.level.hashLog)))
+
+	// Puts into the table everything before this place.
+	fn _fill self:mut until(int)
+		stop until min (self.size - 7)
+		mask self.links.len - 1
+		while self.filled < stop
+			head _at self.heads.data (self._slot self.filled)
+			_store (_at self.links.data (_and self.filled mask)) (_load head)
+			_store head (_cast<u32, int> (self.filled + 1))
+			self.filled += 1
+
+	// The longest match of at least four bytes for this place that ends before `stop`.
+	fn _find self:mut at(int) stop(int) -> _zstd_Match
+		if at + 8 > self.size
+			ret _zstd_Match 0 0
+		self._fill at
+		most stop - at
+		best 3
+		offset 0
+		mask self.links.len - 1
+		window (_shl 1 self.level.windowLog) min self.links.len
+		here _cast<int, u32> (_load (_at self.heads.data (self._slot at)))
+		steps self.level.depth
+		while here > 0 and steps > 0 and best < most and best < self.level.enough
+			from here - 1
+			if at - from >= window
+				break
+			if (_load (_at self.data (from + best))) == (_load (_at self.data (at + best)))
+				length _zstd_same self.data from at most
+				if length > best
+					best = length
+					offset = at - from
+			before _cast<int, u32> (_load (_at self.links.data (_and from mask)))
+			if before >= here
+				break
+			here = before
+			steps -= 1
+		if offset == 0
+			ret _zstd_Match 0 0
+		ret _zstd_Match best offset
+
+// Splits one block into literals and matches.
+fn _zstd_parse finder(_zstd_Finder):mut from(int) to(int) reps(_zstd_Reps):mut seqs(_zstd_Seqs):mut literals(list<u8>):mut
+	data finder.data
+	anchor from
+	at from
+	while at + 4 <= to
+		found _zstd_Match 0 0
+		start at + 1
+		// The last offset again is the cheapest of all.
+		rep reps.a
+		if rep <= start and (_zstd_same data (start - rep) start (to - start)) >= 4
+			found = _zstd_Match (_zstd_same data (start - rep) start (to - start)) rep
+		else
+			start = at
+			found = finder._find at to
+			if found.length == 0
+				at += 1 + (_shr (at - anchor) 8)
+				next
+			ahead 1
+			while ahead <= finder.level.lazy and at + ahead + 4 <= to and found.length < finder.level.enough
+				other finder._find (at + ahead) to
+				if other.length > found.length + ahead - 1
+					found = other
+					start = at + ahead
+				ahead += 1
+		while start > anchor and start - found.offset > 0 and (_load (_at data (start - 1))) == (_load (_at data (start - 1 - found.offset)))
+			start -= 1
+			found.length += 1
+		run start - anchor
+		literals._reserve run
+		_copy_mem (_at literals.data literals.len) (_at data anchor) run
+		literals.len += run
+		value _zstd_value reps:mut found.offset run
+		seqs.literals._push run
+		seqs.lengths._push found.length
+		seqs.offsets._push value
+		at = start + found.length
+		anchor = at
+	rest to - anchor
+	literals._reserve rest
+	_copy_mem (_at literals.data literals.len) (_at data anchor) rest
+	literals.len += rest
+
+// How this offset is written after `literals` literals; the history moves as it will for the reader.
+fn _zstd_value reps(_zstd_Reps):mut offset(int) literals(int) -> int
+	value offset + 3
+	if literals > 0
+		if offset == reps.a
+			value = 1
+		elif offset == reps.b
+			value = 2
+		elif offset == reps.c
+			value = 3
+	elif offset == reps.b
+		value = 1
+	elif offset == reps.c
+		value = 2
+	elif offset == reps.a - 1
+		value = 3
+	drop (_zstd_offset reps:mut value literals)
+	ret value
+
+fn _zstd_block_head out(list<u8>):mut kind(int) size(int) isLast(bool)
+	last 0
+	if isLast
+		last = 1
+	_zstd_put_le out:mut (last + kind * 2 + size * 8) 3
+
+fn _zstd_is_run data(ptr<u8>) size(int) -> bool
+	if size < 2
+		ret false
+	ret (_compare_mem data (_at data 1) (size - 1)) == 0
+
+fn _zstd_write_block out(list<u8>):mut finder(_zstd_Finder):mut from(int) to(int) reps(_zstd_Reps):mut isLast(bool)
+	data finder.data
+	size to - from
+	if _zstd_is_run (_at data from) size
+		_zstd_block_head out:mut 1 size isLast
+		out._push (_load (_at data from))
+		ret
+	before reps
+	literals(list<u8>) []
+	none1(list<int>) []
+	none2(list<int>) []
+	none3(list<int>) []
+	seqs _zstd_Seqs none1 none2 none3
+	_zstd_parse finder:mut from to reps:mut seqs:mut literals:mut
+	body _list_new<u8> (size / 2 + 64)
+	_zstd_write_literals body:mut literals
+	_zstd_write_sequences body:mut seqs
+	if body.len >= size
+		// A stored block moves no offsets.
+		reps = before
+		_zstd_block_head out:mut 0 size isLast
+		out._reserve size
+		_copy_mem (_at out.data out.len) (_at data from) size
+		out.len += size
+		ret
+	_zstd_block_head out:mut 2 body.len isLast
+	_zstd_append out:mut body
+
+// One frame with its size and check sum.
+fn _zstd_pack data(ptr<u8>) size(int) level(int) -> list<u8>
+	chosen _zstd_level level
+	out _list_new<u8> (size / 3 + 64)
+	_zstd_put_le out:mut 0xFD2FB528 4
+	window _shl 1 chosen.windowLog
+	isSingle size <= window
+	width 0
+	flag 0
+	if size >= 65536 + 256
+		width = 4
+		flag = 2
+	elif size >= 256
+		width = 2
+		flag = 1
+	elif isSingle
+		width = 1
+	if size >= 4294967296
+		width = 8
+		flag = 3
+	single 0
+	if isSingle
+		single = 32
+	out._push (_cast<u8, int> (flag * 64 + single + 4))
+	if !isSingle
+		out._push (_cast<u8, int> ((chosen.windowLog - 10) * 8))
+		if width == 0
+			width = 4
+	stored size
+	if width == 2
+		stored = size - 256
+	_zstd_put_le out:mut stored width
+	finder _zstd_finder data size chosen
+	reps _zstd_Reps 1 4 8
+	at 0
+	loop
+		end (at + _ZSTD_BLOCK) min size
+		_zstd_write_block out:mut finder:mut at end reps:mut (end == size)
+		at = end
+		if at >= size
+			break
+	sum _and (_zstd_xxh data size) 0xFFFFFFFF
+	_zstd_put_le out:mut (_cast<int, u64> sum) 4
+	ret out

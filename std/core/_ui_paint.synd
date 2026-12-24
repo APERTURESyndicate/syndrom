@@ -1,0 +1,631 @@
+// std/ui: how the elements look. Everything is drawn in the order of the tree, layer after layer; colours come from the
+// theme, and what the mouse does to them goes on for a few frames.
+use std/gpu
+
+// How far a colour goes to that of the text under the mouse, and as far again under a press. With these three numbers
+// every text of both themes keeps a contrast of 4.5 to 1, also in what is chosen or pressed.
+_UI_TOUCH(f32):const 0.05
+// The same to the accent: rows and buttons with `selected`, then selected letters.
+_UI_CHOSEN(f32):const 0.14
+_UI_SELECTED(f32):const 0.32
+
+// A colour on the way from one to another: 0 is the first, 1 is the second.
+fn _ui_blend from(color) to(color) part(f32) -> color
+	ret color (_ui_blend_byte from.r to.r part) (_ui_blend_byte from.g to.g part) (_ui_blend_byte from.b to.b part) (_ui_blend_byte from.a to.a part)
+
+fn _ui_blend_byte from(u8) to(u8) part(f32) -> u8
+	first _cast<f32, u8> from
+	ret _cast<u8, f32> (_floor (first + ((_cast<f32, u8> to) - first) * part + 0.5))
+
+// From 0 to 255, by eye.
+fn _ui_light_of paint(color) -> int
+	ret ((_cast<int, u8> paint.r) * 299 + (_cast<int, u8> paint.g) * 587 + (_cast<int, u8> paint.b) * 114) / 1000
+
+fn _ui_pale paint(color) part(f32) -> color
+	ret color paint.r paint.g paint.b (_cast<u8, f32> (_floor ((_cast<f32, u8> paint.a) * part + 0.5)))
+
+// The card mixes light, where a thin layer of white over a dark ground is seen much more than one of black over a light
+// ground. This layer looks like `part` of the way between the two in any theme.
+fn _ui_tint paint(color) ground(color) part(f32) -> color
+	ink _to_f32 (_ui_light_of paint)
+	under _to_f32 (_ui_light_of ground)
+	if ink + under < 1.0
+		ret _ui_pale paint part
+	ret _ui_pale paint (part * (under * 2.0 + (ink - under) * part) / (ink + under))
+
+fn _ui_grown area(_UiArea) by(f32) -> _UiArea
+	ret _UiArea (area.left - by) (area.top - by) (area.right + by) (area.bottom + by)
+
+impl _Ui
+	// Shapes.
+
+	fn _box self:ref area(_UiArea) paint(color) radius(f32) line(f32) 0.0
+		if area._is_empty
+			ret
+		card _ref_mut gpu._gpu_root
+		card._use_plain
+		half vec2 ((area.right - area.left) * 0.5) ((area.bottom - area.top) * 0.5)
+		card._shape area._middle half 0.0 (_ui_pale paint self.fade) radius line
+
+	fn _dot self:ref middle(vec2) radius(f32) paint(color)
+		self._box (_UiArea (middle.x - radius) (middle.y - radius) (middle.x + radius) (middle.y + radius)) paint radius
+
+	fn _stroke self:ref from(vec2) to(vec2) paint(color)
+		gpu.draw_line from to (_ui_pale paint self.fade) (self._px 1.6)
+
+	// Several pale rectangles, each larger than the one before.
+	fn _shade self:ref area(_UiArea) radius(f32)
+		paint self._look.shadow
+		lower _UiArea area.left (area.top + (self._px 3.0)) area.right (area.bottom + (self._px 3.0))
+		for step in 1..6
+			by self._px ((_to_f32 step) * 2.0)
+			self._box (_ui_grown lower by) (_ui_pale paint 0.28) (radius + by)
+
+	fn _letters self:ref text(str):ref at(vec2) paint(color) size(f32) isBold(bool)
+		card _ref_mut gpu._gpu_root
+		face _ui_face_of card:mut isBold
+		part size / (_to_f32 _OS_FACE_UNITS)
+		line _ui_whole (at.y + (_to_f32 (_ref (_at card.faces.data face)).ascent) * part)
+		tone _ui_pale paint self.fade
+		pixels ((gpu._gpu_pixel size) max 1) min 256
+		card._use_plain
+		pen at.x
+		from 0
+		while from < text.len
+			code _code_at (_at text.data from)
+			from += _width (text._byte from)
+			if code > 32
+				_ui_put_letter card:mut (card._sign face code) (vec2 pen line) pixels tone
+			pen += _ui_advance card:mut face code size
+
+	// One line, cut with an ellipsis where it does not fit. `across` is where it stands in its room.
+	fn _line self:ref text(str):ref area(_UiArea) paint(color) size(f32) isBold(bool) across(int)
+		room area.right - area.left
+		wide self._measure text size isBold
+		top area.top + (area.bottom - area.top - (self._line_height size)) * 0.5
+		if wide <= room + 0.5
+			self._letters text (vec2 (area.left + (_ui_shift across (room - wide))) top) paint size isBold
+			ret
+		self._letters (self._shortened text room size isBold) (vec2 area.left top) paint size isBold
+
+	fn _shortened self:ref text(str):ref room(f32) size(f32) isBold(bool) -> str
+		card _ref_mut gpu._gpu_root
+		face _ui_face_of card:mut isBold
+		left room - (_ui_advance card:mut face 0x2026 size)
+		at 0
+		pen(f32) 0.0
+		while at < text.len
+			ahead _ui_after text at
+			wide(f32) 0.0
+			from at
+			while from < ahead
+				wide += _ui_advance card:mut face (_code_at (_at text.data from)) size
+				from += _width (text._byte from)
+			if pen + wide > left
+				break
+			pen += wide
+			at = ahead
+		made _ui_part text 0 at
+		made._put_code 0x2026
+		ret made
+
+	fn _clip_to self:ref area(_UiArea)
+		card _ref_mut gpu._gpu_root
+		card._set_clip (gpu._GpuArea (gpu._gpu_pixel area.left) (gpu._gpu_pixel area.top) (gpu._gpu_pixel area.right) (gpu._gpu_pixel area.bottom))
+
+	// Colours.
+
+	fn _radius self:ref at(int) -> f32
+		node _ref (self._node at)
+		if node.radius >= 0.0
+			ret self._px node.radius
+		ret self._px self._look.radius
+
+	// How deep in panels the element lies: one panel on another is of another colour.
+	fn _ground self:ref at(int) -> color
+		look self._look
+		over (_ref (self._node at)).parent
+		while over >= 0
+			node _ref (self._node over)
+			if node.hasBackground
+				ret node.background
+			if node.kind == _UI_MODAL or node.kind == _UI_POPUP or node.kind == _UI_TOOLTIP
+				ret look.raised
+			if node.kind == _UI_PANEL
+				if (self._panels_over over) % 2 == 0
+					ret look.surface
+				ret look.raised
+			over = node.parent
+		ret look.window
+
+	fn _panels_over self:ref at(int) -> int
+		count 0
+		over (_ref (self._node at)).parent
+		while over >= 0
+			node _ref (self._node over)
+			if node.kind == _UI_MODAL or node.kind == _UI_POPUP
+				ret count + 1
+			if node.kind == _UI_PANEL
+				count += 1
+			over = node.parent
+		ret count
+
+	// What the mouse does to the element, from 0 to 1, a little further in every frame.
+	fn _warm self:mut at(int)
+		node _load (self._node at)
+		state _ref_mut (self._state_at at)
+		glow(f32) 0.0
+		push(f32) 0.0
+		knob(f32) 0.0
+		if self.hover == node.id and !node.isOff and (self.press == 0 or self.press == node.id)
+			glow = 1.0
+		if self.press == node.id and self.hover == node.id
+			push = 1.0
+		if node.isOn
+			knob = 1.0
+		if state.isFresh
+			state.knob = knob
+			state.glow = glow
+			state.push = push
+			ret
+		speed self._easing 22.0
+		state.glow += (glow - state.glow) * speed
+		state.push += (push - state.push) * (self._easing 40.0)
+		state.knob += (knob - state.knob) * speed
+
+	// A colour that answers the mouse.
+	fn _touched self:ref at(int) paint(color) -> color
+		state _ref (_ref (self._node at)).state
+		ret _ui_blend paint self._look.text (state.glow * _UI_TOUCH + state.push * _UI_TOUCH)
+
+	// The same for what has no background of its own.
+	fn _veil self:ref at(int) -> color
+		state _ref (_ref (self._node at)).state
+		ret _ui_tint self._look.text (self._ground at) (state.glow * _UI_TOUCH + state.push * _UI_TOUCH)
+
+	fn _ring self:ref at(int)
+		node _ref (self._node at)
+		if self.focus != node.id or !self.isRing
+			ret
+		// A container that scrolls would cut the ring of what stands at its edge.
+		self._clip_to (_UiArea (node.clip.left - (self._px 4.0)) node.clip.top (node.clip.right + (self._px 4.0)) node.clip.bottom)
+		by self._px 3.0
+		self._box (_ui_grown node.area by) self._look.focus ((self._radius at) + by) (self._px 2.0)
+		self._clip_to node.clip
+
+	// Walking through the elements.
+
+	fn _paint self:mut from(int)
+		card _ref_mut gpu._gpu_root
+		eye card.camera
+		clip card.clip
+		card.camera = gpu._GpuCamera 1.0 0.0 0.0 0.0 1.0
+		level from
+		while level < self.layers.len
+			self._paint_layer (_load (_at self.layers.data level))
+			level += 1
+		self.fade = 1.0
+		card.camera = eye
+		card._set_clip clip
+
+	fn _paint_layer self:mut at(int)
+		node _load (self._node at)
+		look self._look
+		self.fade = 1.0
+		self._clip_to node.clip
+		if node.kind == _UI_MODAL
+			self._box (_UiArea 0.0 0.0 self.width self.height) look.veil 0.0
+		if node.kind != _UI_ROOT
+			self._shade node.area (self._radius at)
+			paint look.raised
+			if node.hasBackground
+				paint = node.background
+			self._box node.area paint (self._radius at)
+		self._paint_children at
+		self._paint_bar at
+
+	fn _paint_children self:mut at(int)
+		child self._first_seen at
+		while child >= 0
+			self._paint_one child
+			child = self._next_seen child
+
+	fn _paint_one self:mut at(int)
+		node _load (self._node at)
+		seen node.clip._cut (_ui_grown node.area (self._px 4.0))
+		if seen._is_empty
+			ret
+		self._clip_to node.clip
+		old self.fade
+		if node.isOff and (_ref (self._node node.parent)).isOff == false
+			self.fade = 0.45
+		if node.isActive
+			self._warm at
+		self._paint_kind at
+		self._paint_children at
+		self._clip_to node.clip
+		self._paint_bar at
+		if node.isActive
+			self._ring at
+		self.fade = old
+
+	fn _paint_kind self:mut at(int)
+		kind (_ref (self._node at)).kind
+		if kind <= _UI_SCROLL or kind == _UI_LIST or kind == _UI_LINE
+			self._paint_box at
+		elif kind == _UI_LABEL or kind == _UI_HEADING
+			self._paint_label at
+		elif kind == _UI_BUTTON or kind == _UI_MENU
+			self._paint_button at
+		elif kind == _UI_CHECKBOX
+			self._paint_checkbox at
+		elif kind == _UI_SWITCH
+			self._paint_switch at
+		elif kind == _UI_SLIDER
+			self._paint_slider at
+		elif kind == _UI_INPUT
+			self._paint_input at
+		elif kind == _UI_TEXT_AREA
+			self._paint_area at
+		elif kind == _UI_SELECT
+			self._paint_select at
+		elif kind == _UI_TABS
+			self._box (_ref (self._node at)).area self._tray (self._radius at)
+		elif kind == _UI_OPTION
+			self._paint_option at
+		elif kind == _UI_PROGRESS
+			self._paint_progress at
+		elif kind == _UI_IMAGE or kind == _UI_CANVAS
+			self._paint_picture at
+		elif kind == _UI_DIVIDER
+			self._box (_ref (self._node at)).area self._look.line 0.0
+		elif kind == _UI_CLOSE
+			self._paint_close at
+
+	fn _paint_box self:ref at(int)
+		node _ref (self._node at)
+		look self._look
+		radius self._radius at
+		ground self._ground at
+		if node.hasBackground
+			ground = node.background
+			self._box node.area ground radius
+		elif node.kind == _UI_PANEL
+			paint look.surface
+			if (self._panels_over at) % 2 == 1
+				paint = look.raised
+			ground = paint
+			self._box node.area paint radius
+		if node.isOn
+			self._box node.area (_ui_tint look.accent ground _UI_CHOSEN) radius
+		if node.isActive
+			self._box node.area (self._veil at) radius
+
+	fn _paint_label self:ref at(int)
+		node _ref (self._node at)
+		look self._look
+		paint look.text
+		if node.hasPaint
+			paint = node.paint
+		elif node.isMuted
+			paint = look.muted
+		if node.isActive
+			self._box (_ui_grown node.area (self._px 2.0)) (self._veil at) (self._px 4.0)
+		text self._text node.text
+		size self._font_size at
+		isBold self._is_bold at
+		inside _ui_grown node.area (-(self._padding at))
+		if !node.isWrapped and node.lineCount == 1
+			self._line text inside paint size isBold (node.across max 0)
+			ret
+		high self._line_height size
+		number 0
+		while number < node.lineCount
+			line _load (_at self.lines.data (node.lineFrom + number))
+			part _view (_at text.data line.from) (line.seen - line.from)
+			x inside.left + (_ui_shift node.across (inside.right - inside.left - line.width))
+			self._letters part (vec2 x (inside.top + high * (_to_f32 number))) paint size isBold
+			number += 1
+
+	fn _paint_button self:ref at(int)
+		node _ref (self._node at)
+		look self._look
+		radius self._radius at
+		isInMenu (_ref (self._node node.parent)).kind == _UI_POPUP
+		paint look.control
+		ink look.text
+		if node.isPrimary
+			paint = look.accent
+			ink = look.onAccent
+		elif node.isDanger and !isInMenu
+			paint = look.danger
+			ink = look.onDanger
+		elif node.isDanger
+			ink = look.danger
+		if (isInMenu or node.isQuiet) and !node.isPrimary and !(node.isDanger and !isInMenu)
+			self._box node.area (self._veil at) (radius min (self._px 6.0))
+		else
+			self._box node.area (self._touched at paint) radius
+		if node.isOn
+			self._box node.area (_ui_tint look.accent paint _UI_CHOSEN) radius
+		inside node.area
+		inside.left += self._side
+		inside.right -= self._side
+		if node.kind == _UI_MENU
+			self._chevron (vec2 (inside.right - (self._px 4.0)) node.area._middle.y) ink isInMenu
+			inside.right -= self._px 14.0
+		across _UI_CENTER
+		if isInMenu
+			across = _UI_START
+		self._line (self._text node.text) inside ink (self._font_size at) false across
+
+	// A corner that looks down, or to the right for a menu inside of a menu.
+	fn _chevron self:ref at(vec2) paint(color) isAside(bool)
+		wide self._px 4.0
+		high self._px 2.2
+		if isAside
+			self._stroke (vec2 (at.x - high) (at.y - wide)) (vec2 (at.x + high) at.y) paint
+			self._stroke (vec2 (at.x + high) at.y) (vec2 (at.x - high) (at.y + wide)) paint
+			ret
+		self._stroke (vec2 (at.x - wide) (at.y - high)) (vec2 at.x (at.y + high)) paint
+		self._stroke (vec2 at.x (at.y + high)) (vec2 (at.x + wide) (at.y - high)) paint
+
+	// The frame of what can be off or on: it has to be seen well without being a line of text.
+	fn _edge self:ref -> color
+		look self._look
+		ret _ui_blend look.muted look.raised 0.25
+
+	fn _tick self:ref middle(vec2) paint(color)
+		dot self._px 1.0
+		corner vec2 (middle.x - dot) (middle.y + dot * 3.5)
+		self._stroke (vec2 (middle.x - dot * 4.5) middle.y) corner paint
+		self._stroke corner (vec2 (middle.x + dot * 4.5) (middle.y - dot * 3.5)) paint
+
+	fn _mark_area self:ref at(int) high(f32) -> _UiArea
+		area (_ref (self._node at)).area
+		top _ui_whole (area._middle.y - high * 0.5)
+		ret _UiArea area.left top (area.left + (self._mark_width at)) (top + high)
+
+	fn _caption self:ref at(int) mark(_UiArea)
+		node _ref (self._node at)
+		room _UiArea (mark.right + (self._px 8.0)) node.area.top node.area.right node.area.bottom
+		self._line (self._text node.text) room self._look.text (self._font_size at) false _UI_START
+
+	fn _paint_checkbox self:ref at(int)
+		look self._look
+		knob (_ref (_ref (self._node at)).state).knob
+		mark self._mark_area at (_ui_whole (self._px 18.0))
+		radius self._px 5.0
+		self._box mark (self._touched at look.raised) radius
+		self._box mark self._edge radius (self._px 1.5)
+		if knob > 0.02
+			self._box mark (_ui_pale (self._touched at look.accent) knob) radius
+			self._tick mark._middle (_ui_pale look.onAccent knob)
+		self._caption at mark
+
+	fn _paint_switch self:ref at(int)
+		look self._look
+		knob (_ref (_ref (self._node at)).state).knob
+		mark self._mark_area at (_ui_whole (self._px 20.0))
+		radius (mark.bottom - mark.top) * 0.5
+		self._box mark (self._touched at (_ui_blend self._edge look.accent knob)) radius
+		room mark.right - mark.left - radius * 2.0
+		self._dot (vec2 (mark.left + radius + room * knob) (mark.top + radius)) (radius - (self._px 3.0)) (_ui_blend look.raised look.onAccent knob)
+		self._caption at mark
+
+	fn _paint_slider self:ref at(int)
+		node _ref (self._node at)
+		look self._look
+		area node.area
+		thumb self._px 8.0
+		middle _ui_whole area._middle.y
+		half _ui_whole (self._px 2.0)
+		part(f32) 0.0
+		if node.high > node.low
+			part = (((node.value - node.low) / (node.high - node.low)) max 0.0) min 1.0
+		x area.left + thumb + (area.right - area.left - thumb * 2.0) * part
+		self._box (_UiArea area.left (middle - half) area.right (middle + half)) (_ui_blend look.control look.text 0.12) half
+		self._box (_UiArea area.left (middle - half) x (middle + half)) look.accent half
+		glow (_ref node.state).glow
+		if glow > 0.02
+			self._dot (vec2 x middle) (thumb + (self._px 4.0)) (_ui_tint look.accent (self._ground at) (glow * 0.25))
+		self._dot (vec2 x middle) thumb look.accent
+
+	fn _paint_progress self:ref at(int)
+		node _ref (self._node at)
+		look self._look
+		area node.area
+		radius (area.bottom - area.top) * 0.5
+		self._box area (_ui_blend look.control look.text 0.08) radius
+		part(f32) 0.0
+		if node.high > 0.0
+			part = ((node.value / node.high) max 0.0) min 1.0
+		wide (area.right - area.left) * part
+		if wide >= 1.0
+			self._box (_UiArea area.left area.top (area.left + (wide max (area.bottom - area.top))) area.bottom) look.accent radius
+
+	fn _paint_picture self:ref at(int)
+		node _ref (self._node at)
+		if _is_null node.view
+			ret
+		tint color 255 255 255 255
+		if node.hasPaint
+			tint = node.paint
+		area node.area
+		card _ref_mut gpu._gpu_root
+		card._use_plain
+		card._flush
+		card.isSmooth = node.isOn
+		card._set_view 0 node.view
+		half vec2 ((area.right - area.left) * 0.5) ((area.bottom - area.top) * 0.5)
+		card._put (card._quad area._middle half 0.0 (vec4 0.0 0.0 1.0 1.0) (_ui_pale tint self.fade) gpu._GPU_SPRITE_KIND (vec4 0.0 0.0 0.0 0.0))
+
+	fn _paint_close self:ref at(int)
+		area (_ref (self._node at)).area
+		self._box area (self._veil at) (self._px 6.0)
+		middle area._middle
+		arm self._px 4.5
+		paint self._look.muted
+		self._stroke (vec2 (middle.x - arm) (middle.y - arm)) (vec2 (middle.x + arm) (middle.y + arm)) paint
+		self._stroke (vec2 (middle.x - arm) (middle.y + arm)) (vec2 (middle.x + arm) (middle.y - arm)) paint
+
+	// The chosen tab is the lightest thing there, and the others lie in something darker, in both themes.
+	fn _key self:ref -> color
+		look self._look
+		if (_ui_light_of look.raised) >= (_ui_light_of look.control)
+			ret look.raised
+		ret look.control
+
+	fn _tray self:ref -> color
+		look self._look
+		if (_ui_light_of look.raised) >= (_ui_light_of look.control)
+			ret look.control
+		ret look.window
+
+	fn _paint_option self:ref at(int)
+		node _ref (self._node at)
+		look self._look
+		area node.area
+		inside _UiArea (area.left + self._side) area.top (area.right - self._side) area.bottom
+		text self._text node.text
+		size self._font_size at
+		if (_ref (self._node node.parent)).kind == _UI_TABS
+			radius ((self._radius node.parent) - (self._px 2.0)) max 0.0
+			knob (_ref node.state).knob
+			ink look.text
+			if node.isOn
+				self._box area (_ui_blend self._tray self._key knob) radius
+				self._box area (_ui_tint look.text self._key 0.1) radius (self._px 1.0)
+			else
+				self._box area (self._veil at) radius
+				ink = look.muted
+			self._line text inside ink size false _UI_CENTER
+			ret
+		radius self._px 6.0
+		if node.isMarked
+			self._box area look.control radius
+		else
+			self._box area (self._veil at) radius
+		if node.isOn
+			self._tick (vec2 (inside.right - (self._px 5.0)) area._middle.y) look.accent
+		inside.right -= self._px 16.0
+		self._line text inside look.text size false _UI_START
+
+	// Fields.
+
+	fn _paint_field self:ref at(int)
+		node _ref (self._node at)
+		look self._look
+		radius self._radius at
+		self._box node.area look.raised radius
+		if self.focus == node.id
+			self._box node.area look.focus radius (self._px 2.0)
+		else
+			self._box node.area (_ui_blend look.line look.text ((_ref node.state).glow * 0.25)) radius self._thin
+
+	fn _paint_select self:ref at(int)
+		node _ref (self._node at)
+		look self._look
+		self._paint_field at
+		side self._field_side
+		inside _UiArea (node.area.left + side) node.area.top (node.area.right - side - (self._px 16.0)) node.area.bottom
+		self._chevron (vec2 (node.area.right - side - (self._px 4.0)) node.area._middle.y) look.muted false
+		if node.text.len > 0
+			self._line (self._text node.text) inside look.text (self._font_size at) false _UI_START
+		else
+			self._line (self._text node.title) inside look.muted (self._font_size at) false _UI_START
+
+	// Whether the caret is in the light half of its blinking.
+	fn _is_caret_seen self:ref at(int) edit(_UiEdit):ref -> bool
+		node _ref (self._node at)
+		if self.focus != node.id or node.isOff
+			ret false
+		ret self.isStill or ((self.last - edit.movedAt) / _UI_BLINK) % 2 == 0
+
+	fn _paint_input self:ref at(int)
+		node _ref (self._node at)
+		look self._look
+		self._paint_field at
+		state _ref node.state
+		if _is_null state.edit
+			ret
+		edit _ref state.edit
+		size self._font_size at
+		high self._line_height size
+		side self._field_side
+		inside _UiArea (node.area.left + side - (self._px 1.0)) node.area.top (node.area.right - side + (self._px 1.0)) node.area.bottom
+		left node.area.left + side - (_ui_whole (_ui_near state.scroll))
+		top _ui_whole (node.area._middle.y - high * 0.5)
+		self._clip_to (node.clip._cut inside)
+		if self.focus == node.id and edit.caret != edit.anchor
+			from left + (self._caret_x at edit._low)
+			to left + (self._caret_x at edit._high)
+			self._box (_UiArea from top to (top + high)) (_ui_tint look.accent look.raised _UI_SELECTED) (self._px 2.0)
+		if node.text.len == 0
+			self._letters (self._text node.title) (vec2 left top) look.muted size false
+		else
+			self._letters (self._shown at) (vec2 left top) look.text size false
+		if self._is_caret_seen at edit
+			self._paint_caret (left + (self._caret_x at edit.caret)) top high
+		self._clip_to node.clip
+
+	fn _paint_caret self:ref x(f32) top(f32) high(f32)
+		left _ui_whole x
+		self._box (_UiArea left (top + (self._px 1.0)) (left + (_ui_whole (self._px 1.5))) (top + high - (self._px 1.0))) self._look.text 0.0
+
+	fn _paint_area self:ref at(int)
+		node _ref (self._node at)
+		look self._look
+		self._paint_field at
+		state _ref node.state
+		if _is_null state.edit
+			ret
+		edit _ref state.edit
+		size self._font_size at
+		high self._line_height size
+		left node.area.left + self._field_side
+		top node.area.top + self._field_top - (_ui_whole (_ui_near state.scroll))
+		self._clip_to (node.clip._cut (_ui_grown node.area (-(self._px 2.0))))
+		text self._text node.text
+		if text.len == 0
+			self._letters (self._text node.title) (vec2 left top) look.muted size false
+		hasFocus self.focus == node.id
+		row self._row_of node.lineFrom node.lineCount edit.caret
+		number 0
+		while number < node.lineCount
+			y top + high * (_to_f32 number)
+			if y + high >= node.area.top and y <= node.area.bottom
+				line _load (_at self.lines.data (node.lineFrom + number))
+				if hasFocus and edit.caret != edit.anchor
+					self._paint_selected text line (edit._low) (edit._high) (vec2 left y) size
+				self._letters (_view (_at text.data line.from) (line.seen - line.from)) (vec2 left y) look.text size false
+				if number == row and (self._is_caret_seen at edit)
+					x self._measure (_view (_at text.data line.from) (edit.caret - line.from)) size false
+					self._paint_caret (left + x) y high
+			number += 1
+		self._clip_to node.clip
+
+	// The part of the line that is selected; a chosen end of a paragraph is a short piece after it.
+	fn _paint_selected self:ref text(str):ref line(_UiLine) low(int) high(int) at(vec2) size(f32)
+		from low max line.from
+		to high min line.to
+		if from >= to
+			ret
+		left self._measure (_view (_at text.data line.from) (from - line.from)) size false
+		right self._measure (_view (_at text.data line.from) (to - line.from)) size false
+		if (text._byte (to - 1)) == 10
+			right += self._px 5.0
+		area _UiArea (at.x + left) at.y (at.x + right) (at.y + (self._line_height size))
+		self._box area (_ui_tint self._look.accent self._look.raised _UI_SELECTED) 0.0
+
+	fn _paint_bar self:ref at(int)
+		if !(self._has_bar at)
+			ret
+		node _ref (self._node at)
+		look self._look
+		part(f32) 0.3
+		if self.drag == node.id and self.isBar
+			part = 0.55
+		elif self.hasMouse and self.drag == 0 and (node.area._has self.mouse) and self.mouse.x >= node.area.right - (self._px _UI_BAR)
+			part = 0.42
+		self._box (self._thumb at) (_ui_tint look.text (self._ground at) part) (self._px 3.0)

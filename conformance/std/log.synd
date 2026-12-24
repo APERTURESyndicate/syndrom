@@ -1,0 +1,307 @@
+use std/crypto
+use std/fs
+use std/synx
+
+fn lines path(str) -> list<str>
+	text read_file:safe path or ""
+	ret text split "\n"
+
+test "levels"
+	assert log.level == "info"
+	log.level "debug"
+	assert log.level == "debug"
+	log.level "off"
+	assert log.level == "off"
+	log.err "not seen"
+
+test:isolated "SYNXL records"
+	log.to_file:safe "app.synxl"
+		on_fail e
+			print e
+			assert false
+	log.debug "hidden"
+	log.info "ordinary"
+	log.warn "with ; and \"quotes\""
+	log.err 42
+	log.info "two\nlines"
+	log.info "after"
+	log.level "debug"
+	log.debug "seen"
+	log.to_stderr
+	log.info "already in stderr"
+	all lines "app.synxl"
+	assert (all get 0 or "") == "!synxl 1"
+	assert (all get 1 or "") == "!fields ts ; level ; module ; message ; fields[block]"
+	first all get 2 or ""
+	assert (first has " ; INFO ; \"log\" ; \"ordinary\"")
+	assert (first.len) == ("2026-12-22T10:00:00.000Z ; INFO ; \"log\" ; \"ordinary\"" len)
+	assert ((all get 3 or "") ends " ; WARN ; \"log\" ; 'with ; and \"quotes\"'")
+	assert ((all get 4 or "") ends " ; ERROR ; \"log\" ; \"42\"")
+	assert (all get 5 or "") == "!fields ts ; level ; module ; message[block] ; fields[block]"
+	assert ((all get 6 or "") ends " ; INFO ; \"log\"")
+	assert (all get 7 or "") == "  message |+"
+	assert (all get 8 or "") == "    two"
+	assert (all get 9 or "") == "    lines"
+	assert (all get 10 or "") == "!fields ts ; level ; module ; message ; fields[block]"
+	assert ((all get 11 or "") ends "\"after\"")
+	assert ((all get 12 or "") ends " ; DEBUG ; \"log\" ; \"seen\"")
+	assert all.len == 14
+
+test:isolated "appending to the same log and a foreign file"
+	write_file:safe "old.synxl" "!synxl 1\n!fields a\n1"
+		on_fail e
+			assert false
+	log.to_file:safe "old.synxl"
+		on_fail e
+			print e
+			assert false
+	log.info "x"
+	log.to_stderr
+	all lines "old.synxl"
+	assert (all get 2 or "") == "1"
+	assert (all get 3 or "") == "!fields ts ; level ; module ; message ; fields[block]"
+	assert ((all get 4 or "") ends "\"x\"")
+	write_file:safe "text.txt" "just text\n"
+		on_fail e
+			assert false
+	assert (log.to_file:safe "text.txt").is_err
+	assert (log.to_file:safe "нет/app.synxl").is_err
+	log.info "stderr after a refusal"
+	assert (read_file:safe "text.txt" or "") == "just text\n"
+
+struct:debug Login
+	name(str)
+	password(str):secret
+
+struct Vault
+	login(Login):secret
+	size(int)
+
+fn records path(str) -> list<SynxValue>
+	ret load_synxl:safe path or []
+
+fn names_in folder(str) -> str
+	names(list<str>) []
+	all fs.list:safe folder or []
+	for path in all
+		names add (fs.file_name path)
+	ret names join " "
+
+fn field_of record(SynxValue):ref name(str) -> str
+	fields (record get "fields") or SynxValue.Null
+	value (fields get name) or SynxValue.Null
+	ret "{value}"
+
+test:isolated "record fields"
+	log.to_file:safe "app.synxl" or unit
+	user "Alex"
+	hits:atomic 3
+	log.info "entry" user user ms 12 ok true rate 0.5 hits hits
+	log.warn "hard ones" quotes "a \"b\" 'c'" comment "x // y" lines "one\ntwo" empty ""
+	log.err "two\nlines" code 7
+	log.info "without fields"
+	log.debug "hidden" user user
+	log.to_stderr
+	text read_file:safe "app.synxl" or ""
+	assert (text has " ; INFO ; \"log\" ; \"entry\"\n  fields\n    user \"Alex\"\n    ms 12\n    ok true\n    rate 0.5\n    hits 3\n")
+	all records "app.synxl"
+	assert all.len == 4
+	first all.0 or SynxValue.Null
+	assert ((first get "module") or SynxValue.Null) == (SynxValue.Text "log")
+	assert (field_of first "user") == "\"Alex\""
+	assert (field_of first "ms") == "12"
+	assert (field_of first "ok") == "true"
+	second all.1 or SynxValue.Null
+	assert (field_of second "quotes") == "\"a \\\"b\\\" 'c'\""
+	assert (field_of second "comment") == "\"x // y\""
+	assert (field_of second "lines") == "\"one\\ntwo\""
+	assert (field_of second "empty") == "\"\""
+	third all.2 or SynxValue.Null
+	assert ((third get "message") or SynxValue.Null) == (SynxValue.Text "two\nlines")
+	assert (field_of third "code") == "7"
+
+test:isolated "secrets do not get into the log"
+	log.to_file:safe "app.synxl" or unit
+	login Login "Alex" "qwerty"
+	vault Vault (Login "Bob" "qwerty") 2
+	token:secret "qwerty"
+	pin:atomic:secret 9876
+	log.info "entry {login.name} {login.password}" password login.password whole login
+	log.info login.password token token inside vault.login.name text "<{token}>" pin pin
+	log.info token
+	show (fn => log.info "from the function {token}" token token)
+	show
+	log.info login
+	log.to_stderr
+	text read_file:safe "app.synxl" or ""
+	assert !(text has "qwerty")
+	assert !(text has "Bob")
+	assert !(text has "9876")
+	assert (text has "\"entry Alex ***\"")
+	assert (text has "whole 'Login(name: \"Alex\", password: ***)'")
+	assert (text has "text \"<***>\"")
+	assert (text has "\"from the function ***\"")
+	// Only the log is so careful: the program may do with them what it likes.
+	assert "{login.password} {token}" == "qwerty qwerty"
+	assert "{login}" == "Login(name: \"Alex\", password: ***)"
+
+struct Box
+	token(option<str>):secret
+	keys(list<str>):secret
+	size(int)
+
+test:isolated "a secret stays a secret in what is made of it too"
+	log.to_file:safe "app.synxl" or unit
+	token:secret "qwerty"
+	words token clone
+	box Box (some "qwerty") ["qwerty", "qwertz"] 3
+	log.info "{token clone} {token.upper} {"<{token}>"}" text ((box.token clone) or "no") part "{token}!"
+	log.info (box.keys join ",")
+	for i, key in box.keys
+		log.info "key {i} {key}"
+	for key in (box.keys clone):own
+		log.info "key {key}"
+	match box
+		Box it keys size
+			log.info "{keys join "+"} {size}" token ((it clone) or "")
+	match box.token
+		some it -> log.info "there is {it}"
+		none -> assert false
+	bus chan<str> 1
+	hidden(shared<str>):secret (shared.new "qwerty")
+	task
+		log.info "from the task {hidden}"
+		bus send:safe "done" or unit
+	assert (bus.recv:safe or "") == "done"
+	log.info "explicit {words} {token has "q"}"
+	log.to_stderr
+	text read_file:safe "app.synxl" or ""
+	assert (text split "qwert").len == 2
+	assert (text has "explicit qwerty true")
+	assert (text has "key 1 ***") and (text has "there is ***") and (text has "*** 3") and (text has "from the task ***")
+
+fn copy_of keys(list<str>) -> list<str>
+	ret keys clone
+
+test:isolated "a loop over what is made of a secret gives secrets"
+	log.to_file:safe "app.synxl" or unit
+	box Box none ["qwerty", "qwertz"] 3
+	token:secret "qwerty,qwertz"
+	for key in (box.keys clone)
+		log.info "a copy {key}"
+	for key in (copy_of box.keys)
+		log.info "a function {key}"
+	for part in (token split ",")
+		log.info "a part {part}"
+	for i, part in (token split ",")
+		log.info "part {i}: {part}"
+	held(shared<list<str>>):secret (shared.new ["qwerty"])
+	for key in (held clone)
+		log.info "from a box {key}"
+	for name in (["open"] clone)
+		log.info "no secret {name}"
+	log.to_stderr
+	text read_file:safe "app.synxl" or ""
+	assert (text split "qwert").len == 1
+	for line in ["a copy ***", "a function ***", "a part ***", "part 1: ***", "from a box ***", "no secret open"]
+		assert (text has line)
+
+test:isolated "a secret is visible under another name and in the text of an error about it"
+	log.to_file:safe "app.synxl" or unit
+	login Login "Alex" "qwerty"
+	same login.password:ref
+	log.info "a reference {same}" same same
+	pin login.password.to_int:safe
+		on_fail wrong
+			log.err "not a number: {wrong}"
+			recover 0
+	assert pin == 0
+	kept crypto.secret_buf "qwerty"
+	log.info "buffer {kept.view.to_text or "?"}" bytes kept.view
+	open login.password clone
+	log.info "explicit {open}"
+	log.to_stderr
+	text read_file:safe "app.synxl" or ""
+	assert (text split "qwerty").len == 2
+	assert (text has "a reference ***") and (text has "not a number: ***") and (text has "buffer ***") and (text has "bytes \"***\"")
+
+struct:json Account
+	login(list<Entry>)
+
+struct:json Entry
+	name(str)
+	password(str):secret
+
+test:isolated "in JSON secrets are open, so it does not get into the log"
+	log.to_file:safe "app.synxl" or unit
+	account Account [Entry "Alex" "qwerty"]
+	log.info "entry {to_json:safe account or ""}" body (to_json:safe account.login or "") name (to_json:safe "Alex" or "")
+	log.to_stderr
+	text read_file:safe "app.synxl" or ""
+	assert !(text has "qwerty")
+	assert (text has "entry ***") and (text has "Alex")
+
+test:isolated "rotating the file by size"
+	fs.mkdir:safe "data.d" or unit
+	log.to_file:safe "data.d/app.synxl" max_bytes 400 keep 2 or unit
+	for i in 1..40
+		log.info "a record" number i
+	log.flush:safe or unit
+	log.to_stderr
+	assert (names_in "data.d") == "app.1.synxl app.2.synxl app.synxl"
+	numbers(list<int>) []
+	for name in ["data.d/app.2.synxl", "data.d/app.1.synxl", "data.d/app.synxl"]
+		assert (fs.size:safe name or 0) <= 400
+		for one in (records name)
+			numbers add ((field_of one "number") to_int:safe or 0)
+	// The last ones are there, in order and without a gap.
+	assert numbers.len > 3
+	for i, number in numbers
+		assert number == 40 - numbers.len + i + 1
+
+test:isolated "rotating without old files, a big file, a refusal"
+	log.to_file:safe "one.log" max_bytes 300 keep 0 or unit
+	for i in 1..20
+		log.info "record {i}"
+	log.to_file:safe "two" max_bytes 1000 or unit
+	log.info ("ы" repeat 3000)
+	log.info "after the big one"
+	log.to_stderr
+	assert (names_in ".") == "one.log two two.1"
+	assert (records "one.log").len < 5
+	assert (records "two").len == 1
+	assert (log.to_file:safe "x" max_bytes (-1)).is_err
+	assert (log.to_file:safe "x" keep (-1)).is_err
+	assert (log.flush:safe).is_ok
+
+test:isolated "a log from several threads"
+	log.to_file:safe "app.synxl" max_bytes 4000 keep 1000 or unit
+	a task:parallel many 1
+	b task:parallel many 2
+	c task:parallel many 3
+	many 4
+	await a or unit
+	await b or unit
+	await c or unit
+	log.flush:safe or unit
+	log.to_stderr
+	count 0
+	all fs.list:safe "." or []
+	for path in all
+		assert (fs.size:safe path or 0) <= 4000
+		count += (records path).len
+	assert all.len > 5
+	assert count == 400
+
+fn many id(int)
+	for i in 1..100
+		log.info "a record" id id number i
+
+test:isolated "the file cannot be rotated: the records stay in it"
+	// No file can take the place of a folder.
+	fs.mkdir:safe "app.2.synxl" or unit
+	log.to_file:safe "app.synxl" max_bytes 300 keep 2 or unit
+	for i in 1..30
+		log.info "record {i}"
+	log.to_stderr
+	assert (records "app.synxl").len + (records "app.1.synxl").len == 30

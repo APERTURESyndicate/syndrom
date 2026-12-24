@@ -1,0 +1,252 @@
+// The sound device of Windows: WASAPI in the shared mode, woken by an event.
+extern "c" "ole32.dll"
+	fn CoInitializeEx zero(ptr<u8>) mode(u32) -> i32
+	fn CoCreateInstance class(ptr<u64>) outer(ptr<u8>) context(u32) what(ptr<u64>) made(ptr<u8>):mut -> i32
+	fn CoTaskMemFree data(ptr<u8>)
+
+extern "c" "avrt.dll"
+	fn AvSetMmThreadCharacteristicsW kind(ptr<u16>) index(u32):mut -> ptr<u8>
+
+extern "c" "kernel32.dll"
+	fn CreateEventW security(ptr<u8>) isManual(i32) isSet(i32) name(ptr<u8>) -> ptr<u8>
+	fn SetEvent event(ptr<u8>) -> i32
+	fn WaitForSingleObject handle(ptr<u8>) ms(u32) -> u32
+	fn ReadFile file(ptr<u8>) to(ptr<u8>) size(u32) got(u32):mut order(ptr<u64>) -> i32
+	fn GetLastError -> u32
+
+// ---- Files and events ----
+
+// Reads at a place of the file, whatever others read from the same handle.
+fn:safe _os_audio_read file(ptr<u8>) to(ptr<u8>) at(int) size(int) -> int
+	done 0
+	while done < size
+		order(array<u64, 4>)
+		_store (_at order._first 2) (_cast<u64, int> (at + done))
+		got(u32) 0
+		if (ReadFile file (_at to done) (_cast<u32, int> (size - done)) got:mut order._first) == 0
+			code GetLastError
+			if code == 38
+				break
+			fail _os_error "reading" code
+		if got == 0
+			break
+		done += _cast<int, u32> got
+	ret done
+
+fn _os_audio_bell -> ptr<u8>
+	made CreateEventW (_null<u8>) 0 0 (_null<u8>)
+	if _is_null made
+		_trap "out of memory"
+	ret made
+
+fn:inline _os_audio_ring bell(ptr<u8>)
+	SetEvent bell
+
+// Below zero - for as long as it takes. False when the time has run out.
+fn _os_audio_wait bell(ptr<u8>) ms(int) -> bool
+	limit(u32) 0xFFFFFFFF
+	if ms >= 0
+		limit = _cast<u32, int> ms
+	ret (WaitForSingleObject bell limit) == 0
+
+// ---- COM ----
+
+// An operation of a COM object is a function value: the code from the table of the object, with the object where a
+// closure has what it has captured - both come first in a call.
+struct:copy _os_audio_Method
+	code(ptr<u8>)
+	this(ptr<u8>)
+	release(ptr<u8>)
+
+fn:inline _os_audio_method this(ptr<u8>) at(int) -> _os_audio_Method
+	table _load (_ptr_cast<ptr<ptr<u8>>, u8> this)
+	ret _os_audio_Method (_load (_at table at)) this (_null<u8>)
+
+fn _os_audio_release this(ptr<u8>)
+	if _is_null this
+		ret
+	drop (_os_audio_call this 2)
+
+// Calls an operation that takes nothing.
+fn _os_audio_call this(ptr<u8>) at(int) -> i32
+	method _os_audio_method this at
+	call _ref (_ptr_cast<func<i32>, _os_audio_Method> (_addr method))
+	ret call
+
+// Gives a thread the part of COM where objects belong to all threads.
+fn _os_audio_enter
+	CoInitializeEx (_null<u8>) 0
+
+fn _os_audio_hurry
+	name _os_wide "Pro Audio"
+	index(u32) 0
+	AvSetMmThreadCharacteristicsW name.items.data index:mut
+
+// HRESULT 0x80070490: there is nothing of the kind.
+_OS_AUDIO_ABSENT(i32):const -2147023728
+
+fn _os_audio_error code(i32) -> Error
+	bits _cast<int, u32> (_bit_cast<u32, i32> code)
+	if code == _OS_AUDIO_ABSENT
+		ret Error.IO "there is no sound output device"
+	if bits == 0x88890004
+		ret Error.IO "the sound output device is unplugged"
+	if bits == 0x8889000A
+		ret Error.IO "the sound output device is taken by another program"
+	if bits == 0x88890010
+		ret Error.IO "the Windows audio service is not running"
+	digits "0123456789ABCDEF"
+	text ""
+	at 28
+	while at >= 0
+		digit _and (_shr bits at) 15
+		text add ((digits.slice digit 1) or "?")
+		at -= 4
+	ret Error.IO "could not open sound output, code 0x{text}"
+
+// The current device for sounds, or the code of what has gone wrong.
+fn _os_audio_default found(ptr<u8>):mut -> i32
+	class(array<u64, 2>) [0x467CE52FBCDE0395, 0x2E69919257C43D8E]
+	what(array<u64, 2>) [0x4F359614A95664D2, 0xE61736B68DDE46A7]
+	devices _null<u8>
+	code CoCreateInstance class._first (_null<u8>) 23 what._first devices:mut
+	if code < 0
+		ret code
+	method _os_audio_method devices 4
+	call _ref (_ptr_cast<func<i32, i32, ptr<ptr<u8>>, i32>, _os_audio_Method> (_addr method))
+	code = call 0 0 (_addr_mut found:mut)
+	_os_audio_release devices
+	ret code
+
+// A number that tells the device from others, 0 when it has none.
+fn _os_audio_mark device(ptr<u8>) -> int
+	name _null<u8>
+	method _os_audio_method device 5
+	call _ref (_ptr_cast<func<ptr<ptr<u8>>, i32>, _os_audio_Method> (_addr method))
+	if (call (_addr name)) < 0
+		ret 0
+	hash(u64) 0xCBF29CE484222325
+	letters _ptr_cast<u16, u8> name
+	at 0
+	while (_load (_at letters at)) != 0
+		hash = _wrap_mul (_xor hash (_cast<u64, u16> (_load (_at letters at)))) 0x100000001B3
+		at += 1
+	CoTaskMemFree name
+	ret (_bit_cast<int, u64> (_shr hash 1)) + 1
+
+fn _os_audio_default_mark -> int
+	device _null<u8>
+	if (_os_audio_default device:mut) < 0
+		ret 0
+	mark _os_audio_mark device
+	_os_audio_release device
+	ret mark
+
+// ---- The device ----
+
+struct:racy _os_audio_Device
+	client(ptr<u8>)
+	render(ptr<u8>)
+	rate(int)
+	// Frames of its buffer.
+	room(int)
+	mark(int)
+
+fn _os_audio_nothing -> _os_audio_Device
+	ret _os_audio_Device (_null<u8>) (_null<u8>) 0 0 0
+
+impl _os_audio_Device
+	fn:inline _is_open self:ref -> bool
+		ret !(_is_null self.client)
+
+	fn _close self:mut
+		if self._is_open
+			drop (_os_audio_call self.client 11)
+			_os_audio_release self.render
+			_os_audio_release self.client
+			self.client = _null<u8>
+			self.render = _null<u8>
+
+	// Opens the current device for two channels of fractions at its own rate: Windows spreads them over the speakers.
+	fn _open self:mut bell(ptr<u8>) ms(int) -> i32
+		device _null<u8>
+		code _os_audio_default device:mut
+		if code < 0
+			ret code
+		self.mark = _os_audio_mark device
+		what(array<u64, 2>) [0x4C32DBFA1CB9AD4C, 0xB203A768F5C278B1]
+		method _os_audio_method device 3
+		activate _ref (_ptr_cast<func<ptr<u64>, u32, ptr<u8>, ptr<ptr<u8>>, i32>, _os_audio_Method> (_addr method))
+		code = activate what._first 23 (_null<u8>) (_addr self.client)
+		_os_audio_release device
+		if code >= 0
+			code = self._prepare bell ms
+		if code < 0
+			self._close
+		ret code
+
+	fn _prepare self:mut bell(ptr<u8>) ms(int) -> i32
+		mix _null<u8>
+		method _os_audio_method self.client 8
+		ask _ref (_ptr_cast<func<ptr<ptr<u8>>, i32>, _os_audio_Method> (_addr method))
+		code ask (_addr mix)
+		if code < 0
+			ret code
+		self.rate = _cast<int, u32> (_load (_ptr_cast<u32, u8> (_at mix 4)))
+		CoTaskMemFree mix
+		// WAVEFORMATEX: the kind 3 and 2 channels, the rate, bytes in a second, 8 bytes in a frame and 32 bits in a sample.
+		format(array<u32, 5>) [0x00020003, 0, 0, 0x00200008, 0]
+		_store (_at format._first 1) (_cast<u32, int> self.rate)
+		_store (_at format._first 2) (_cast<u32, int> (self.rate * 8))
+		method = _os_audio_method self.client 3
+		start _ref (_ptr_cast<func<i32, u32, int, int, ptr<u32>, ptr<u8>, i32>, _os_audio_Method> (_addr method))
+		// An event for every period; Windows converts what the device cannot play itself.
+		code = start 0 0x88040000 (ms * 10000) 0 format._first (_null<u8>)
+		if code < 0
+			ret code
+		room(u32) 0
+		method = _os_audio_method self.client 4
+		measure _ref (_ptr_cast<func<ptr<u32>, i32>, _os_audio_Method> (_addr method))
+		code = measure (_addr room)
+		if code < 0
+			ret code
+		self.room = _cast<int, u32> room
+		method = _os_audio_method self.client 13
+		listen _ref (_ptr_cast<func<ptr<u8>, i32>, _os_audio_Method> (_addr method))
+		code = listen bell
+		if code < 0
+			ret code
+		what(array<u64, 2>) [0x44833146F294ACFC, 0xE260C2A7DCADBFA7]
+		method = _os_audio_method self.client 14
+		give _ref (_ptr_cast<func<ptr<u64>, ptr<ptr<u8>>, i32>, _os_audio_Method> (_addr method))
+		ret give what._first (_addr self.render)
+
+	fn _start self:ref -> i32
+		ret _os_audio_call self.client 10
+
+	fn _stop self:ref
+		drop (_os_audio_call self.client 11)
+
+	// How many frames the device can take now, or a code below zero.
+	fn _free_room self:ref -> int
+		filled(u32) 0
+		method _os_audio_method self.client 6
+		ask _ref (_ptr_cast<func<ptr<u32>, i32>, _os_audio_Method> (_addr method))
+		code ask (_addr filled)
+		if code < 0
+			ret _cast<int, i32> code
+		ret self.room - (_cast<int, u32> filled)
+
+	// Where to put so many frames, or null when the device is gone.
+	fn _borrow self:ref frames(int) -> ptr<f32>
+		data _null<u8>
+		method _os_audio_method self.render 3
+		ask _ref (_ptr_cast<func<u32, ptr<ptr<u8>>, i32>, _os_audio_Method> (_addr method))
+		if (ask (_cast<u32, int> frames) (_addr data)) < 0
+			ret _null<f32>
+		ret _ptr_cast<f32, u8> data
+
+	fn _give_back self:ref frames(int) -> i32
+		method _os_audio_method self.render 4
+		tell _ref (_ptr_cast<func<u32, u32, i32>, _os_audio_Method> (_addr method))
+		ret tell (_cast<u32, int> frames) 0

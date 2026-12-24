@@ -1,0 +1,402 @@
+// What names mean: the declarations that a file sees, and the types written in it.
+use diag
+use table
+use parse/ast
+use sema/closest
+use sema/const_expr as consts
+use sema/defs as d
+use sema/notes
+use sema/program as p
+use sema/reader
+use sema/types as t
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+fn:pub basic_type name(str) -> option<t.Type>
+	match name
+		"int" -> ret some (t.int_type)
+		"float" -> ret some (t.float_type)
+		"bool" -> ret some t.Type.Bool
+		"unit" -> ret some t.Type.Unit
+		"f32" -> ret some (t.Type.Float 32)
+		"f64" -> ret some (t.float_type)
+		"i8" -> ret some (t.Type.Int 8 true)
+		"u8" -> ret some (t.Type.Int 8 false)
+		"i16" -> ret some (t.Type.Int 16 true)
+		"u16" -> ret some (t.Type.Int 16 false)
+		"i32" -> ret some (t.Type.Int 32 true)
+		"u32" -> ret some (t.Type.Int 32 false)
+		"i64" -> ret some (t.int_type)
+		"u64" -> ret some (t.u64_type)
+		_ -> ret none
+
+// In the order in which advice looks through them.
+fn known_types -> list<str>
+	ret ["int", "float", "bool", "unit", "f32", "f64", "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "array", "tuple", "func", "ptr", "dyn"]
+
+fn is_built name(str) -> bool
+	ret name == "array" or name == "tuple" or name == "func" or name == "ptr" or name == "dyn"
+
+// What people coming from other languages write.
+fn other_name name(str) -> option<str>
+	match name
+		"string" -> ret some "str"
+		"String" -> ret some "str"
+		"integer" -> ret some "int"
+		"double" -> ret some "float"
+		"boolean" -> ret some "bool"
+		"void" -> ret some "unit"
+		"vec" -> ret some "list"
+		"Vec" -> ret some "list"
+		"dict" -> ret some "map"
+		"usize" -> ret some "int"
+		"char" -> ret some "str"
+		_ -> ret none
+
+// Raw memory: in a module without `!unsafe` these words belong to the program.
+fn:pub needs_unsafe module(d.Module) name(str) -> bool
+	if module.isStd or module.allowsUnsafe
+		ret false
+	ret name == "alloc" or name == "free" or name == "ptr_read" or name == "ptr_write"
+
+// Whether a file may write a name of the prelude: what starts with "_" is the inside of the standard library.
+fn:pub is_offered module(d.Module) name(str) -> bool
+	ret module.isStd or !((name starts "_") or (needs_unsafe module name))
+
+// The definition behind a name in a file, a number in `Defs.defs`.
+fn:pub find<R:reader.Reader> r(R):mut defs(d.Defs) module(int) name(str) -> option<int>
+	one d.module_at defs module
+	found one.scope.(name)
+	// What starts with "_" is the inside of the standard library.
+	if found.is_none and (is_offered one name)
+		found = defs.prelude.(name)
+	match found
+		some id
+			match (d.def_at defs id).kind
+				d.DefKind.Module _ -> r.use_import id
+				_ -> pass
+			ret found
+		none -> pass
+	match one.shared
+		some shared_
+			found = shared_.names.(name)
+			if found.is_some
+				match shared_.by
+					some id -> r.use_import id
+					none -> pass
+			ret found
+		none -> ret none
+
+// The declaration that `a.b` names inside another module.
+fn:pub member defs(d.Defs) module(int) name(ast.Ident) from(int) -> result<int, diag.Wrong>
+	one d.module_at defs module
+	user d.module_at defs from
+	isClosed one.isStd and !user.isStd
+	found(option<int>) none
+	if !(isClosed and (name.name starts "_"))
+		found = one.scope.(name.name)
+	match one.data
+		some data
+			// What is wrong with the file is said already.
+			if data.state == d.DataState.Broken
+				ret err (diag.quiet name.span)
+			if data.state == d.DataState.Waiting
+				ret err (wrong "E6001" name.span "`{name.name}` from {one.path} is needed before the file is read: write the number itself in type bounds for now")
+		none -> pass
+	match found
+		some id
+			def d.def_at defs id
+			if !(is_module def) or one.data.is_some
+				if !def.isPub and module != from and !(one.isStd and user.isStd)
+					ret err (wrong "E2001" name.span "`{name.name}` is private to the module {one.path}: open it with the `:pub` marker")
+				ret ok id
+		none -> pass
+	if closest.is_added_by one.path name.name
+		ret err (wrong "E2001" name.span "`{name.name}` is a method and goes after the value: `x.{name.name}`")
+	names(list<str>) []
+	for known, _ in one.scope
+		if !(isClosed and (known starts "_"))
+			names add (known clone)
+	near closest.closest_name name.name names
+	if near.is_none and one.isStd
+		ret err (wrong "E2001" name.span "the module {one.path} has no `{name.name}`; `synd doc {one.path}` shows what it has")
+	ret err (wrong "E2001" name.span "the module {one.path} has no `{name.name}`{advice near}")
+
+fn advice near(option<str>) -> str
+	match near
+		some name -> ret "; did you mean `{name}`?"
+		none -> ret ""
+
+fn:pub is_module def(d.Def) -> bool
+	match def.kind
+		d.DefKind.Module _ -> ret true
+		_ -> ret false
+
+fn is_type def(d.Def) -> bool
+	match def.kind
+		d.DefKind.Adt _ -> ret true
+		d.DefKind.Alias _ _ -> ret true
+		d.DefKind.Trait _ -> ret true
+		_ -> ret false
+
+// What to write down about a name with this definition. Which of the functions by one name is meant only a call knows.
+fn:pub note_of def(d.Def) -> option<notes.What>
+	match def.kind
+		d.DefKind.Adt id -> ret some (notes.What.Adt id)
+		d.DefKind.Trait id -> ret some (notes.What.Trait id)
+		d.DefKind.Const id -> ret some (notes.What.Const id)
+		d.DefKind.Module id -> ret some (notes.What.Module id)
+		_ -> ret none
+
+fn meet<R:reader.Reader> r(R):mut defs(d.Defs) span(diag.Span) def(int)
+	match (note_of (d.def_at defs def))
+		some what -> r.meet span what:own
+		none -> pass
+
+fn path_def<R:reader.Reader> r(R):mut defs(d.Defs) path(list<ast.Ident>) from(int) -> result<option<int>, diag.Wrong>
+	found(option<int>) none
+	for at, part:ref in path
+		if at == 0
+			found = find r:mut defs from part.name
+		else
+			match found
+				some id
+					match (d.def_at defs id).kind
+						d.DefKind.Module module -> found = some (member:pass defs module part from)
+						_ -> ret ok none
+				none -> ret ok none
+		match found
+			some id -> meet r:mut defs part.span id
+			none -> pass
+	ret ok found
+
+// A function of the module does not hide a type of the library with the same name.
+fn type_def<R:reader.Reader> r(R):mut defs(d.Defs) path(list<ast.Ident>) from(int) -> result<option<int>, diag.Wrong>
+	found path_def:pass r:mut defs path from
+	match found
+		some id
+			if (is_type (d.def_at defs id))
+				ret ok found
+		none -> pass
+	match path.0
+		some first
+			if path.len == 1 and ((d.module_at defs from).isStd or !(first.name starts "_"))
+				other defs.prelude.(first.name)
+				match other
+					some id
+						meet r:mut defs first.span id
+						ret ok other
+					none -> pass
+		none -> pass
+	ret ok found
+
+fn:pub path_text path(list<ast.Ident>) -> str
+	out ""
+	for at, part:ref in path
+		if at > 0
+			out add "."
+		out add part.name
+	ret out
+
+fn source it(ast.TypeExpr) -> str
+	match it.kind
+		ast.TypeKind.Name path _ -> ret path_text path
+		ast.TypeKind.Ref _ _ -> ret "ref"
+		ast.TypeKind.Tuple _ -> ret "tuple"
+
+fn:pub type_of<R:reader.Reader> r(R):mut defs(d.Defs) it(ast.TypeExpr) scope(p.TypeScope) -> result<t.Type, diag.Wrong>
+	match it.kind
+		ast.TypeKind.Ref to isMut -> ret ok (t.ref_of (type_of:pass r:mut defs to scope) isMut)
+		ast.TypeKind.Tuple items
+			types(list<t.Type>) []
+			for item:ref in items
+				types add (type_of:pass r:mut defs item scope)
+			ret ok (t.tuple_of types:own)
+		ast.TypeKind.Name path args -> ret named_type r:mut defs it path args scope
+
+fn named_type<R:reader.Reader> r(R):mut defs(d.Defs) it(ast.TypeExpr) path(list<ast.Ident>) args(list<ast.TypeArg>) scope(p.TypeScope) -> result<t.Type, diag.Wrong>
+	module d.module_at defs scope.module
+	last ""
+	match path.(path.len - 1)
+		some one -> last = one.name clone
+		none -> ret ok t.Type.Error
+	if path.len == 1
+		match (basic_type last)
+			some basic
+				expect_args:pass it.span last args.len 0
+				ret ok basic
+			none -> pass
+		if last == "Self"
+			match scope.self_type
+				some own -> ret ok (own clone)
+				none -> pass
+		if last == "never" and module.isStd
+			ret ok t.Type.Never
+		match scope.params.(last)
+			some param
+				r.meet (table.at path 0).span (notes.What.TypeParam param)
+				ret ok (t.Type.Param param)
+			none -> pass
+		if (is_built last)
+			ret built_type r:mut defs last it args scope
+	def type_def:pass r:mut defs path scope.module
+	name path_text path
+	match def
+		some id
+			match (d.def_at defs id).kind
+				d.DefKind.Adt adt
+					decl d.adt_at defs adt
+					expect_args:pass it.span last args.len decl.params.len
+					ret ok (d.adt_type decl (args_of:pass r:mut defs args scope):own)
+				d.DefKind.Alias type params
+					expect_args:pass it.span last args.len params.len
+					given args_of:pass r:mut defs args scope
+					ret ok (t.substitute type (t.subst_of params given))
+				d.DefKind.Trait _
+					ret err (wrong "E2101" it.span "`{name}` is a contract, not a type: write `dyn<{name}>` or a parameter `<T:{name}>`")
+				_ -> pass
+		none -> pass
+	near other_name name
+	if near.is_none
+		near = elsewhere defs module name
+	if near.is_none
+		known known_types
+		known add (type_names defs module)
+		near = closest.closest_name name known
+	ret err (wrong "E2001" it.span "unknown type `{name}`{advice near}")
+
+// `math.vec2` for `vec2`: what a connected module has is named together with it.
+fn:pub elsewhere defs(d.Defs) module(d.Module) name(str) -> option<str>
+	if name starts "_"
+		ret none
+	for known, id in module.scope
+		match (d.def_at defs id).kind
+			d.DefKind.Module other
+				match (d.module_at defs other).scope.(name)
+					some found
+						if (d.def_at defs found).isPub
+							ret some "{known}.{name}"
+					none -> pass
+			_ -> pass
+	ret none
+
+fn type_names defs(d.Defs) module(d.Module) -> list<str>
+	names(list<str>) []
+	for name, id in module.scope
+		if (is_adt defs id)
+			names add (name clone)
+	for name, id in defs.prelude
+		if (is_adt defs id) and (is_offered module name)
+			names add (name clone)
+	match module.shared
+		some shared_
+			for name, id in shared_.names
+				if (is_adt defs id)
+					names add (name clone)
+		none -> pass
+	ret names
+
+fn is_adt defs(d.Defs) id(int) -> bool
+	match (d.def_at defs id).kind
+		d.DefKind.Adt _ -> ret true
+		_ -> ret false
+
+fn args_of<R:reader.Reader> r(R):mut defs(d.Defs) args(list<ast.TypeArg>) scope(p.TypeScope) -> result<list<t.Type>, diag.Wrong>
+	types(list<t.Type>) []
+	for arg:ref in args
+		types add (type_arg:pass r:mut defs arg scope)
+	ret ok types
+
+fn:pub type_arg<R:reader.Reader> r(R):mut defs(d.Defs) arg(ast.TypeArg) scope(p.TypeScope) -> result<t.Type, diag.Wrong>
+	match arg
+		ast.TypeArg.Value value _ -> ret ok (t.Type.Count (value.to_int or 9223372036854775807))
+		ast.TypeArg.Type type
+			match type.kind
+				ast.TypeKind.Name path args
+					if args.len == 0 and !(scope.params has (path_text path))
+						match (path_def:pass r:mut defs path scope.module)
+							some id
+								match (d.def_at defs id).kind
+									d.DefKind.Const size -> ret ok (t.Type.Count (consts.read_size:pass r:mut defs size))
+									_ -> pass
+							none -> pass
+				_ -> pass
+			ret type_of r:mut defs type scope
+
+fn:pub trait_ref<R:reader.Reader> r(R):mut defs(d.Defs) it(ast.TypeExpr) scope(p.TypeScope) -> result<t.TraitRef, diag.Wrong>
+	match it.kind
+		ast.TypeKind.Name path args
+			match (path_def:pass r:mut defs path scope.module)
+				some id
+					match (d.def_at defs id).kind
+						d.DefKind.Trait found
+							name (table.at path (path.len - 1)).name clone
+							expect_count:pass it.span "a contract" name args.len (d.trait_at defs found).params.len
+							ret ok (t.TraitRef found (args_of:pass r:mut defs args scope))
+						_ -> pass
+				none -> pass
+		_ -> pass
+	ret err (wrong "E2001" it.span "unknown contract `{source it}`")
+
+fn built_type<R:reader.Reader> r(R):mut defs(d.Defs) name(str) it(ast.TypeExpr) args(list<ast.TypeArg>) scope(p.TypeScope) -> result<t.Type, diag.Wrong>
+	if name == "dyn"
+		expect_args:pass it.span name args.len 1
+		match args.0
+			some arg
+				match arg
+					ast.TypeArg.Type type -> ret ok (t.dyn_of (trait_ref:pass r:mut defs type scope))
+					_ -> pass
+			none -> pass
+		ret err (wrong "E2101" it.span "`dyn<…>` expects a contract")
+	types args_of:pass r:mut defs args scope
+	if name == "tuple"
+		ret ok (t.tuple_of types:own)
+	if name == "func"
+		match types.pop
+			some gives -> ret ok (t.fn_type types:own gives:own)
+			none -> ret err (wrong "E2101" it.span "`func<…>` lists the parameter types and the result last: func<int, bool>")
+	wanted 1
+	if name == "array"
+		wanted = 2
+	expect_args:pass it.span name types.len wanted
+	item(t.Type) types get_clone 0 or t.Type.Error
+	if name == "ptr"
+		ret ok (t.ptr_of item:own)
+	size(t.Type) types get_clone 1 or t.Type.Error
+	match size
+		t.Type.Count _ -> pass
+		t.Type.Param _ -> pass
+		_ -> ret err (wrong "E2101" it.span "the size of an array is an integer: array<int, 3>")
+	ret ok (t.array_of item:own size:own)
+
+fn expect_args span(diag.Span) name(str) given(int) count(int) -> result<unit, diag.Wrong>
+	ret expect_count span "a type" name given count
+
+fn expect_count span(diag.Span) what(str) name(str) given(int) count(int) -> result<unit, diag.Wrong>
+	if given == count
+		ret ok
+	sample ""
+	match name
+		"array" -> sample = ", for example array<int, 3>"
+		"map" -> sample = ", for example map<str, int>"
+		"result" -> sample = ", for example result<int, Error>"
+		_
+			if count == 1
+				sample = ", for example {name}<int>"
+	wants "the number of parameters expected is {count}, not {given}{sample}"
+	if count == 0
+		wants = "takes no parameters"
+	ret err (wrong "E2101" span "{what} `{name}` {wants}")
+
+fn:pub describe_def def(d.Def) name(str) -> str
+	kind "the value"
+	match def.kind
+		d.DefKind.Fns _ -> kind = "function"
+		d.DefKind.Adt _ -> kind = "a type"
+		d.DefKind.Alias _ _ -> kind = "a type"
+		d.DefKind.Trait _ -> kind = "a contract"
+		d.DefKind.Const _ -> kind = "a constant"
+		d.DefKind.Module _ -> kind = "a module"
+		_ -> pass
+	ret "{kind} `{name}`"

@@ -1,0 +1,739 @@
+// `cli`: the block becomes a description for `std/cli` and the typed variables of every `run`.
+use std/json
+use diag
+use table
+use wide
+use parse/ast
+use sema/closest
+use sema/defs as d
+use sema/hir
+use sema/limits as bounds
+use sema/notes
+use sema/program as p
+use sema/types as t
+use check/calls
+use check/cx
+use check/decls
+use check/flow
+use check/match as patterns
+use check/values
+
+LIBRARY:const "std/cli"
+
+// How often a value may be given: once, at most once, any number of times.
+enum:copy Shape
+	One
+	Maybe
+	Many
+
+// What the variable gets when nothing is typed.
+struct Start
+	value(hir.Hir)
+	text(str)
+
+struct Item
+	source(ast.CliItem)
+	shape(Shape)
+	// The type of the variable and that of one value.
+	type(t.Type)
+	inner(t.Type)
+	limit(option<shared<t.Limit>>)
+	// An enum of bare names is read as one of these words.
+	variants(option<list<str>>)
+	// Without it the argument is required.
+	start(option<Start>)
+
+// What one `run` sees: the lines of the program itself, then those of its command.
+struct Level
+	name(str)
+	note(str)
+	// The number of the command; -1 is the program itself.
+	command(int)
+	// Numbers in the table of all items; a line with a mistake leaves an empty place.
+	items(list<option<int>>)
+
+struct Plan
+	block(shared<ast.Cli>)
+	all(list<Item>)
+	levels(list<Level>)
+
+// The description and what the library has read, in hidden variables of `main`.
+struct:copy Source
+	spec(int)
+	found(int)
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+fn block_at it(ast.Cli) command(int) -> ast.CliBlock:ref<it>
+	if command < 0
+		ret it.block
+	ret (table.at it.commands command).block
+
+fn:pub cli_stmt s(p.Program):mut it(shared<ast.Cli>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	expect_entry:pass s:mut span
+	before s.diags.len
+	plan Plan (it clone) [] []
+	own read_items s:mut plan:mut it.block []
+	plan.levels add (Level (it.name.name clone) "" -1 (own clone))
+	for at, command:ref in it.commands
+		described(result<str, diag.Wrong>) text_now s:mut command.note "description"
+		note (p.keep s:mut described:own) or ""
+		items own clone
+		for one in (read_items s:mut plan:mut command.block own)
+			items add one
+		plan.levels add (Level (command.name.name clone) note:own at items:own)
+	check_commands s:mut it span
+	rivals(list<list<list<int>>>) []
+	for level:ref in plan.levels
+		rivals add (rivals_of s:mut plan level)
+	// The bodies are checked even under a line with a mistake.
+	if s.diags.len > before
+		source new_source s:mut t.Type.Unit span
+		runs_of:pass s:mut plan source span
+		ret err (diag.quiet span)
+	whole describe:pass s:mut plan rivals span
+	description p.evaluate:pass s:mut whole s.cx.types.module
+	base hir.make hir.HirKind.Unit t.Type.Unit span
+	match description.kind
+		hir.HirKind.Deref inside -> base = hir.copy inside
+		_ -> pass
+	source new_source s:mut (base.type clone) span
+	read call_cli s "_cli_read" [] [(cx.take:pass s:mut (cx.read_local s:mut source.spec span))] span
+	body [(cx.let_of source.spec base:own span), (cx.let_of source.found read:own span)]
+	body add (runs_of:pass s:mut plan source span)
+	ret ok (cx.block_of body:own none span)
+
+fn new_source s(p.Program):mut type(t.Type):own span(diag.Span) -> Source
+	spec cx.hidden s:mut "spec" type:own span
+	ret Source spec (cx.hidden s:mut "found" (cx.lang_type s "_clifound" []) span)
+
+fn is_const it(ast.Stmt) -> bool
+	match it.kind
+		ast.StmtKind.Decl head
+			for marker:ref in head.markers
+				if marker.name == "const"
+					ret true
+			ret false
+		_ -> ret false
+
+fn is_cli it(ast.Stmt) -> bool
+	match it.kind
+		ast.StmtKind.Cli _ -> ret true
+		_ -> ret false
+
+fn expect_entry s(p.Program):mut span(diag.Span) -> result<unit, diag.Wrong>
+	tree(shared<ast.Program>) (table.at s.trees s.cx.types.module) clone
+	first(option<diag.Span>) none
+	isHere false
+	for one:ref in tree.start
+		if (is_cli one)
+			if first.is_none
+				first = some one.span
+			if one.span == span
+				isHere = true
+	if !isHere
+		ret err (wrong "E7001" span "a `cli` block goes right in `main` or `!script`, not inside another block or in a function")
+	if first != (some span)
+		ret err (wrong "E7001" span "a second `cli` block: the first one is on line {(first or span).line}")
+	if !tree.isScript
+		ret ok
+	for one:ref in tree.start
+		if one.span != span and !(is_const one)
+			p.report s:mut (wrong "E7001" one.span "a `!script` with a `cli` block has no other statements: move the line into `run`")
+			ret ok
+	ret ok
+
+// A dash in front would make it an option.
+fn is_command_name name(str) -> bool
+	if name == "" or name starts "-"
+		ret false
+	ret !(has_gap name)
+
+fn has_gap text(str) -> bool
+	for sign in text
+		if (sign trim) == ""
+			ret true
+	ret false
+
+fn check_commands s(p.Program):mut it(ast.Cli) span(diag.Span)
+	seen(map<str, int>)
+	for command:ref in it.commands
+		name(ref str) command.name.name
+		match seen.(name)
+			some line -> p.report s:mut (wrong "E2001" command.name.span "command `{name}` is already on line {line}")
+			none -> pass
+		if !(is_command_name name)
+			p.report s:mut (wrong "E7001" command.name.span "a command name is one word and does not start with `-`")
+		if command.block.run.is_none
+			p.report s:mut (wrong "E7001" command.span "command `{name}` has no `run`")
+		seen set (name clone) command.span.line
+	if it.commands.is_empty and it.block.run.is_none
+		p.report s:mut (wrong "E7001" span "the `cli` block has no `run`: what should the program do?")
+	if it.commands.is_empty
+		ret
+	for item:ref in it.block.items
+		if !item.isFlag
+			p.report s:mut (wrong "E7001" item.span "there can be no arguments next to commands: the first word is the command name, move `arg` into the command")
+			ret
+
+// The names and the keys that are taken, with their lines.
+struct Taken
+	names(map<str, int>)
+	keys(map<str, int>)
+
+fn take_names taken(Taken):mut source(ast.CliItem) -> result<unit, diag.Wrong>
+	name(ref ast.Ident) source.name
+	match taken.names.(name.name)
+		some line -> ret err (wrong "E2001" name.span "name `{name.name}` is already on line {line}")
+		none -> pass
+	taken.names set (name.name clone) name.span.line
+	for key:ref in (keys_of source)
+		match taken.keys.(key.name)
+			some line -> ret err (wrong "E2001" key.span "option `{key.name}` is already on line {line}")
+			none -> pass
+		taken.keys set (key.name clone) key.span.line
+	ret ok
+
+// What stands before an argument decides what it may be.
+struct:copy Before
+	last(option<int>)
+
+fn read_items s(p.Program):mut plan(Plan):mut block(ast.CliBlock) outer(list<option<int>>) -> list<option<int>>
+	taken Taken
+	for one in outer
+		match one
+			some at
+				got(result<unit, diag.Wrong>) take_names taken:mut (table.at plan.all at).source
+				_ p.keep s:mut got:own
+			none -> pass
+	before Before none
+	made(list<option<int>>) []
+	for source:ref in block.items
+		got(result<Item, diag.Wrong>) next_item s:mut plan taken:mut source before
+		match (p.keep s:mut got:own)
+			some item
+				plan.all add item:own
+				at plan.all.len - 1
+				if !source.isFlag
+					before = Before (some at)
+				made add (some at)
+			none -> made add none
+	ret made
+
+fn next_item s(p.Program):mut plan(Plan) taken(Taken):mut source(ast.CliItem) before(Before) -> result<Item, diag.Wrong>
+	take_names:pass taken:mut source
+	item read_item:pass s:mut source
+	if source.isFlag
+		ret ok item
+	match before.last
+		some at
+			last(ref Item) table.at plan.all at
+			name(ref str) last.source.name.name
+			match last.shape
+				Shape.Many -> ret err (wrong "E7001" source.span "`{name}` takes all the remaining words, so no argument can come after it")
+				_ -> pass
+			if last.start.is_some and item.start.is_none
+				ret err (wrong "E7001" source.span "a required argument comes after the optional `{name}`")
+		none -> pass
+	ret ok item
+
+fn read_item s(p.Program):mut source(ast.CliItem) -> result<Item, diag.Wrong>
+	check_keys:pass source
+	type cx.type_of:pass s:mut source.type
+	if (t.is_error type)
+		ret err (diag.quiet source.span)
+	shape Shape.One
+	inner type clone
+	if (t.is_option type)
+		shape = Shape.Maybe
+		inner = t.arg_at type 0
+	elif (t.is_adt type t.Lang.List)
+		shape = Shape.Many
+		inner = t.arg_at type 0
+	isRead cx.has s:mut inner "parse"
+	variants(option<list<str>>) none
+	if !isRead
+		variants = names_of s inner
+	if !isRead and variants.is_none
+		known "int, float, bool, str, an enum of plain names, your own type with the Parse contract, and option or list of these"
+		ret err (wrong "E2101" source.type.span "`{cx.show s type}` cannot be read from the command line; these can: {known}")
+	defs s.defs clone
+	module s.cx.types.module
+	limit bounds.read_limit:pass s:mut defs source.constraint [] inner module source.name.span
+	item Item (source clone) shape type:own inner:own limit:own variants:own none
+	start start_of:pass s:mut item
+	item.start = start:own
+	ret ok item
+
+fn start_of s(p.Program):mut item(Item) -> result<option<Start>, diag.Wrong>
+	source(ref ast.CliItem) item.source
+	name(ref str) source.name.name
+	what "the default value of `{name}`"
+	span source.span
+	match source.default
+		none
+			match item.shape
+				Shape.Maybe -> ret ok (some (Start (calls.none_of:pass s (some (item.type clone)) span) ""))
+				_ -> pass
+			if !source.isFlag
+				ret ok none
+			match item.shape
+				Shape.Many -> ret ok (some (Start (values.collection:pass s:mut "list" item.inner [] span) ""))
+				_ -> pass
+			if (t.is_bool item.type)
+				ret ok (some (Start (cx.bool_at false span) ""))
+			ret err (wrong "E7001" span "option `{name}` needs a default value; if it may be absent, its type is `option<{cx.show s item.type}>`")
+		some given_
+			match item.shape
+				Shape.One -> ret ok (some (constant:pass s:mut given_ item what))
+				Shape.Maybe
+					match given_.kind
+						ast.ExprKind.None -> ret ok (some (Start (calls.none_of:pass s (some (item.type clone)) span) ""))
+						_ -> ret err (wrong "E7001" given_.span "an option can only default to `none`; for another value write `{name}({cx.show s item.inner})`")
+				Shape.Many
+					match given_.kind
+						ast.ExprKind.List items
+							texts(list<str>) []
+							for one:ref in items
+								made constant:pass s:mut one item what
+								texts add (made.text clone)
+							shown ""
+							if texts.len > 0
+								shown = "[{texts join ", "}]"
+							ret ok (some (Start (calls.value_for:pass s:mut given_ item.type what none) shown:own))
+						_ -> ret err (wrong "E7001" given_.span "a list defaults to a list in brackets: []")
+
+// The value is known while the program is built: the help shows it.
+fn constant s(p.Program):mut it(ast.Expr) item(Item) what(str) -> result<Start, diag.Wrong>
+	value calls.value_for:pass s:mut it item.inner what item.limit
+	known p.evaluate:pass s:mut value s.cx.types.module
+	text ""
+	if item.variants.is_some
+		match it.kind
+			ast.ExprKind.Field _ name -> text = name.name clone
+			_ -> pass
+		ret ok (Start value:own text:own)
+	match known.kind
+		hir.HirKind.Str said -> text = json.to_text:safe (JsonValue.Text (said clone)) or ""
+		hir.HirKind.Float number
+			text = wide.show_float number
+			if number.is_finite and number == (number floor) and !(text has "e")
+				text add ".0"
+		hir.HirKind.Int number -> text = wide.show number
+		hir.HirKind.Bool isTrue
+			if isTrue or !item.source.isFlag
+				text = "{isTrue}"
+		_ -> pass
+	ret ok (Start value:own text:own)
+
+fn text_now s(p.Program):mut it(ast.Expr) what(str) -> result<str, diag.Wrong>
+	value calls.value_for:pass s:mut it (cx.str_type s) what none
+	known p.evaluate:pass s:mut value s.cx.types.module
+	match known.kind
+		hir.HirKind.Str text -> ret ok (text clone)
+		_ -> ret err (diag.quiet it.span)
+
+// The numbers of the flags in every `exclusive`; the groups of the program hold for its commands too.
+fn rivals_of s(p.Program):mut plan(Plan) level(Level) -> list<list<int>>
+	made(list<list<int>>) []
+	for group:ref in (block_at plan.block level.command).exclusive
+		got(result<list<int>, diag.Wrong>) numbers_of s:mut plan level group
+		match (p.keep s:mut got:own)
+			some numbers -> made add numbers:own
+			none -> pass
+	ret made
+
+fn numbers_of s(p.Program):mut plan(Plan) level(Level) group(ast.Exclusive) -> result<list<int>, diag.Wrong>
+	seen(set<str>)
+	for name:ref in group.names
+		if (seen has name.name)
+			ret err (wrong "E2001" name.span "`{name.name}` is repeated")
+		seen add (name.name clone)
+	numbers(list<int>) []
+	for name:ref in group.names
+		numbers add (number_of:pass s:mut plan level name)
+	ret ok numbers
+
+fn number_of s(p.Program):mut plan(Plan) level(Level) name(ast.Ident) -> result<int, diag.Wrong>
+	known(list<str>) []
+	for at, one in level.items
+		match one
+			some id
+				source(ref ast.CliItem) (table.at plan.all id).source
+				if source.name.name == name.name
+					if source.isFlag
+						notes.add s.notes:mut name.span (notes.What.Local source.name.span)
+						ret ok at
+					ret err (wrong "E7001" name.span "`{name.name}` is an argument, but `exclusive` lists options")
+				known add (source.name.name clone)
+			none -> pass
+	more ""
+	match (closest.closest_name name.name known)
+		some near -> more = "; did you mean `{near}`?"
+		none -> pass
+	ret err (wrong "E2001" name.span "there is no option `{name.name}` here{more}")
+
+// The description for the library.
+
+fn record s(p.Program) name(str) fields(list<hir.Hir>):own span(diag.Span) -> hir.Hir
+	ret hir.make (hir.HirKind.Make 0 fields:own) (cx.lang_type s name []) span
+
+fn texts_at s(p.Program):mut texts(list<str>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	made(list<hir.Hir>) []
+	for text:ref in texts
+		made add (cx.str_at s text span)
+	type cx.str_type s
+	ret values.collection s:mut "list" type made:own span
+
+fn describe_item s(p.Program):mut item(Item) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	source(ref ast.CliItem) item.source
+	choices choices_of item
+	wish wish_of item choices
+	kind choices join "|"
+	if choices.is_empty
+		kind = cx.show s item.inner
+	keys(list<str>) []
+	for key:ref in (keys_of source)
+		keys add (key.name clone)
+	shown ""
+	match item.start
+		some start -> shown = start.text clone
+		none -> pass
+	isMany false
+	match item.shape
+		Shape.Many -> isMany = true
+		_ -> pass
+	fields [(cx.str_at s source.name.name span), (texts_at:pass s:mut keys span)]
+	note text_now:pass s:mut source.note "description"
+	for text:ref in [note, shown, kind, (wish.wish clone), (wish.bounds clone)]
+		fields add (cx.str_at s text span)
+	fields add (texts_at:pass s:mut choices span)
+	fields add (cx.bool_at (source.isFlag and (t.is_bool item.inner)) span)
+	fields add (cx.bool_at isMany span)
+	fields add (cx.bool_at item.start.is_none span)
+	ret ok (record s "_cliitem" fields:own span)
+
+fn describe s(p.Program):mut plan(Plan) rivals(list<list<list<int>>>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	commands(list<hir.Hir>) []
+	numbers cx.lang_type s "list" [(t.int_type)]
+	for at, level:ref in plan.levels
+		groups(list<hir.Hir>) []
+		for from, group:ref in rivals
+			if from == 0 or from == at
+				for one:ref in group
+					said(list<hir.Hir>) []
+					for number in one
+						said add (cx.int_at number span)
+					groups add (values.collection:pass s:mut "list" (t.int_type) said:own span)
+		described(list<hir.Hir>) []
+		for one in level.items
+			match one
+				some id -> described add (describe_item:pass s:mut (table.at plan.all id) span)
+				none -> pass
+		fields [(cx.str_at s level.name span), (cx.str_at s level.note span)]
+		itemType cx.lang_type s "_cliitem" []
+		fields add (values.collection:pass s:mut "list" itemType described:own span)
+		fields add (values.collection:pass s:mut "list" numbers groups:own span)
+		fields add (cx.bool_at (block_at plan.block level.command).run.is_some span)
+		commands add (record s "_clicommand" fields:own span)
+	about ""
+	match plan.block.about
+		some it -> about = text_now:pass s:mut it "about"
+		none -> pass
+	version text_now:pass s:mut plan.block.version "version"
+	fields(list<hir.Hir>) []
+	for text:ref in [(plan.block.name.name clone), version, about]
+		fields add (cx.str_at s text span)
+	commandType cx.lang_type s "_clicommand" []
+	fields add (values.collection:pass s:mut "list" commandType commands:own span)
+	ret ok (record s "_clispec" fields:own span)
+
+// The bodies.
+
+fn runs_of s(p.Program):mut plan(Plan) source(Source) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	// The variables of the program itself are declared once in every `run`: one that reads them is enough.
+	copies(map<int, list<int>>)
+	bodies(list<hir.Hir>) []
+	for level:ref in plan.levels
+		bodies add (run_of s:mut plan level source copies:mut)
+	for _, locals:ref in copies
+		first locals.0 or 0
+		isRead false
+		for local in locals
+			if (cx.local_at s local).isRead
+				isRead = true
+		if isRead
+			one table.edit s.cx.locals:mut first
+			one.isRead = true
+		if !((cx.local_at s first).name starts "_")
+			s.cx.declared add first
+	made (bodies pop) or (flow.empty span)
+	while bodies.len > 0
+		then (bodies pop) or (flow.empty span)
+		number cx.take:pass s:mut (patterns.part_of s:mut source.found 0 (t.int_type) span)
+		cond flow.compare ast.BinaryOp.Eq number:own (cx.int_at bodies.len span) span
+		type t.Type.Unit
+		if (t.is_never then.type) and (t.is_never made.type)
+			type = t.Type.Never
+		made = cx.if_of cond:own then:own (some made:own) type:own span
+	ret ok made
+
+fn run_of s(p.Program):mut plan(Plan) level(Level) source(Source) copies(map<int, list<int>>):mut -> hir.Hir
+	match (block_at plan.block level.command).run
+		none -> ret flow.empty (diag.Span (cx.module_of s).file 0 0 0)
+		some it
+			cx.open_scope s:mut
+			body(list<hir.Hir>) []
+			for at, one in level.items
+				match one
+					some id
+						got(result<Made, diag.Wrong>) variable s:mut (table.at plan.all id) at source
+						match (p.keep s:mut got:own)
+							some made
+								match made:own
+									Made local let_
+										body add let_:own
+										match (copies get_mut id)
+											some locals -> locals add local
+											none -> copies set id [local]
+							none -> pass
+					none -> pass
+			for item:ref in plan.block.block.items
+				cx.declare_broken s:mut item.name
+			if level.command >= 0
+				for item:ref in (block_at plan.block level.command).items
+					cx.declare_broken s:mut item.name
+			body add (cx.arm_body s:mut it.body)
+			cx.close_scope s:mut
+			ret cx.block_of body:own none it.span
+
+struct Made
+	local(int)
+	let_(hir.Hir)
+
+fn variable s(p.Program):mut item(Item) at(int) source(Source) -> result<Made, diag.Wrong>
+	name(ref ast.Ident) item.source.name
+	more cx.plain
+	match item.shape
+		Shape.One -> more.limit = item.limit clone
+		_ -> pass
+	local cx.declare:pass s:mut name (item.type clone) more:own
+	init whole_of:pass s:mut item at source
+	ret ok (Made local (cx.let_of local init:own name.span))
+
+fn count_of s(p.Program):mut item(Item) at(int) source(Source) -> result<hir.Hir, diag.Wrong>
+	span item.source.name.span
+	found cx.borrow:pass s:mut (cx.read_local s:mut source.found span) false
+	ret ok (call_cli s "_cli_count" [] [found:own, (cx.int_at at span)] span)
+
+fn whole_of s(p.Program):mut item(Item) at(int) source(Source) -> result<hir.Hir, diag.Wrong>
+	span item.source.name.span
+	match item.start
+		none -> ret typed s:mut item at source
+		some start
+			cond flow.compare ast.BinaryOp.Eq (count_of:pass s:mut item at source) (cx.int_at 0 span) span
+			otherwise typed:pass s:mut item at source
+			ret ok (cx.if_of cond:own (hir.copy start.value) (some otherwise:own) (item.type clone) span)
+
+fn typed s(p.Program):mut item(Item) at(int) source(Source) -> result<hir.Hir, diag.Wrong>
+	span item.source.name.span
+	match item.shape
+		Shape.One -> ret one_of s:mut item at (cx.int_at 0 span) source
+		Shape.Maybe
+			value one_of:pass s:mut item at (cx.int_at 0 span) source
+			ret ok (hir.make (hir.HirKind.Make 0 [value:own]) (item.type clone) span)
+		Shape.Many
+			count count_of:pass s:mut item at source
+			ret all_of s:mut item at count:own source
+
+// The values of a flag that may be repeated and of the last argument.
+fn all_of s(p.Program):mut item(Item) at(int) count(hir.Hir):own source(Source) -> result<hir.Hir, diag.Wrong>
+	span item.source.name.span
+	made cx.hidden s:mut "values" (item.type clone) span
+	size cx.hidden s:mut "size" (t.int_type) span
+	index cx.hidden s:mut "index" (t.int_type) span
+	end cx.new_label s:mut t.Type.Unit
+	place cx.borrow:pass s:mut (cx.read_local s:mut made span) true
+	value one_of:pass s:mut item at (flow.read s:mut index span) source
+	put values.call_hook s "_list_put" [(item.inner clone)] [place:own, value:own] span
+	more flow.math ast.BinaryOp.Add (flow.read s:mut index span) (cx.int_at 1 span) true span
+	step flow.assign_of (cx.read_local s:mut index span) more:own span
+	isMore flow.compare ast.BinaryOp.Lt (flow.read s:mut index span) (flow.read s:mut size span) span
+	stop cx.leave s:mut end none span
+	round cx.if_of isMore:own (cx.block_of [put:own, step:own] none span) (some stop:own) t.Type.Unit span
+	turns hir.make (hir.HirKind.Loop (shared round:own)) t.Type.Never span
+	empty_ values.call_hook s "_list_new" [(item.inner clone)] [(flow.read s:mut size span)] span
+	body [(cx.let_of size count:own span), (cx.let_of made empty_:own span), (cx.let_of index (cx.int_at 0 span) span)]
+	body add (cx.label_of end turns:own t.Type.Unit span)
+	ret ok (cx.block_of body:own (some (cx.take:pass s:mut (cx.read_local s:mut made span))) span)
+
+struct:copy Place
+	spec(int)
+	found(int)
+	item(int)
+	at(int)
+	span(diag.Span)
+
+fn place_args s(p.Program):mut place(Place) -> result<list<hir.Hir>, diag.Wrong>
+	span place.span
+	made [(flow.read s:mut place.spec span)]
+	made add (cx.borrow:pass s:mut (cx.read_local s:mut place.found span) false)
+	made add (cx.int_at place.item span)
+	made add (flow.read s:mut place.at span)
+	ret ok made
+
+// One value; when it does not fit, the library says so and ends the program.
+fn one_of s(p.Program):mut item(Item) at(int) index(hir.Hir):own source(Source) -> result<hir.Hir, diag.Wrong>
+	span item.source.name.span
+	local cx.hidden s:mut "at" (t.int_type) span
+	place Place source.spec source.found at local span
+	body [(cx.let_of local index:own span)]
+	match item.variants
+		some names
+			number cx.hidden s:mut "number" (t.int_type) span
+			chosen call_cli s "_cli_choice" [] (place_args:pass s:mut place) span
+			body add (cx.let_of number chosen:own span)
+			ret ok (cx.block_of body:own (some (variant_at s:mut number names.len item.inner span)) span)
+		none -> pass
+	isListed false
+	match item.limit
+		some limit -> isListed = limit.values.is_some
+		none -> pass
+	if isListed
+		body add (call_cli s "_cli_choice" [] (place_args:pass s:mut place) span)
+	value call_cli s "_cli_value" [(item.inner clone)] (place_args:pass s:mut place) span
+	match item.limit
+		some limit
+			if !isListed
+				kept cx.hidden s:mut "value" (item.inner clone) span
+				body add (cx.let_of kept value:own span)
+				cond decls.limit_test:pass s:mut kept limit span
+				outside call_cli s "_cli_outside" [] (place_args:pass s:mut place) span
+				body add (cx.if_of cond:own (flow.empty span) (some outside:own) t.Type.Unit span)
+				ret ok (cx.block_of body:own (some (cx.take:pass s:mut (cx.read_local s:mut kept span))) span)
+		none -> pass
+	ret ok (cx.block_of body:own (some value:own) span)
+
+fn variant_at s(p.Program):mut number(int) count(int) type(t.Type) span(diag.Span) -> hir.Hir
+	at count - 1
+	made hir.make (hir.HirKind.Make at []) (type clone) span
+	while at > 0
+		at -= 1
+		cond flow.compare ast.BinaryOp.Eq (flow.read s:mut number span) (cx.int_at at span) span
+		then hir.make (hir.HirKind.Make at []) (type clone) span
+		made = cx.if_of cond:own then:own (some made:own) (type clone) span
+	ret made
+
+fn call_cli s(p.Program) name(str) typeArgs(list<t.Type>):own args(list<hir.Hir>):own span(diag.Span) -> hir.Hir
+	ret values.call_in s LIBRARY name typeArgs:own args:own span
+
+fn names_of s(p.Program) type(t.Type) -> option<list<str>>
+	match (d.adt_of s.defs type)
+		some adt
+			if !adt.isEnum or adt.isStd or adt.variants.is_empty
+				ret none
+			names(list<str>) []
+			for variant:ref in adt.variants
+				if !variant.fields.is_empty
+					ret none
+				names add (variant.name clone)
+			ret some names
+		none -> ret none
+
+// What a person types in front of the value: the short name, the name itself, the other ones.
+fn keys_of source(ast.CliItem) -> list<ast.Ident>
+	made(list<ast.Ident>) []
+	if !source.isFlag
+		ret made
+	match source.short
+		some short -> made add (short clone)
+		none -> pass
+	made add (ast.Ident "--{source.name.name}" source.name.span)
+	for alias:ref in source.aliases
+		made add (alias clone)
+	ret made
+
+// `-o`: a dash and one sign that cannot start a number.
+fn is_short name(str) -> bool
+	if name.len != 2 or !(name starts "-")
+		ret false
+	sign name.1 or ""
+	if sign == "-" or sign == "=" or sign == "."
+		ret false
+	ret (sign trim) != "" and !(sign >= "0" and sign <= "9")
+
+fn is_long name(str) -> bool
+	ret name.len > 2 and name starts "--" and !(name has "=") and !(has_gap name)
+
+fn check_keys source(ast.CliItem) -> result<unit, diag.Wrong>
+	match source.short
+		some short
+			if !(is_short short.name)
+				ret err (wrong "E7001" short.span "a short name is a dash and one character that is not a digit: short \"-o\"")
+		none -> pass
+	for alias:ref in source.aliases
+		if !(is_short alias.name) and !(is_long alias.name)
+			ret err (wrong "E7001" alias.span "other names start with dashes and have no spaces: aliases [\"--output\"]")
+	for key:ref in (keys_of source)
+		if key.name == "--help" or key.name == "-h" or key.name == "--version"
+			ret err (wrong "E2001" key.span "the name `{key.name}` is taken: the `cli` block prints help and version itself")
+	ret ok
+
+fn choices_of item(Item) -> list<str>
+	match item.limit
+		some limit
+			match limit.values
+				some texts -> ret texts clone
+				none -> pass
+		none -> pass
+	match item.variants
+		some names -> ret names clone
+		none -> ret []
+
+struct Wish
+	wish(str)
+	bounds(str)
+
+// What the value has to be, in words for a person.
+fn wish_of item(Item) choices(list<str>) -> Wish
+	if !choices.is_empty
+		ret Wish "one of:" (choices join ", ")
+	inner(ref t.Type) item.inner
+	if (t.is_bool inner)
+		ret Wish "true or false" ""
+	low(option<str>) none
+	high(option<str>) none
+	match item.limit
+		some limit
+			low = shown_edge limit.min
+			high = shown_edge limit.max
+		none
+			match inner
+				t.Type.Int bits isSigned
+					if bits != 64 or !isSigned
+						range t.int_range bits isSigned
+						low = some (wide.show range.min)
+						high = some (wide.show range.max)
+				_ -> pass
+	if (t.is_float inner)
+		ret Wish "a number" (bounds_text low high)
+	if (t.is_int inner)
+		ret Wish "an integer" (bounds_text low high)
+	ret Wish "" ""
+
+fn shown_edge edge(option<t.Scalar>) -> option<str>
+	match edge
+		some value
+			match value
+				t.Scalar.Int number -> ret some (wide.show number)
+				t.Scalar.Float number -> ret some (wide.show_float number)
+				t.Scalar.Bool isTrue -> ret some "{isTrue}"
+		none -> ret none
+
+fn bounds_text low(option<str>) high(option<str>) -> str
+	match (low, high)
+		(some min, some max) -> ret "from {min} to {max}"
+		(some min, none) -> ret "at least {min}"
+		(none, some max) -> ret "at most {max}"
+		_ -> ret ""

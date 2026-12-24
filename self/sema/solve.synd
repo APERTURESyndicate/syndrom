@@ -1,0 +1,1044 @@
+// Which contracts a type satisfies, and what follows from it: what is copied, what has to be released, what may hold
+// references to something else.
+use std/mem
+use table
+use sema/defs as d
+use sema/types as t
+
+// How a type satisfies a contract: by an `impl`, by a bound of a parameter, or because all its parts do.
+enum:pub:json Proof
+	None
+	Impl id(int) args(list<t.Type>)
+	Bound
+	Derived
+
+// Without `args` any types behind the parameters of the contract will do.
+struct Question
+	type(t.Type)
+	contract(int)
+	args(list<t.Type>)
+
+// Questions about what may lie in a type.
+enum:copy Inside
+	Looks
+	Racy
+	Refs
+	Loans
+	Hides
+	Keeps
+	Any
+	Fns
+	Changes
+	Shows
+	Shown
+
+struct Search
+	type(t.Type)
+	what(Inside)
+
+struct Reach
+	type(t.Type)
+	isLent(bool)
+
+// What has been found out so far. The answers never change, since the tables do not.
+struct:pub Facts
+	// Implementations by contract and by the kind of type they are for; `-1` stands for no contract.
+	filed(map<Shelf, list<int>>)
+	proofs(map<Question, Proof>)
+	// The questions in the order in which they were asked, as long as they may have to be taken back.
+	asked(list<Question>)
+	drops(map<t.Type, bool>)
+	holders(map<Search, bool>)
+	guessed(list<Search>)
+	parts(map<Reach, shared<list<t.Type>>>)
+	keepers(map<int, shared<list<int>>>)
+
+// Where an implementation is filed; those for a bare `T` go under `Any`.
+struct Shelf
+	contract(int)
+	head(Head)
+
+enum Head
+	Any
+	Adt id(int)
+	Tuple
+	Array
+	Ref
+	Ptr
+	Fn
+	Dyn
+	Plain type(t.Type)
+
+fn head_of type(t.Type) -> Head
+	match type
+		t.Type.Adt id _ _ -> ret Head.Adt id
+		t.Type.Param _ -> ret Head.Any
+		t.Type.Tuple _ -> ret Head.Tuple
+		t.Type.Array _ _ -> ret Head.Array
+		t.Type.Ref _ _ -> ret Head.Ref
+		t.Type.Ptr _ -> ret Head.Ptr
+		t.Type.Fn _ _ -> ret Head.Fn
+		t.Type.Dyn _ _ -> ret Head.Dyn
+		_ -> ret Head.Plain (type clone)
+
+fn:pub no_facts -> Facts
+	filed(map<Shelf, list<int>>)
+	proofs(map<Question, Proof>)
+	drops(map<t.Type, bool>)
+	holders(map<Search, bool>)
+	parts(map<Reach, shared<list<t.Type>>>)
+	keepers(map<int, shared<list<int>>>)
+	ret Facts filed proofs [] drops holders [] parts keepers
+
+// For tables that are complete already.
+fn:pub facts_of defs(d.Defs) -> Facts
+	facts no_facts
+	for one:ref in defs.impls
+		add_impl facts:mut one
+	ret facts
+
+fn:pub add_impl facts(Facts):mut it(d.Impl)
+	facts.proofs clear
+	facts.asked clear
+	contract -1
+	match it.contract
+		some wanted -> contract = wanted.id
+		none -> pass
+	shelf Shelf contract (head_of it.type)
+	match facts.filed get_mut shelf
+		some all
+			all add it.id
+			ret unit
+		none -> pass
+	facts.filed set shelf:own [it.id]
+
+fn on_shelf facts(Facts) contract(int) head(Head):own -> list<int>
+	ret facts.filed get_clone (Shelf contract head:own) or []
+
+fn:pub impls_of facts(Facts) contract(int) type(t.Type) -> list<int>
+	head head_of type
+	if head == Head.Any
+		ret on_shelf facts contract head:own
+	all on_shelf facts contract head:own
+	all add (on_shelf facts contract Head.Any)
+	ret all
+
+// The implementations without a contract for a type: its own first.
+fn own_impls facts(Facts) type(t.Type) -> list<int>
+	ret impls_of facts -1 type
+
+struct:pub:copy Found
+	fn_id(int):pub
+	// The implementation that the function stands in; -1 for a function of a contract.
+	by(int):pub
+
+// The functions of the type itself by this name.
+fn:pub methods_of facts(Facts):mut defs(d.Defs) type(t.Type) name(str) -> list<Found>
+	found(list<Found>) []
+	for id in (own_impls facts type)
+		one d.impl_at defs id
+		// `abs` is not offered to a string: the operations of numbers belong to numbers alone.
+		if (t.is_param one.type) and !(is_right_kind facts:mut defs type one)
+			next
+		for method:ref in one.methods
+			if method.name == name
+				for fn_id in method.fns
+					found add (Found fn_id id)
+	ret found
+
+fn is_right_kind facts(Facts):mut defs(d.Defs) type(t.Type) one(d.Impl) -> bool
+	param one.params get_clone 0 or -1
+	if param < 0
+		ret true
+	for bound in (d.param_at defs param).bounds
+		if (d.trait_at defs bound.id).name starts "_"
+			ret has facts:mut defs type bound.id
+	ret true
+
+fn:pub method_names facts(Facts):mut defs(d.Defs) type(t.Type) -> list<str>
+	names(list<str>) []
+	for id in (on_shelf facts -1 (head_of type))
+		for method:ref in (d.impl_at defs id).methods
+			names add (method.name clone)
+	for id in (implemented facts defs)
+		if (has facts:mut defs type id)
+			for method:ref in (d.trait_at defs id).methods
+				names add (method.name clone)
+	ret names unique
+
+// Whether values of any type have such an operation.
+fn:pub is_method_name defs(d.Defs) name(str) -> bool
+	for one:ref in defs.impls
+		match one.contract
+			some contract
+				for method:ref in (d.trait_at defs contract.id).methods
+					if method.name == name
+						ret true
+			none
+				for method:ref in one.methods
+					if method.name == name
+						ret true
+	ret false
+
+// The contracts that anything implements, in the order in which that was met first.
+fn implemented facts(Facts) defs(d.Defs) -> list<int>
+	seen(set<int>)
+	for one:ref in defs.impls
+		match one.contract
+			some contract
+				if (facts.filed has (Shelf contract.id (head_of one.type)))
+					seen add contract.id
+			none -> pass
+	ret seen to_list
+
+// The functions by this name in the contracts of the type and, for a parameter, in those of its bounds.
+fn:pub trait_methods facts(Facts):mut defs(d.Defs) type(t.Type) name(str) -> list<int>
+	match type
+		t.Type.Dyn id _
+			match (d.trait_method (d.trait_at defs id) name)
+				some found -> ret [found]
+				none -> ret []
+		_ -> pass
+	found(list<int>) []
+	seen(set<int>)
+	for id in (implemented facts defs)
+		seen add id
+	for one:ref in defs.traits
+		if one.lang != ""
+			seen add one.id
+	match type
+		t.Type.Param id
+			for bound in (d.param_at defs id).bounds
+				seen add bound.id
+		_ -> pass
+	for id in seen
+		one d.trait_at defs id
+		// Only the compiler calls a destructor.
+		if one.lang == "drop"
+			next
+		match (d.trait_method one name)
+			some fn_id
+				if (has facts:mut defs type id)
+					found add fn_id
+			none -> pass
+	ret found
+
+// Whether the type satisfies the contract, whatever stands behind the parameters of that.
+fn:pub has facts(Facts):mut defs(d.Defs) type(t.Type) contract(int) -> bool
+	ret is_proof (prove facts:mut defs type contract [])
+
+fn:pub has_exactly facts(Facts):mut defs(d.Defs) type(t.Type) contract(int) args(list<t.Type>) -> bool
+	ret is_proof (prove facts:mut defs type contract args)
+
+fn is_proof proof(Proof) -> bool
+	match proof
+		Proof.None -> ret false
+		_ -> ret true
+
+// By the name of a contract of the library in small letters.
+fn:pub has_lang facts(Facts):mut defs(d.Defs) type(t.Type) lang(str) -> bool
+	ret has facts:mut defs type (d.lang_trait defs lang)
+
+// The first contract that the type lacks; `guess` tells what stands behind the other parameters.
+fn:pub lacks facts(Facts):mut defs(d.Defs) type(t.Type) bounds(list<t.TraitRef>) guess(Guess) -> option<t.TraitRef>
+	for bound:ref in bounds
+		args(list<t.Type>) []
+		if !bound.args.is_empty
+			args = t.replace_all bound.args (known_of guess)
+		asked(list<t.Type>) []
+		if !(any_unknown args guess)
+			asked = args clone
+		if !(has_exactly facts:mut defs type bound.id asked)
+			ret some (t.TraitRef bound.id args:own)
+	ret none
+
+fn any_unknown types(list<t.Type>) guess(Guess) -> bool
+	for type:ref in types
+		if (is_open type guess)
+			ret true
+	ret false
+
+// Whether a parameter is mentioned that nothing has been found for yet.
+fn:pub is_open type(t.Type) guess(Guess) -> bool
+	ret t.has_part type (fn capture [guess:ref] it(ref t.Type) => is_unknown it guess)
+
+fn is_unknown type(t.Type) guess(Guess) -> bool
+	match type
+		t.Type.Param id -> ret (guess.params has id) and (guessed guess id).is_none
+		_ -> ret false
+
+// Whether one of the contracts that are asked for gives this one too.
+fn:pub is_asked defs(d.Defs) wanted(t.TraitRef) asked(list<t.TraitRef>) -> bool
+	lang (d.trait_at defs wanted.id).lang clone
+	for one:ref in asked
+		if one.id == wanted.id
+			if one.args == wanted.args
+				ret true
+		elif lang != "" and (is_implied lang (d.trait_at defs one.id).lang)
+			ret true
+	ret false
+
+// For which types behind the parameters of the contract the type satisfies it; nothing when for endlessly many.
+fn:pub args_of facts(Facts):mut defs(d.Defs) type(t.Type) contract(int) -> option<list<list<t.Type>>>
+	found(list<list<t.Type>>) []
+	match type
+		t.Type.Dyn id args
+			if id == contract
+				found add (t.list_of args)
+		t.Type.Param id
+			for bound:ref in (d.param_at defs id).bounds
+				if bound.id == contract
+					found add (bound.args clone)
+		_ -> pass
+	for id in (impls_of facts contract type)
+		one d.impl_at defs id
+		match (match_impl facts:mut defs one type none)
+			some known
+				if known has t.Type.Error
+					ret none
+				match one.contract
+					some mine -> found add (t.replace_all mine.args (t.subst_of one.params known))
+					none -> pass
+			none -> pass
+	ret some found:own
+
+fn:pub prove facts(Facts):mut defs(d.Defs) type(t.Type) contract(int) args(list<t.Type>) -> Proof
+	question Question (type clone) contract (args clone)
+	match facts.proofs.(question)
+		some known -> ret known clone
+		none -> pass
+	// A recursive type is assumed to satisfy the contract while its own parts are being looked at.
+	facts.proofs set (question clone) Proof.Derived
+	facts.asked add (question clone)
+	from facts.asked.len
+	proof search facts:mut defs type contract args
+	match proof
+		Proof.None
+			// What was proved on the way may rest on the assumption that has just failed.
+			while facts.asked.len > from
+				match facts.asked.pop
+					some other -> facts.proofs del other
+					none -> pass
+		_ -> pass
+	facts.proofs set question:own (proof clone)
+	ret proof
+
+// What stands behind the parameters of the `impl` when it is for this type and, if one is given, for this contract;
+// a mistake stands for those that only the contract would tell.
+fn:pub match_impl facts(Facts):mut defs(d.Defs) it(d.Impl) type(t.Type) wanted(option<t.TraitRef>) -> option<list<t.Type>>
+	guess open_params it.params
+	if !(unify it.type type guess:mut)
+		ret none
+	mayStayOpen false
+	match it.contract
+		some mine
+			match wanted
+				some contract
+					if !(unify_all mine.args contract.args guess:mut)
+						ret none
+				none -> mayStayOpen = !mine.args.is_empty
+		none -> pass
+	args(list<t.Type>) []
+	for param in it.params
+		match (guessed guess param)
+			some arg
+				if (lacks facts:mut defs arg (d.param_at defs param).bounds guess).is_some
+					ret none
+				args add arg:own
+			none
+				if !mayStayOpen
+					ret none
+				args add t.Type.Error
+	ret some args
+
+fn is_implied lang(str) by(str) -> bool
+	isKind by == "_num" or by == "_int" or by == "_float"
+	match lang
+		"copy" -> ret isKind or by == "_cell"
+		"clone" -> ret isKind or by == "copy" or by == "_cell"
+		"eq" -> ret isKind or by == "ord"
+		"ord" -> ret isKind
+		"hash" -> ret by == "_int"
+		"display" -> ret isKind
+		"default" -> ret isKind
+		"send" -> ret isKind
+		"sync" -> ret isKind
+		"_num" -> ret by == "_int" or by == "_float"
+		_ -> ret false
+
+fn search facts(Facts):mut defs(d.Defs) type(t.Type) contract(int) args(list<t.Type>) -> Proof
+	lang (d.trait_at defs contract).lang clone
+	match type
+		t.Type.Error -> ret Proof.Derived
+		t.Type.Never -> ret Proof.Derived
+		t.Type.Param id
+			for bound in (d.param_at defs id).bounds
+				if bound.id == contract and (args.is_empty or args == bound.args)
+					ret Proof.Bound
+				if lang != "" and (is_implied lang (d.trait_at defs bound.id).lang)
+					ret Proof.Bound
+		t.Type.Dyn id known
+			if id == contract and (args.is_empty or (is_same args known))
+				ret Proof.Bound
+		_ -> pass
+	wanted(option<t.TraitRef>) none
+	if !args.is_empty
+		wanted = some (t.TraitRef contract (args clone))
+	for id in (impls_of facts contract type)
+		match (match_impl facts:mut defs (d.impl_at defs id) type wanted)
+			some known -> ret Proof.Impl id known
+			none -> pass
+	if lang != "" and (is_derived facts:mut defs type lang)
+		ret Proof.Derived
+	ret Proof.None
+
+fn is_same types(list<t.Type>) others(list<t.Type>) -> bool
+	ret types == others
+
+fn all_have facts(Facts):mut defs(d.Defs) types(list<t.Type>) lang(str) -> bool
+	for type:ref in types
+		if !(has_lang facts:mut defs type lang)
+			ret false
+	ret true
+
+fn parts_have facts(Facts):mut defs(d.Defs) type(t.Type) lang(str) -> bool
+	ret all_have facts:mut defs (parts_of defs type) lang
+
+fn is_derived facts(Facts):mut defs(d.Defs) type(t.Type) lang(str) -> bool
+	match lang
+		"_int" -> ret t.is_int type
+		"_float" -> ret t.is_float type
+		"_num" -> ret t.is_number type
+		"copy" -> ret is_copy_type facts:mut defs type
+		"clone"
+			if (has_lang facts:mut defs type "copy")
+				ret true
+			ret (is_plain facts defs type) and (parts_have facts:mut defs type lang)
+		"eq" -> ret is_compared facts:mut defs type lang
+		"hash" -> ret is_compared facts:mut defs type lang
+		"ord"
+			match type
+				t.Type.Ref to _ -> ret has_lang facts:mut defs to lang
+				t.Type.Tuple items -> ret all_have facts:mut defs items lang
+				_ -> ret false
+		"default"
+			match type
+				t.Type.Tuple items -> ret all_have facts:mut defs items lang
+				t.Type.Array item _ -> ret has_lang facts:mut defs item lang
+				_ -> ret is_simple type
+		"display"
+			match type
+				t.Type.Ref to _ -> ret has_lang facts:mut defs to lang
+				_ -> ret false
+		"_cell" -> ret (t.is_int type) or (t.is_bool type)
+		"_owned" -> ret !(may_hold_loans facts:mut defs type)
+		"send" -> ret is_shared facts:mut defs type lang
+		"sync" -> ret is_shared facts:mut defs type lang
+		_ -> ret false
+
+fn is_simple type(t.Type) -> bool
+	ret (t.is_number type) or (t.is_bool type) or (t.is_unit type)
+
+fn is_compared facts(Facts):mut defs(d.Defs) type(t.Type) lang(str) -> bool
+	// Two NaN are not equal, so a float is no key.
+	if (t.is_float type)
+		ret lang == "eq"
+	if (is_simple type)
+		ret true
+	match type
+		t.Type.Ref to _ -> ret has_lang facts:mut defs to lang
+		_ -> ret (is_plain facts defs type) and (parts_have facts:mut defs type lang)
+
+fn is_shared facts(Facts):mut defs(d.Defs) type(t.Type) lang(str) -> bool
+	match type
+		t.Type.Ptr _ -> ret false
+		t.Type.Dyn _ _ -> ret false
+		t.Type.Fn _ _ -> ret false
+		t.Type.Param _ -> ret false
+		t.Type.Ref to _ -> ret has_lang facts:mut defs to "sync"
+		_ -> ret parts_have facts:mut defs type lang
+
+fn:pub has_drop facts(Facts) defs(d.Defs) type(t.Type) -> bool
+	ret !(impls_of facts (d.lang_trait defs "drop") type).is_empty
+
+// Structures and enumerations that own no resource of their own are compared and cloned part by part.
+fn is_plain facts(Facts) defs(d.Defs) type(t.Type) -> bool
+	match type
+		t.Type.Tuple _ -> ret true
+		t.Type.Array _ _ -> ret true
+		t.Type.Adt _ _ _
+			if (has_drop facts defs type)
+				ret false
+			for part:ref in (parts_of defs type)
+				if (t.is_ptr part) or (t.is_fn part) or (t.is_dyn part)
+					ret false
+			ret true
+		_ -> ret false
+
+fn is_copy_type facts(Facts):mut defs(d.Defs) type(t.Type) -> bool
+	match type
+		t.Type.Int _ _ -> ret true
+		t.Type.Float _ -> ret true
+		t.Type.Bool -> ret true
+		t.Type.Unit -> ret true
+		t.Type.Ptr _ -> ret true
+		t.Type.Count _ -> ret true
+		t.Type.Ref _ isMut -> ret !isMut
+		t.Type.Tuple items -> ret all_have facts:mut defs items "copy"
+		t.Type.Array item _ -> ret has_lang facts:mut defs item "copy"
+		t.Type.Adt id _ _
+			adt d.adt_at defs id
+			if !(is_names adt) and !(adt.markers has "copy")
+				ret false
+			ret parts_have facts:mut defs type "copy"
+		_ -> ret false
+
+// An enumeration of bare names is a number with names.
+fn:pub is_names adt(d.Adt) -> bool
+	if !adt.isEnum
+		ret false
+	for variant:ref in adt.variants
+		if variant.fields.len > 0
+			ret false
+	ret true
+
+fn:pub is_copy facts(Facts):mut defs(d.Defs) type(t.Type) -> bool
+	match type
+		t.Type.Int _ _ -> ret true
+		t.Type.Bool -> ret true
+		t.Type.Ref _ isMut -> ret !isMut
+		_ -> ret has_lang facts:mut defs type "copy"
+
+fn:pub parts_of defs(d.Defs) type(t.Type) -> list<t.Type>
+	match type
+		t.Type.Tuple items -> ret t.list_of items
+		t.Type.Array item _ -> ret [t.copy item]
+		t.Type.Adt id _ args
+			adt d.adt_at defs id
+			subst t.subst_of adt.params args
+			parts(list<t.Type>) []
+			for variant:ref in adt.variants
+				for field:ref in variant.fields
+					parts add (t.substitute field.type subst)
+			ret parts
+		_ -> ret []
+
+// Whether a value has to be released: it owns memory or its type has a `Drop`.
+fn:pub needs_drop facts(Facts):mut defs(d.Defs) type(t.Type) -> bool
+	if (is_simple type)
+		ret false
+	match facts.drops.(type)
+		some known -> ret known
+		none -> pass
+	facts.drops set (type clone) false
+	needs find_drop facts:mut defs type
+	facts.drops set (type clone) needs
+	ret needs
+
+fn find_drop facts(Facts):mut defs(d.Defs) type(t.Type) -> bool
+	match type
+		t.Type.Dyn _ _ -> ret true
+		t.Type.Fn _ _ -> ret true
+		t.Type.Param _ -> ret !(is_copy facts:mut defs type)
+		_ -> pass
+	if (has_drop facts defs type)
+		ret true
+	for part:ref in (parts_of defs type)
+		if (needs_drop facts:mut defs part)
+			ret true
+	ret false
+
+fn:pub has_zero facts(Facts):mut defs(d.Defs) type(t.Type) -> bool
+	if (is_simple type) or (t.is_option type) or (t.is_str type) or (has_lang facts:mut defs type "default")
+		ret true
+	match (d.adt_of defs type)
+		some adt
+			if adt.isEnum or adt.isStd
+				ret false
+			for variant:ref in adt.variants
+				for field:ref in variant.fields
+					if field.isRequired or (field.default == none and !(has_zero facts:mut defs field.type))
+						ret false
+			ret true
+		none -> ret false
+
+// Whether the release of a value runs code that may look through its references. The containers of the library
+// only release what they hold.
+fn:pub looks_on_drop facts(Facts):mut defs(d.Defs) type(t.Type) -> bool
+	ret contains facts:mut defs type Inside.Looks
+
+// Whether other tasks may change a part of the value while a reference to it is in use.
+fn:pub is_racy facts(Facts):mut defs(d.Defs) type(t.Type) -> bool
+	ret contains facts:mut defs type Inside.Racy
+
+// Whether a value has references inside it, so that it must not outlive what they point to.
+fn:pub holds_ref facts(Facts):mut defs(d.Defs) type(t.Type) -> bool
+	ret contains facts:mut defs type Inside.Refs
+
+// The same with those whose references do not show in the type: what a function has captured or a `dyn` holds.
+fn:pub shows_loans facts(Facts):mut defs(d.Defs) type(t.Type) -> bool
+	ret contains facts:mut defs type Inside.Loans
+
+// Whether the type shows that a reference which a function is given may stay in such a value. That a `dyn`, a task or
+// one of the functions in there holds it does not show, so it is forbidden, unless they get references inside of their
+// arguments: those may stay there.
+fn:pub keeps_refs facts(Facts):mut defs(d.Defs) type(t.Type) -> bool
+	ret contains facts:mut defs type Inside.Keeps
+
+// Whether there may be a function in such a value, or behind a reference in it: what it has captured does not show.
+fn:pub hides_loans facts(Facts):mut defs(d.Defs) type(t.Type) -> bool
+	ret contains facts:mut defs type Inside.Hides
+
+// And with a type parameter, which may turn out to be any of these.
+fn:pub may_hold_loans facts(Facts):mut defs(d.Defs) type(t.Type) -> bool
+	ret contains facts:mut defs type Inside.Any
+
+// Whether a reference to something in such a value, or behind it, may stay in what `keeper` is. What lies behind a plain
+// reference has loans of its own.
+fn:pub can_keep facts(Facts):mut defs(d.Defs) keeper(t.Type) lent(t.Type) isMut(bool) -> bool
+	if (hides_loans facts:mut defs keeper)
+		ret true
+	refs(list<t.Type>) []
+	for one:ref in (within facts:mut defs keeper false)
+		match one
+			t.Type.Ref to isMutRef
+				if isMut or !isMutRef
+					refs add (t.copy to)
+			_ -> pass
+	if refs.is_empty
+		ret false
+	parts within facts:mut defs lent true
+	for part:ref in parts
+		if (t.is_generic part) or (t.is_dyn part) or (is_task part)
+			ret true
+	for to:ref in refs
+		if (t.is_generic to)
+			ret true
+		for part:ref in parts
+			if is_seen_as part to
+				ret true
+	ret false
+
+// Whether such a reference may get to a function in `keeper` inside of an argument.
+fn:pub takes_in facts(Facts):mut defs(d.Defs) keeper(t.Type) lent(t.Type) isMut(bool) -> bool
+	for part:ref in (within facts:mut defs keeper false)
+		if (is_task part)
+			ret true
+		match part
+			t.Type.Fn params _
+				for param:ref in params
+					if (can_keep facts:mut defs (t.deref_type param) lent isMut)
+						ret true
+			_ -> pass
+	ret false
+
+struct:pub Kept
+	name(str):pub
+	keeper(str):pub
+
+// The first parameter to which a reference may stay in another one after a call, as the types of the function show.
+fn:pub kept_param facts(Facts):mut defs(d.Defs) target(d.Fn) -> option<Kept>
+	for at, keeper:ref in target.params
+		if !(keeps_refs facts:mut defs keeper.type)
+			next
+		isChanged (t.is_mut_ref keeper.passed) or (shows_mut facts:mut defs keeper.type)
+		for other, lent:ref in target.params
+			if other == at or !(t.is_ref lent.passed)
+				next
+			isMut t.is_mut_ref lent.passed
+			isWanted false
+			if isChanged
+				isWanted = can_keep facts:mut defs keeper.type lent.type isMut
+			else
+				isWanted = takes_in facts:mut defs keeper.type lent.type isMut
+			if isWanted
+				ret some (Kept (lent.name clone) (keeper.name clone))
+	ret none
+
+// Where something can be put through what lies in such a value: into what its references open, and by its functions into
+// what they have captured, though only what the types of their parameters show.
+fn:pub opened_by facts(Facts):mut defs(d.Defs) type(t.Type) -> list<t.Type>
+	parts within facts:mut defs type false
+	for part:ref in parts
+		if (t.is_dyn part) or (t.is_param part) or (is_task part)
+			ret [(type clone)]
+	found(list<t.Type>) []
+	for part:ref in parts
+		match part
+			t.Type.Fn params _
+				for param:ref in params
+					found add (t.deref_type param)
+			t.Type.Ref to isMut
+				if isMut
+					found add (t.copy to)
+			_ -> pass
+	ret found
+
+// The type and all the types of its parts, also behind references, though not behind plain ones with `isLent`, and as
+// what its functions return.
+fn within facts(Facts):mut defs(d.Defs) type(t.Type) isLent(bool) -> shared<list<t.Type>>
+	key Reach (type clone) isLent
+	match facts.parts.(key)
+		some known -> ret known clone
+		none -> pass
+	all [(type clone)]
+	seen(set<t.Type>)
+	seen add (type clone)
+	at 0
+	while at < all.len
+		further(list<t.Type>) []
+		part table.at all at
+		match part
+			t.Type.Ref to isMut
+				if isMut or !isLent
+					further add (t.copy to)
+			t.Type.Ptr to -> further add (t.copy to)
+			t.Type.Fn _ gives -> further add (t.copy gives)
+			t.Type.Adt _ _ args
+				further = t.list_of args
+				further add (parts_of defs part)
+			_ -> further = parts_of defs part
+		for one:own in further:own
+			if seen add (one clone)
+				all add one:own
+		at += 1
+	found(shared<list<t.Type>>) shared all:own
+	facts.parts set key:own (found clone)
+	ret found
+
+// Whether a part of such a value is a reference that lets others into the place where it leads.
+fn:pub nests_open facts(Facts):mut defs(d.Defs) type(t.Type) -> bool
+	if !(may_hold_loans facts:mut defs type)
+		ret false
+	all [(type clone)]
+	seen(set<t.Type>)
+	seen add (type clone)
+	at 0
+	while at < all.len
+		further(list<t.Type>) []
+		part table.at all at
+		match part
+			t.Type.Ref to isMut
+				if isMut and (may_hold_loans facts:mut defs to)
+					ret true
+				further add (t.copy to)
+			t.Type.Ptr to -> further add (t.copy to)
+			t.Type.Adt _ _ args
+				match (d.adt_of defs part)
+					some adt
+						if adt.isStd
+							further = t.list_of args
+					none -> pass
+				further add (parts_of defs part)
+			_ -> further = parts_of defs part
+		for one:own in further:own
+			if seen add (one clone)
+				all add one:own
+		at += 1
+	ret false
+
+// What is left without the references to it and, with `isAll`, without an `option` or a `result` around it: there is
+// only one reference in there, as good as itself.
+fn:pub bare facts(Facts):mut defs(d.Defs) type(t.Type) isAll(bool) -> t.Type
+	match type
+		t.Type.Ref to _ -> ret bare facts:mut defs to isAll
+		_ -> pass
+	if !isAll or !((t.is_option type) or (t.is_result type))
+		ret type clone
+	holders(list<t.Type>) []
+	for arg:own in (t.args_of type)
+		if (may_hold_loans facts:mut defs arg)
+			holders add arg:own
+	if holders.len != 1
+		ret type clone
+	ret bare facts:mut defs (table.at holders 0) true
+
+// Whether a reference may be among the parts of such a value, not counting what a function has captured.
+fn:pub shows_refs facts(Facts):mut defs(d.Defs) type(t.Type) -> bool
+	ret contains facts:mut defs type Inside.Shown
+
+// A type on its way into a function or out of it.
+struct Side
+	type(t.Type)
+	isOut(bool)
+
+// The numbers of the type parameters `T` for which the function may hand out a function of its own that takes a `T`: by
+// its result, by what it is lent for changes or by an argument of a function that it is given.
+fn:pub keepers_of facts(Facts):mut defs(d.Defs) id(int) -> shared<list<int>>
+	target d.fn_of defs id
+	if target.makes.is_some or target.typeParams.is_empty
+		ret shared []
+	match facts.keepers.(id)
+		some known -> ret known clone
+		none -> pass
+	found(list<int>) []
+	seen(set<Side>)
+	add_keepers facts:mut defs target.gives true found:mut seen:mut
+	for param:ref in target.params
+		add_keepers facts:mut defs param.passed false found:mut seen:mut
+	all(list<int>) []
+	for at, param in target.typeParams
+		if found has param
+			all add at
+	keepers(shared<list<int>>) shared all:own
+	facts.keepers set id (keepers clone)
+	ret keepers
+
+fn add_keepers facts(Facts):mut defs(d.Defs) type(t.Type) isOut(bool) found(list<int>):mut seen(set<Side>):mut
+	if !(keeps_fns facts:mut defs type) or !(seen add (Side (type clone) isOut))
+		ret unit
+	match type
+		t.Type.Ref to isMut
+			add_keepers facts:mut defs to isOut found:mut seen:mut
+			if isMut
+				add_keepers facts:mut defs to !isOut found:mut seen:mut
+		t.Type.Fn params gives
+			for param:ref in params
+				match param
+					t.Type.Param id
+						if isOut and !(found has id)
+							found add id
+					_ -> pass
+				add_keepers facts:mut defs param !isOut found:mut seen:mut
+			add_keepers facts:mut defs gives isOut found:mut seen:mut
+		_
+			parts parts_of defs type
+			isAdt (t.adt_id type).is_some
+			if isAdt
+				parts add (t.args_of type)
+			isBoth isAdt and (changes_inside facts:mut defs type)
+			for part:ref in parts
+				add_keepers facts:mut defs part isOut found:mut seen:mut
+				if isBoth
+					add_keepers facts:mut defs part !isOut found:mut seen:mut
+
+// Whether a reference that allows changes may be among the parts of such a value, not counting what a function has
+// captured.
+fn:pub shows_mut facts(Facts):mut defs(d.Defs) type(t.Type) -> bool
+	ret contains facts:mut defs type Inside.Shows
+
+// What a sequence consists of: a part of an array is seen as a list, and a text as bytes.
+fn item_of type(t.Type) -> option<t.Type>
+	match type
+		t.Type.Array item _ -> ret some (t.copy item)
+		t.Type.Adt _ lang args
+			if lang == t.Lang.List
+				ret args get_clone 0
+			ret none
+		_ -> ret none
+
+fn is_bytes type(t.Type) -> bool
+	ret (t.is_str type) or (item_of type) == (some t.u8_type)
+
+// Whether a reference to a value of the one type may be a reference to one of the other.
+fn is_seen_as type(t.Type) other(t.Type) -> bool
+	if type == other or ((is_bytes type) and (is_bytes other))
+		ret true
+	mine item_of type
+	ret mine.is_some and mine == (item_of other)
+
+// Whether a function can stay in such a value. A contract of the program may hide one in its own type.
+fn:pub keeps_fns facts(Facts):mut defs(d.Defs) type(t.Type) -> bool
+	ret contains facts:mut defs type Inside.Fns
+
+// Whether something can be changed through a value that nobody may change itself.
+fn:pub changes_inside facts(Facts):mut defs(d.Defs) type(t.Type) -> bool
+	ret contains facts:mut defs type Inside.Changes
+
+// Whether a function of this type can take what it has captured out of itself: by its result, or into what it is given.
+fn:pub gives_away facts(Facts):mut defs(d.Defs) params(list<t.Type>) gives(t.Type) -> bool
+	if (may_hold_loans facts:mut defs gives)
+		ret true
+	for type:ref in params
+		if (may_hold_loans facts:mut defs (t.deref_type type)) and (changes_inside facts:mut defs type)
+			ret true
+	ret false
+
+// A task looks at what it has captured, which its type does not show, and ends together with its handle.
+fn is_task type(t.Type) -> bool
+	ret (t.is_adt type t.Lang.Task) or (t.is_adt type t.Lang.Children)
+
+// A type parameter with a contract of the program: its functions may do anything with what they are given.
+fn is_foreign defs(d.Defs) type(t.Type) -> bool
+	match type
+		t.Type.Param id
+			for bound:ref in (d.param_at defs id).bounds
+				if !(d.module_at defs (d.trait_at defs bound.id).module).isStd
+					ret true
+		_ -> pass
+	ret false
+
+fn is_such facts(Facts):mut defs(d.Defs) type(t.Type) what(Inside) -> bool
+	match what
+		Inside.Looks
+			if (is_task type)
+				ret true
+			match (d.adt_of defs type)
+				some adt
+					if !(has_drop facts defs type)
+						ret false
+					if !adt.isStd
+						ret shows_loans facts:mut defs type
+					for variant:ref in adt.variants
+						for field:ref in variant.fields
+							if (holds_ref facts:mut defs field.type)
+								ret true
+					ret false
+				none -> ret false
+		Inside.Racy
+			match (d.adt_of defs type)
+				some adt -> ret adt.markers has "racy"
+				none -> ret false
+		Inside.Refs -> ret t.is_ref type
+		Inside.Loans -> ret (t.is_ref type) or (t.is_fn type) or (t.is_dyn type) or (is_task type)
+		Inside.Hides
+			match type
+				t.Type.Ref to _ -> ret hides_loans facts:mut defs to
+				_ -> ret (t.is_param type) or (keeps_fns facts:mut defs type)
+		Inside.Keeps
+			match type
+				t.Type.Fn params _
+					for param:ref in params
+						if (holds_ref facts:mut defs (t.deref_type param))
+							ret true
+					ret false
+				_ -> ret t.is_ref type
+		Inside.Any -> ret (t.is_ref type) or (t.is_fn type) or (t.is_dyn type) or (t.is_param type) or (is_task type)
+		Inside.Fns -> ret (t.is_fn type) or (t.is_dyn type) or (is_task type) or (is_foreign defs type)
+		Inside.Shows
+			match type
+				t.Type.Ref to isMut -> ret isMut or (shows_mut facts:mut defs to)
+				_ -> ret (t.is_dyn type) or (t.is_param type)
+		Inside.Shown -> ret (t.is_ref type) or (t.is_dyn type) or (t.is_param type)
+		Inside.Changes
+			match type
+				t.Type.Ref to isMut -> ret isMut or (changes_inside facts:mut defs to)
+				_ -> pass
+			if (t.is_dyn type) or (is_foreign defs type)
+				ret true
+			match (d.adt_of defs type)
+				some adt -> ret adt.markers has "racy"
+				none -> ret false
+
+fn contains facts(Facts):mut defs(d.Defs) type(t.Type) what(Inside) -> bool
+	if (is_such facts:mut defs type what)
+		ret true
+	parts(list<t.Type>) []
+	match type
+		t.Type.Adt _ _ args -> parts = t.list_of args
+		t.Type.Tuple _ -> pass
+		t.Type.Array _ _ -> pass
+		_ -> ret false
+	key Search (type clone) what
+	match facts.holders.(key)
+		some known -> ret known
+		none -> pass
+	facts.holders set (key clone) false
+	facts.guessed add (key clone)
+	isOutermost facts.guessed.len == 1
+	parts add (parts_of defs type)
+	isFound false
+	for part:ref in parts
+		if (contains facts:mut defs part what)
+			isFound = true
+			break
+	facts.holders set key:own isFound
+	if isOutermost
+		// A type that contains itself was taken for clean on the way: such answers hold only if all of them are "no".
+		answers mem.take facts.guessed:mut
+		hasHit false
+		for one:ref in answers
+			if (facts.holders get_clone one or false)
+				hasHit = true
+		if hasHit
+			for one:ref in answers
+				if !(facts.holders get_clone one or true)
+					facts.holders del one
+	ret isFound
+
+// Parameters that are looked for, and what was found for them.
+struct:pub Guess
+	params(list<int>):pub
+	found(list<option<t.Type>>):pub
+
+fn:pub open_params params(list<int>) -> Guess
+	found(list<option<t.Type>>) []
+	for _ in params
+		found add none
+	ret Guess (params clone) found
+
+fn:pub guessed guess(Guess) param(int) -> option<t.Type>
+	for at, one in guess.params
+		if one == param
+			ret guess.found get_clone at or none
+	ret none
+
+// The parameters that something was found for.
+fn:pub known_of guess(Guess) -> t.Subst
+	params(list<int>) []
+	args(list<t.Type>) []
+	for at, param in guess.params
+		match (guess.found get_clone at or none)
+			some type
+				params add param
+				args add type:own
+			none -> pass
+	ret t.Subst params:own args:own
+
+fn:pub learn guess(Guess):mut param(int) type(t.Type):own
+	for at, one in guess.params
+		if one == param
+			table.put guess.found:mut at (some type:own)
+			ret unit
+
+// Matches a type that mentions open parameters against a real one and fills in what they stand for.
+fn:pub unify pattern(t.Type) actual(t.Type) guess(Guess):mut -> bool
+	match pattern
+		t.Type.Param id
+			if guess.params has id
+				match (guessed guess id)
+					some known -> ret known == actual or (t.is_error actual) or (t.is_error known)
+					none -> pass
+				learn guess:mut id (actual clone)
+				ret true
+		_ -> pass
+	if (t.is_error actual) or (t.is_error pattern)
+		ret true
+	match pattern
+		t.Type.Tuple items
+			match actual
+				t.Type.Tuple others -> ret unify_all items others guess:mut
+				_ -> ret false
+		t.Type.Array item size
+			match actual
+				t.Type.Array item2 size2 -> ret (unify item item2 guess:mut) and (unify size size2 guess:mut)
+				_ -> ret false
+		t.Type.Ref to isMut
+			match actual
+				t.Type.Ref to2 isMut2 -> ret isMut == isMut2 and (unify to to2 guess:mut)
+				_ -> ret false
+		t.Type.Ptr to
+			match actual
+				t.Type.Ptr to2 -> ret unify to to2 guess:mut
+				_ -> ret false
+		t.Type.Adt id _ args
+			match actual
+				t.Type.Adt id2 _ args2 -> ret id == id2 and (unify_all args args2 guess:mut)
+				_ -> ret false
+		t.Type.Fn params gives
+			match actual
+				t.Type.Fn params2 gives2 -> ret (unify_all params params2 guess:mut) and (unify gives gives2 guess:mut)
+				_ -> ret false
+		t.Type.Dyn id args
+			match actual
+				t.Type.Dyn id2 args2 -> ret id == id2 and (unify_all args args2 guess:mut)
+				_ -> ret false
+		_ -> ret pattern == actual
+
+fn:pub unify_all patterns(list<t.Type>) actuals(list<t.Type>) guess(Guess):mut -> bool
+	if patterns.len != actuals.len
+		ret false
+	for at, pattern:ref in patterns
+		if !(unify pattern (table.at actuals at) guess:mut)
+			ret false
+	ret true

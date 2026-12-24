@@ -1,0 +1,200 @@
+// A new name for something in the program: everywhere, or nowhere at all.
+use check/analyze
+use check/whole
+use diag
+use driver/load
+use lex/lexer
+use lex/token as tok
+use lsp/desk
+use lsp/meaning
+use lsp/places
+use lsp/positions
+use sema/defs as d
+use sema/notes
+
+// Why nothing is renamed, in words for the person.
+struct:pub Refusal
+	why(str):pub
+
+fn refused why(str):own -> Refusal
+	ret Refusal why:own
+
+fn is_foreign good(desk.Good) what(notes.What) -> bool
+	match (meaning.declaration_of good what)
+		some span -> ret desk.is_std good span.file
+		none -> ret true
+
+// A method of a contract is named by the contract.
+fn is_of_library good(desk.Good) what(notes.What) -> bool
+	if is_foreign good what
+		ret true
+	match what
+		notes.What.Fn id
+			for other in (meaning.family_of good.checked.state.defs id).to_list
+				if (d.fn_at good.checked.state.defs other).isStd
+					ret true
+		_ -> pass
+	ret false
+
+// Whether anything may be renamed here at all.
+fn:pub expect_free good(desk.Good):mut found(meaning.Meaning) name(str) -> result<unit, Refusal>
+	match found.what
+		notes.What.Module _ -> ret err (refused "`{name}` is a module: its name is the name of the file, so rename the file and the `use` lines")
+		_ -> pass
+	// `x` of `<x > 2>` and the values of an event are declared by nobody.
+	match (meaning.declaration_of good found.what)
+		some span
+			if (positions.text_at (desk.text_of good:mut span.file) span) != name and span.len > 0
+				ret err (refused "`{name}` is a name that the language itself gives: it cannot be renamed")
+		none -> pass
+	if name == "Self" or name == "self"
+		ret err (refused "`{name}` is a word of the language and cannot be renamed")
+	if (is_of_library good found.what)
+		ret err (refused "`{name}` comes from the library: you can only rename your own")
+	ret ok unit
+
+fn is_name text(str) -> bool
+	match lexer.lex_file 0 (text clone)
+		ok code
+			match code.tokens.0
+				some token -> ret token.kind == tok.TokenKind.Id and token.from == 0 and token.to == text.bytes
+				none -> ret false
+		err _ -> ret false
+
+struct:json Edit
+	range(positions.Range)
+	newText(str)
+
+// One file with the new name in it.
+struct Changed
+	uri(str)
+	path(str)
+	source(str)
+	edits(list<Edit>)
+	// Where the new name will stand.
+	places(list<positions.Spot>)
+
+fn put_name one(Changed):mut text(positions.Text) spans(list<diag.Span>) name(str) encoding(positions.Encoding)
+	made ""
+	at 0
+	longer name.len - (positions.text_at text (spans.0 or (diag.Span 0 1 1 0))).len
+	line 0
+	moved 0
+	for span in spans
+		// Names before it in the same line push it along.
+		if span.line != line
+			line = span.line
+			moved = 0
+		one.places add (positions.Spot span.line (span.col + moved))
+		moved += longer
+		from positions.offset_of text span.line span.col
+		to positions.offset_of text span.line (span.col + span.len)
+		made add (text.source.cut at from or "")
+		made add name
+		at = to
+		one.edits add (Edit (positions.range_between text from to encoding) (name clone))
+	made add (text.source.cut at text.source.bytes or "")
+	one.source = made:own
+
+fn changes_of s(desk.Desk) good(desk.Good):mut spans(list<diag.Span>) old(str) name(str) -> list<Changed>
+	files(list<int>) []
+	for span in spans
+		if !(files has span.file)
+			files add span.file
+	made(list<Changed>) []
+	for file in files
+		text desk.text_of good:mut file
+		inside(list<diag.Span>) []
+		for span in spans
+			// The compiler may read a name as another one, and such a place has none of its own.
+			if span.file == file and (positions.text_at text span) == old
+				inside add span
+		match desk.path_of s good file
+			some path
+				one Changed (places.uri_of path) path "" [] []
+				match desk.document_of s good file
+					some doc -> one.uri = doc.uri clone
+					none -> pass
+				put_name one:mut text inside name s.encoding
+				made add one:own
+			none -> pass
+	ret made
+
+fn place_key path(str) line(int) col(int) -> str
+	ret "{load.key_of path} {line} {col}"
+
+// A name may be good and still mean something else in one of the places: then the program would work in another way.
+fn is_same s(desk.Desk) good(desk.Good):mut all(list<Changed>) name(str) -> bool
+	wanted(set<str>)
+	found(option<meaning.Meaning>) none
+	for one:ref in all
+		for place in one.places
+			wanted add (place_key one.path place.line place.col)
+			if found.is_none
+				found = meaning.meaning_at good:mut (desk.file_of s good one.path) place
+	met 0
+	match found
+		some one
+			for span in (meaning.uses_of good one.what true)
+				if (positions.text_at (desk.text_of good:mut span.file) span) != name
+					next
+				path desk.path_of s good span.file or ""
+				if !(wanted has (place_key path span.line span.col))
+					ret false
+				met += 1
+		none -> ret false
+	ret met == wanted.len
+
+// The program is read with the new name in it: whatever is wrong with the name is said by the compiler itself.
+fn try_out s(desk.Desk):mut entry(str) all(list<Changed>) name(str) -> result<unit, Refusal>
+	site desk.site_for entry
+	for one:ref in all
+		s.loader.opened set (load.key_of one.path) (one.source clone)
+	wrong(option<str>) none
+	match load.load s.loader:mut entry site
+		ok loaded_
+			checked whole.typed loaded_:own (analyze.Purpose true false false)
+			match checked.state.diags.0
+				some first -> wrong = some (first.message clone)
+				none
+					good desk.plain_good checked:own
+					if !(is_same s good:mut all name)
+						wrong = some "`{name}` already means something else here"
+		err diags
+			match diags.0
+				some first -> wrong = some (first.message clone)
+				none -> pass
+	for one:ref in all
+		s.loader.opened del (load.key_of one.path)
+	desk.reopen s:mut
+	match wrong
+		some why -> ret err (refused "this name will not do: {why}")
+		none -> ret ok unit
+
+fn:pub rename s(desk.Desk):mut entry(str) good(desk.Good):mut found(meaning.Meaning) name(str) -> result<str, Refusal>
+	text desk.text_of good:mut found.span.file
+	old positions.text_at text found.span
+	expect_free:pass good:mut found old
+	if !(is_name name)
+		ret err (refused "`{name}` cannot be a name: it takes letters, digits and `_`, and must not be a word of the language")
+	if name == old
+		ret ok "null"
+	spans meaning.uses_of good found.what true
+	all changes_of s good:mut spans old name
+	try_out:pass s:mut entry all name
+	edits(map<str, list<Edit>>)
+	for one:ref in all
+		edits set (one.uri clone) (one.edits clone)
+	ret ok "{{\"changes\":{to_json:safe edits or "{{}}"}}}"
+
+fn:pub prepare s(desk.Desk) good(desk.Good):mut found(meaning.Meaning) doc(desk.Document) offset(int) -> result<str, Refusal>
+	text desk.text_of good:mut found.span.file
+	expect_free:pass good:mut found (positions.text_at text found.span)
+	source(ref str) doc.text.source
+	from positions.name_start source offset
+	to positions.name_end source offset
+	ret ok (to_json:safe (Prepared (positions.range_between doc.text from to s.encoding) (source.cut from to or "")) or "null")
+
+struct:json Prepared
+	range(positions.Range)
+	placeholder(str)

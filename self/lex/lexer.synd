@@ -1,0 +1,978 @@
+// Reads a source text into tokens: lines, indents, numbers and strings with the code inside them.
+use std/text
+use diag
+use table
+use lex/token as tok
+
+TAB:const 9
+LINE_FEED:const 10
+RETURN:const 13
+SPACE:const 32
+NOT:const 33
+QUOTE:const 34
+HASH:const 35
+PLUS:const 43
+MINUS:const 45
+DOT:const 46
+SLASH:const 47
+COLON:const 58
+BACKSLASH:const 92
+BRACE:const 123
+BRACE_END:const 125
+
+// An open bracket.
+struct:copy Bracket
+	sign(tok.Sign)
+	span(diag.Span)
+
+// An open `{` of an interpolation with the tokens inside it so far.
+struct Brace
+	span(diag.Span)
+	tokens(list<tok.Token>)
+
+// Where a line begins.
+struct:copy LineStart
+	line(int)
+	start(int)
+
+// Why a token could not be read; `resumeAt` is set when the reader has already skipped past it.
+struct Slip
+	wrong(diag.Wrong)
+	resumeAt(option<int>)
+
+struct Lexer
+	file(int)
+	src(str)
+	size(int)
+	code(tok.Code)
+	inner(list<tok.Token>)
+	diags(list<diag.Diag>)
+	brackets(list<Bracket>)
+	braces(list<Brace>)
+	directives(list<str>)
+	known(map<str, int>)
+	// The number of the first token of the current line; a line continued in brackets is still the same one.
+	lineHead(int)
+	pos(int)
+	line(int)
+	lineStart(int)
+	level(int)
+	hasCode(bool)
+	// The last place whose column has been counted.
+	markPos(int)
+	markCol(int)
+
+fn:pub lex_file file(int) src(str):own -> result<tok.Code, list<diag.Diag>>
+	size src.bytes
+	code tok.Code
+		src src clone
+	s Lexer
+		file file
+		src src:own
+		size size
+		code code:own
+		line 1
+		markCol 1
+	if (s.src.code 0 or 0) == 0xFEFF
+		s.pos = 3
+		s.lineStart = 3
+	while s.pos < s.size
+		read_line s:mut
+	open s.brackets clone
+	for one in open
+		report s:mut "E1101" one.span "`{sign_text one.sign}` is not closed"
+	if !s.diags.is_empty
+		ret err (diag.sort_diags (s.diags clone))
+	close_blocks s:mut 0
+	push s:mut tok.TokenKind.End s.pos s.pos
+	match s:own
+		Lexer _ _ _ done inner _ _ _ _ _ _ _ _ _ _ _ _ _
+			made done:own
+			made.count = made.tokens.len
+			made.tokens add inner:own
+			ret ok made
+
+fn byte s(Lexer) offset(int) -> int
+	ret (s.src.byte (s.pos + offset) or 0)
+
+fn char_at s(Lexer) at(int) -> int
+	ret s.src.code at or 0
+
+// How many bytes the character takes.
+fn width code(int) -> int
+	if code < 0x80
+		ret 1
+	if code < 0x800
+		ret 2
+	if code < 0x10000
+		ret 3
+	ret 4
+
+fn starts s(Lexer) part(str) -> bool
+	at 0
+	while at < part.bytes
+		if (s.src.byte (s.pos + at)) != (part.byte at)
+			ret false
+		at += 1
+	ret true
+
+fn is_line_end s(Lexer) -> bool
+	ret s.pos >= s.size or (byte s 0) == LINE_FEED or ((byte s 0) == RETURN and (byte s 1) == LINE_FEED)
+
+fn is_comment s(Lexer) -> bool
+	ret (byte s 0) == HASH or ((byte s 0) == SLASH and (byte s 1) == SLASH)
+
+fn skip_blanks s(Lexer):mut -> bool
+	start s.pos
+	while (byte s 0) == SPACE or (byte s 0) == TAB
+		s.pos += 1
+	ret s.pos > start
+
+fn count_chars s(Lexer) from(int) to(int) -> int
+	count 0
+	for at in from..(to - 1)
+		one s.src.byte at or 0x80
+		if one < 0x80 or one >= 0xC0
+			count += 1
+	ret count
+
+fn span_from s(Lexer) place(LineStart) from(int) to(int) -> diag.Span
+	ret diag.Span s.file place.line ((count_chars s place.start from) + 1) (count_chars s from to)
+
+fn span s(Lexer):mut from(int) to(int) -> diag.Span
+	if s.markPos < s.lineStart or s.markPos > from
+		s.markPos = s.lineStart
+		s.markCol = 1
+	s.markCol += count_chars s s.markPos from
+	s.markPos = from
+	ret diag.Span s.file s.line s.markCol (count_chars s from to)
+
+fn line_start s(Lexer) -> LineStart
+	ret LineStart s.line s.lineStart
+
+// The span of a token that began on the line `from` and may have ended on a later one: it covers the first line only.
+fn first_line_span s(Lexer) start(int) from(LineStart) -> diag.Span
+	end start
+	while end < s.pos and (s.src.byte end) != (some 10) and (s.src.byte end) != (some 13)
+		end += 1
+	ret span_from s from start end
+
+fn slip code(str) place(diag.Span) message(str):own -> Slip
+	ret Slip (diag.wrong code place message:own) none
+
+fn report s(Lexer):mut code(str) place(diag.Span) message(str):own
+	for known:ref in s.diags
+		if known.span.line == place.line
+			ret
+	s.diags add (diag.Diag (code clone) place message:own)
+
+fn push s(Lexer):mut kind(tok.TokenKind) from(int) to(int)
+	place span s:mut from to
+	s.code.tokens add (tok.Token kind tok.Sign.Nothing 0 from to place true)
+
+fn close_blocks s(Lexer):mut level(int)
+	while s.level > level
+		push s:mut tok.TokenKind.Dedent s.pos s.pos
+		s.level -= 1
+
+fn read_line s(Lexer):mut
+	indentStart s.pos
+	skip_blanks s:mut
+	if (is_line_end s) or (is_comment s)
+		read_inspect s:mut
+		finish_line s:mut
+		ret
+	apply_indent s:mut indentStart
+	if s.brackets.is_empty
+		s.lineHead = s.code.tokens.len
+	isHeader !s.hasCode and s.pos == indentStart and s.brackets.is_empty and (is_directive_start s)
+	if !isHeader
+		s.hasCode = true
+	hasSpace true
+	end s.pos
+	while !(is_line_end s) and !(is_comment s)
+		start s.pos
+		from line_start s
+		read(result<tok.Token, Slip>) read_part s:mut isHeader hasSpace
+		match read:own
+			ok token
+				s.code.tokens add token
+				track_bracket s:mut token.sign token.span
+			err failed
+				place failed.wrong.diag.span
+				report s:mut failed.wrong.diag.code place (failed.wrong.diag.message clone)
+				// Inside `{…}` the resume point is in the middle of the outer string, so that string is skipped whole.
+				isInside !s.braces.is_empty
+				s.pos = start
+				if !isInside and failed.resumeAt.is_some
+					s.pos = failed.resumeAt or start
+				else
+					s.line = from.line
+					s.lineStart = from.start
+				s.braces clear
+				skip_rest s:mut
+				break
+		end = s.pos
+		hasSpace = skip_blanks s:mut
+	if s.brackets.is_empty
+		place span s:mut end end
+		s.code.tokens add (tok.Token tok.TokenKind.Line tok.Sign.Nothing 0 end end place hasSpace)
+	finish_line s:mut
+
+fn read_part s(Lexer):mut isHeader(bool) hasSpace(bool) -> result<tok.Token, Slip>
+	if isHeader and (is_directive_start s)
+		ret read_directive s:mut
+	ret read_token s:mut hasSpace
+
+// `//? check name` stands on a line of its own.
+fn read_inspect s(Lexer):mut
+	if !(starts s "//?")
+		ret
+	end s.pos
+	while end < s.size and (s.src.byte end) != (some 10)
+		end += 1
+	line (s.src.cut s.pos end or "").trim_end
+	parts words (line.cut 3 line.bytes or "")
+	if parts.len != 2 or parts.0 != (some "check")
+		ret
+	name parts.1 or ""
+	place span s:mut s.pos (s.pos + line.bytes)
+	s.code.inspects add (tok.Inspect (name normalize) place)
+
+fn finish_line s(Lexer):mut
+	while !(is_line_end s)
+		if (byte s 0) == RETURN
+			place span s:mut s.pos (s.pos + 1)
+			report s:mut "E1001" place "a lone `\\r`"
+		s.pos += 1
+	if (byte s 0) == RETURN
+		s.pos += 1
+	if (byte s 0) == LINE_FEED
+		next_line s:mut
+
+fn next_line s(Lexer):mut
+	s.pos += 1
+	s.line += 1
+	s.lineStart = s.pos
+
+// A line with a broken indent stays on the current level.
+fn apply_indent s(Lexer):mut start(int)
+	for at in start..(s.pos - 1)
+		if (s.src.byte at) == (some 32)
+			place span s:mut at (at + 1)
+			report s:mut "E1001" place "a space at the start of a line: indent with Tab only"
+			ret
+	if !s.brackets.is_empty
+		ret
+	size s.pos - start
+	if size > s.level + 1
+		place span s:mut start s.pos
+		report s:mut "E1001" place "the indentation is more than one Tab deeper than the previous one"
+	elif size > s.level
+		s.level = size
+		push s:mut tok.TokenKind.Indent start s.pos
+	else
+		close_blocks s:mut size
+
+fn closer sign(tok.Sign) -> tok.Sign
+	match sign
+		tok.Sign.Open -> ret tok.Sign.Close
+		tok.Sign.OpenList -> ret tok.Sign.CloseList
+		_ -> ret tok.Sign.Nothing
+
+fn is_closer sign(tok.Sign) -> bool
+	ret sign == tok.Sign.Close or sign == tok.Sign.CloseList
+
+fn sign_text sign(tok.Sign) -> str
+	match sign
+		tok.Sign.Open -> ret "("
+		tok.Sign.Close -> ret ")"
+		tok.Sign.OpenList -> ret "["
+		tok.Sign.CloseList -> ret "]"
+		_ -> ret "?"
+
+fn track_bracket s(Lexer):mut sign(tok.Sign) place(diag.Span)
+	if (closer sign) != tok.Sign.Nothing
+		s.brackets add (Bracket sign place)
+	elif is_closer sign
+		match s.brackets pop
+			some open
+				if (closer open.sign) != sign
+					message "`{sign_text open.sign}` is closed by `{sign_text (closer open.sign)}`, not by `{sign_text sign}`"
+					report s:mut "E1101" place message:own
+			none -> pass
+
+fn is_name_start code(int) -> bool
+	ret code == 95 or (text.is_name_start code)
+
+// Where the word that begins here ends.
+fn word_end s(Lexer) start(int) -> int
+	end start
+	loop
+		code char_at s end
+		if !(text.is_name_part code)
+			ret end
+		end += width code
+
+fn is_directive_start s(Lexer) -> bool
+	if (byte s 0) != NOT or !(is_name_start (char_at s (s.pos + 1)))
+		ret false
+	ret (cut s (s.pos + 1) (word_end s (s.pos + 1))) != "has"
+
+fn cut s(Lexer) from(int) to(int) -> str
+	ret s.src.cut from to or ""
+
+fn name_id s(Lexer):mut name(str):own -> int
+	match s.known get name
+		some id -> ret id
+		none -> pass
+	id s.code.names.len
+	s.code.names add (name clone)
+	s.known set name:own id
+	ret id
+
+fn read_directive s(Lexer):mut -> result<tok.Token, Slip>
+	start s.pos
+	s.pos = word_end s (start + 1)
+	name cut s start s.pos
+	place span s:mut start s.pos
+	if !(["!script", "!typed", "!no_autoconst", "!unsafe"] has name)
+		ret err (slip "E1101" place "unknown directive `{name}`")
+	if s.directives has name
+		ret err (slip "E1101" place "directive `{name}` is repeated")
+	s.directives add (name clone)
+	ret ok (tok.Token tok.TokenKind.Directive tok.Sign.Nothing (name_id s:mut name:own) start s.pos place true)
+
+fn read_token s(Lexer):mut hasSpace(bool) -> result<tok.Token, Slip>
+	first byte s 0
+	if first >= 48 and first <= 57
+		ret read_number s:mut hasSpace
+	if first == QUOTE
+		ret read_string s:mut hasSpace
+	if is_name_start (char_at s s.pos)
+		ret read_word s:mut hasSpace
+	ret read_operator s:mut hasSpace
+
+fn is_after_dot s(Lexer) hasSpace(bool) -> bool
+	if hasSpace
+		ret false
+	match s.braces.(s.braces.len - 1)
+		some brace -> ret is_dot brace.tokens
+		none -> ret is_dot s.code.tokens
+
+fn is_dot tokens(list<tok.Token>) -> bool
+	match tokens.(tokens.len - 1)
+		some token -> ret token.sign == tok.Sign.Dot
+		none -> ret false
+
+fn read_word s(Lexer):mut hasSpace(bool) -> result<tok.Token, Slip>
+	start s.pos
+	// A word after the dot of a path is a name even when it is reserved: `x.next`.
+	isField is_after_dot s hasSpace
+	s.pos = word_end s start
+	name (cut s start s.pos) normalize
+	sign tok.Sign.Nothing
+	kind tok.TokenKind.Id
+	if !isField
+		sign = tok.word_sign name
+	if sign != tok.Sign.Nothing
+		kind = tok.TokenKind.Kw
+	if sign == tok.Sign.Raw
+		wordEnd s.pos
+		skip_blanks s:mut
+		if (byte s 0) == QUOTE
+			ret read_raw_string s:mut start hasSpace
+		s.pos = wordEnd
+	place span s:mut start s.pos
+	ret ok (tok.Token kind sign (name_id s:mut name:own) start s.pos place hasSpace)
+
+fn string_token s(Lexer):mut parts(list<tok.StrPart>):own isRaw(bool) start(int) from(LineStart) hasSpace(bool) -> tok.Token
+	s.code.strings add (tok.StrToken parts:own isRaw)
+	place first_line_span s start from
+	ret tok.Token tok.TokenKind.Str tok.Sign.Nothing (s.code.strings.len - 1) start s.pos place hasSpace
+
+fn read_raw_string s(Lexer):mut start(int) hasSpace(bool) -> result<tok.Token, Slip>
+	quote s.pos
+	isTriple starts s "\"\"\""
+	from line_start s
+	size 1
+	if isTriple
+		size = 3
+	s.pos += size
+	first s.pos
+	firstSpan span s:mut first (first + 1)
+	content ""
+	loop
+		if isTriple and (starts s "\"\"\"")
+			break
+		if !isTriple and (byte s 0) == QUOTE
+			break
+		if s.pos >= s.size or (!isTriple and (is_line_end s))
+			ret err (open_string s quote from)
+		take_string_char s:mut content:mut
+	parts(list<tok.StrPart>) []
+	if !content.is_empty
+		parts add (tok.StrPart.Text content:own (cut s first s.pos) firstSpan)
+	s.pos += size
+	ret ok (string_token s:mut parts:own true start from hasSpace)
+
+// One character of a string that may span lines; a CRLF of the source reads as `\n`.
+fn take_string_char s(Lexer):mut out(str):mut
+	if (byte s 0) == RETURN and (byte s 1) == LINE_FEED
+		s.pos += 1
+	if (byte s 0) == LINE_FEED
+		out add "\n"
+		next_line s:mut
+		ret
+	size width (char_at s s.pos)
+	out add (cut s s.pos (s.pos + size))
+	s.pos += size
+
+fn open_string s(Lexer) quote(int) from(LineStart) -> Slip
+	made slip "E1001" (span_from s from quote (quote + 1)) "the string is not closed"
+	made.resumeAt = some s.pos
+	ret made
+
+fn is_digit code(int) base(int) -> bool
+	if code >= 48 and code <= 57
+		ret code - 48 < base
+	ret base == 16 and ((code >= 97 and code <= 102) or (code >= 65 and code <= 70))
+
+// The end of `12_345`: groups of digits with single `_` between them; `at` itself when there is no digit here.
+fn digits_end text(str) at(int) base(int) -> int
+	end at
+	loop
+		to end
+		while is_digit (text.byte to or 0) base
+			to += 1
+		if to == end
+			if end > at
+				ret end - 1
+			ret at
+		if (text.byte to) != (some 95)
+			ret to
+		end = to + 1
+
+// The end of a whole number, 0 when the text does not begin with one.
+fn whole_end text(str) -> int
+	if (text starts "0x") or (text starts "0b")
+		base 16
+		if text starts "0b"
+			base = 2
+		end digits_end text 2 base
+		if end > 2
+			ret end
+		// `0` and a word after it.
+	ret digits_end text 0 10
+
+// `1_000.5e-3`: a fraction and an exponent, each of them may be absent.
+fn is_decimal text(str) -> bool
+	at digits_end text 0 10
+	if at == 0
+		ret false
+	if (text.byte at) == (some 46)
+		end digits_end text (at + 1) 10
+		if end == at + 1
+			ret false
+		at = end
+	mark text.byte at or 0
+	if mark == 101 or mark == 69
+		sign text.byte (at + 1) or 0
+		from at + 1
+		if sign == PLUS or sign == MINUS
+			from += 1
+		end digits_end text from 10
+		if end == from
+			ret false
+		at = end
+	ret at == text.bytes
+
+fn whole_value text(str) -> option<u64>
+	base(u64) 10
+	at 0
+	if text starts "0x"
+		base = 16
+		at = 2
+	elif text starts "0b"
+		base = 2
+		at = 2
+	value(u64) 0
+	while at < text.bytes
+		one text.byte at or 0
+		at += 1
+		if one == 95
+			next
+		digit(u64) one
+		if one >= 97
+			digit = digit - 87
+		elif one >= 65
+			digit = digit - 55
+		else
+			digit = digit - 48
+		if value > (18446744073709551615 - digit) / base
+			ret none
+		value = value * base + digit
+	ret some value
+
+// `0x` or `0b`.
+fn is_based s(Lexer) at(int) -> bool
+	mark s.src.byte (at + 1) or 0
+	ret (s.src.byte at) == (some 48) and (mark == 120 or mark == 98)
+
+// `500ms` and `24_h`; the digits of the word end at `end`.
+fn unit_advice word(str) end(int) -> str
+	hasLine (word.byte end) == (some 95)
+	from end
+	if hasLine
+		from += 1
+	name word.cut from word.bytes or ""
+	for at in 0..(end - 1)
+		sign word.byte at or 0
+		if (sign < 48 or sign > 57) and sign != 95
+			ret ""
+	for at in 0..(name.bytes - 1)
+		sign name.byte at or 0
+		if sign < 97 or sign > 122
+			ret ""
+	if end == 0 or name.is_empty
+		ret ""
+	if hasLine
+		ret ": the units are ns, us, ms, s, kb, mb, gb; an hour is 3600_s"
+	if (tok.unit_scale name).is_some
+		ret ": a unit is separated with `_`, as in `{word.cut 0 end or ""}_{name}`"
+	ret ""
+
+fn read_number s(Lexer):mut hasSpace(bool) -> result<tok.Token, Slip>
+	start s.pos
+	// After the dot of a path a number is an index: `t.0.1` has two of them.
+	isIndex is_after_dot s hasSpace
+	s.pos = word_end s start
+	if !isIndex and !(is_based s start)
+		if (byte s 0) == DOT and (is_digit (byte s 1) 10)
+			s.pos = word_end s (s.pos + 1)
+		// The word ends at the sign of an exponent: `1e-5` is read as `1e` first.
+		last s.src.byte (s.pos - 1) or 0
+		if last == 101 or last == 69
+			end s.pos
+			if (byte s 0) == PLUS or (byte s 0) == MINUS
+				end = word_end s (s.pos + 1)
+			if is_decimal (cut s start end)
+				s.pos = end
+	word cut s start s.pos
+	end whole_end word
+	if end == word.bytes
+		ret int_token s:mut start word "" hasSpace
+	place span s:mut start s.pos
+	if is_decimal word
+		value (word replace "_" "").to_float:safe or 1.0 / 0.0
+		if value == 1.0 / 0.0
+			ret err (slip "E2101" place "number `{word}` does not fit in a float")
+		s.code.floats add value
+		ret ok (tok.Token tok.TokenKind.Float tok.Sign.Nothing (s.code.floats.len - 1) start s.pos place hasSpace)
+	suffix word.cut (end + 1) word.bytes or ""
+	if end > 0 and (word.byte end) == (some 95) and (tok.unit_scale suffix).is_some
+		ret int_token s:mut start (word.cut 0 end or "") suffix hasSpace
+	ret err (slip "E1001" place "invalid number `{word}`{unit_advice word end}")
+
+fn int_token s(Lexer):mut start(int) digits(str) suffix(str) hasSpace(bool) -> result<tok.Token, Slip>
+	place span s:mut start s.pos
+	match whole_value digits
+		some value
+			s.code.ints add (tok.IntToken value (suffix clone))
+			ret ok (tok.Token tok.TokenKind.Int tok.Sign.Nothing (s.code.ints.len - 1) start s.pos place hasSpace)
+		none -> ret err (slip "E2101" place "number `{cut s start s.pos}` does not fit in any integer type")
+
+// The operator that begins with these two characters, and how long it is.
+fn operator_of first(int) second(int) -> tuple<tok.Sign, int>
+	isSet second == 61
+	match first
+		43
+			if isSet
+				ret tok.Sign.SetPlus, 2
+			ret tok.Sign.Plus, 1
+		45
+			if isSet
+				ret tok.Sign.SetMinus, 2
+			if second == 62
+				ret tok.Sign.Arrow, 2
+			ret tok.Sign.Minus, 1
+		42
+			if isSet
+				ret tok.Sign.SetTimes, 2
+			ret tok.Sign.Times, 1
+		47
+			if isSet
+				ret tok.Sign.SetOver, 2
+			ret tok.Sign.Over, 1
+		37 -> ret tok.Sign.Rest, 1
+		61
+			if isSet
+				ret tok.Sign.Same, 2
+			if second == 62
+				ret tok.Sign.Gives, 2
+			ret tok.Sign.Assign, 1
+		60
+			if isSet
+				ret tok.Sign.AtMost, 2
+			ret tok.Sign.Less, 1
+		62
+			if isSet
+				ret tok.Sign.AtLeast, 2
+			ret tok.Sign.More, 1
+		33
+			if isSet
+				ret tok.Sign.Differ, 2
+			ret tok.Sign.Not, 1
+		40 -> ret tok.Sign.Open, 1
+		41 -> ret tok.Sign.Close, 1
+		91 -> ret tok.Sign.OpenList, 1
+		93 -> ret tok.Sign.CloseList, 1
+		124 -> ret tok.Sign.Pipe, 1
+		58 -> ret tok.Sign.Colon, 1
+		44 -> ret tok.Sign.Comma, 1
+		46
+			if second == 46
+				ret tok.Sign.Range, 2
+			ret tok.Sign.Dot, 1
+		_ -> ret tok.Sign.Nothing, 0
+
+// How a sign of another language is written here.
+fn foreign_sign sign(str) -> str
+	match sign
+		"&&" -> ret ": \"and\" is written as a word: `a and b`"
+		"||" -> ret ": \"or\" is written as a word: `a or b`"
+		"{{" -> ret ": a block is written with indentation, and a map is `name:map` with `key -> value` lines below it"
+		"}}" -> ret ": a block ends where its indentation ends"
+		";" -> ret ": a statement ends where its line ends"
+		"'" -> ret ": a string is written in double quotes"
+		"#" -> ret ": a comment starts with `//`"
+		"&" -> ret ": \"and\" is written `and`, and a reference is the `:ref` marker"
+		"?" -> ret ": a choice of two is `if`, and a value that may be absent is `option<int>`"
+		"@" -> ret ": markers after a word set its properties: `fn:safe name`"
+		"`" -> ret ": a string is written in double quotes, and values in it as `{{x}}`"
+		"$" -> ret ": `{{x}}` puts a value into a string"
+		"^" -> ret ": a power is `math.pow`, bit operations are `bit_xor` and others in std/math"
+		"~" -> ret ": bit operations are `bit_not` and others in std/math"
+		_ -> ret ""
+
+fn bad_sign s(Lexer):mut end(int) -> Slip
+	shown cut s s.pos end
+	advice foreign_sign shown
+	if shown == "\r"
+		shown = "\\r"
+	place span s:mut s.pos end
+	ret slip "E1001" place "invalid character `{shown}`{advice}"
+
+fn read_operator s(Lexer):mut hasSpace(bool) -> result<tok.Token, Slip>
+	start s.pos
+	first byte s 0
+	if first == COLON and (is_block_colon s)
+		place span s:mut start (start + 1)
+		if (is_typed s)
+			ret err (slip "E1101" place "a type goes in parentheses, `a(int)`, and the type of the result follows an arrow: `fn f a(int) -> int`")
+		ret err (slip "E1101" place "`:` is not needed here: a new line indented with a Tab opens the block")
+	sign, size operator_of first (byte s 1)
+	if first == NOT and (cut s (start + 1) (word_end s (start + 1))) == "has"
+		sign = tok.Sign.HasNot
+		size = 4
+	// `&&` and `||`.
+	if (first == 38 or first == 124) and (byte s 1) == first
+		ret err (bad_sign s:mut (start + 2))
+	if sign == tok.Sign.Nothing
+		ret err (bad_sign s:mut (start + (width (char_at s start))))
+	s.pos += size
+	place span s:mut start s.pos
+	ret ok (tok.Token tok.TokenKind.Op sign 0 start s.pos place hasSpace)
+
+fn opens_block sign(tok.Sign) -> bool
+	match sign
+		tok.Sign.Main -> ret true
+		tok.Sign.Fn -> ret true
+		tok.Sign.If -> ret true
+		tok.Sign.Elif -> ret true
+		tok.Sign.Else -> ret true
+		tok.Sign.While -> ret true
+		tok.Sign.Loop -> ret true
+		tok.Sign.For -> ret true
+		tok.Sign.Match -> ret true
+		tok.Sign.Unsafe -> ret true
+		_ -> ret false
+
+// `if x > 3:` from other languages. A marker is glued to its name: `for item:mut in items`.
+// `fn f a: int`: something follows the colon in the line, so it is no beginning of a block.
+fn is_typed s(Lexer) -> bool
+	if (table.at s.code.tokens s.lineHead).sign != tok.Sign.Fn
+		ret false
+	for number in s.lineHead..(s.code.tokens.len - 1)
+		if (table.at s.code.tokens number).sign == tok.Sign.Arrow
+			ret false
+	at s.pos + 1
+	while (byte s (at - s.pos)) == SPACE or (byte s (at - s.pos)) == TAB
+		at += 1
+	next_ byte s (at - s.pos)
+	ret at > s.pos + 1 and at < s.size and next_ != RETURN and next_ != LINE_FEED and next_ != HASH and next_ != SLASH
+
+fn is_block_colon s(Lexer) -> bool
+	if !s.brackets.is_empty or !s.braces.is_empty
+		ret false
+	count s.code.tokens.len
+	if s.lineHead >= count
+		ret false
+	head table.at s.code.tokens s.lineHead
+	if !(opens_block head.sign) or (text.is_name_part (char_at s (s.pos + 1)))
+		ret false
+	before table.at s.code.tokens (count - 1)
+	// `fn paint tone(str)<enum: dark, light>`.
+	if count > 1 and (table.at s.code.tokens (count - 2)).sign == tok.Sign.Less
+		word tok.text_of s.code before
+		if word == "min" or word == "max" or word == "enum"
+			ret false
+	// `match load path level: 2` names an argument; the head of a function has none.
+	if head.sign == tok.Sign.Fn or before.kind != tok.TokenKind.Id or count - s.lineHead <= 2
+		ret true
+	at s.pos + 1
+	loop
+		one s.src.byte at or 0
+		if one != SPACE and one != TAB and one != RETURN
+			ret at >= s.size or one == LINE_FEED or one == HASH or (one == SLASH and (s.src.byte (at + 1)) == (some 47))
+		at += 1
+
+struct StrBuilder
+	parts(list<tok.StrPart>)
+	chunk(str)
+	from(int)
+	span(diag.Span)
+
+fn flush s(Lexer) made(StrBuilder):mut
+	if !made.chunk.is_empty
+		made.parts add (tok.StrPart.Text (made.chunk clone) (cut s made.from s.pos) made.span)
+	made.chunk clear
+
+fn start_chunk s(Lexer):mut made(StrBuilder):mut
+	made.from = s.pos
+	made.span = span s:mut s.pos (s.pos + 1)
+
+fn read_string s(Lexer):mut hasSpace(bool) -> result<tok.Token, Slip>
+	start s.pos
+	isTriple starts s "\"\"\""
+	if isTriple and !s.braces.is_empty
+		place span s:mut start (start + 3)
+		ret err (slip "E1101" place "a multi-line string inside `{{…}}`")
+	from line_start s
+	size 1
+	if isTriple
+		size = 3
+	s.pos += size
+	made StrBuilder [] "" 0 (diag.Span 0 0 0 0)
+	start_chunk s:mut made:mut
+	loop
+		one byte s 0
+		if one == QUOTE and (!isTriple or (starts s "\"\"\""))
+			break
+		if is_line_end s
+			if !isTriple
+				ret err (unterminated s:mut start)
+			if s.pos >= s.size
+				ret err (open_string s start from)
+			take_string_char s:mut made.chunk:mut
+		elif one == BACKSLASH
+			read_escape:pass s:mut start isTriple made.chunk:mut
+		elif (one == BRACE or one == BRACE_END) and (byte s 1) == one
+			made.chunk add (cut s s.pos (s.pos + 1))
+			s.pos += 2
+		elif one == BRACE
+			flush s made:mut
+			place span s:mut s.pos (s.pos + 1)
+			range read_interpolation:pass s:mut
+			made.parts add (tok.StrPart.Code range.0 range.1 place)
+			start_chunk s:mut made:mut
+		elif one == BRACE_END or one == RETURN
+			place span s:mut s.pos (s.pos + 1)
+			if one == RETURN
+				ret err (slip "E1001" place "a lone `\\r`")
+			ret err (slip "E1001" place "a lone `}}` in a string: write `}}}}`")
+		else
+			// Everything up to the next character that means something.
+			end s.pos
+			while end < s.size and !(is_special (s.src.byte end or 0))
+				end += 1
+			if end == s.pos
+				end += 1
+			made.chunk add (cut s s.pos end)
+			s.pos = end
+	flush s made:mut
+	s.pos += size
+	match made:own
+		StrBuilder parts _ _ _ -> ret ok (string_token s:mut parts:own false start from hasSpace)
+
+fn is_special one(int) -> bool
+	ret one == QUOTE or one == BACKSLASH or one == BRACE or one == BRACE_END or one == LINE_FEED or one == RETURN
+
+// Inside `{…}` the line ran out while looking for the brace, so the brace is what is reported.
+fn unterminated s(Lexer):mut quote(int) -> Slip
+	match s.braces.(s.braces.len - 1)
+		some brace -> ret slip "E1101" brace.span "`{{` is not closed before the end of the line"
+		none -> pass
+	place span s:mut quote (quote + 1)
+	ret slip "E1001" place "the string is not closed"
+
+fn read_escape s(Lexer):mut quote(int) isTriple(bool) out(str):mut -> result<unit, Slip>
+	start s.pos
+	s.pos += 1
+	if is_line_end s
+		if !isTriple
+			ret err (unterminated s:mut quote)
+		slash span s:mut start s.pos
+		ret err (slip "E1001" slash "a backslash at the end of a line does not continue it: the backslash itself is written `\\\\`")
+	sign byte s 0
+	s.pos += width (char_at s s.pos)
+	match sign
+		92
+			out add "\\"
+			ret ok unit
+		34
+			out add "\""
+			ret ok unit
+		110
+			out add "\n"
+			ret ok unit
+		114
+			out add "\r"
+			ret ok unit
+		116
+			out add "\t"
+			ret ok unit
+		_ -> pass
+	if sign == 117 and (byte s 0) == BRACE
+		s.pos += 1
+		from s.pos
+		code 0
+		while is_digit (byte s 0) 16
+			if s.pos - from < 6
+				one byte s 0
+				if one >= 97
+					one -= 87
+				elif one >= 65
+					one -= 55
+				else
+					one -= 48
+				code = code * 16 + one
+			s.pos += 1
+		size s.pos - from
+		if size > 0 and size <= 6 and (byte s 0) == BRACE_END
+			match text.from_code:safe code
+				ok char
+					s.pos += 1
+					out add char
+					ret ok unit
+				err _ -> pass
+	place span s:mut start s.pos
+	advice "a backslash is written `\\\\`, and a string without escapes is `raw \"…\"`"
+	if sign == 117
+		advice = "a character by its number is `\\u{{1F600}}`"
+	ret err (slip "E1001" place "invalid escape in a string: {advice}")
+
+// The range of `inner` with the tokens between the braces.
+fn read_interpolation s(Lexer):mut -> result<tuple<int, int>, Slip>
+	place span s:mut s.pos (s.pos + 1)
+	s.braces add (Brace place [])
+	s.pos += 1
+	open(list<Bracket>) []
+	loop
+		hasSpace skip_blanks s:mut
+		if is_line_end s
+			ret err (slip "E1101" place "`{{` is not closed before the end of the line")
+		if (byte s 0) == BRACE_END
+			break
+		if is_comment s
+			at span s:mut s.pos (s.pos + 1)
+			ret err (slip "E1001" at "a comment inside `{{…}}` in a string")
+		token read_token:pass s:mut hasSpace
+		if (closer token.sign) != tok.Sign.Nothing
+			open add (Bracket token.sign token.span)
+		elif is_closer token.sign
+			_ open pop
+		depth s.braces.len - 1
+		(table.edit s.braces:mut depth).tokens add token
+	s.pos += 1
+	match s.braces pop
+		some brace
+			if brace.tokens.is_empty
+				ret err (keep_brace s:mut brace:own "an empty `{{}}` in a string" place)
+			match open.0
+				some first -> ret err (keep_brace s:mut brace:own "`{sign_text first.sign}` is not closed" first.span)
+				none -> pass
+			from s.inner.len
+			match brace:own
+				Brace _ tokens -> s.inner add tokens:own
+			ret ok (from, s.inner.len)
+		none -> ret ok (0, 0)
+
+// The mistake is about what stands inside the brace, so the string around it is skipped whole.
+fn keep_brace s(Lexer):mut brace(Brace):own message(str):own place(diag.Span) -> Slip
+	s.braces add brace:own
+	ret slip "E1101" place message:own
+
+// Recovery: drops the rest of the line but keeps the count of brackets, so that the lines that follow are not taken
+// for a continuation (or for new statements) by mistake.
+fn skip_rest s(Lexer):mut
+	while !(is_line_end s) and !(is_comment s)
+		if (byte s 0) == QUOTE
+			skip_string s:mut
+			next
+		sign, _size operator_of (byte s 0) 0
+		if (closer sign) != tok.Sign.Nothing or (is_closer sign)
+			place span s:mut s.pos (s.pos + 1)
+			track_bracket s:mut sign place
+		s.pos += 1
+
+fn skip_string s(Lexer):mut
+	if starts s "\"\"\""
+		skip_triple_string s:mut
+		ret
+	if is_raw_quote s
+		s.pos += 1
+		while !(is_line_end s) and (byte s 0) != QUOTE
+			s.pos += 1
+		if (byte s 0) == QUOTE
+			s.pos += 1
+		ret
+	s.pos += 1
+	depth 0
+	while !(is_line_end s)
+		one byte s 0
+		if depth > 0 and one == QUOTE
+			skip_string s:mut
+			next
+		s.pos += 1
+		if depth > 0
+			if one == BRACE_END
+				depth -= 1
+		elif one == QUOTE
+			ret
+		elif one == BACKSLASH and !(is_line_end s)
+			s.pos += 1
+		elif one == BRACE and (byte s 0) == BRACE
+			s.pos += 1
+		elif one == BRACE
+			depth += 1
+
+fn is_raw_quote s(Lexer) -> bool
+	end s.pos
+	while end > 0 and ((s.src.byte (end - 1)) == (some 32) or (s.src.byte (end - 1)) == (some 9))
+		end -= 1
+	if (cut s (end - 3) end) != "raw"
+		ret false
+	before end - 4
+	while before > 0 and (s.src.code before).is_none
+		before -= 1
+	ret !(text.is_name_part (char_at s before))
+
+fn skip_triple_string s(Lexer):mut
+	s.pos += 3
+	while s.pos < s.size and !(starts s "\"\"\"")
+		if (byte s 0) == LINE_FEED
+			next_line s:mut
+		else
+			s.pos += 1
+	s.pos = (s.pos + 3) min s.size

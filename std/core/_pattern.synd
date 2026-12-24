@@ -1,0 +1,372 @@
+// Patterns of the rules of SYNX: a small part of regular expressions in the dialect of the `regex` crate of Rust.
+// A pattern becomes a program whose threads all advance by one character at a time, so that the work never
+// grows faster than pattern × text.
+_PATTERN_CHAR:const 0
+_PATTERN_ANY:const 1
+_PATTERN_CLASS:const 2
+_PATTERN_SPLIT:const 3
+_PATTERN_JUMP:const 4
+_PATTERN_START:const 5
+_PATTERN_END:const 6
+_PATTERN_MATCH:const 7
+
+_PATTERN_STEPS:const 2048
+_PATTERN_ENDLESS:const 1000000
+
+// The numbers mean: a character; the first range of a class and how many there are; where to go on.
+struct _PatternStep
+	kind(int)
+	a(int)
+	b(int)
+	isNot(bool)
+
+// Characters from `low` to `high`; with `low` below zero one of the sets \\d, \\w, \\s and their opposites.
+struct:copy _PatternRange
+	low(int)
+	high(int)
+
+struct _Pattern
+	text(str)
+	steps(list<_PatternStep>)
+	ranges(list<_PatternRange>)
+	// What of the pattern is not understood; empty when all is.
+	wrong(str)
+
+fn _pattern text(str):ref -> _Pattern
+	made _Pattern (_view text.data text.len) [] [] ""
+	made._either 0 text.len
+	drop (made._emit _PATTERN_MATCH 0 0)
+	ret made
+
+impl _Pattern
+	fn _emit self:mut kind(int) a(int) b(int) -> int
+		if self.steps.len >= _PATTERN_STEPS
+			self.wrong = "it is too large"
+			ret 0
+		self.steps._push (_PatternStep kind a b false)
+		ret self.steps.len - 1
+
+	// Tries the next step first; the other way is set by `_patch`.
+	fn _split self:mut -> int
+		next_ self.steps.len + 1
+		ret self._emit _PATTERN_SPLIT next_ 0
+
+	fn _patch self:mut step(int)
+		here self.steps.len
+		if step < here
+			place _ref_mut (_at self.steps.data step)
+			if place.kind == _PATTERN_SPLIT
+				place.b = here
+			else
+				place.a = here
+
+	fn _byte_at self:ref at(int) to(int) -> u8
+		if at >= to
+			ret 0
+		ret self.text._byte at
+
+	// Where the class that begins here ends: at its bracket, or -1.
+	fn _class_end self:ref from(int) to(int) -> int
+		at from + 1
+		if (self._byte_at at to) == 94
+			at += 1
+		if (self._byte_at at to) == 93
+			at += 1
+		while at < to
+			byte self.text._byte at
+			if byte == 93
+				ret at
+			if byte == 92
+				at += 1
+			at += 1
+		ret -1
+
+	// The end of the piece that begins here: a group, a class, an escape or a character.
+	fn _piece_end self:mut from(int) to(int) -> int
+		byte self.text._byte from
+		if byte == 92
+			if from + 1 >= to
+				self.wrong = "there is a `\\` at the end"
+				ret to
+			ret from + 1 + (_width (self.text._byte (from + 1)))
+		if byte == 91
+			end self._class_end from to
+			if end < 0
+				self.wrong = "a class is not closed"
+				ret to
+			ret end + 1
+		if byte == 40
+			depth 1
+			at from + 1
+			while at < to
+				inner self.text._byte at
+				if inner == 40
+					depth += 1
+				elif inner == 41
+					depth -= 1
+					if depth == 0
+						ret at + 1
+				elif inner == 92
+					at += 1
+				elif inner == 91
+					end self._class_end at to
+					if end < 0
+						break
+					at = end
+				at += 1
+			self.wrong = "a parenthesis is not closed"
+			ret to
+		ret from + (_width byte)
+
+	fn _either self:mut from(int) to(int)
+		at from
+		while at < to and self.wrong.len == 0
+			if (self.text._byte at) == 124
+				split self._split
+				self._sequence from at
+				jump self._emit _PATTERN_JUMP 0 0
+				self._patch split
+				self._either (at + 1) to
+				self._patch jump
+				ret
+			at = self._piece_end at to
+		self._sequence from to
+
+	fn _sequence self:mut from(int) to(int)
+		at from
+		while at < to and self.wrong.len == 0
+			end self._piece_end at to
+			low 1
+			high 1
+			next_ end
+			sign self._byte_at end to
+			if sign == 42
+				low = 0
+				high = _PATTERN_ENDLESS
+				next_ += 1
+			elif sign == 43
+				high = _PATTERN_ENDLESS
+				next_ += 1
+			elif sign == 63
+				low = 0
+				next_ += 1
+			elif sign == 123
+				next_ = end + 1
+				low = 0
+				start next_
+				while (_wrap_sub (self._byte_at next_ to) 48) <= 9 and low < 10000
+					low = low * 10 + (_cast<int, u8> (self.text._byte next_)) - 48
+					next_ += 1
+				isGood next_ > start
+				high = low
+				if (self._byte_at next_ to) == 44
+					next_ += 1
+					high = _PATTERN_ENDLESS
+					start = next_
+					if (_wrap_sub (self._byte_at next_ to) 48) <= 9
+						high = 0
+					while (_wrap_sub (self._byte_at next_ to) 48) <= 9 and high < 10000
+						high = high * 10 + (_cast<int, u8> (self.text._byte next_)) - 48
+						next_ += 1
+				if !isGood or (self._byte_at next_ to) != 125 or high < low
+					self.wrong = "invalid repeat count"
+					ret
+				next_ += 1
+			if next_ > end
+				if (self._byte_at next_ to) == 63
+					// Asks for the shortest match; whether there is one does not change.
+					next_ += 1
+				sign = self._byte_at next_ to
+				if sign == 42 or sign == 43 or sign == 63 or sign == 123
+					self.wrong = "two repeats in a row"
+					ret
+			count 0
+			while count < low and self.wrong.len == 0
+				before self.steps.len
+				self._piece at end
+				count += 1
+				// Nothing to read, nothing to repeat: nested counts would multiply without end.
+				if self.steps.len == before
+					count = low
+			if high == _PATTERN_ENDLESS
+				split self._split
+				self._piece at end
+				drop (self._emit _PATTERN_JUMP split 0)
+				self._patch split
+			else
+				splits(list<int>) []
+				while count < high and self.wrong.len == 0
+					splits._push self._split
+					self._piece at end
+					count += 1
+				for split in splits
+					self._patch split
+			at = next_
+
+	fn _piece self:mut from(int) to(int)
+		byte self.text._byte from
+		match byte
+			40
+				start from + 1
+				if (self._byte_at start to) == 63
+					if (self._byte_at (start + 1) to) != 58
+						self.wrong = "the group `(?…)` is not supported"
+						ret
+					start += 2
+				self._either start (to - 1)
+			91 -> self._class from (to - 1)
+			92
+				range self._escaped (from + 1)
+				if range.low >= 0
+					drop (self._emit _PATTERN_CHAR range.low 0)
+				else
+					first self.ranges.len
+					drop (self._emit _PATTERN_CLASS first 1)
+					self.ranges._push range
+			46 -> drop (self._emit _PATTERN_ANY 0 0)
+			94 -> drop (self._emit _PATTERN_START 0 0)
+			36 -> drop (self._emit _PATTERN_END 0 0)
+			42 -> self.wrong = "there is nothing to repeat"
+			43 -> self.wrong = "there is nothing to repeat"
+			63 -> self.wrong = "there is nothing to repeat"
+			123 -> self.wrong = "there is nothing to repeat"
+			41 -> self.wrong = "an extra parenthesis"
+			_ -> drop (self._emit _PATTERN_CHAR (_code_at (_at self.text.data from)) 0)
+
+	fn _escaped self:mut at(int) -> _PatternRange
+		letter self.text._byte at
+		code _cast<int, u8> letter
+		match letter
+			100 -> ret _PatternRange (-1) 0
+			68 -> ret _PatternRange (-2) 0
+			119 -> ret _PatternRange (-3) 0
+			87 -> ret _PatternRange (-4) 0
+			115 -> ret _PatternRange (-5) 0
+			83 -> ret _PatternRange (-6) 0
+			110 -> code = 10
+			114 -> code = 13
+			116 -> code = 9
+			_
+				isSign code > 32 and code < 127 and !(code >= 48 and code <= 57) and !((_or code 32) >= 97 and (_or code 32) <= 122)
+				if !isSign
+					self.wrong = "`\\{_str_of (_at self.text.data at) (_width letter)}` is not supported"
+		ret _PatternRange code code
+
+	fn _class self:mut from(int) end(int)
+		at from + 1
+		isNot (self.text._byte at) == 94
+		if isNot
+			at += 1
+		first self.ranges.len
+		while at < end and self.wrong.len == 0
+			byte self.text._byte at
+			after self._byte_at (at + 1) end
+			if byte == 91 or (byte == after and (byte == 38 or byte == 45 or byte == 126))
+				self.wrong = "nested classes are not supported"
+				ret
+			low self._class_item at
+			at = self._class_after at
+			if (self._byte_at at end) == 45 and at + 1 < end and low.low >= 0
+				high self._class_item (at + 1)
+				if high.low < low.low
+					self.wrong = "invalid range in a class"
+					ret
+				at = self._class_after (at + 1)
+				self.ranges._push (_PatternRange low.low high.low)
+			else
+				self.ranges._push low
+		count self.ranges.len - first
+		drop (self._emit _PATTERN_CLASS first count)
+		if isNot and self.steps.len > 0
+			place _at self.steps.data (self.steps.len - 1)
+			step _load place
+			step.isNot = true
+			_store place step
+
+	fn _class_item self:mut at(int) -> _PatternRange
+		if (self.text._byte at) == 92
+			ret self._escaped (at + 1)
+		code _code_at (_at self.text.data at)
+		ret _PatternRange code code
+
+	fn _class_after self:ref at(int) -> int
+		byte self.text._byte at
+		if byte == 92
+			ret at + 1 + (_width (self.text._byte (at + 1)))
+		ret at + (_width byte)
+
+	fn _takes self:ref step(_PatternStep) code(int) -> bool
+		if step.kind == _PATTERN_CHAR
+			ret step.a == code
+		if step.kind == _PATTERN_ANY
+			ret code != 10
+		if step.kind != _PATTERN_CLASS
+			ret false
+		at step.a
+		while at < step.a + step.b
+			range _load (_at self.ranges.data at)
+			if range.low >= 0
+				if code >= range.low and code <= range.high
+					ret !step.isNot
+			else
+				isIn false
+				match (-1 - range.low) / 2
+					0 -> isIn = code >= 48 and code <= 57
+					1 -> isIn = code == 95 or (code >= 48 and code <= 57) or (_is_letter code)
+					_ -> isIn = _is_space code
+				if range.low % 2 == 0
+					isIn = !isIn
+				if isIn
+					ret !step.isNot
+			at += 1
+		ret step.isNot
+
+	// Whether the pattern is found anywhere in the text.
+	fn _is_in self:ref text(str):ref -> bool
+		threads(list<int>) []
+		others(list<int>) []
+		stack(list<int>) []
+		seen _list_new<int> self.steps.len
+		_zero_mem seen.data self.steps.len
+		seen.len = self.steps.len
+		at 0
+		round 0
+		loop
+			round += 1
+			// Every thread, and a new one from the first step, goes as far as it can without a character.
+			others.len = 0
+			number 0
+			while number <= threads.len
+				if number < threads.len
+					stack._push (_load (_at threads.data number))
+				else
+					stack._push 0
+				number += 1
+				while stack.len > 0
+					stack.len -= 1
+					here _load (_at stack.data stack.len)
+					if (_load (_at seen.data here)) == round
+						next
+					_store (_at seen.data here) round
+					step _load (_at self.steps.data here)
+					match step.kind
+						3
+							stack._push step.b
+							stack._push step.a
+						4 -> stack._push step.a
+						5
+							if at == 0
+								stack._push (here + 1)
+						6
+							if at == text.len
+								stack._push (here + 1)
+						7 -> ret true
+						_ -> others._push here
+			if at >= text.len
+				ret false
+			code _code_at (_at text.data at)
+			at += _width (text._byte at)
+			threads.len = 0
+			for here in others
+				if self._takes (_load (_at self.steps.data here)) code
+					threads._push (here + 1)

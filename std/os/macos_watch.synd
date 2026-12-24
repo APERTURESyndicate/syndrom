@@ -1,0 +1,498 @@
+// Watches a folder for std/fs on macOS. The system tells that something has become of an open folder or file, but not
+// what: a folder is read again and compared with what was in it before. So a watch sees less than on the other systems:
+// - what has come and gone again between two readings is not told, and a file that is replaced by another one under the
+//   same name counts as modified;
+// - a file or folder is given another name when what has gone from one place is found at another one, both by its number;
+// - every file and folder is held open. When there are more of them than the system lets one program open, the watch
+//   ends with an error; a file that may not be read is only told about when it comes and goes.
+// News are never lost for want of room, so there is no `overflow` but for names that are no text.
+extern "c" "libc"
+	fn openat folder(i32) path(ptr<u8>) flags(i32) mode(u32) -> i32
+	fn close file(i32) -> i32
+	fn getrlimit what(i32) to(ptr<int>) -> i32
+	fn setrlimit what(i32) from(ptr<int>) -> i32
+
+// NOTE_DELETE and NOTE_REVOKE; NOTE_WRITE and NOTE_EXTEND; with them NOTE_ATTRIB.
+_WATCH_ENDED:const 0x41
+_WATCH_WRITTEN:const 6
+_WATCH_WANTED:const 0x4F
+
+_WATCH_ROOM:const 32
+
+// Instead of the moment since which everything in a folder is news: nothing is, everything is.
+_WATCH_NO_NEWS:const -1
+_WATCH_ALL_NEW:const 0
+
+// A file or folder under watch.
+struct _os_fs_Node
+	// The folder it lies in, -1 for the root, and its name there as the system has it, text or not.
+	above(int)
+	name(str)
+	// The open file; below zero when there is none.
+	file(i32)
+	isFolder(bool)
+	device(int)
+	number(int)
+	modified(int)
+	// What the system has told and nobody has looked at yet.
+	news(int)
+	// The rest is for folders. When it was read last, and the time before that.
+	readAt(int)
+	since(int)
+	isRead(bool)
+	// By their names: the places of the nodes in it.
+	inner(map<str, int>)
+
+struct _os_fs_Watch
+	file(ptr<u8>)
+	root(str)
+	isDeep(bool)
+	// The root is the first. A place that is free has the number zero.
+	nodes(list<_os_fs_Node>)
+	spare(list<int>)
+	// The nodes that there are news about.
+	told(list<int>)
+	isGone(bool)
+
+struct _os_fs_Change
+	name(str)
+	kind(str)
+
+// What has been found in a folder and was not there before.
+struct _os_fs_Arrival
+	folder(int)
+	name(str)
+	found(_sys_Stat)
+	// Where it was before; below zero when that is not known.
+	was(int)
+
+fn _os_fs_watch_none -> _os_fs_Watch
+	nodes(list<_os_fs_Node>) []
+	ret _os_fs_Watch (_null<u8>) "" false nodes [] [] false
+
+fn:safe _os_fs_watch path(str):ref isDeep(bool) queue(list<_os_fs_Change>):mut -> _os_fs_Watch
+	named _os_fs_named:pass path
+	number _sys_events_new
+	if number < 0
+		fail _os_error path _os_code
+	watch _os_fs_watch_none
+	watch.file = _os_wait_new number
+	watch.root = path clone
+	watch.isDeep = isDeep
+	match _os_fs_watch_start:safe watch:mut named queue:mut
+		ok _ -> ret watch
+		err wrong
+			_os_fs_watch_close watch:mut
+			fail wrong
+
+// The root itself may be a link.
+fn:safe _os_fs_watch_start watch(_os_fs_Watch):mut named(buf<u8>):ref queue(list<_os_fs_Change>):mut
+	root _os_fs_open_folder _sys_HERE named.items.data 0
+	if root < 0
+		fail _os_error watch.root _os_code
+	at _os_fs_watch_node watch:mut (-1) "" root (_sys_stat_file root)
+	if !(_os_fs_watch_hold watch root at true)
+		fail _os_error watch.root _os_code
+	_os_fs_watch_fill:pass watch:mut at _WATCH_NO_NEWS queue:mut
+	if !(_os_wait_begin watch.file)
+		fail _os_error watch.root _os_code
+
+// The moment of a reading. The times of files may lag behind the clock a little.
+fn _os_fs_watch_moment -> int
+	ret _os_clock - 10000000
+
+fn:inline _os_fs_node watch(_os_fs_Watch):ref at(int) -> ptr<_os_fs_Node>
+	ret _at watch.nodes.data at
+
+// What the system tells about: the queue, a file or folder under watch, and the news themselves.
+
+// EVFILT_VNODE.
+fn _os_fs_watch_hold watch(_os_fs_Watch):ref file(i32) at(int) isFolder(bool) -> bool
+	wanted _WATCH_WANTED
+	if isFolder
+		wanted = _WATCH_ENDED + 2
+	ret (_sys_event_set (_os_wait_number watch.file) (_cast<int, i32> file) (-4) _sys_EVENT_ADD_ONCE wanted at) == 0
+
+// Takes all the news that there are, without waiting; whether there were any.
+fn _os_fs_watch_hear watch(_os_fs_Watch):mut -> bool
+	news(array<int, 128>)
+	loop
+		count _sys_events_take (_os_wait_number watch.file) news._first _WATCH_ROOM 0
+		at 0
+		while at < count
+			one _at news._first (at * _sys_EVENT_WORDS)
+			_os_fs_watch_mark watch:mut (_load (_at one 3)) (_and (_shr<int> (_load (_at one 1)) 32) 0xFFFFFFFF)
+			at += 1
+		if at < _WATCH_ROOM
+			ret watch.told.len > 0
+
+fn _os_fs_watch_mark watch(_os_fs_Watch):mut at(int) news(int)
+	node _ref_mut (_os_fs_node watch at)
+	if node.news == 0
+		watch.told add at
+	node.news = _or node.news news
+
+// The tree of what is there.
+
+fn _os_fs_watch_node watch(_os_fs_Watch):mut above(int) name(str):ref file(i32) found(_sys_Stat) -> int
+	inner(map<str, int>)
+	isFolder _os_fs_is found.mode _os_fs_FOLDER
+	made _os_fs_Node above (name clone) file isFolder found.device found.number found.modified 0 0 0 false inner
+	match watch.spare.pop
+		some at
+			_os_fs_node_put (_ref_mut (_os_fs_node watch at)):mut made:own
+			ret at
+		none -> pass
+	watch.nodes add made:own
+	ret watch.nodes.len - 1
+
+fn _os_fs_node_put to(_os_fs_Node):mut made(_os_fs_Node):own
+	to = made:own
+
+fn _os_fs_watch_under folder(str):ref name(str):ref -> str
+	if folder.len == 0
+		ret name clone
+	ret "{folder}/{name}"
+
+// The path of a node from the root; empty for the root itself.
+fn _os_fs_watch_path watch(_os_fs_Watch):ref at(int) -> str
+	node _ref (_os_fs_node watch at)
+	if node.above < 0
+		ret ""
+	ret _os_fs_watch_under (_os_fs_watch_path watch node.above) node.name
+
+fn _os_fs_watch_depth watch(_os_fs_Watch):ref at(int) -> int
+	depth 0
+	each at
+	while each >= 0
+		each = (_ref (_os_fs_node watch each)).above
+		depth += 1
+	ret depth
+
+// A failure of the system itself, not of one file: ENOMEM, ENFILE, EMFILE.
+fn:safe _os_fs_watch_expect watch(_os_fs_Watch):ref code(u32)
+	if code == 23 or code == 24
+		fail Error.IO "{watch.root}: more files than the system allows to keep open (kern.maxfilesperproc)"
+	if code == 12
+		fail _os_error watch.root code
+
+// A terminal lets a program open 256 files, though the system itself has nothing against 10240: RLIMIT_NOFILE. False when
+// that is so already.
+fn _os_fs_watch_more_files -> bool
+	limit(array<int, 2>)
+	getrlimit 8 limit._first
+	most 10240
+	if (_load (_at limit._first 1)) > 0
+		most = most min (_load (_at limit._first 1))
+	if (_load limit._first) >= most
+		ret false
+	_store limit._first most
+	ret (setrlimit 8 limit._first) == 0
+
+// Opens what lies in a folder under watch, never through a link. A file is opened only for the news about it, so that it
+// does not keep a disk from being taken out: O_EVTONLY. Below zero when that cannot be.
+fn:safe _os_fs_watch_open watch(_os_fs_Watch):ref above(i32) name(str):ref isFolder(bool) -> i32
+	named _os_path name
+	flags _sys_NO_FOLLOW + _sys_CLOSE_ON_EXEC
+	if isFolder
+		flags += _sys_FOLDER
+	else
+		flags += _sys_NOT_WAITING + 0x8000
+	loop
+		made openat above named.items.data (_cast<i32, int> flags) 0
+		if made >= 0
+			ret made
+		code _os_code
+		if code == 4 or (code == 24 and _os_fs_watch_more_files)
+			next
+		_os_fs_watch_expect:pass watch code
+		ret -1
+
+// Everything in a folder under watch, an empty list when it has been deleted; none when it cannot be read now.
+fn:safe _os_fs_watch_list watch(_os_fs_Watch):ref at(int) -> option<list<_os_fs_Entry>>
+	node _ref (_os_fs_node watch at)
+	number _os_fs_watch_open:pass watch node.file "." true
+	isEnded (_and node.news _WATCH_ENDED) != 0 or (number < 0 and _os_code == _os_fs_NOTHING)
+	if number >= 0
+		folder _os_fs_folder:pass number watch.root
+		match _os_fs_read_folder:safe folder watch.root
+			ok entries -> ret some entries:own
+			err _ -> pass
+	if isEnded
+		ret some []
+	ret none
+
+// Takes something new under watch, a folder with all that lies in it. What is told is up to the caller, but for what is in
+// the folder: `since` is as in `_os_fs_watch_fill`.
+fn:safe _os_fs_watch_take watch(_os_fs_Watch):mut folder(int) name(str):ref found(_sys_Stat) since(int) queue(list<_os_fs_Change>):mut
+	isFolder _os_fs_is found.mode _os_fs_FOLDER
+	file(i32) -1
+	if (isFolder and watch.isDeep) or (_os_fs_is found.mode _os_fs_FILE)
+		file = _os_fs_watch_open:pass watch (_ref (_os_fs_node watch folder)).file name isFolder
+	at _os_fs_watch_node watch:mut folder name file found
+	(_ref_mut (_os_fs_node watch folder)).inner set (name clone) at
+	if file < 0
+		ret
+	if !(_os_fs_watch_hold watch file at isFolder)
+		_os_fs_watch_expect:pass watch _os_code
+	// By now it may be another one than that which was seen; its folder will be read again then.
+	held _sys_stat_file file
+	node _ref_mut (_os_fs_node watch at)
+	node.device = held.device
+	node.number = held.number
+	node.modified = held.modified
+	if isFolder
+		_os_fs_watch_fill:pass watch:mut at since queue:mut
+
+// Reads a new folder. What has happened there since the moment is news.
+fn:safe _os_fs_watch_fill watch(_os_fs_Watch):mut at(int) since(int) queue(list<_os_fs_Change>):mut
+	node _ref_mut (_os_fs_node watch at)
+	node.readAt = _os_fs_watch_moment
+	nothing(list<_os_fs_Entry>) []
+	entries _os_fs_watch_list:pass watch at or nothing
+	path _os_fs_watch_path watch at
+	for entry:ref in entries
+		found _os_fs_watch_look watch at entry.name
+		if found.mode == 0
+			next
+		if since != _WATCH_NO_NEWS
+			inner _os_fs_watch_under path entry.name
+			if found.born >= since
+				_os_fs_watch_tell queue:mut inner "created"
+			_os_fs_watch_tell_written queue:mut inner found since
+		_os_fs_watch_take:pass watch:mut at entry.name found since queue:mut
+
+fn _os_fs_watch_look watch(_os_fs_Watch):ref folder(int) name(str):ref -> _sys_Stat
+	named _os_path name
+	ret _sys_stat (_ref (_os_fs_node watch folder)).file named.items.data false
+
+// An empty file that has just been made has not been written yet.
+fn _os_fs_watch_tell_written queue(list<_os_fs_Change>):mut path(str):ref found(_sys_Stat) since(int)
+	if !(_os_fs_is found.mode _os_fs_FILE) or found.modified < since
+		ret
+	if found.size > 0 or found.born < since
+		_os_fs_watch_tell queue:mut path "modified"
+
+// A name that is no text cannot be told, and one with other signs in it would be that of another file. So there is only
+// the news that something has happened.
+fn _os_fs_watch_tell queue(list<_os_fs_Change>):mut name(str):ref kind(str)
+	if _os_fs_is_text name
+		queue add (_os_fs_Change (name clone) (kind clone))
+	else
+		queue add (_os_fs_Change "" "overflow")
+
+// Adds what has happened to the queue; false when the time ran out with nothing. `until` is a moment, zero for as long
+// as it takes.
+fn:safe:cut _os_fs_watch_wait watch(_os_fs_Watch):mut path(str):ref until(int) queue(list<_os_fs_Change>):mut -> bool
+	before queue.len
+	loop
+		if watch.isGone
+			fail _os_error path _os_fs_NOTHING
+		if _os_fs_watch_hear watch:mut
+			_os_fs_watch_compare:pass watch:mut queue:mut
+			if queue.len > before
+				ret true
+			next
+		if !(_os_wait_ready watch.file until)
+			ret false
+
+// Finds out what has happened: first what has come, gone and got another name, then what has been written.
+fn:safe _os_fs_watch_compare watch(_os_fs_Watch):mut queue(list<_os_fs_Change>):mut
+	lost(list<int>) []
+	came(list<_os_fs_Arrival>) []
+	_os_fs_watch_read:pass watch:mut lost:mut came:mut
+	if _os_fs_watch_is_half watch lost came
+		// Something has gone from one folder to another, and the news about the other one are a moment late.
+		_os_poll (_os_wait_number watch.file) false 2
+		if _os_fs_watch_hear watch:mut
+			_os_fs_watch_read:pass watch:mut lost:mut came:mut
+	gone _os_fs_watch_gone lost came
+	_os_fs_watch_tell_lost watch gone came queue:mut
+	for one:ref in came
+		if !(_os_fs_watch_is_gone watch gone one.folder)
+			_os_fs_watch_tell_came:pass watch:mut one gone queue:mut
+	for at in gone.to_list
+		_os_fs_watch_let_go watch:mut at
+	_os_fs_watch_tell_files watch:mut queue:mut
+
+// Reads the folders that there are news about, each one once: what comes later is for the next time.
+fn:safe _os_fs_watch_read watch(_os_fs_Watch):mut lost(list<int>):mut came(list<_os_fs_Arrival>):mut
+	each 0
+	while each < watch.told.len
+		at _load (_at watch.told.data each)
+		each += 1
+		node _ref_mut (_os_fs_node watch at)
+		if !node.isFolder or node.isRead
+			next
+		node.isRead = true
+		if at == 0 and (_and node.news _WATCH_ENDED) != 0
+			watch.isGone = true
+		_os_fs_watch_read_one:pass watch:mut at lost:mut came:mut
+	// One file may have come under two names, and only one of them is the new one of its old name.
+	taken(set<int>)
+	for one:ref in came
+		taken add one.was
+	for one:mut in came
+		if one.was < 0
+			was _os_fs_watch_find watch lost one.found
+			if was >= 0 and (taken add was)
+				one.was = was
+
+fn:safe _os_fs_watch_read_one watch(_os_fs_Watch):mut at(int) lost(list<int>):mut came(list<_os_fs_Arrival>):mut
+	node _ref_mut (_os_fs_node watch at)
+	node.since = node.readAt
+	readAt _os_fs_watch_moment
+	stays(set<str>)
+	entries(list<_os_fs_Entry>) []
+	match _os_fs_watch_list:pass watch at
+		some all -> entries = all:own
+		none
+			node.news = 0
+			ret
+	node.readAt = readAt
+	node.news = 0
+	for entry:ref in entries
+		found _os_fs_watch_look watch at entry.name
+		if found.mode == 0
+			next
+		known node.inner get entry.name or -1
+		if known >= 0
+			old _ref (_os_fs_node watch known)
+			if old.number == found.number and old.device == found.device
+				stays add (entry.name clone)
+				next
+		came add (_os_fs_Arrival at (entry.name clone) found (-1))
+	for name in node.inner.keys
+		if !(stays has name)
+			lost add (node.inner remove name or 0)
+
+// Where what has been found was before.
+fn _os_fs_watch_find watch(_os_fs_Watch):ref lost(list<int>):ref found(_sys_Stat) -> int
+	for at in lost
+		node _ref (_os_fs_node watch at)
+		if node.number == found.number and node.device == found.device
+			ret at
+	ret -1
+
+// Whether something has gone nobody knows where, or has come from there.
+fn _os_fs_watch_is_half watch(_os_fs_Watch):ref lost(list<int>):ref came(list<_os_fs_Arrival>):ref -> bool
+	known 0
+	for one:ref in came
+		if one.was >= 0
+			known += 1
+		elif one.found.born < (_ref (_os_fs_node watch one.folder)).since
+			ret true
+	ret known < lost.len
+
+// What is not found anywhere else.
+fn _os_fs_watch_gone lost(list<int>):ref came(list<_os_fs_Arrival>):ref -> set<int>
+	gone(set<int>)
+	for at in lost
+		gone add at
+	for one:ref in came
+		gone del one.was
+	ret gone
+
+// Whether a folder or one above it is gone: nothing in it is worth telling.
+fn _os_fs_watch_is_gone watch(_os_fs_Watch):ref gone(set<int>):ref folder(int) -> bool
+	each folder
+	while each >= 0
+		if gone has each
+			ret true
+		each = (_ref (_os_fs_node watch each)).above
+	ret false
+
+// The file whose place a new one has taken; below zero when there was none.
+fn _os_fs_watch_replaced watch(_os_fs_Watch):ref one(_os_fs_Arrival):ref gone(set<int>):ref -> int
+	for at in gone
+		node _ref (_os_fs_node watch at)
+		if node.above == one.folder and node.name == one.name and !node.isFolder and !(_os_fs_is one.found.mode _os_fs_FOLDER)
+			ret at
+	ret -1
+
+// What has gone and left its place empty, the inner ones first.
+fn _os_fs_watch_tell_lost watch(_os_fs_Watch):ref gone(set<int>):ref came(list<_os_fs_Arrival>):ref queue(list<_os_fs_Change>):mut
+	left gone clone
+	deepest 0
+	for one:ref in came
+		left del (_os_fs_watch_replaced watch one gone)
+	for at in left
+		deepest = deepest max (_os_fs_watch_depth watch at)
+	while deepest > 0
+		for at in left
+			if (_os_fs_watch_depth watch at) == deepest
+				_os_fs_watch_tell_gone watch at queue:mut
+		deepest -= 1
+
+// A folder that has only left the root still has all that was in it.
+fn _os_fs_watch_tell_gone watch(_os_fs_Watch):ref at(int) queue(list<_os_fs_Change>):mut
+	node _ref (_os_fs_node watch at)
+	if (_and node.news _WATCH_ENDED) != 0
+		for inner in node.inner.values
+			_os_fs_watch_tell_gone watch inner queue:mut
+	_os_fs_watch_tell queue:mut (_os_fs_watch_path watch at) "removed"
+
+fn:safe _os_fs_watch_tell_came watch(_os_fs_Watch):mut one(_os_fs_Arrival):ref gone(set<int>):ref queue(list<_os_fs_Change>):mut
+	path _os_fs_watch_under (_os_fs_watch_path watch one.folder) one.name
+	if one.was >= 0
+		_os_fs_watch_tell queue:mut (_os_fs_watch_path watch one.was) "renamed_from"
+		_os_fs_watch_tell queue:mut path "renamed_to"
+		node _ref_mut (_os_fs_node watch one.was)
+		node.above = one.folder
+		node.name = one.name clone
+		(_ref_mut (_os_fs_node watch one.folder)).inner set (one.name clone) one.was
+		ret
+	since (_ref (_os_fs_node watch one.folder)).since
+	if (_os_fs_watch_replaced watch one gone) >= 0
+		_os_fs_watch_tell queue:mut path "modified"
+	else
+		_os_fs_watch_tell queue:mut path "created"
+		_os_fs_watch_tell_written queue:mut path one.found since
+	// In a folder that has come from elsewhere only that is news what has happened since then.
+	from _WATCH_ALL_NEW
+	if one.found.born < since
+		from = one.found.changed max since
+	_os_fs_watch_take:pass watch:mut one.folder one.name one.found from queue:mut
+
+// What is gone is not held any more, with all that is in it.
+fn _os_fs_watch_let_go watch(_os_fs_Watch):mut at(int)
+	node _ref_mut (_os_fs_node watch at)
+	inner node.inner.values
+	node.inner clear
+	for one in inner
+		_os_fs_watch_let_go watch:mut one
+	if node.file >= 0
+		close node.file
+	node.file = -1
+	node.number = 0
+	node.news = 0
+	watch.spare add at
+
+fn _os_fs_watch_tell_files watch(_os_fs_Watch):mut queue(list<_os_fs_Change>):mut
+	later(list<int>) []
+	for at in watch.told
+		node _ref_mut (_os_fs_node watch at)
+		if node.isFolder
+			node.isRead = false
+			if node.news != 0
+				later add at
+			next
+		news node.news
+		node.news = 0
+		if news == 0
+			next
+		// New permissions are no change, but a new time of writing is one, as after `touch`.
+		found _sys_stat_file node.file
+		if (_and news _WATCH_WRITTEN) != 0 or found.modified != node.modified
+			_os_fs_watch_tell queue:mut (_os_fs_watch_path watch at) "modified"
+		node.modified = found.modified
+	watch.told = later:own
+
+fn _os_fs_watch_close watch(_os_fs_Watch):mut
+	if _is_null watch.file
+		ret
+	_os_wait_close watch.file
+	watch.file = _null<u8>
+	for node:ref in watch.nodes
+		if node.file >= 0
+			close node.file

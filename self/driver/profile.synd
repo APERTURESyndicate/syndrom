@@ -1,0 +1,279 @@
+// What `synd profile` shows. A profiled program counts in a file: std/core/_profile.synd writes the same words.
+use std/json
+use std/text as strings
+use diag
+use driver/bytes
+use sema/program as p
+use table
+
+WORD:const 8
+HEAD_WORDS:const 16
+PLACE_WORDS:const 1900
+BASKETS_AT:const 12
+IS_OVER:const 3
+
+// With fewer calls than this the fifth part of a hundred is a single one.
+ENOUGH_CALLS:const 20
+
+struct:pub:json:copy Share
+	wallNs(int):pub
+	cpuNs(int):pub
+	allocs(int):pub
+	bytes(int):pub
+
+struct:pub:json Block
+	name(str):pub
+	kind(str):pub
+	file(str):pub
+	line(int):pub
+	calls(int):pub
+	// Those that the end of the program has cut off; their time is counted, but not in the three numbers below.
+	unfinished(int):pub
+	// With everything that has run inside, and without the other blocks in it.
+	total(Share):pub
+	own(Share):pub
+	p50Ns(option<int>):pub
+	p95Ns(option<int>):pub
+	maxNs(option<int>):pub
+
+struct:pub Profile
+	// Absent when something has killed the program: nobody has written the sums down.
+	whole(option<Share>):pub
+	// What one measurement costs.
+	probeNs(int):pub
+	blocks(list<Block>):pub
+
+// The file for so many places, before the program has run.
+fn:pub counter_file places(int) -> list<u8>
+	// One more place for what the program measures at its start.
+	count places + 1
+	made(list<u8>) []
+	bytes.put_zeros made:mut WORD
+	bytes.put made:mut count WORD
+	bytes.put_zeros made:mut ((HEAD_WORDS + count * PLACE_WORDS - 2) * WORD)
+	ret made
+
+fn word_at data(list<u8>) at(int) -> int
+	from at * WORD
+	// The highest byte carries the sign.
+	total(int) (data.(from + 7) or 0) to_int:safe or 0
+	if total >= 128
+		total -= 256
+	for step in 1..7
+		total = total * 256 + ((data.(from + 7 - step) or 0) to_int:safe or 0)
+	ret total
+
+fn js_round value(float) -> int
+	ret (value + 0.5).floor.to_int:safe or 0
+
+fn over a(int) b(int) -> float
+	ret a.to_float / (b max 1).to_float
+
+struct:copy Clock
+	// How long a cycle of the counter is, and one of the processor's own time.
+	tickNs(float)
+	cycleNs(float)
+
+fn clock_of data(list<u8>) isWhole(bool) -> Clock
+	tick over (word_at data 13) (word_at data 12)
+	if isWhole
+		tick = ((word_at data 5) - (word_at data 4)).to_float / (((word_at data 3) - (word_at data 2)) max 1).to_float
+	ret Clock tick (tick * (word_at data 10).to_float / ((word_at data 11) max 1).to_float)
+
+fn share clock(Clock) wall(int) cpu(int) allocs(int) size(int) -> Share
+	ret Share (js_round (wall.to_float * clock.tickNs)) (js_round (cpu.to_float * clock.cycleNs)) allocs size
+
+// One task is on one processor at a time; what does not fit is the error of short measurements.
+fn share_at data(list<u8>) clock(Clock) at(int) -> Share
+	found share clock (word_at data at) (word_at data (at + 1)) (word_at data (at + 2)) (word_at data (at + 3))
+	found.cpuNs = (found.cpuNs max 0) min found.wallNs
+	ret found
+
+// `_basket_of` the other way round.
+fn middle_of basket(int) -> float
+	if basket < 32
+		ret basket.to_float
+	width(float) 0.5
+	for _ in 1..(basket / 32)
+		width = width * 2.0
+	ret (32 + basket % 32).to_float * width + width / 2.0
+
+fn percentile data(list<u8>) place(int) count(int) part(float) -> float
+	left (count.to_float * part).ceil.to_int:safe or 0
+	for basket in 0..(PLACE_WORDS - BASKETS_AT - 1)
+		left -= word_at data (place + BASKETS_AT + basket)
+		if left <= 0
+			ret middle_of basket
+	ret 1e300
+
+fn time_of data(list<u8>) clock(Clock) place(int) part(float) -> option<int>
+	ended word_at data (place + 1)
+	if ended < ENOUGH_CALLS
+		ret none
+	longest (word_at data (place + 2)).to_float
+	ret some (js_round (((percentile data place ended part) min longest) * clock.tickNs))
+
+fn block_of data(list<u8>) clock(Clock) place(p.ProfilePlace) from(int) files(diag.Files) -> Block
+	kind "block"
+	if place.isFn
+		kind = "fn"
+	calls word_at data from
+	ended word_at data (from + 1)
+	longest(option<int>) none
+	if ended > 0
+		longest = some (js_round ((word_at data (from + 2)).to_float * clock.tickNs))
+	made Block
+		name place.name clone
+		kind kind
+		file (table.at files.names place.span.file) clone
+		line place.span.line
+		calls calls
+		unfinished calls - ended
+		total share_at data clock (from + 4)
+		own share_at data clock (from + 8)
+		p50Ns time_of data clock from 0.5
+		p95Ns time_of data clock from 0.95
+		maxNs longest
+	ret made
+
+// None when the program has not come to its first line.
+fn:pub read data(list<u8>) places(list<p.ProfilePlace>) files(diag.Files) -> option<Profile>
+	stage word_at data 0
+	if stage == 0
+		ret none
+	clock clock_of data (stage == IS_OVER)
+	blocks(list<Block>) []
+	for at, place:ref in places
+		blocks add (block_of data clock place (HEAD_WORDS + at * PLACE_WORDS) files)
+	whole(option<Share>) none
+	if stage == IS_OVER
+		whole = some (share clock ((word_at data 3) - (word_at data 2)) (word_at data 6) (word_at data 7) (word_at data 8))
+	ret some (Profile whole (js_round ((word_at data 9).to_float * clock.tickNs)) blocks:own)
+
+struct:json Report
+	program(str)
+	exitCode(int)
+	isWhole(bool)
+	whole(option<Share>)
+	probeNs(int)
+	blocks(list<Block>)
+
+fn:pub:safe to_text it(Profile) program(str) exitCode(int) -> str
+	report Report (program clone) exitCode it.whole.is_some it.whole it.probeNs (it.blocks clone)
+	whole json.parse:pass:safe (to_json:pass:safe report)
+	ret "{json.pretty:pass:safe whole}\n"
+
+// ---- The table ----
+
+fn show_count count(int) -> str
+	digits "{count}"
+	out ""
+	for at, digit in digits
+		if at > 0 and (digits.bytes - at) % 3 == 0
+			out add " "
+		out add digit
+	ret out
+
+fn show_in value(int) step(float) from(float) names(str) smallest(str) -> str
+	size from
+	for name:ref in names split " "
+		if value.to_float >= size
+			scaled value.to_float / size
+			digits 0
+			if scaled < 10.0
+				digits = 2
+			elif scaled < 100.0
+				digits = 1
+			ret "{format_float scaled digits} {name}"
+		size = size / step
+	ret "{value} {smallest}"
+
+fn show_time ns(int) -> str
+	ret show_in ns 1000.0 1000000000.0 "s ms µs" "ns"
+
+fn show_bytes size(int) -> str
+	ret show_in size 1024.0 1073741824.0 "GB MB KB" "B"
+
+fn is_within code(int) low(int) high(int) -> bool
+	ret code >= low and code <= high
+
+fn is_wide code(int) -> bool
+	if code < 0x1100
+		ret false
+	letters (is_within code 0x1100 0x115F) or (is_within code 0x2E80 0xA4CF) or (is_within code 0xAC00 0xD7A3) or (is_within code 0xF900 0xFAFF)
+	forms (is_within code 0xFE30 0xFE6F) or (is_within code 0xFF00 0xFF60) or (is_within code 0xFFE0 0xFFE6)
+	ret letters or forms or (is_within code 0x1F300 0x1F64F) or (is_within code 0x1F900 0x1F9FF) or (is_within code 0x20000 0x3FFFD)
+
+// How many columns of a terminal the text takes.
+fn width_of shown(str) -> int
+	total 0
+	for one:ref in strings.graphemes shown
+		total += 1
+		if is_wide (one code 0 or 0)
+			total += 1
+	ret total
+
+TITLES:const "place||calls|total|own|CPU|p50|p95|max|allocations|memory"
+
+fn row_of block(Block) isKnown(bool) -> list<str>
+	parts block.file split "/"
+	row(list<str>) [block.name clone, "{parts.(parts.len - 1) or ""}:{block.line}", show_count block.calls]
+	if !isKnown
+		for _ in 1..8
+			row add "—"
+		ret row
+	for time in [some block.total.wallNs, some block.own.wallNs, some block.total.cpuNs, block.p50Ns, block.p95Ns, block.maxNs]
+		match time
+			some ns -> row add (show_time ns)
+			none -> row add "—"
+	row add (show_count block.total.allocs)
+	row add (show_bytes block.total.bytes)
+	ret row
+
+// The two columns of names go to the left, the numbers to the right.
+fn lines_of rows(list<list<str>>) -> list<str>
+	widths(list<int>) []
+	for at in 0..10
+		widest 0
+		for row:ref in rows
+			widest = widest max (width_of (table.at row at))
+		widths add widest
+	lines(list<str>) []
+	for row:ref in rows
+		cells(list<str>) []
+		for at, cell:ref in row
+			space " " repeat ((table.at widths at) - (width_of cell))
+			if at < 2
+				cells add "{cell}{space}"
+			else
+				cells add "{space}{cell}"
+		lines add ((cells join "  ") trim_end)
+	ret lines
+
+fn:pub show it(Profile) -> str
+	out "profile: the program was stopped from outside, unfinished calls are not counted"
+	match it.whole
+		some sum -> out = "profile: {show_time sum.wallNs}, CPU {show_time sum.cpuNs}, allocations {show_count sum.allocs}, memory {show_bytes sum.bytes}"
+		none -> pass
+	if it.blocks.is_empty
+		ret "{out}\nthe program has neither `profile \"name\"` blocks nor `fn:profile` functions"
+	order(list<tuple<int, int>>) []
+	for at, block:ref in it.blocks
+		order add (-block.total.wallNs, at)
+	order sort
+	rows(list<list<str>>) [TITLES split "|"]
+	cut_(list<str>) []
+	for one in order
+		block table.at it.blocks one.1
+		isKnown block.calls > block.unfinished
+		if it.whole.is_some
+			isKnown = block.calls > 0
+		rows add (row_of block isKnown)
+	for block:ref in it.blocks
+		if block.unfinished > 0
+			cut_ add "{block.name} — {show_count block.unfinished}"
+	out add "\n\n{(lines_of rows) join "\n"}\n\n"
+	if !cut_.is_empty
+		out add "not finished when the program exited: {cut_ join ", "}\n"
+	out add "`own` leaves out the other places inside; p50 and p95 need {ENOUGH_CALLS} calls; each measurement costs about {show_time it.probeNs}"
+	ret out

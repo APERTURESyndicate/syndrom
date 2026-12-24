@@ -1,0 +1,593 @@
+// Sound: effects from memory, music from the disk, buses and voices. The mixer is in core/_mix.synd, the formats are in
+// core/_wav.synd and core/_vorbis.synd, the device is in os/audio_win64.synd.
+use std/log
+
+_AUDIO_DEVICE:const 0
+// As if the computer had no device, for the tests of this module.
+_AUDIO_ABSENT:const 1
+// Nobody hears it, though the time goes on: so it is in tests.
+_AUDIO_SILENT:const 2
+// The time goes on only by hand: for the tests of this module too.
+_AUDIO_BY_HAND:const 3
+
+// After so many seconds of silence the device is let go.
+_AUDIO_REST:const 5
+
+struct:racy _Audio
+	mixer(ptr<_mix_Mixer>)
+	mode(int)
+	hasThreads(bool)
+	// What the threads that mix and that decode wait for.
+	bell(ptr<u8>)
+	call(ptr<u8>)
+	// 0 - nobody knows, 1 - the device is open, 2 - it could not be opened.
+	output(int)
+	// What it answered, until somebody has been told.
+	trouble(int)
+	reason(int)
+	// How many wait for the answer of the device and will tell of it themselves.
+	askers(int)
+	// The device in use; whether another one has taken its place.
+	mark(int)
+	isMoved(int)
+	isAsleep(int)
+	latency(int)
+	errors(ptr<chan<Error>>)
+
+// The sound system of the program; it is made when it is needed first and lives as long as the program.
+fn _audio -> ptr<_Audio>
+	place _word _AUDIO
+	word _atomic_load place
+	if word == 0
+		_lock (_word _AUDIO_LOCK)
+		word = _atomic_load place
+		if word == 0
+			mode _AUDIO_DEVICE
+			match _os_env "SYNDROM_TEST"
+				some _ -> mode = _AUDIO_SILENT
+				none -> pass
+			made _new (_Audio _mix_new mode false _os_audio_bell _os_audio_bell 0 0 0 0 0 0 0 30 (_null<chan<Error>>))
+			word = _bit_cast<int, ptr<_Audio>> made
+			_atomic_store place word
+		_unlock (_word _AUDIO_LOCK)
+	ret _bit_cast<ptr<_Audio>, int> word
+
+fn _audio_start place(ptr<_Audio>)
+	one _ref_mut place
+	if one.hasThreads or one.mode == _AUDIO_BY_HAND
+		ret
+	// Before the lock is taken: until there are threads, locks do nothing.
+	_audio_have_threads
+	_lock (_word _AUDIO_LOCK)
+	if !one.hasThreads
+		one.hasThreads = true
+		_os_thread_start (_new<func<unit>> (fn => _audio_mix_on place))
+		_os_thread_start (_new<func<unit>> (fn => _audio_look_after place))
+	_unlock (_word _AUDIO_LOCK)
+
+fn _audio_have_threads
+	if !_has_threads
+		_store (_word _THREADS) 1
+		_os_timers_exact
+
+// ---- The thread that mixes ----
+
+_AUDIO_SPARE:const 9600
+
+fn _audio_mix_on place(ptr<_Audio>)
+	_os_fiber_guard
+	_os_audio_enter
+	_os_audio_hurry
+	one _ref_mut place
+	mixer _ref_mut one.mixer
+	device _os_audio_nothing
+	spare _audio_zeros<f32> (_AUDIO_SPARE * 2)
+	if one.mode == _AUDIO_SILENT
+		_atomic_store (_addr one.output) 1
+	silence 0
+	last _os_now
+	retry 0
+	loop
+		if !mixer._is_idle
+			silence = 0
+		if silence > mixer.rate * _AUDIO_REST
+			if device._is_open
+				device._stop
+			_atomic_store (_addr one.isAsleep) 1
+			// The bell may still ring for what the device has asked before it was stopped.
+			while mixer._is_idle and (_atomic_load (_addr one.output)) != 0
+				drop (_os_audio_wait one.bell -1)
+			_atomic_store (_addr one.isAsleep) 0
+			// Meanwhile another device may have become the current one.
+			if device._is_open and (_os_audio_default_mark != device.mark or device._start < 0)
+				device._close
+			silence = 0
+			retry = 0
+			last = _os_now
+			_os_audio_ring one.call
+			next
+		if !device._is_open and one.mode <= _AUDIO_ABSENT
+			if (_atomic_load (_addr one.output)) == 0 or _os_now >= retry
+				_audio_open one:mut device:mut
+				last = _os_now
+				retry = last + 1000000000
+				next
+		if device._is_open
+			if (_atomic_put (_addr one.isMoved) 0) != 0
+				device._close
+				retry = 0
+				next
+			frames _audio_pour mixer:mut device:mut one.bell
+			if frames < 0
+				// The device is gone; the current one is looked for a little later.
+				device._close
+				last = _os_now
+				retry = last + 50000000
+			else
+				silence += frames
+		else
+			drop (_os_audio_wait one.bell 10)
+			now _os_now
+			frames ((now - last) / 1000 * mixer.rate / 1000000) min _AUDIO_SPARE
+			mixer._render spare.data frames
+			silence += frames
+			last += frames * 1000000000 / mixer.rate
+			if now - last > 200000000
+				last = now
+		if mixer.isHungry or (_atomic_load (_addr mixer.ends)) != 0
+			mixer.isHungry = false
+			_os_audio_ring one.call
+
+fn _audio_open one(_Audio):mut device(_os_audio_Device):mut
+	code _OS_AUDIO_ABSENT
+	if one.mode == _AUDIO_DEVICE
+		code = device._open one.bell one.latency
+	if code >= 0
+		// Silence comes first, so that the first event finds the buffer full.
+		data device._borrow device.room
+		if !(_is_null data)
+			_zero_mem data (device.room * 2)
+			drop (device._give_back device.room)
+		code = device._start
+		if code < 0
+			device._close
+	if code < 0
+		one.reason = _cast<int, i32> code
+		isTold (_atomic_load (_addr one.askers)) > 0
+		if (_atomic_put (_addr one.output) 2) != 2 and !isTold
+			_atomic_store (_addr one.trouble) one.reason
+			_os_audio_ring one.call
+		ret
+	mixer _ref_mut one.mixer
+	mixer.rate = device.rate
+	one.mark = device.mark
+	_atomic_store (_addr one.isMoved) 0
+	_atomic_store (_addr one.output) 1
+	_os_audio_ring one.call
+
+// Fills the free part of the buffer of the device once it asks for more. Returns how many frames, below zero when it
+// does not answer.
+fn _audio_pour mixer(_mix_Mixer):mut device(_os_audio_Device):mut bell(ptr<u8>) -> int
+	if !(_os_audio_wait bell 2000)
+		ret -1
+	room device._free_room
+	if room <= 0
+		ret room
+	data device._borrow room
+	if _is_null data
+		ret -1
+	mixer._render data room
+	if (device._give_back room) < 0
+		ret -1
+	ret room
+
+// ---- The thread that decodes ----
+
+fn _audio_look_after place(ptr<_Audio>)
+	_os_fiber_guard
+	_os_audio_enter
+	one _ref_mut place
+	mixer _ref_mut one.mixer
+	hasStreams false
+	looked 0
+	loop
+		isPlaying one.mode == _AUDIO_DEVICE and (_atomic_load (_addr one.output)) == 1 and (_atomic_load (_addr one.isAsleep)) == 0
+		ms -1
+		if hasStreams
+			ms = 40
+		elif isPlaying
+			ms = 500
+		drop (_os_audio_wait one.call ms)
+		hasStreams = _audio_tend one mixer:mut
+		code _atomic_put (_addr one.trouble) 0
+		if code != 0
+			_audio_tell one (_os_audio_error (_cast<i32, int> code))
+		now _os_now
+		if isPlaying and now - looked > 500000000
+			looked = now
+			mark _os_audio_default_mark
+			if mark != 0 and mark != one.mark
+				_atomic_store (_addr one.isMoved) 1
+				_os_audio_ring one.bell
+
+fn _audio_tend one(_Audio):ref mixer(_mix_Mixer):mut -> bool
+	wrongs(list<Error>) []
+	hasStreams mixer._tend wrongs:mut
+	for wrong in wrongs
+		_audio_tell one wrong
+	ret hasStreams
+
+// To whoever listens to `audio.error`, or to the log when nobody does.
+fn _audio_tell one(_Audio):ref wrong(Error):ref
+	word _atomic_load (_ptr_cast<int, ptr<chan<Error>>> (_addr one.errors))
+	if word != 0
+		mail _ref (_bit_cast<ptr<chan<Error>>, int> word)
+		if (mail.try_send:safe (wrong clone)).is_ok
+			ret
+	log.err "sound: {wrong}"
+
+// Troubles of the sound system come here once the program has asked for them; until then they go to the log.
+fn:pub error -> chan<Error>
+	drop _here
+	place _audio
+	one _ref_mut place
+	_audio_have_threads
+	_lock (_word _AUDIO_LOCK)
+	word _ptr_cast<int, ptr<chan<Error>>> (_addr one.errors)
+	if (_load word) == 0
+		_atomic_store word (_bit_cast<int, ptr<chan<Error>>> (_new (chan<Error> 64)))
+		// Whoever waits for the channel may be woken at any time, so this is never a deadlock.
+		drop (_atomic_add (_word _BUSY) 1)
+	_unlock (_word _AUDIO_LOCK)
+	ret (_ref one.errors) clone
+
+// How many milliseconds of sound wait in the device: fewer answer sooner, more survive a busy computer better.
+fn:pub latency ms(int)<10..500>
+	one _ref_mut _audio
+	one.latency = ms
+	// The device is opened anew.
+	if (_atomic_load (_addr one.output)) == 1
+		_atomic_store (_addr one.isMoved) 1
+
+// ---- Sounds ----
+
+// A sound that is in memory whole. Copies share it.
+struct:pub Sound
+	core(shared<_audio_Source>)
+
+// Music that is read from the disk while it plays.
+struct:pub Stream
+	core(shared<_audio_Source>)
+
+impl Clone for Sound
+	fn clone self:ref -> Sound
+		ret Sound (self.core clone)
+
+impl Clone for Stream
+	fn clone self:ref -> Stream
+		ret Stream (self.core clone)
+
+impl Send for Sound
+impl Sync for Sound
+impl Send for Stream
+impl Sync for Stream
+
+fn _audio_nothing -> shared<_audio_Source>
+	ret shared<_audio_Source>.new (_audio_Source [] 1 48000 0 (_null<u8>) 0 "")
+
+fn:inline _audio_of core(shared<_audio_Source>):ref -> ptr<_audio_Source>
+	ret _addr (_ref core.data).value
+
+// A sound without a single sample: whoever plays it hears nothing.
+fn:pub empty -> Sound
+	ret Sound _audio_nothing
+
+fn:pub empty_stream -> Stream
+	ret Stream _audio_nothing
+
+// Reads a WAV or Ogg Vorbis file whole.
+fn:pub:safe:cut load path(str):ref -> Sound
+	ret _blocking<result<Sound, Error>>:pass (fn => _audio_load:safe path)
+
+fn:safe _audio_load path(str):ref -> Sound
+	file _os_io_open:pass path 0x80000000 3
+	defer
+		drop (_os_io_close:safe file path)
+	size _os_io_size:pass file path
+	match _audio_whole:safe (_audio_window file size)
+		ok whole -> ret _audio_sound whole
+		err wrong -> fail _audio_about path wrong
+
+// The same for a file that is in memory already.
+fn:pub:safe decode data(buf<u8>):ref -> Sound
+	ret _audio_sound (_audio_whole:pass (_audio_bytes data.to_list))
+
+// Channels lie one after another in memory.
+fn _audio_sound whole(_audio_Whole):ref -> Sound
+	side whole.channels
+	frames whole.samples.len / side
+	planes _audio_zeros<f32> (frames * side)
+	at 0
+	while at < frames
+		_store (_at planes.data at) (_load (_at whole.samples.data (at * side)))
+		if side == 2
+			_store (_at planes.data (frames + at)) (_load (_at whole.samples.data (at * 2 + 1)))
+		at += 1
+	ret Sound (shared<_audio_Source>.new (_audio_Source planes:own side whole.rate frames (_null<u8>) 0 ""))
+
+// Opens a WAV or Ogg Vorbis file; it stays open while the stream or a voice of it lives.
+fn:pub:safe:cut stream path(str):ref -> Stream
+	ret _blocking<result<Stream, Error>>:pass (fn => _audio_stream:safe path)
+
+fn:safe _audio_stream path(str):ref -> Stream
+	file _os_io_open:pass path 0x80000000 3
+	source _audio_Source [] 1 48000 0 file 0 (path clone)
+	source.size = _os_io_size:pass file path
+	match _audio_track:safe (_audio_window file source.size)
+		ok track
+			source.channels = track.channels
+			source.rate = track.rate
+		err wrong -> fail _audio_about path wrong
+	ret Stream (shared<_audio_Source>.new source:own)
+
+impl Sound
+	fn:pub length self:ref -> duration
+		source _ref (_audio_of self.core)
+		ret duration (source.frames * 1000000000 / source.rate)
+
+// ---- Voices ----
+
+// One sounding of a sound. The sound goes on without its handle: `voice.stop` ends it.
+struct:pub Voice
+	at(int)
+
+impl Send for Voice
+impl Sync for Voice
+
+impl Drop for Voice
+	fn drop self:mut
+		if self.at >= 0
+			(_ref (_ref _audio).mixer)._let_voice self.at
+
+fn:safe _audio_begin core(shared<_audio_Source>):ref volume(float) pitch(float) bus(str):ref isLoop(bool) -> Voice
+	source _ref (_audio_of core)
+	isStream !(_is_null source.file)
+	if source.frames == 0 and !isStream
+		ret Voice -1
+	place _audio
+	one _ref_mut place
+	mixer _ref_mut one.mixer
+	_audio_start place
+	number _audio_bus bus
+	if number < 0
+		fail Error.Range "there are already {_MIX_BUSES} sound buses, no room for `{bus}`"
+	at mixer._take_voice
+	if at < 0
+		fail Error.Range "{_MIX_VOICES} voices are already playing, no room for a new one"
+	voice _ref_mut (mixer._voice at)
+	voice.source = some (core clone)
+	voice.rate = source.rate
+	voice.frames = source.frames
+	voice.isLoop = isLoop
+	voice.bus = number
+	voice.volume = _mix_wish volume 0
+	voice.said = _bit_cast<int, float> volume
+	voice.pitch = _bit_cast<int, float> pitch
+	if isStream
+		voice.ring = _mix_ring source.channels source.rate
+		ring _ref voice.ring
+		voice.left = ring.data
+		voice.right = _at ring.data (ring.room * (source.channels - 1))
+	else
+		voice.left = source.data.data
+		voice.right = _at source.data.data (source.frames * (source.channels - 1))
+	mixer._begin_voice at
+	_os_audio_ring one.bell
+	if isStream
+		_os_audio_ring one.call
+	ret Voice at
+
+// Never waits. What has gone wrong is told to `audio.error`, and the voice is silent.
+fn _audio_begin_anyhow core(shared<_audio_Source>):ref volume(float) pitch(float) bus(str):ref isLoop(bool) -> Voice
+	match _audio_begin:safe core volume pitch bus isLoop
+		ok voice -> ret voice:own
+		err wrong
+			_audio_tell (_ref _audio) wrong
+			ret Voice -1
+
+// Begins once it is known that there is a device to play on.
+fn:safe:cut _audio_begin_surely core(shared<_audio_Source>):ref volume(float) pitch(float) bus(str):ref isLoop(bool) -> Voice
+	source _ref (_audio_of core)
+	if source.frames > 0 or !(_is_null source.file)
+		place _audio
+		one _ref_mut place
+		if one.mode <= _AUDIO_ABSENT
+			output _addr one.output
+			askers _addr one.askers
+			drop (_atomic_add askers 1)
+			defer
+				drop (_atomic_add askers -1)
+			// If it could not be opened before, it may be there now.
+			drop (_atomic_swap output 2 0)
+			_audio_start place
+			_os_audio_ring one.bell
+			while (_atomic_load output) == 0
+				_pause 1000000 (_null<u8>)
+			if (_atomic_load output) == 2
+				fail _os_audio_error (_cast<i32, int> one.reason)
+	ret _audio_begin:pass core volume pitch bus isLoop
+
+// Plays a sound from its beginning; `pitch` 2.0 is twice as fast and an octave higher.
+fn:pub:track play sound(Sound):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "sfx" -> Voice
+	_audio_test_bus bus
+	ret _audio_begin_anyhow sound.core volume pitch bus false
+
+fn:pub:track play stream(Stream):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "music" -> Voice
+	_audio_test_bus bus
+	ret _audio_begin_anyhow stream.core volume pitch bus false
+
+fn:pub:safe:cut:track play sound(Sound):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "sfx" -> Voice
+	_audio_test_bus bus
+	ret _audio_begin_surely:pass sound.core volume pitch bus false
+
+fn:pub:safe:cut:track play stream(Stream):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "music" -> Voice
+	_audio_test_bus bus
+	ret _audio_begin_surely:pass stream.core volume pitch bus false
+
+// The same again and again without a gap, until it is stopped.
+fn:pub:track loop sound(Sound):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "sfx" -> Voice
+	_audio_test_bus bus
+	ret _audio_begin_anyhow sound.core volume pitch bus true
+
+fn:pub:track loop stream(Stream):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "music" -> Voice
+	_audio_test_bus bus
+	ret _audio_begin_anyhow stream.core volume pitch bus true
+
+fn:pub:safe:cut:track loop sound(Sound):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "sfx" -> Voice
+	_audio_test_bus bus
+	ret _audio_begin_surely:pass sound.core volume pitch bus true
+
+fn:pub:safe:cut:track loop stream(Stream):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "music" -> Voice
+	_audio_test_bus bus
+	ret _audio_begin_surely:pass stream.core volume pitch bus true
+
+fn _audio_ms time(duration) -> int
+	ret time.ns / 1000000
+
+// A handle of nothing answers as a voice that is over.
+impl Voice
+	fn:inline _core self:ref -> ptr<_mix_Voice>
+		ret (_ref (_ref _audio).mixer)._voice self.at
+
+	fn:pub is_playing self:ref -> bool
+		if self.at < 0
+			ret false
+		ret (_atomic_load (_addr (_ref self._core).state)) != _MIX_OVER
+
+	// The volume it has been told to have, even if it is still on the way to it.
+	fn:pub volume self:ref -> float
+		if self.at < 0
+			ret 0.0
+		ret _bit_cast<float, int> (_atomic_load (_addr (_ref self._core).said))
+
+	fn:pub:track volume self:ref value(float)<0.0..1.0>
+		self._fade value 0
+
+	fn:pub pitch self:ref -> float
+		if self.at < 0
+			ret 1.0
+		ret _bit_cast<float, int> (_atomic_load (_addr (_ref self._core).pitch))
+
+	fn:pub:track pitch self:ref value(float)<0.001..1000.0>
+		if self.at >= 0
+			_atomic_store (_addr (_ref self._core).pitch) (_bit_cast<int, float> value)
+
+	// Comes to another volume gradually.
+	fn:pub:track fade self:ref volume(float)<0.0..1.0> ms(int)
+		self._fade volume ms
+
+	fn:pub:track fade self:ref volume(float)<0.0..1.0> time(duration)
+		self._fade volume (_audio_ms time)
+
+	fn:track _fade self:ref volume(float) ms(int)
+		if ms < 0
+			_trap "audio: negative time"
+		if self.at >= 0
+			voice _ref self._core
+			_atomic_store (_addr voice.said) (_bit_cast<int, float> volume)
+			_atomic_store (_addr voice.volume) (_mix_wish volume ms)
+
+	fn:pub pause self:ref
+		if self.at >= 0
+			_atomic_store (_addr (_ref self._core).isPaused) 1
+
+	fn:pub resume self:ref
+		if self.at >= 0
+			_atomic_store (_addr (_ref self._core).isPaused) 0
+
+	fn:pub is_paused self:ref -> bool
+		ret self.is_playing and (_atomic_load (_addr (_ref self._core).isPaused)) != 0
+
+	// Falls silent in `fade` milliseconds and ends.
+	fn:pub:track stop self:ref fade(int) 0
+		self._stop fade
+
+	fn:pub:track stop self:ref fade(duration)
+		self._stop (_audio_ms fade)
+
+	fn:track _stop self:ref ms(int)
+		if ms < 0
+			_trap "audio: negative time"
+		if self.at >= 0
+			_atomic_store (_addr (_ref self._core).ending) ((ms min 0x7FFFFFFF) + 1)
+			_os_audio_ring (_ref _audio).bell
+
+	// Waits for the end of the sound; one that goes round has to be stopped.
+	fn:pub:cut:track wait self:ref
+		if self.at < 0
+			ret
+		voice _ref self._core
+		state _addr voice.state
+		waiter _addr voice.waiter
+		me _here
+		mine _bit_cast<int, ptr<_Task>> me
+		worker _ref_mut _my_worker
+		while (_atomic_load state) != _MIX_OVER
+			_cut_here
+			_hold me
+			if !(_atomic_swap waiter 0 mine)
+				// Another task waits for the same voice.
+				_let_go me
+				_task_sleep 5000000 _place
+				next
+			worker.pending += 1
+			while (_atomic_load state) != _MIX_OVER and !_must_leave
+				_park _place
+			worker.pending -= 1
+			if _atomic_swap waiter mine 0
+				_let_go me
+		_cut_here
+
+// ---- Buses ----
+
+fn:track _audio_test_bus name(str):ref
+	if name == ""
+		_trap "audio: a bus without a name"
+
+fn _audio_bus name(str):ref -> int
+	mixer _ref_mut (_ref _audio).mixer
+	number mixer._find_bus name
+	if number >= 0
+		ret number
+	_lock (_word _AUDIO_LOCK)
+	number = mixer._bus name
+	_unlock (_word _AUDIO_LOCK)
+	ret number
+
+fn _audio_bus_core name(str):ref -> ptr<_mix_Bus>
+	number _audio_bus name
+	if number < 0
+		_trap "audio: too many buses"
+	ret _at (_ref (_ref _audio).mixer).buses number
+
+// The volume of a bus. Everything goes through the bus "master" in the end.
+fn:pub:track bus name(str):ref -> float
+	_audio_test_bus name
+	ret _bit_cast<float, int> (_atomic_load (_addr (_ref (_audio_bus_core name)).said))
+
+fn:pub:track bus name(str):ref volume(float)<0.0..1.0> 1.0
+	_audio_test_bus name
+	one _ref (_audio_bus_core name)
+	_atomic_store (_addr one.said) (_bit_cast<int, float> volume)
+	_atomic_store (_addr one.volume) (_mix_wish volume 0)
+
+fn:pub:track mute name(str):ref isMuted(bool) true
+	_audio_test_bus name
+	value 0
+	if isMuted
+		value = 1
+	_atomic_store (_addr (_ref (_audio_bus_core name)).isMuted) value
+
+fn:pub:track is_muted name(str):ref -> bool
+	_audio_test_bus name
+	ret (_atomic_load (_addr (_ref (_audio_bus_core name)).isMuted)) != 0

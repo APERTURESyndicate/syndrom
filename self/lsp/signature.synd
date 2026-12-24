@@ -1,0 +1,161 @@
+// The call around the cursor: whose it is and which of its arguments is being typed. Arguments stand side by side, so
+// they are counted from the head of the call.
+use check/calls
+use lsp/complete
+use lsp/desk
+use lsp/meaning
+use lsp/positions
+use lsp/probe
+use lsp/words
+use sema/defs as d
+use sema/types as t
+use table
+
+struct:json ParamInfo
+	label(str)
+
+struct:json Signature
+	label(str)
+	documentation(str)
+	parameters(list<ParamInfo>)
+
+struct:json Help
+	signatures(list<Signature>)
+	activeSignature(int)
+	activeParameter(int)
+
+struct Call
+	all(list<Signature>)
+	active(int)
+
+fn of_fn good(desk.Good) it(d.Fn) -> Signature
+	defs(ref d.Defs) good.checked.state.defs
+	params(list<ParamInfo>) []
+	for param:ref in it.params
+		if param.name != "self"
+			params add (ParamInfo (meaning.show_param defs param))
+	ret Signature (meaning.show_signature defs it) (meaning.note_at good it.span) params:own
+
+// A constructor takes its fields one after another.
+fn of_fields good(desk.Good) name(str) adt(int) variant(int) -> Signature
+	defs(ref d.Defs) good.checked.state.defs
+	one(ref d.Adt) d.adt_at defs adt
+	parts(list<str>) [name clone]
+	params(list<ParamInfo>) []
+	for field:ref in (table.at one.variants variant).fields
+		label "{field.name}({d.show defs field.type})"
+		parts add (label clone)
+		params add (ParamInfo label:own)
+	ret Signature (parts join " ") (meaning.note_at good one.span) params:own
+
+fn by_ids good(desk.Good) ids(list<int>) active(int) -> Call
+	all(list<Signature>) []
+	for id in ids
+		all add (of_fn good (d.fn_at good.checked.state.defs id))
+	ret Call all:own active
+
+// Without markers and types: `fs.read:safe`, `parse<int>`.
+fn path_in text(str) -> str
+	at 0
+	while at < text.bytes
+		one(int) text.byte at or 0
+		if one == 58 or one == 60
+			break
+		at += 1
+	ret text.cut 0 at or ""
+
+fn named good(desk.Good) module(int) path(str) active(int) -> option<Call>
+	defs(ref d.Defs) good.checked.state.defs
+	match (complete.path_def defs module path)
+		some id
+			match (d.def_at defs id).kind
+				d.DefKind.Fns set -> ret some (by_ids good (table.at defs.overloads set) active)
+				d.DefKind.Adt adt
+					if !(d.adt_at defs adt).isEnum
+						ret some (Call [(of_fields good path adt 0)] active)
+				_ -> pass
+		none -> pass
+	parts path split "."
+	if parts.len < 2
+		ret none
+	last(str) parts get_clone (parts.len - 1) or ""
+	match (complete.path_def defs module ((parts take (parts.len - 1)) join "."))
+		some id
+			match (d.def_at defs id).kind
+				d.DefKind.Adt adt
+					for at, variant:ref in (d.adt_at defs adt).variants
+						if variant.name == last and (d.adt_at defs adt).isEnum
+							ret some (Call [(of_fields good path adt at)] active)
+				_ -> pass
+		none -> pass
+	ret none
+
+fn method_of good(desk.Good):mut doc(desk.Document) line(int) value(str) name(str) active(int) -> option<Call>
+	look probe.look_at good:mut doc line value
+	match look.type
+		some type
+			ids(list<int>) []
+			here t.deref_type type
+			loop
+				for it:ref in (calls.methods_named good.checked.state:mut here name)
+					ids add it.id
+				if !ids.is_empty or !(t.is_boxed here)
+					break
+				here = t.deref_type (t.arg_at here 0)
+			if ids.is_empty
+				ret none
+			ret some (by_ids good ids active)
+		none -> ret none
+
+fn call_of good(desk.Good):mut doc(desk.Document) line(int) items(list<words.Item>) -> option<Call>
+	source(ref str) doc.text.source
+	module desk.module_of_document good doc
+	texts(list<str>) []
+	for item in items
+		texts add (source.cut item.from item.to or "")
+	// `total sum a b` declares `total`, and the call is the rest.
+	for first in 0..((texts.len - 1) min 1)
+		path path_in (texts.(first) or "")
+		found named good module path (items.len - first - 1)
+		if found.is_some
+			ret found
+		parts path split "."
+		if parts.len > 1
+			value (parts take (parts.len - 1)) join "."
+			one method_of good:mut doc line value (parts.(parts.len - 1) or "") (items.len - first - 1)
+			if one.is_some
+				ret one
+		if first + 1 < items.len
+			one method_of good:mut doc line (texts.(first) or "") (path_in (texts.(first + 1) or "")) (items.len - first - 2)
+			if one.is_some
+				ret one
+	ret none
+
+fn best it(Call) -> int
+	for at, one:ref in it.all
+		if one.parameters.len > it.active
+			ret at
+	ret 0
+
+fn:pub signature good(desk.Good):mut doc(desk.Document) offset(int) -> str
+	typed words.typed_before doc.text offset
+	if typed.isSilent or (desk.module_of_document good doc) < 0
+		ret "null"
+	all(ref list<words.Word>) typed.words
+	line positions.line_of doc.text offset
+	to all.len
+	match all.(all.len - 1)
+		some last
+			if last.to == offset and last.kind != words.WordKind.Open
+				to = all.len - 1
+				// The word that has been begun may be the end of `a.b`.
+				while to > 0 and !(all.(to) or last).hasSpace
+					to -= 1
+		none -> pass
+	while to >= 0
+		found call_of good:mut doc line (words.items_before doc.text.source all to)
+		match found
+			some call -> ret to_json:safe (Help (call.all clone) (best call) call.active) or "null"
+			none -> pass
+		to = words.open_before all to
+	ret "null"

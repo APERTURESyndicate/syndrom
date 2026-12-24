@@ -1,0 +1,243 @@
+use std/synx
+use std/fs
+
+// The canonical JSON of the text or the mistake in it.
+fn read text(str):ref -> str
+	match synx.parse:safe text
+		ok value -> ret synx.to_json value
+		err wrong -> ret "{wrong.code}: {wrong}"
+
+fn records text(str):ref -> str
+	match synx.parse_lines:safe text
+		ok all
+			lines(list<str>) []
+			for one in all
+				lines add (synx.to_json one)
+			ret lines join "\n"
+		err wrong -> ret "{wrong.code}: {wrong}"
+
+test "keys, nesting and casting"
+	assert (read "name APERTURE\nport 3001\nratio -1.5\non true\nnone null\nweird 007\n") == "{{\"name\":\"APERTURE\",\"none\":null,\"on\":true,\"port\":3001,\"ratio\":-1.5,\"weird\":7}}"
+	assert (read "server\n  host localhost\n  tls\n    on false\nlast 1") == "{{\"last\":1,\"server\":{{\"host\":\"localhost\",\"tls\":{{\"on\":false}}}}}}"
+	assert (read "a(string) 5\nb(int) 7\nc(bool) true\nd \"5\"\ne(float) 2") == "{{\"a\":\"5\",\"b\":7,\"c\":true,\"d\":\"5\",\"e\":2.0}}"
+	assert (read "a 1\na 2") == "{{\"a\":2}}"
+	assert (read "") == "{{}}"
+
+test "comments"
+	assert (read "# line\n// more\na 1 # tail\nb 2 // tail\nurl http://x.y/z\n###\nc 3\n###\nd x#y") == "{{\"a\":1,\"b\":2,\"d\":\"x#y\",\"url\":\"http://x.y/z\"}}"
+
+test "lists"
+	assert (read "tags\n  - a\n  - 2\n  - \"3\"") == "{{\"tags\":[\"a\",2,\"3\"]}}"
+	assert (read "users\n  - name Аня\n    age 30\n  - name Bob\n    roles\n      - x\n      - y") == "{{\"users\":[{{\"age\":30,\"name\":\"Аня\"}},{{\"name\":\"Bob\",\"roles\":[\"x\",\"y\"]}}]}}"
+
+test "text on several lines"
+	assert (read "text |\n  one\n  two\nnext_ 1") == "{{\"next_\":1,\"text\":\"one\\ntwo\"}}"
+	assert (read "code |+\n    if a\n      b\nz 1") == "{{\"code\":\"if a\\n  b\",\"z\":1}}"
+
+test "the order of keys is kept"
+	value synx.parse:safe "b 1\na 2\nc 3" or SynxValue.Null
+	assert "{value}" == "{{\"b\":1,\"a\":2,\"c\":3}}"
+	assert (synx.to_text:safe value or "") == "b 1\na 2\nc 3\n"
+
+test "access"
+	value synx.parse:safe "server\n  host localhost\n  ports\n    - 80\n    - 443\nratio 0.5\non true" or SynxValue.Null
+	assert ((value at "server.host" or SynxValue.Null).as_text or "") == "localhost"
+	assert ((value at "server.ports.1" or SynxValue.Null).as_int or 0) == 443
+	assert (value at "server.ports.2").is_none
+	assert (value at "server.nope").is_none
+	assert ((value get "ratio" or SynxValue.Null).as_float or 0.0) == 0.5
+	assert ((value get "on" or SynxValue.Null).as_bool or false)
+	assert (value get "ratio" or SynxValue.Null).as_int.is_none
+	match value at "server.ports"
+		some ports
+			sum 0
+			match ports.as_list
+				some all
+					for one in all
+						sum += one.as_int or 0
+				none -> assert false
+			assert sum == 523
+		none -> assert false
+
+test "a record is read back as text"
+	source "a \"5\"\nb\n  - x\n  - 1\nc\n  d 1.0\n  e null"
+	value synx.parse:safe source or SynxValue.Null
+	text synx.to_text:safe value or "no"
+	assert (synx.parse:safe text or SynxValue.Null) == value
+	value set "bad key" SynxValue.Null
+	assert (synx.to_text:safe value).is_err
+	zero 0.0
+	other synx.parse:safe "a 1" or SynxValue.Null
+	other set "a" (SynxValue.Float (1.0 / zero))
+	assert (synx.to_text:safe other).is_err
+
+test "a key that would read differently is an error"
+	// At the beginning of a file it would be the mark of the byte order.
+	marked synx.parse:safe "a 1" or SynxValue.Null
+	marked set "\u{FEFF}key" SynxValue.Null
+	assert (synx.to_text:safe marked).is_err
+	// Under a record of SYNXL a line with `!` in front is skipped.
+	inner synx.parse:safe "!x 1\ny 2" or SynxValue.Null
+	assert (inner has "!x")
+	record_ synx.parse:safe "a 1" or SynxValue.Null
+	record_ set "b" inner:own
+	assert (synx.parse:safe (synx.to_text:safe record_ or "") or SynxValue.Null) == record_
+	assert (synx.to_lines:safe [(record_ clone)]).is_err
+
+test "active: the environment and the fallback value"
+	// The runner of the tests puts the number of the test here.
+	number env "SYNDROM_TEST" or ""
+	assert (read "!active\nn[type:int]:env:default:-5 SYNDROM_TEST") == "{{\"n\":{number}}}"
+	assert (read "!active\nport[type:int]:env:default:8080 SYNX_TEST_PORT\nhost:env:default:localhost SYNX_TEST_NOPE\nlevel:default info") == "{{\"host\":\"localhost\",\"level\":\"info\",\"port\":8080}}"
+	assert ((read "!active\nurl[required]:env SYNX_TEST_NOPE") has "the key `url` needs a value")
+	assert (read "port:env HOME_NOPE") == "{{\"port\":\"HOME_NOPE\"}}"
+
+test "active: the secret is not visible"
+	changed synx.parse:safe "!active\nkey:secret тайна\nplain 1" or SynxValue.Null
+	changed set "key" (SynxValue.Text "another")
+	assert !("{changed}" has "another")
+	assert (synx.to_text:safe changed or "") == "key [SECRET]\nplain 1\n"
+	value synx.parse:safe "!active\nkey:secret тайна\nplain 1" or SynxValue.Null
+	assert "{value}" == "{{\"key\":\"[SECRET]\",\"plain\":1}}"
+	assert ((value get "key" or SynxValue.Null).as_text or "") == "тайна"
+	wrong read "!active\nkey[max:3]:secret длинная-тайна"
+	assert (wrong starts "Decode: ")
+	assert !(wrong has "тайна")
+
+test "active: constraints"
+	assert (read "!active\nn[type:int, min:1, max:32] 4\nm[enum:dev|prod] dev\ns[pattern:^[a-z]+$] abc") == "{{\"m\":\"dev\",\"n\":4,\"s\":\"abc\"}}"
+	assert ((read "!active\n\nn[type:int, min:1, max:32] 64") starts "Decode: SYNX, line 3: `n`: ")
+	assert ((read "!active\nn[type:int] abc") has "is not int")
+	assert ((read "!active\nm[enum:dev|prod] test") has "one of: dev, prod")
+	assert ((read "!active\ns[pattern:^[a-z]+$] A1") has "does not match the pattern")
+	assert ((read "!active\ns[min:3] ab") has "the length is less than 3")
+	// Nothing taken ten thousand times … ten thousand times.
+	assert (read "!active\ns[pattern:^a(?:(?:(?:(?:){{9999}}){{9999}}){{9999}}){{9999}}$] a") == "{{\"s\":\"a\"}}"
+
+test "active: what is missing is an error, not a skip"
+	assert ((read "!active\na:random 1") has "the marker `:random` on the key `a` is not supported")
+	assert ((read "!active\na:calc 1 + 2") has "is not supported")
+	assert ((read "!active\n!include other.synx\na 1") has "is not supported")
+
+test "limits"
+	deep(list<str>) []
+	for level in 0..200
+		deep add "{" " repeat level}k"
+	assert (synx.parse:safe (deep join "\n")).is_err
+
+test "SYNXB"
+	value synx.parse:safe "a 1\nb\n  - x\n  - y 2.5\nc -9223372036854775808\nd null\ne\n  f true" or SynxValue.Null
+	bytes synx.encode:safe value or ("" to_buf)
+	assert (bytes.0 or 0) == 83
+	assert (bytes.5 or 0) == 1
+	assert (synx.decode:safe bytes or SynxValue.Null) == value
+	drop (bytes set_at:safe 5 2)
+	match synx.decode:safe bytes
+		ok _ -> assert false
+		err wrong -> assert wrong.code == "Version"
+	drop (bytes set_at:safe 5 1)
+	drop (bytes set_at:safe 7 1)
+	assert (synx.decode:safe bytes).is_err
+	assert (synx.decode:safe ("" to_buf)).is_err
+
+test "SYNXL"
+	assert (records "!synxl 1\n!fields id(int); name; note[block]\n1; Аня\n2; \"a;b\"\n  note |\n    раз\n    два\n;\n") == "{{\"id\":1,\"name\":\"Аня\",\"note\":null}}\n{{\"id\":2,\"name\":\"a;b\",\"note\":\"раз\\nдва\"}}\n{{\"id\":null,\"name\":null,\"note\":null}}"
+	assert (records "a; b") == "Decode: SYNXL, line 1: the first line must be `!synxl 1`"
+	assert (records "!synxl 2\n") == "Version: SYNXL, line 1: version 2, but only 1 is known"
+	assert (records "!synxl 1\n!fields a; a\n") == "Decode: SYNXL, line 2: field `a` is named twice"
+	assert ((records "!synxl 1\n!fields a; b\n1; 2\n1\n") starts "Decode: SYNXL, line 4: ")
+
+test "SYNXL: remarks"
+	reader synx.read_lines "!synxl 1\n!fields n(int)[max:5]; b\nx; 1\n9; 2; 3\n  k 1\n"
+	count 0
+	loop
+		match reader.read:safe
+			ok got
+				match got
+					some _ -> count += 1
+					none -> break
+			err _ -> break
+	assert count == 2
+	seen(list<str>) []
+	for note in reader notes
+		seen add "{note.kind} {note.record} {note.line} {note.field}"
+	assert (seen join "|") == "CastFailed 0 3 n|ExtraFields 1 4 |UnknownBlockKey 1 5 k|ConstraintViolation 1 4 n"
+
+test "SYNXL: writing"
+	all(list<SynxValue>) []
+	for text in ["a 1\nb x", "a \"1\"\nb \"5; \"", "a null\nb null", "a 2\nc |+\n  две\n    строки", "c 1.5"]
+		all add (synx.parse:safe text or SynxValue.Null)
+	text synx.to_lines:safe all or ""
+	assert text == "!synxl 1\n!fields a; b\n1; x\n\"1\"; \"5; \"\n;\n!fields a; c[block]\n2\n  c |+\n    две\n      строки\n!fields c\n1.5\n"
+	assert (synx.parse_lines:safe text or []) == all
+	assert (synx.to_lines:safe [SynxValue.Integer 1]).is_err
+
+test "SYNXL: an apostrophe at the start is not closed in the neighbouring field"
+	all(list<SynxValue>) []
+	for text in ["a \"'a\"\nb b'", "a \"'a' x\"\nb '\"'", "a \"'\"\nb '\"a'"]
+		all add (synx.parse:safe text or SynxValue.Null)
+	text synx.to_lines:safe all or ""
+	assert text starts "!synxl 1\n!fields a; b\n\"'a\"; b'\n"
+	assert (synx.parse_lines:safe text or []) == all
+
+fn:safe files
+	value synx.parse:pass:safe "name тест\nlist\n  - 1\n  - 2"
+	save_synx:pass "a.synx" value
+	assert (load_synx:pass "a.synx") == value
+	save_synxb:pass "a.synxb" value
+	assert (load_synxb:pass "a.synxb") == value
+	one synx.parse:pass:safe "id 1\ntext привет"
+	two synx.parse:pass:safe "id 2\ntext |+\n  a\n  b"
+	append_synxl:pass "a.synxl" one
+	append_synxl:pass "a.synxl" one
+	append_synxl:pass "a.synxl" two
+	append_synxl:pass "a.synxl" one
+	all load_synxl:pass "a.synxl"
+	assert all == [one clone, one clone, two, one clone]
+	text read_file:pass "a.synxl"
+	assert (text starts "!synxl 1\n!fields id; text\n1; привет\n1; привет\n!fields id; text[block]\n2\n")
+	// A file whose last line was not finished.
+	write_file:pass "b.synxl" "!synxl 1\n!fields id; text\n1; привет"
+	append_synxl:pass "b.synxl" one
+	assert (load_synxl:pass "b.synxl") == [one clone, one clone]
+
+test:isolated "files"
+	match files:safe
+		ok _ -> pass
+		err wrong
+			print wrong
+			assert false
+
+test:isolated "errors name the file"
+	write_file:safe "bad.synx" "!active\nn[type:int] x"
+		on_fail _
+			assert false
+	match load_synx:safe "bad.synx"
+		ok _ -> assert false
+		err wrong -> assert ("{wrong}" starts "bad.synx: SYNX, line 2: ")
+	match load_synx:safe "nope.synx"
+		ok _ -> assert false
+		err wrong -> assert ("{wrong}" has "nope.synx")
+	assert (load_synxb:safe "bad.synx").is_err
+	match append_synxl:safe "bad.synx" (synx.parse:safe "a 1" or SynxValue.Null)
+		ok _ -> assert false
+		err wrong -> assert ("{wrong}" has "bad.synx: this is not SYNXL 1")
+	assert (read_file:safe "bad.synx" or "") == "!active\nn[type:int] x"
+	value synx.parse:safe "a 1" or SynxValue.Null
+	value set "b c" SynxValue.Null
+	assert (save_synx:safe "bad.synx" value).is_err
+	assert (read_file:safe "bad.synx" or "") == "!active\nn[type:int] x"
+
+test "parse_static asks the computer nothing"
+	value synx.parse_static:pass:safe "name x\ndeps\n  a \"path:../a\"\n  b 0.3\nlist\n  - 1\n"
+	assert ("{synx.to_json value}") == "{{\"deps\":{{\"a\":\"path:../a\",\"b\":0.3}},\"list\":[1],\"name\":\"x\"}}"
+	match synx.parse_static:safe "!active\nport:env PORT"
+		ok _ -> assert false
+		err wrong -> assert (wrong.message starts "this is a static file: markers")
+	match synx.parse_static:safe "a 1\n!include other.synx"
+		ok _ -> assert false
+		err wrong -> assert (wrong.message has "!include")
+	// Without `!active` a marker is a part of nothing.
+	assert (synx.parse_static:safe "a:env HOME").is_ok
+	assert (synx.parse_static:safe "!active\na 1").is_ok
+	assert !(synx.parse_static:safe "!active\na[min:1] 1").is_ok

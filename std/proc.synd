@@ -1,0 +1,420 @@
+// Other programs: started as they are, with a list of arguments, without a shell.
+// The pipes are only ever asked for what they have at the moment, so a task that waits for a program holds no thread, and
+// when it is cancelled, the program is stopped with it.
+
+struct:pub ProcessOptions
+	// The folder the program starts in; empty for the current one.
+	cwd(str):pub
+	// Variables to add or to change.
+	env(map<str, str>):pub
+	unset(list<str>):pub
+	// Start from an empty environment instead of the one of this program.
+	clear_env(bool):pub
+	// What the program reads on its standard input.
+	input(buf<u8>):pub
+	// For `run` the whole time, for a child each call that waits; zero for no limit.
+	timeout(duration):pub
+	max_out(int):pub
+	max_err(int):pub
+
+// Ten minutes and 16 MiB of each stream.
+fn:pub options -> ProcessOptions
+	env(map<str, str>)
+	unset(list<str>) []
+	ret ProcessOptions "" env unset false (_buf_new<u8> 0) (duration 600000000000) 16777216 16777216
+
+struct:pub Output
+	// The exit code of the program; by custom zero means success. Outside of Windows one that was ended by a signal has 128
+	// and the number of the signal.
+	code(int):pub
+	out(str):pub
+	err(str):pub
+	// The same bytes as they came, for output that is no UTF-8.
+	out_bytes(buf<u8>):pub
+	err_bytes(buf<u8>):pub
+
+impl Output
+	// Running a program that then fails is no error of `run`; this makes it one.
+	fn:pub:safe require_success self:ref
+		if self.code != 0
+			said self.err.trim
+			fail Error.Custom "the program exited with code {self.code}: {said}"
+
+// Bytes that are no text become the sign of a lost character.
+fn _proc_text bytes(list<u8>):ref -> str
+	out _str_new bytes.len
+	at 0
+	while at < bytes.len
+		from _at bytes.data at
+		size _utf8_until from (bytes.len - at)
+		out._put from size
+		at += size
+		if at < bytes.len
+			out._put_code 0xFFFD
+			at += 1
+	ret out
+
+// A child process. Dropping it stops the program with everything it has started, unless it was detached.
+struct:pub Child
+	os(_os_proc_Child)
+	program(str)
+	// Read from the standard output and not taken yet.
+	pending(list<u8>)
+	// How much at the start of `pending` is taken already.
+	taken(int)
+	wrong(list<u8>)
+	maxOut(int)
+	maxErr(int)
+	timeoutNs(int)
+	code(int)
+	isDone(bool)
+
+impl Drop for Child
+	fn drop self:mut
+		if !self.isDone and !(_is_null self.os.process) and (_os_proc_code self.os).is_none
+			_os_proc_kill self.os
+		_os_proc_release self.os:mut
+
+// Looking for a program and starting it asks the disk and whoever guards it.
+fn:safe:cut _proc_open program(str):ref args(list<str>):ref settings(ProcessOptions):ref streams(int) -> Child
+	if _has_tasks
+		ret _blocking<result<Child, Error>>:pass (fn => _proc_open_now:safe program args settings streams)
+	ret _proc_open_now:pass program args settings streams
+
+fn:safe _proc_open_now program(str):ref args(list<str>):ref settings(ProcessOptions):ref streams(int) -> Child
+	found _os_proc_find:pass program
+	line _os_proc_line:pass found args
+	ret _proc_child:pass found line settings streams
+
+fn:safe:cut _proc_open_shell command(str):ref settings(ProcessOptions):ref -> Child
+	if _has_tasks
+		ret _blocking<result<Child, Error>>:pass (fn => _proc_open_shell_now:safe command settings)
+	ret _proc_open_shell_now:pass command settings
+
+fn:safe _proc_open_shell_now command(str):ref settings(ProcessOptions):ref -> Child
+	_os_proc_no_zero:pass command
+	found _os_proc_system_shell:pass
+	line _os_proc_shell_line found command
+	ret _proc_child:pass found line settings _PROC_ALL
+
+fn:safe _proc_child program(str):ref line(str):ref settings(ProcessOptions):ref streams(int) -> Child
+	folder ""
+	if settings.cwd.len > 0
+		folder = _os_fs_full:pass settings.cwd
+	environment _os_proc_environment:pass settings.env settings.unset settings.clear_env
+	os _os_proc_start:pass program line folder environment streams
+	pending(list<u8>) []
+	wrong(list<u8>) []
+	ret Child os (program clone) pending 0 wrong settings.max_out settings.max_err settings.timeout.ns 0 false
+
+// What `_rest` waits for: that the program takes more input, that it ends.
+_FOR_ROOM:const 1
+_FOR_END:const 2
+
+impl Child
+	fn _forget_taken self:mut
+		rest self.pending.len - self.taken
+		_copy_mem self.pending.data (_at self.pending.data self.taken) rest
+		self.pending.len = rest
+		self.taken = 0
+
+	// Takes what the program has written; true when something has moved.
+	fn:safe _pump self:mut -> bool
+		isMoved false
+		// What is taken goes once it is the larger part, so that reading line by line moves every byte only a few times.
+		if self.taken * 2 > self.pending.len
+			self._forget_taken
+		if !(_is_null self.os.output)
+			got _os_proc_read self.os.output self.pending:mut
+			if got < 0
+				_os_proc_close self.os.output:mut
+				isMoved = true
+			elif got > 0
+				isMoved = true
+		if !(_is_null self.os.error)
+			got _os_proc_read self.os.error self.wrong:mut
+			if got < 0
+				_os_proc_close self.os.error:mut
+				isMoved = true
+			elif got > 0
+				isMoved = true
+		if self.pending.len - self.taken > self.maxOut
+			_os_proc_kill self.os
+			fail Error.Range "{self.program}: more than {self.maxOut} bytes in stdout, the program is stopped"
+		if self.wrong.len > self.maxErr
+			_os_proc_kill self.os
+			fail Error.Range "{self.program}: more than {self.maxErr} bytes in stderr, the program is stopped"
+		ret isMoved
+
+	// Waits when nothing moves, and stops everything past the time limit. `what` - for what else than the output it waits,
+	// `last` - the moment when that is over, zero for as long as it takes.
+	fn:safe:cut _rest self:mut since(int) isMoved(bool) what(int) last(int)
+		if self.timeoutNs > 0 and _os_now - since > self.timeoutNs
+			_os_proc_kill self.os
+			limit duration self.timeoutNs
+			fail Error.IO "{self.program}: did not finish within {limit}, the program is stopped"
+		if isMoved
+			if _has_tasks
+				_task_sleep 0 _place
+			ret
+		until last
+		if self.timeoutNs > 0
+			until = _sat_add since (self.timeoutNs + 1)
+			if last > 0
+				until = until min last
+		_os_proc_rest:pass self.os:mut ((_and what _FOR_ROOM) != 0) ((_and what _FOR_END) != 0) until
+
+	// The number of the process in the system.
+	fn:pub id self:ref -> int
+		ret self.os.id
+
+	fn:safe:cut _send self:mut data(ptr<u8>) size(int)
+		since _os_now
+		done 0
+		while done < size
+			if _is_null self.os.input
+				fail Error.IO "{self.program}: the input of the program is already closed"
+			put _os_proc_write self.os.input (_at data done) (size - done)
+			if put < 0
+				_os_proc_close self.os.input:mut
+				fail Error.IO "{self.program}: the program no longer reads its input"
+			done += put
+			// Its output is taken meanwhile, or both sides would wait for each other.
+			isMoved self._pump:pass:safe
+			self._rest:pass:safe since (isMoved or put > 0) _FOR_ROOM 0
+
+	fn:pub:safe:cut write self:mut text(str):ref
+		self._send:pass:safe text.data text.len
+
+	fn:pub:safe:cut write self:mut data(buf<u8>):ref
+		self._send:pass:safe data.items.data data.items.len
+
+	// The program sees the end of its input.
+	fn:pub close_input self:mut
+		_os_proc_close self.os.input:mut
+
+	fn _take self:mut size(int) skip(int) -> str
+		bytes(list<u8>) []
+		bytes._reserve size
+		_copy_mem bytes.data (_at self.pending.data self.taken) size
+		bytes.len = size
+		self.taken += size + skip
+		ret _proc_text bytes
+
+	// The next line of the standard output without its end; an error when there will be no more.
+	fn:pub:safe:cut read_line self:mut -> str
+		since _os_now
+		// Counted from what is not taken yet: `_pump` may move it.
+		seen 0
+		loop
+			while self.taken + seen < self.pending.len
+				here _at self.pending.data (self.taken + seen)
+				if (_load here) == 10
+					if seen > 0 and (_load (_at here (-1))) == 13
+						size seen - 1
+						ret self._take size 2
+					ret self._take seen 1
+				seen += 1
+			if _is_null self.os.output
+				size self.pending.len - self.taken
+				if size > 0
+					ret self._take size 0
+				fail Error.Missing "{self.program}: the output ended"
+			isMoved self._pump:pass:safe
+			self._rest:pass:safe since isMoved 0 0
+
+	// Everything the program still writes to its standard output.
+	fn:pub:safe:cut read_all self:mut -> str
+		since _os_now
+		while !(_is_null self.os.output)
+			isMoved self._pump:pass:safe
+			self._rest:pass:safe since isMoved 0 0
+		size self.pending.len - self.taken
+		ret self._take size 0
+
+	// The exit code if the program has ended, without waiting.
+	fn:pub:safe poll self:mut -> option<int>
+		if self.isDone
+			ret some self.code
+		drop (self._pump:pass:safe)
+		match _os_proc_code self.os
+			some code
+				self.code = code
+				self.isDone = true
+				ret some code
+			none -> ret none
+
+	// Closes the input and waits for the end; what the program writes meanwhile is kept for reading.
+	fn:pub:safe:cut wait self:mut -> int
+		self.close_input
+		since _os_now
+		loop
+			match self.poll:pass:safe
+				some code
+					drop (self._pump:pass:safe)
+					ret code
+				none
+					isMoved self._pump:pass:safe
+					self._rest:pass:safe since isMoved _FOR_END 0
+
+	// Closes the input, waits for the end and gives all that has not been read yet. Errors are in it only when the
+	// program was started with `start`.
+	fn:pub:safe:cut result self:mut -> Output
+		self.close_input
+		self._forget_taken
+		ret _proc_finish:pass self:mut (_buf_new<u8> 0)
+
+	// Stops the program and everything it has started; harmless when it has ended already.
+	fn:pub:safe kill self:mut
+		if self.isDone
+			ret
+		_os_proc_kill self.os
+		match _os_proc_code self.os
+			some code
+				self.code = code
+				self.isDone = true
+			none
+				fail Error.IO "{self.program}: could not stop the program"
+
+	// Asks the program to end by itself; `wait` tells when it has. Windows has no way to ask: there this is `kill`.
+	fn:pub:safe terminate self:mut
+		if !self.isDone and !(_os_proc_ask self.os)
+			self.kill:pass:safe
+
+	// Lets the program live on without this value.
+	fn:pub detach self:own
+		self.isDone = true
+		self.close_input
+
+// The whole life of a program: its input is given, both of its outputs are taken, its end is awaited.
+fn:safe:cut _proc_finish child(Child):mut input(buf<u8>):ref -> Output
+	since _os_now
+	sent 0
+	// How long the streams have been silent after the end: a program it left behind may hold them open.
+	quietSince 0
+	code 0
+	isEnded false
+	loop
+		isMoved false
+		if !(_is_null child.os.input)
+			if sent < input.items.len
+				put _os_proc_write child.os.input (_at input.items.data sent) (input.items.len - sent)
+				if put < 0
+					child.close_input
+				elif put > 0
+					sent += put
+					isMoved = true
+			if sent >= input.items.len
+				child.close_input
+		if child._pump:pass:safe
+			isMoved = true
+		if !isEnded
+			match _os_proc_code child.os
+				some found
+					code = found
+					isEnded = true
+					child.isDone = true
+					quietSince = _os_now
+					next
+				none -> pass
+		if isEnded
+			if isMoved
+				quietSince = _os_now
+			if (_is_null child.os.output) and (_is_null child.os.error)
+				break
+			if _os_now - quietSince > 1000000000
+				break
+			child._rest:pass:safe since isMoved _FOR_ROOM (quietSince + 1000000001)
+		else
+			child._rest:pass:safe since isMoved (_FOR_ROOM + _FOR_END) 0
+	outText _proc_text child.pending
+	errText _proc_text child.wrong
+	outBytes buf<u8> (child.pending clone)
+	errBytes buf<u8> (child.wrong clone)
+	ret Output code outText errText outBytes errBytes
+
+// Runs a program to its end. A name alone is looked for in PATH; on Windows `.bat` and `.cmd` files are refused.
+fn:pub:safe:cut run program(str):ref args(list<str>):ref -> Output
+	ret run:pass:safe program args options
+
+fn:pub:safe:cut run program(str):ref args(list<str>):ref settings(ProcessOptions):ref -> Output
+	child _proc_open:pass program args settings _PROC_ALL
+	ret _proc_finish:pass child:mut settings.input
+
+// Starts a program and returns at once; it reads from `write` and is read with `read_line`.
+// Its errors go to the stderr of this program.
+fn:pub:safe:cut spawn program(str):ref args(list<str>):ref -> Child
+	settings options
+	settings.timeout = duration 0
+	ret spawn:pass:safe program args settings
+
+fn:pub:safe:cut spawn program(str):ref args(list<str>):ref settings(ProcessOptions):ref -> Child
+	ret _proc_begin:pass program args settings _PROC_TALK
+
+// The same, but its errors are kept too and come with `result`. So a few programs can work side by side: `poll` tells
+// which of them has ended.
+fn:pub:safe:cut start program(str):ref args(list<str>):ref -> Child
+	settings options
+	settings.timeout = duration 0
+	ret start:pass:safe program args settings
+
+fn:pub:safe:cut start program(str):ref args(list<str>):ref settings(ProcessOptions):ref -> Child
+	ret _proc_begin:pass program args settings _PROC_ALL
+
+fn:safe:cut _proc_begin program(str):ref args(list<str>):ref settings(ProcessOptions):ref streams(int) -> Child
+	child _proc_open:pass program args settings streams
+	if settings.input.len > 0
+		child write:pass:safe settings.input
+	ret child
+
+// Starts a program in place of this one, as a shell does: it reads the keyboard and prints to the screen by itself, or
+// wherever the streams of this program lead. All that is left here is to `wait`.
+fn:pub:safe:cut attach program(str):ref args(list<str>):ref -> Child
+	settings options
+	settings.timeout = duration 0
+	ret attach:pass:safe program args settings
+
+fn:pub:safe:cut attach program(str):ref args(list<str>):ref settings(ProcessOptions):ref -> Child
+	if settings.input.len > 0
+		fail Error.IO "{program}: the program reads the input itself, options.input does not work here"
+	// What has been printed comes before what the program prints.
+	_stdout_flush
+	ret _proc_open:pass program args settings _PROC_NONE
+
+// Ctrl+C comes to every program of a console at once. With `true` this one lives on, and only those that it has started
+// end: it can wait for them and clean up. What comes to this program alone goes on to them: on Linux and macOS SIGTERM,
+// and SIGHUP of a terminal that is gone. With `false` it ends too, as every program does.
+fn:pub outlive_break isOn(bool)
+	_os_proc_outlive_break isOn
+
+// Whether Ctrl+C or a request to end has come since `outlive_break true`. It ends only what is running at that moment, so ask before the next
+// program is started.
+fn:pub had_break -> bool
+	ret (_atomic_load (_word _PROC_BREAK)) != 0
+
+// Whether a program with this exit code was ended by Ctrl+C.
+fn:pub is_break code(int) -> bool
+	ret code == _os_proc_BREAK_CODE
+
+// What this program has been built for, as `synd build --target` names it.
+fn:pub system -> str
+	ret _os_proc_system
+
+// How many programs or threads can really run at once here, one at least.
+fn:pub processors -> int
+	count _os_processors
+	ret count max 1
+
+// The file of the program that is running.
+fn:pub:safe own_path -> str
+	ret _os_proc_own_path:pass
+
+// A command of the system shell, read the way it reads typed lines: `|`, `>`, `&`, `$NAME`. That is /bin/sh, and on
+// Windows cmd.exe with its own rules and `%NAME%`.
+// Never put text from outside into it; `run` with a list of arguments is the safe way.
+fn:pub:safe:cut shell command(str):ref -> Output
+	ret shell:pass:safe command options
+
+fn:pub:safe:cut shell command(str):ref settings(ProcessOptions):ref -> Output
+	child _proc_open_shell:pass command settings
+	ret _proc_finish:pass child:mut settings.input
