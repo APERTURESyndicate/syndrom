@@ -17,7 +17,10 @@ import {
   type Type,
 } from "../sema/types.ts";
 import { hideParts, isSecret } from "../sema/secret.ts";
-import { isPlace, readLocal } from "./cx.ts";
+import { isOption, isResult } from "../sema/solve.ts";
+import { isFlexible } from "./calls.ts";
+import { failQuietly, isPlace, readLocal } from "./cx.ts";
+import { hasFloat } from "./expr.ts";
 import { limitOf } from "./limits.ts";
 import { pathOf } from "./paths.ts";
 import { Shaders } from "./shaders.ts";
@@ -29,55 +32,139 @@ const wrappers: Record<string, { lang: string; variant: number }> = {
   err: { lang: "result", variant: 1 },
 };
 
+// What `match` looks at: `whole` is what it works with, and the patterns name parts of `place`.
+type Subject = { place: Hir; whole: Hir; isOwn: boolean; isMut: boolean };
+
 // What a pattern covers, in the form the exhaustiveness check works with.
 type Shape = { kind: "any" } | { kind: "variant"; variant: number; fields: Shape[] } | { kind: "value"; key: string };
 
 export abstract class Matches extends Shaders {
   matchStmt(stmt: ast.StmtOf<"match">): Hir {
-    const { span } = stmt;
-    const subject = stmt.subject.kind === "marked" ? stmt.subject.base : stmt.subject;
-    const [mark, extra] = stmt.subject.kind === "marked" ? stmt.subject.markers : [];
+    const { arms, span } = stmt;
+    const made = this.matchOf(stmt, arms.map((_, at) => at), (arm) => this.armBody(arm.body));
+    if (made.kind !== "match") return made;
+    const isEndless = made.arms.length > 0 && made.arms.every((arm) => arm.body.type.kind === "never");
+    return { ...made, type: isEndless ? neverType : unitType, span };
+  }
+
+  // `word match n`: every branch gives a value of one type or leaves.
+  matchValue(expr: ast.ExprOf<"match">, want: Type | undefined): Hir {
+    const { arms, span } = expr;
+    // A number or `none` takes the type of the other branches, so those come first.
+    const rank = ({ body: [value] }: ast.MatchArm): number => {
+      if (value?.kind !== "expr" || !isFlexible(value.expr)) return 0;
+      return hasFloat(value.expr) ? 1 : 2;
+    };
+    const order = arms.map((arm, at) => ({ at, rank: rank(arm) })).sort((a, b) => a.rank - b.rank || a.at - b.at);
+    let type = want;
+    const made = this.matchOf(expr, order.map(({ at }) => at), (arm) => {
+      const [value] = arm.body;
+      if (value?.kind !== "expr") return this.armBody(arm.body);
+      if (type) return this.value(value.expr, type, "a branch of `match`");
+      const first = this.expectValue(this.settle(this.expr(value.expr)), "a branch of `match`");
+      if (isResult(first.type)) this.rejectWrapped(first, "a branch of `match` needs the value itself");
+      if (first.type.kind !== "never") type = first.type;
+      return first;
+    });
+    if (made.kind !== "match") failQuietly();
+    const isEndless = made.arms.every((arm) => arm.body.type.kind === "never");
+    return { ...made, type: isEndless ? neverType : (type ?? neverType), span };
+  }
+
+  // `if :hero team.0` and `while :job jobs.pop`: `body` runs with the value under its name, `other` when there is none.
+  protected namedMatch(name: ast.Ident, value: ast.Expr, word: "if" | "while", hasElse: boolean, body: () => Hir, other: () => Hir): Hir | undefined {
+    const { span } = value;
+    const subject = this.program.attempt(() => this.expectWrapped(name, this.subjectOf(value), word, hasElse, span));
+    const then = this.scoped((): Arm | undefined => {
+      if (!subject) {
+        this.scopes.at(-1)?.set(name.name, "broken");
+        body();
+        return undefined;
+      }
+      const { type } = subject.place;
+      const [inner = unitType] = type.kind === "adt" ? type.args : [];
+      const field = this.binding(name, inner, subject, undefined, undefined, true);
+      const pattern: Pattern = { kind: "variant", variant: 0, fields: [field], type, span: name.span };
+      hideParts(pattern, isSecret(subject.place));
+      return { pattern, body: body(), span };
+    });
+    const rest = other();
+    if (!subject || !then) return undefined;
+    const arms: Arm[] = [then, { pattern: { kind: "any", type: subject.place.type, span }, body: rest, span }];
+    const isEndless = arms.every((arm) => arm.body.type.kind === "never");
+    return { kind: "match", subject: subject.whole, isOwn: subject.isOwn, arms, type: isEndless ? neverType : unitType, span };
+  }
+
+  private expectWrapped(name: ast.Ident, subject: Subject, word: "if" | "while", hasElse: boolean, span: Span): Subject {
+    const { type } = subject.place;
+    if (type.kind === "error") failQuietly();
+    if (isResult(type) && word === "while") {
+      fail("E2301", span, "the loop would end at an error without a word about it: take the value with `:pass` or `or`, or write `loop` with `match` inside");
+    }
+    if (isResult(type) && !hasElse) fail("E2301", span, "the error would be lost: add an `else` branch, or handle it with `on_fail`, `or` or `:pass`");
+    if (!isResult(type) && !isOption(type)) {
+      const advice = type === boolType ? `: a condition has no name, \`${word} …\`` : "";
+      fail("E2101", span, `\`:${name.name}\` takes the value out of an \`option\` or a \`result\`, but this is \`${showType(type)}\`${advice}`);
+    }
+    return subject;
+  }
+
+  private subjectOf(expr: ast.Expr): Subject {
+    const { span } = expr;
+    const subject = expr.kind === "marked" ? expr.base : expr;
+    const [mark, extra] = expr.kind === "marked" ? expr.markers : [];
     const isMarked = mark && !extra && ["own", "mut", "ref"].includes(mark.name);
-    const hir = this.expr(isMarked ? subject : stmt.subject);
+    const hir = this.expr(isMarked ? subject : expr);
     // Like a field or a method, a pattern looks at what lies in a `box` or a `shared`; the library takes them apart itself.
     const place = this.module.isStd ? this.strip(hir) : this.bare(hir);
     const { type } = place;
     const isOwn = (isMarked && mark.name === "own") || !isPlace(place);
     const isMut = isMarked === true && mark.name === "mut";
-    if (type.kind === "error") return { kind: "block", body: [], type, span };
+    if (type.kind === "error") return { place, whole: place, isOwn, isMut };
     if (type === unitType) fail("E2101", place.span, "`match` needs a value, but this is `unit`");
     if (isMut) this.expectMutable(place, span);
     // `xs.0` that may be missing is an option made on the way: what is written into it is lost.
     if (isMut && !isPlace(place) && (subject.kind === "index" || subject.kind === "at")) {
       fail("E3002", span, "indexing gives an element for reading only; to change it, get it with `get_mut`: `match (xs get_mut 0)`");
     }
-    const whole = isOwn ? this.take(place) : place;
-    const arms: Arm[] = [];
-    const shapes: { shape: Shape; isGuarded: boolean; span: Span }[] = [];
-    for (const arm of stmt.arms) {
+    return { place, whole: isOwn ? this.take(place) : place, isOwn, isMut };
+  }
+
+  // The branches in the order in which they are checked: it matters only where one gives the others their type.
+  private matchOf(match: Pick<ast.StmtOf<"match">, "subject" | "arms" | "span">, order: number[], bodyOf: (arm: ast.MatchArm) => Hir): Hir {
+    const { span } = match;
+    const { place, whole, isOwn, isMut } = this.subjectOf(match.subject);
+    const { type } = place;
+    if (type.kind === "error") return { kind: "block", body: [], type, span };
+    const made: (Arm | undefined)[] = match.arms.map(() => undefined);
+    for (const at of order) {
+      const arm = match.arms[at];
+      if (!arm) continue;
       this.program.attempt(() =>
         this.scoped(() => {
           const pattern = this.pattern(arm.pattern, type, { isOwn, isMut }, limitOf(place));
           hideParts(pattern, isSecret(place));
-          const shape = shapeOf(pattern);
-          const before = shapes.filter((one) => !one.isGuarded).map((one) => [one.shape]);
-          if (before.length > 0 && !this.isUseful(before, [shape], [type])) {
-            this.program.attempt(() => fail("E2401", arm.pattern.span, "unreachable branch: everything here is already matched above"));
-          }
-          shapes.push({ shape, isGuarded: arm.guard !== undefined, span: arm.span });
           const guard = arm.guard && this.guardOf(arm.guard, pattern);
-          const body = this.armBody(arm.body);
-          arms.push({ pattern, ...(guard && { guard }), body, span: arm.span });
+          made[at] = { pattern, ...(guard && { guard }), body: bodyOf(arm), span: arm.span };
         }),
       );
     }
-    if (arms.length === stmt.arms.length) {
-      const rows = shapes.filter((one) => !one.isGuarded).map((one) => [one.shape]);
+    const arms = made.filter((arm) => arm !== undefined);
+    const rows: Shape[][] = [];
+    for (const { pattern, guard } of arms) {
+      for (const one of pattern.kind === "either" ? pattern.patterns : [pattern]) {
+        const shape = shapeOf(one);
+        if (rows.length > 0 && !this.isUseful(rows, [shape], [type])) {
+          this.program.attempt(() => fail("E2401", one.span, "unreachable branch: everything here is already matched above"));
+        }
+        if (!guard) rows.push([shape]);
+      }
+    }
+    if (arms.length === match.arms.length) {
       const missing = this.missing(rows, [type]);
       if (missing) fail("E2401", span, `\`match\` does not cover everything: there is no branch for \`${missing[0]}\``);
     }
-    const isEndless = arms.length > 0 && arms.every((arm) => arm.body.type.kind === "never");
-    return { kind: "match", subject: whole, isOwn, arms, type: isEndless ? neverType : unitType, span };
+    return { kind: "match", subject: whole, isOwn, arms, type: unitType, span };
   }
 
   // The value is not taken apart before the condition has said yes: until then its parts are only looked at.
@@ -93,6 +180,12 @@ export abstract class Matches extends Shaders {
 
   private pattern(pattern: ast.Pattern, type: Type, mode: { isOwn: boolean; isMut: boolean }, limit: Limit | undefined): Pattern {
     if (pattern.kind === "wild") return { kind: "any", type, span: pattern.span };
+    if (pattern.kind === "either") {
+      const patterns = pattern.patterns.map((one) => ({ ...this.pattern(one, type, mode, limit), span: one.span }));
+      const [named] = patterns.flatMap(boundIn);
+      if (named) fail("E1101", named.span, `a branch with several patterns gives no names: write \`_\` instead of \`${named.name}\`, or give this pattern its own branch`);
+      return { kind: "either", patterns, type, span: pattern.span };
+    }
     const { expr } = pattern;
     if (expr.kind === "name" && expr.name !== "none" && !wrappers[expr.name]) {
       const variant = type.kind === "adt" && type.def.kind === "enum" ? type.def.variants.find((one) => one.name === expr.name) : undefined;
@@ -173,7 +266,14 @@ export abstract class Matches extends Shaders {
     fail("E1101", span, "a pattern is a variant, a value, a range, a tuple or `_`");
   }
 
-  private binding(name: ast.Ident, outer: Type, mode: { isOwn: boolean; isMut: boolean }, mark: ast.Marker | undefined, limit: Limit | undefined): Pattern {
+  private binding(
+    name: ast.Ident,
+    outer: Type,
+    mode: { isOwn: boolean; isMut: boolean },
+    mark: ast.Marker | undefined,
+    limit: Limit | undefined,
+    isShadow = false,
+  ): Pattern {
     const type = derefType(outer);
     if (mark && !["ref", "mut", "own"].includes(mark.name)) fail("E1101", mark.span, `patterns have no \`:${mark.name}\` marker`);
     if (mark?.name === "own" && !mode.isOwn) fail("E3001", name.span, "a field can only be taken out of `match value:own`");
@@ -181,11 +281,11 @@ export abstract class Matches extends Shaders {
     const { span } = name;
     if (name.name === "_") return { kind: "any", type, span };
     const isCopied = this.solver.isCopy(outer) && mark?.name !== "ref" && mark?.name !== "mut" && !(mode.isMut && outer.kind !== "ref");
-    if (isCopied) return { kind: "bind", local: this.declare(name, outer), mode: "copy", type, span };
-    if (mode.isOwn && mark?.name !== "ref") return { kind: "bind", local: this.declare(name, outer), mode: "own", type, span };
+    if (isCopied) return { kind: "bind", local: this.declare(name, outer, { isShadow }), mode: "copy", type, span };
+    if (mode.isOwn && mark?.name !== "ref") return { kind: "bind", local: this.declare(name, outer, { isShadow }), mode: "own", type, span };
     // What is written through the name goes into the field, so the limit of the field is that of the name.
     const isMut = mode.isMut && mark?.name !== "ref";
-    const local = this.declare(name, refOf(type, isMut), isMut && limit ? { limit } : {});
+    const local = this.declare(name, refOf(type, isMut), { ...(isMut && limit && { limit }), isShadow });
     return { kind: "bind", local, mode: "ref", type, span };
   }
 
@@ -375,6 +475,8 @@ function shapeOf(pattern: Pattern): Shape {
       return { kind: "value", key: `${pattern.min}..${pattern.max}` };
     case "variant":
       return { kind: "variant", variant: pattern.variant, fields: pattern.fields.map(shapeOf) };
+    case "either":
+      throw new Error("shapeOf: several patterns have no one shape");
   }
 }
 

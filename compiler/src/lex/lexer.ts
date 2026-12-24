@@ -3,6 +3,8 @@ import { reservedWords, unitSuffixes, type Inspect, type StrPart, type Token, ty
 
 // `fn paint tone(str)<enum: dark, light>`.
 const limitWords = new Set(["min", "max", "enum"]);
+// `!has` and `!in` are signs of their own.
+const deniedWords = new Set(["has", "in"]);
 const blockOpeners = new Set(["main", "fn", "if", "elif", "else", "while", "loop", "for", "match", "unsafe"]);
 const directives = new Set(["script", "typed", "no_autoconst", "unsafe"]);
 const longOps = new Set(["..", "->", "=>", "==", "!=", "<=", ">=", "+=", "-=", "*=", "/="]);
@@ -44,6 +46,7 @@ const unitNumber = new RegExp(`^(${numberForms})_([a-z]+)$`);
 function unitAdvice(text: string): string {
   const [, digits, line, unit = ""] = /^(\d+(?:_\d+)*)(_?)([a-z]+)$/.exec(text) ?? [];
   if (line === "" && unitSuffixes.has(unit)) return `: a unit is separated with \`_\`, as in \`${digits}_${unit}\``;
+  if (unit === "f" && line === "") return `: a float is written \`${digits}.0\`, and the digits after the point in a text are \`{x:.${digits}}\``;
   return line ? ": the units are ns, us, ms, s, kb, mb, gb; an hour is 3600_s" : "";
 }
 const decimalNumber = /^[0-9]+(?:_[0-9]+)*(?:\.[0-9]+(?:_[0-9]+)*)?(?:[eE][+-]?[0-9]+(?:_[0-9]+)*)?$/;
@@ -253,7 +256,7 @@ class Lexer {
   }
 
   private isDirectiveStart(): boolean {
-    return this.peek() === "!" && idStart.test(this.peek(1)) && this.wordAt(this.pos + 1) !== "has";
+    return this.peek() === "!" && idStart.test(this.peek(1)) && !deniedWords.has(this.wordAt(this.pos + 1));
   }
 
   private wordAt(start: number): string {
@@ -393,7 +396,7 @@ class Lexer {
       this.fail("E1101", this.span(start, start + 1), message);
     }
     let text = c;
-    if (c === "!" && this.wordAt(start + 1) === "has") text = "!has";
+    if (c === "!" && deniedWords.has(this.wordAt(start + 1))) text = `!${this.wordAt(start + 1)}`;
     else if (longOps.has(pair)) text = pair;
     else if (foreignSigns.has(pair)) this.failSign(pair);
     else if (!shortOps.has(c)) this.failSign(c);

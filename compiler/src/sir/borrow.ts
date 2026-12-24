@@ -13,9 +13,12 @@ import { nextOf, operandsOf, type Operand, type Place, type Proj, type SirFn, ty
 // `outer`, the reference itself, and `inner`, the references inside of what came in. Callers rely on the types and on
 // the declared origin of a result, so a function may return `inner` freely and `outer` only when it is declared.
 
-type Loan =
+// A loan that a reference holds only because it lives no longer, while nothing can be put anywhere through it, is `of`
+// the same one that is open: the two conflict with the same things.
+type Loan = { of?: number } & (
   | { kind: "place"; place: Place; isMut: boolean; isGuarded: boolean; span: Span }
-  | { kind: "outer" | "inner"; param: number; isMut: boolean };
+  | { kind: "outer" | "inner"; param: number; isMut: boolean }
+);
 
 type Loans = ReadonlySet<number>;
 type Access = "read" | "write" | "move" | "drop" | "dead";
@@ -35,6 +38,7 @@ class BorrowChecker {
   private readonly lent = new Set<number>();
   // By the loan of a reference that goes through others: what those came from, whenever it has been made.
   private readonly passed = new Map<number, Set<number>>();
+  private readonly closed = new Map<number, number>();
   // Variables with what a closure has captured.
   private readonly envs = new Set<number>();
   // Variables with functions in them.
@@ -209,9 +213,28 @@ class BorrowChecker {
 
   private ofRef(state: State, stmt: SirStmt, place: Place): Loans {
     const id = this.byStmt.get(stmt) ?? 0;
-    const loans = this.sources(state, place, [id]);
+    let loans = this.sources(state, place, [id]);
+    if (!this.solver.mayHoldLoans(place.type)) loans = new Set([...loans].map((one) => (one === id ? one : this.close(one))));
     this.passed.set(id, new Set([...(this.passed.get(id) ?? none), ...loans]));
     return loans;
+  }
+
+  private close(id: number): number {
+    const loan = this.loans[id];
+    if (!loan || loan.of !== undefined) return id;
+    const known = this.closed.get(id);
+    if (known !== undefined) return known;
+    this.closed.set(id, this.loans.length);
+    return this.loans.push({ ...loan, of: id }) - 1;
+  }
+
+  private opened(id: number): number {
+    return this.loans[id]?.of ?? id;
+  }
+
+  private isAmong(loans: Loans | undefined, id: number): boolean {
+    const wanted = this.opened(id);
+    return loans !== undefined && (loans.has(wanted) || loans.has(this.closed.get(wanted) ?? wanted));
   }
 
   // A reference into what another one points to lives no longer than that one's source. Where the way goes on from a
@@ -286,7 +309,7 @@ class BorrowChecker {
         if (!rooms.some((type) => this.fits(type, loan))) continue;
         news.add(one);
         // It lives no longer than the references that it goes through.
-        for (const from of this.passed.get(one) ?? none) news.add(from);
+        for (const from of this.passed.get(this.opened(one)) ?? none) news.add(from);
       }
       if (news.size > 0) found.push([to, news]);
     }
@@ -295,7 +318,7 @@ class BorrowChecker {
 
   // Whether something can be put where the loan leads. A function changes what it owns whoever calls it.
   private isOpen(loan: Loan): boolean {
-    return loan.isMut || (loan.kind === "place" && this.solver.keepsFns(loan.place.type));
+    return loan.of === undefined && (loan.isMut || (loan.kind === "place" && this.solver.keepsFns(loan.place.type)));
   }
 
   // A function does with what it has captured whatever the types allow, and nobody sees when: it may be called by another
@@ -327,8 +350,8 @@ class BorrowChecker {
     const isShown = type !== undefined && this.solver.showsRefs(type);
     for (const id of loans) {
       if (this.isEnv(id)) continue;
-      if (isShown || !this.loans[id]?.isMut || this.loose.has(id)) free.add(id);
-      else if (isBehind || this.carried.has(id)) bound.add(id);
+      if (isShown || !this.loans[id]?.isMut || this.isAmong(this.loose, id)) free.add(id);
+      else if (isBehind || this.isAmong(this.carried, id)) bound.add(id);
     }
   }
 
@@ -338,9 +361,9 @@ class BorrowChecker {
       if (part.type.kind === "fn" || (part.type.kind === "ref" && part.type.isMut)) continue;
       const loans = [...this.ofOperand(state, part)];
       // Those that a plain reference goes through follow it anyway.
-      const passed = new Set(loans.flatMap((id) => (this.loans[id]?.isMut ? [] : [...(this.passed.get(id) ?? none)])));
+      const passed = new Set(loans.flatMap((id) => (this.loans[id]?.isMut ? [] : [...(this.passed.get(this.opened(id)) ?? none)])));
       const out = this.solver.showsRefs(part.type) ? this.loose : this.carried;
-      for (const id of loans) if (this.loans[id]?.isMut && !passed.has(id)) out.add(id);
+      for (const id of loans) if (this.loans[id]?.isMut && !this.isAmong(passed, id)) out.add(id);
     }
   }
 
@@ -358,7 +381,8 @@ class BorrowChecker {
 
   // The types of the places that are open to changes through the loan.
   private roomsOf(loan: Loan): Type[] {
-    if (loan.kind === "place") return [loan.place.type];
+    // Behind a plain reference only the functions in there can put something away.
+    if (loan.kind === "place") return loan.isMut ? [loan.place.type] : this.solver.openedBy(loan.place.type);
     const type = derefType(this.typeOf(loan.param));
     return loan.kind === "outer" ? [type] : this.solver.openedBy(type);
   }
@@ -370,7 +394,8 @@ class BorrowChecker {
   }
 
   // Whether one of the two is surely made from the other: they cannot be in use side by side.
-  private isNear(state: State, a: number, b: number, asked: Set<string> = new Set()): boolean {
+  private isNear(state: State, one: number, two: number, asked: Set<string> = new Set()): boolean {
+    const [a, b] = [this.opened(one), this.opened(two)];
     const [mine, other] = [this.loans[a], this.loans[b]];
     if (a === b || !mine || !other) return true;
     const key = a < b ? `${a} ${b}` : `${b} ${a}`;
@@ -383,11 +408,11 @@ class BorrowChecker {
       if (loan.kind !== "place") return false;
       // The reference that it goes through may be gone by now.
       const known = this.passed.get(id);
-      if (known?.has(from) && areNear([...known])) return true;
+      if (known && this.isAmong(known, from) && areNear([...known])) return true;
       let passed = this.held(state, loan.place.local);
       for (const type of this.derefs(loan.place, loan.place.proj)) {
         if (type?.kind !== "ref") continue;
-        if (passed.has(from)) return areNear([...passed]);
+        if (this.isAmong(passed, from)) return areNear([...passed]);
         passed = this.inside(state, passed);
       }
       return false;
@@ -749,7 +774,8 @@ class BorrowChecker {
     this.diags.push({ code: "E3002", span, message });
   }
 
-  private report(loan: Loan & { kind: "place" }, id: number, place: Place, access: Access, span: Span, use: Span | undefined, holder: number): void {
+  private report(loan: Loan & { kind: "place" }, one: number, place: Place, access: Access, span: Span, use: Span | undefined, holder: number): void {
+    const id = this.opened(one);
     const lentLocal = this.sir.locals[loan.place.local];
     const name = lentLocal?.name ?? lentLocal?.stands;
     const what = name ? `\`${name}\`` : "a temporary value";

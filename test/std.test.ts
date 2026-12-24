@@ -32,7 +32,7 @@ test.each(Object.values(systems).map((system) => [system.name, system] as const)
   const { modules: lost = [], parts = [], unused = [] } = absent[system.name] ?? {};
   const files = Object.keys(stdFiles[system.files]).filter((path) => ![...lost, ...parts].includes(path));
   const modules = files.filter((path) => !/^std\/(core\/|_)/.test(path));
-  writeFileSync(file, [...modules.map((path) => `use ${path}`), "// json synx", "", "fn:export nothing", "\tpass", "", "main", "\tpass", ""].join("\n"));
+  writeFileSync(file, [...modules.map((path) => `use ${path}`), "// json synx", "", "fn:export nothing", "\tpass", "", 'test "values" n(int)', "\tassert n == n", "", "main", "\tpass", ""].join("\n"));
   const { program } = analyze(file, { system, isHot: system.family === "windows" || system.family === "linux" });
   rmSync(folder, { recursive: true });
   const known = new Set(program.modules.map((module) => module.path));

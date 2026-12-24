@@ -3,11 +3,13 @@ use habits
 use std/mem
 use diag
 use table
+use wide
 use parse/ast
 use parse/elements
 use sema/closest
 use sema/defs as d
 use sema/hir
+use sema/limits as bounds
 use sema/program as p
 use sema/scope
 use sema/types as t
@@ -16,6 +18,7 @@ use check/cx
 use check/decls
 use check/flow
 use check/stmt as steps
+use check/values
 
 fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
 	ret diag.wrong code span message:own
@@ -141,9 +144,14 @@ fn warn_unread s(p.Program):mut
 		match near
 			some one -> advice = "did you mean to call `{one}`?"
 			none -> pass
+		if !isStd
+			match (scope.elsewhere s.defs (cx.module_of s) name true)
+				some there -> advice = "the function of the module is called `{there}`"
+				none -> pass
 		p.warn s:mut isStd "W2001" span "variable `{name}` is never read: {advice}"
 
-fn check_body s(p.Program):mut stmts(list<ast.Stmt>) params(list<int>):own span(diag.Span) -> result<shared<hir.Body>, diag.Wrong>
+// `before` goes in front of the statements.
+fn check_body s(p.Program):mut stmts(list<ast.Stmt>) params(list<int>):own before(list<hir.Hir>):own span(diag.Span) -> result<shared<hir.Body>, diag.Wrong>
 	gives s.cx.owner.gives clone
 	if s.cx.owner.isMain
 		gives = t.Type.Unit
@@ -155,6 +163,8 @@ fn check_body s(p.Program):mut stmts(list<ast.Stmt>) params(list<int>):own span(
 			if (d.has_marker it "profile")
 				made = flow.profiled s:mut made:own (p.ProfilePlace (name_of s it) true it.span)
 		none -> pass
+	if !before.is_empty
+		made = cx.block_of before:own (some made:own) span
 	locals mem.take s.cx.locals:mut
 	frames(list<hir.Frame>) []
 	for frame:own in (mem.take s.cx.frames:mut)
@@ -261,7 +271,7 @@ fn:pub read_body s(p.Program):mut it(d.Fn) decl(ast.FnDecl) -> option<shared<hir
 			none -> pass
 	if decl.isUi
 		s.cx.timedIn = some s.cx.frame
-	got(result<shared<hir.Body>, diag.Wrong>) check_body s:mut decl.body locals:own it.span
+	got(result<shared<hir.Body>, diag.Wrong>) check_body s:mut decl.body locals:own [] it.span
 	made p.keep s:mut got:own
 	s.cx = outer:own
 	ret made
@@ -285,16 +295,95 @@ fn:pub check_main s(p.Program):mut module(int) -> option<shared<hir.Body>>
 	owner.okType = t.int_type
 	owner.gives = t.int_type
 	owner.isMain = true
-	ret alone_body s:mut module owner:own tree.start span
+	ret alone_body s:mut module owner:own tree.start [] span
 
 fn:pub check_test s(p.Program):mut module(int) it(ast.TestDecl) -> option<shared<hir.Body>>
 	owner p.plain_owner "test `{it.title}`"
 	owner.isTest = true
-	ret alone_body s:mut module owner:own it.body it.span
+	ret alone_body s:mut module owner:own it.body it.params it.span
 
-fn alone_body s(p.Program):mut module(int) owner(p.Owner):own stmts(list<ast.Stmt>) span(diag.Span) -> option<shared<hir.Body>>
+fn alone_body s(p.Program):mut module(int) owner(p.Owner):own stmts(list<ast.Stmt>) params(list<ast.Param>) span(diag.Span) -> option<shared<hir.Body>>
 	outer mem.replace s.cx:mut (p.new_cx (p.no_scope module) owner:own none)
-	got(result<shared<hir.Body>, diag.Wrong>) check_body s:mut stmts [] span
+	got(result<shared<hir.Body>, diag.Wrong>) tried_body s:mut stmts params span
 	made p.keep s:mut got:own
 	s.cx = outer:own
 	ret made
+
+// `test "damage" hp(int)<0..100>`: the library makes the values, others each time.
+fn tried_body s(p.Program):mut stmts(list<ast.Stmt>) params(list<ast.Param>) span(diag.Span) -> result<shared<hir.Body>, diag.Wrong>
+	lets(list<hir.Hir>) []
+	for at, param:ref in params
+		lets add (tried:pass s:mut param at params.len)
+	ret check_body s:mut stmts [] lets:own span
+
+fn tried s(p.Program):mut param(ast.Param) at(int) of(int) -> result<hir.Hir, diag.Wrong>
+	name(ref str) param.name.name
+	match param.markers.0
+		some marker -> ret err (wrong "E1101" marker.span "a value that a test makes has no markers, but this is `:{marker.name}`")
+		none -> pass
+	match param.default
+		some it -> ret err (wrong "E1101" it.span "the test makes the value itself, so only a bound is given: `{name}(int)<0..100>`")
+		none -> pass
+	type cx.type_of:pass s:mut param.type
+	defs s.defs clone
+	module s.cx.types.module
+	limit bounds.read_limit:pass s:mut defs param.constraint [] type module param.name.span
+	value tried_value:pass s:mut type limit name at of param.span
+	more cx.plain
+	more.limit = limit clone
+	more.isFixed = true
+	local cx.declare:pass s:mut param.name type:own more:own
+	if !(name starts "_")
+		s.cx.declared add local
+	ret ok (cx.let_of local value:own param.span)
+
+fn tried_value s(p.Program):mut type(t.Type) limit(option<shared<t.Limit>>) name(str) at(int) of(int) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	given_ [(cx.int_at at span), (cx.int_at of span), (said:pass s:mut name span)]
+	min(option<t.Scalar>) none
+	max(option<t.Scalar>) none
+	words(option<list<str>>) none
+	match limit
+		some it
+			min = it.min
+			max = it.max
+			words = it.values clone
+		none -> pass
+	match type
+		t.Type.Int bits isSigned
+			whole t.int_range bits isSigned
+			for one in [min or (t.Scalar.Int whole.min), max or (t.Scalar.Int whole.max)]
+				given_ add (number_at one type span)
+			ret ok (values.call_in s "std/core/_tries" "_try_int" [(type clone)] given_:own span)
+		t.Type.Float bits
+			// Far enough from the largest number for a sum not to be infinity.
+			most 1e300
+			if bits == 32
+				most = 1e30
+			for one in [min or (t.Scalar.Float (0.0 - most)), max or (t.Scalar.Float most)]
+				given_ add (number_at one type span)
+			ret ok (values.call_in s "std/core/_tries" "_try_float" [(type clone)] given_:own span)
+		t.Type.Bool -> ret ok (values.call_in s "std/core/_tries" "_try_bool" [] given_:own span)
+		t.Type.Error -> ret err (diag.quiet span)
+		_ -> pass
+	if (t.is_str type)
+		match words
+			some all
+				given_ add (said:pass s:mut (all join " ") span)
+				ret ok (values.call_in s "std/core/_tries" "_try_word" [] given_:own span)
+			none -> ret ok (values.call_in s "std/core/_tries" "_try_str" [] given_:own span)
+	ret err (wrong "E2101" span "a test makes numbers, `bool` and `str`, but this is `{cx.show s type}`: make it in the test out of them")
+
+fn said s(p.Program):mut text(str) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	ret cx.borrow s:mut (cx.str_at s text span) false
+
+fn number_at value(t.Scalar) type(t.Type) span(diag.Span) -> hir.Hir
+	match type
+		t.Type.Float _
+			match value
+				t.Scalar.Int one -> ret hir.make (hir.HirKind.Float (wide.to_float one)) (type clone) span
+				t.Scalar.Float one -> ret hir.make (hir.HirKind.Float one) (type clone) span
+				_ -> pass
+		_ -> pass
+	match value
+		t.Scalar.Int one -> ret hir.make (hir.HirKind.Int one) (type clone) span
+		_ -> ret hir.make (hir.HirKind.Int (wide.of 0)) (type clone) span

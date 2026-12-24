@@ -40,7 +40,7 @@ deps
   gpu "path:../gpu"   # a folder on this computer
 ```
 
-The key is the name in the code: `use pkg/colors`. Other files of the package are `use pkg/colors/palette`. For versions below 1.0 `^` keeps the second number: `^0.3.1` takes 0.3.5, but not 0.4.0. A version with a tag, like `2.0.0-beta.1`, is chosen only when `deps` name a tag of the same version.
+The key is the name in the code: `use pkg/colors`. Other files of the package are `use pkg/colors/palette`: the path starts at the folder of its `project.synx`, so a file in `src` is `use pkg/colors/src/palette`. If others are to open the files of your package, keep them next to `project.synx`. For versions below 1.0 `^` keeps the second number: `^0.3.1` takes 0.3.5, but not 0.4.0. A version with a tag, like `2.0.0-beta.1`, is chosen only when `deps` name a tag of the same version.
 
 `synd add` and `synd remove` change only their own line: comments, order and spaces of the file stay.
 

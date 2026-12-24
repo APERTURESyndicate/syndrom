@@ -53,6 +53,19 @@ describe("lint rules", () => {
     expect(lint("main", "\tx 7 // two", "\t// 7 // 2", '\tprint "{x} // 2"', "\ts \"\"\"", "\t\t7 // 2", '\t\t"""', "\tprint s // 2.")).toEqual(["W8008:8"]);
   });
 
+  test("W8009: a task that the end of its function cuts off", () => {
+    const feed = ["\ttask", "\t\tprint 1"];
+    expect(lint("fn:pub f", ...feed)).toEqual(["W8009:2"]);
+    expect(lint("fn:pub f", ...feed, "\tevery 5_s", "\t\tprint 2")).toEqual(["W8009:2", "W8009:4"]);
+    expect(lint("fn:pub f out(chan<int>) -> Feed", ...feed, '\tret Feed (out clone) "x" 5')).toEqual(["W8009:2"]);
+    expect(lint("main", "\tprint 0", ...feed)).toEqual(["W8009:3"]);
+    expect(lint('test "a"', ...feed)).toEqual(["W8009:2"]);
+    expect(lint("fn:pub f", "\tg fn", ...feed.map((line) => `\t${line}`), "\tsleep 5")).toEqual(["W8009:3"]);
+    expect(lint("fn:pub f out(chan<int>) -> int", ...feed, "\tret out recv or 0")).toEqual([]);
+    expect(lint("fn:pub f", ...feed, "\tsleep 5")).toEqual([]);
+    expect(lint("fn:pub f -> task<int>", "\tjob task g 1", "\tret job:own")).toEqual([]);
+  });
+
   test("lint: allow", () => {
     expect(lint("main", "\twhile true // lint: allow W8006", "\t\tbreak", "\t// lint: allow W8003, W8006", "\twhile true", "\t\tbreak", "\twhile true", "\t\tbreak")).toEqual(["W8006:7"]);
   });

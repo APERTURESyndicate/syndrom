@@ -10,6 +10,8 @@ struct:pub Cursor
 	from(int):pub
 	to(int):pub
 	pos(int):pub
+	// Where the value begins, after the name that it is given to.
+	valueAt(int):pub
 	// Where to point when the tokens have run out before the first one was read.
 	after(diag.Span):pub
 	// Inside `filter <…>` a glued `>` closes the filter.
@@ -17,9 +19,11 @@ struct:pub Cursor
 	isAwaiting(bool):pub
 	// A lambda whose body is the block under the line: the number of its word `fn`.
 	openLambda(option<int>):pub
+	// A `match` that gives a value has its branches there: the number of the word `match`.
+	openMatch(option<int>):pub
 
 fn:pub begin code(shared<tok.Code>) from(int) to(int) after(diag.Span) -> Cursor
-	ret Cursor (code clone) from to from after 0 false none
+	ret Cursor (code clone) from to from from after 0 false none none
 
 fn:pub token_at code(tok.Code) at(int) -> tok.Token
 	ret table.at code.tokens at
@@ -122,10 +126,35 @@ fn:pub expect_end p(Cursor) -> result<unit, diag.Wrong>
 		ret err (diag.wrong "E1101" extra.span "a float has digits on both sides of the point: 1.0")
 	if extra.sign == tok.Sign.Dot and p.pos > p.from and (is_literal_end (peek p -1))
 		ret err (diag.wrong "E1101" extra.span "a value before `.` goes in parentheses: (\"abc\").len")
-	what ""
-	if extra.kind == tok.TokenKind.Kw
-		what = " is a reserved word and cannot be a name"
-	ret expect_nothing p "unexpected `{text p extra}` in the line{what}"
+	what after_number p
+	if extra.sign == tok.Sign.OnFail
+		what = "`on_fail` goes on the line below the call, one Tab deeper"
+	elif extra.kind == tok.TokenKind.Kw
+		what = "`{text p extra}` is a reserved word and cannot be a name"
+	elif what == ""
+		what = "unexpected `{text p extra}` in the line"
+	ret expect_nothing p what
+
+// `count - 1 max 0`: a method takes what stands right before it, and that cannot be a number. Empty for anything else.
+fn:pub after_number p(Cursor) -> str
+	extra peek p 0
+	kind (peek p -1).kind
+	if extra.kind != tok.TokenKind.Id or p.pos <= p.from or p.pos + 1 >= p.to or (kind != tok.TokenKind.Int and kind != tok.TokenKind.Float)
+		ret ""
+	from p.pos
+	depth 0
+	while from > p.valueAt
+		found (token_at p.code (from - 1)).sign
+		if found == tok.Sign.Close or found == tok.Sign.CloseList
+			depth += 1
+		elif found == tok.Sign.Open or found == tok.Sign.OpenList
+			if depth == 0
+				break
+			depth -= 1
+		elif found == tok.Sign.Comma and depth == 0
+			break
+		from -= 1
+	ret "a method does not go right after a number: `({source p.code from p.pos}) {text p extra} …`"
 
 fn is_literal_end token(tok.Token) -> bool
 	if token.sign == tok.Sign.CloseList
@@ -141,7 +170,7 @@ fn:pub expect_nothing p(Cursor) message(str) -> result<unit, diag.Wrong>
 	if extra.sign == tok.Sign.Colon and before.kind == tok.TokenKind.Id and after.kind == tok.TokenKind.Id
 		ret err (diag.wrong "E1101" extra.span "a type goes in parentheses: `{text p before}({text p after})`")
 	if extra.sign == tok.Sign.Colon and after.kind == tok.TokenKind.Int
-		ret err (diag.wrong "E1101" extra.span "there is no format after `:`: `pad_left` sets the width and `format_float` the digits after the point, both in std/text")
+		ret err (diag.wrong "E1101" extra.span "a width is set by `pad_left` from std/text; the digits after the point are written `{{x:.2}}`")
 	if extra.sign == tok.Sign.Colon and p.pos + 1 == p.to
 		ret err (diag.wrong "E1101" extra.span "no colon goes before a block: a block is indentation")
 	if extra.sign == tok.Sign.Comma and p.from < p.to and (is_word p.code (table.at p.code.tokens p.from) "print")
@@ -154,15 +183,23 @@ fn:pub expect_nothing p(Cursor) message(str) -> result<unit, diag.Wrong>
 		ret err (diag.wrong "E1101" extra.span "`!` is not written after a name")
 	if extra.sign == tok.Sign.As and after.kind == tok.TokenKind.Id
 		ret err (diag.wrong "E1101" extra.span "converting to another type is a method: `x.to_{text p after}`")
-	if extra.sign == tok.Sign.If
-		ret err (diag.wrong "E1101" extra.span (not_value "if"))
-	if extra.sign == tok.Sign.In
-		ret err (diag.wrong "E1101" extra.span "`has` checks whether a value is in a list: `xs has x`")
+	if extra.sign == tok.Sign.If or extra.sign == tok.Sign.Match
+		ret err (diag.wrong "E1101" extra.span (not_value (text p extra)))
+	if (is_word p.code extra "step") and (has_range p)
+		ret err (diag.wrong "E1101" extra.span "`step` is only in a loop: `for i in 0..100 step 10`")
 	if extra.kind == tok.TokenKind.Str and !extra.hasSpace and before.kind == tok.TokenKind.Id
 		ret err (diag.wrong "E1101" before.span "no letter is needed before a string: `{{x}}` values go into any string")
 	ret err (diag.wrong "E1101" extra.span (message clone))
 
+fn has_range p(Cursor) -> bool
+	for at in p.from..(p.to - 1)
+		if (table.at p.code.tokens at).sign == tok.Sign.Range
+			ret true
+	ret false
+
 fn:pub not_value word(str) -> str
+	if word == "match"
+		ret "`match` gives a value only on the right side of a line, as in `word match n` with the branches below: put it into a variable first"
 	ret "`{word}` is an action, not a value: declare the variable first and assign to it in the branches"
 
 // `a(int) = 5`, where the value stands without the sign.
@@ -223,6 +260,9 @@ fn:pub read_type p(Cursor):mut -> result<ast.TypeExpr, diag.Wrong>
 	if token.kind != tok.TokenKind.Id and token.sign != tok.Sign.Unit and token.sign != tok.Sign.Task
 		ret err (diag.wrong "E1101" (here p) "a type name is expected{type_advice token.sign}")
 	p.pos += 1
+	next_ peek p 0
+	if (is_word p.code token "dyn") and next_.kind == tok.TokenKind.Id and next_.hasSpace
+		ret err (diag.wrong "E1101" token.span "any type with a contract is written `dyn<{text p next_}>`")
 	path(list<ast.Ident>) [(ident p token)]
 	while (sign p 0) == tok.Sign.Dot and (is_glued p 0)
 		p.pos += 1

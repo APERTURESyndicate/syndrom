@@ -23,11 +23,12 @@ function runtimeOf({ hasTasks, canQuit, isProfiled, modules }: Program, { runtim
     .split("\n")
     .flatMap((line) => (!line.startsWith(";quit") ? [line] : canQuit ? [line.slice(";quit".length)] : []));
   const mark = ";profile";
-  if (!isProfiled) return lines.filter((line) => !line.startsWith(mark)).join("\n");
-  if (runtime.profile === undefined) throw new Error("`synd profile` does not work on this system yet");
+  if (isProfiled && runtime.profile === undefined) throw new Error("`synd profile` does not work on this system yet");
+  const text = isProfiled
+    ? [...lines.map((line) => (line.startsWith(mark) ? line.slice(mark.length) : line)), runtime.profile].join("\n")
+    : lines.filter((line) => !line.startsWith(mark)).join("\n");
   // One thread needs no words of its own.
-  const counters = hasTasks ? runtime.profile : runtime.profile.replace("thread_local(localexec) ", "");
-  return [...lines.map((line) => (line.startsWith(mark) ? line.slice(mark.length) : line)), counters].join("\n");
+  return hasTasks ? text : text.replaceAll("thread_local(localexec) ", "");
 }
 
 // Nobody can cancel the first task of the program, but `exit` ends it in the same way.
@@ -154,10 +155,10 @@ export function compileTests(path: string, options: Site & { warn?: Warn } = {})
   return { output: emitTests(checked, options), tests: checked.tests };
 }
 
-export function emitTests({ program, store, testSirs }: Checked, options: Site): Output {
+export function emitTests({ program, store, testSirs, tests }: Checked, options: Site): Output {
   const system = options.system ?? hostSystem;
   const emitter = new ModuleEmitter(program, store, system, runtimeOf(program, system));
-  emitter.emitTests(testSirs);
+  emitter.emitTests(testSirs.map((sir, at) => ({ sir, isTried: tests[at]?.isTried ?? false })));
   if (system.family === "wasm") emitter.emitHost([], true);
   return emitter.finish();
 }

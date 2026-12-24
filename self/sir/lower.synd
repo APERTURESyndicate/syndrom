@@ -69,6 +69,28 @@ struct Loaned
 	limit(shared<t.Limit>)
 	span(diag.Span)
 
+// A field on the way from the value of a variable.
+struct Hop
+	variant(int)
+	index(int)
+	type(t.Type)
+
+struct Part
+	path(list<Hop>)
+	place(mid.Place)
+
+struct Way
+	local(int)
+	path(list<Hop>)
+
+// What a closure has of a variable from outside: with a path, a reference to that part of it only.
+struct Taken
+	outer(int)
+	inner(int)
+	mode(hir.CaptureMode)
+	path(list<Hop>)
+	type(t.Type)
+
 struct Lowerer
 	source(shared<Source>)
 	body(shared<hir.Body>)
@@ -79,6 +101,8 @@ struct Lowerer
 	scopes(list<Scope>)
 	// By the variables of the tree: a closure has some of its own in the same list.
 	places(list<option<mid.Place>>)
+	// What a closure has of a variable of which it does not look at the whole.
+	parts(map<int, list<Part>>)
 	labels(map<int, Target>)
 	// Blocks that release a frame bit by bit, shared by all calls that may be cut short: by the numbers of entries.
 	releases(list<list<Release>>)
@@ -139,7 +163,7 @@ fn:pub lower_body s(p.Program):mut body(shared<hir.Body>) source(Source):own -> 
 		add_param s:mut l:mut param
 	finish s:mut l:mut body.value
 	match l:own
-		Lowerer _ _ sir _ _ _ _ _ _ _ _ _ mistakes -> ret Lowered sir mistakes
+		Lowerer _ _ sir _ _ _ _ _ _ _ _ _ _ mistakes -> ret Lowered sir mistakes
 
 fn lowerer s(p.Program):mut body(shared<hir.Body>):own source(Source):own isClosure(bool) places(list<option<mid.Place>>):own -> Lowerer
 	cancel Cancel.Never
@@ -150,10 +174,11 @@ fn lowerer s(p.Program):mut body(shared<hir.Body>):own source(Source):own isClos
 	isStd (d.module_at s.defs source.module).isStd
 	sir mid.SirFn id (source.name clone) source.module isStd (source.typeParams clone) [] 0 [] source.span source.decl isClosure
 	labels(map<int, Target>)
+	parts(map<int, list<Part>>)
 	mistakes(map<int, list<diag.Diag>>)
 	gives source.gives clone
 	span source.span
-	l Lowerer (shared source:own) body:own sir:own [] 0 [(Scope [] true)] places:own labels [] none [] cancel mistakes
+	l Lowerer (shared source:own) body:own sir:own [] 0 [(Scope [] true)] places:own parts labels [] none [] cancel mistakes
 	drop (new_local s:mut l:mut gives:own span none)
 	l.current = new_block l:mut
 	ret l
@@ -731,6 +756,11 @@ fn place_at s(p.Program):mut l(Lowerer):mut it(hir.Hir) -> mid.Place
 	match it.kind
 		hir.HirKind.Local id -> ret place_of l id
 		hir.HirKind.Field base variant index
+			match (way_of it)
+				some way
+					if l.parts has way.local
+						ret seen_at l way.local way.path
+				none -> pass
 			place place_at s:mut l:mut base
 			ret further place:own (mid.Proj.Field variant index (it.type clone)) it.type
 		hir.HirKind.Deref base
@@ -757,6 +787,26 @@ fn place_of l(Lowerer) local(int) -> mid.Place
 		some place -> ret place clone
 		none -> broken "the variable {(table.at l.body.locals local).name} has no place"
 	ret mid.local_place 0 t.Type.Error
+
+// What the path leads to from the value of the variable, not from a reference to it.
+fn seen_at l(Lowerer) local(int) path(list<Hop>) -> mid.Place
+	place mid.local_place 0 t.Type.Error
+	known 0
+	isPart false
+	match l.parts.(local)
+		some parts
+			for part:ref in parts
+				if !isPart and (is_start part.path path)
+					place = part.place clone
+					known = part.path.len
+					isPart = true
+		none -> pass
+	if !isPart
+		place = lent_through (place_of l local)
+	for at, step:ref in path
+		if at >= known
+			place = mid.field_place place step.variant step.index (step.type clone)
+	ret place
 
 // What is decided while the program is built: the other way is not even in it.
 fn built_with s(p.Program) it(hir.Hir) -> option<bool>
@@ -836,20 +886,22 @@ fn closure s(p.Program):mut l(Lowerer):mut frame(int) params(list<int>) value(hi
 	flag(option<t.Type>) none
 	if (needs_flag s:mut l captures params value)
 		flag = some (d.lang_type s.defs "atomic" [t.Type.Bool])
-	made lower_closure s:mut l:mut captures params value (flag clone) span dest
+	// A variable that is only looked at does not have to be there as a whole: the other fields of it stay free.
+	all taken_by l captures value
+	made lower_closure s:mut l:mut all params value (flag clone) span dest
 	types(list<t.Type>) []
 	parts(list<mid.Operand>) []
-	for capture in captures
-		type (table.at body.locals capture.inner).type clone
+	for one:ref in all
+		type one.type clone
 		types add (type clone)
-		place place_of l capture.outer
-		match capture.mode
-			hir.CaptureMode.Copy -> parts add (mid.Operand type:own (mid.OperandKind.Copy place:own))
-			hir.CaptureMode.Own -> parts add (mid.Operand type:own (mid.OperandKind.Move place:own))
-			_
-				temp new_temp s:mut l:mut type:own span
-				put l:mut temp (mid.Rvalue.Ref (lent_through place:own) (capture.mode == hir.CaptureMode.Mut)) span
-				parts add (mid.move_of temp:own)
+		if one.mode == hir.CaptureMode.Own
+			parts add (mid.Operand type:own (mid.OperandKind.Move (place_of l one.outer)))
+		elif one.mode == hir.CaptureMode.Copy and one.path.is_empty
+			parts add (mid.Operand type:own (mid.OperandKind.Copy (place_of l one.outer)))
+		else
+			temp new_temp s:mut l:mut type:own span
+			put l:mut temp (mid.Rvalue.Ref (seen_at l one.outer one.path) (one.mode == hir.CaptureMode.Mut)) span
+			parts add (mid.move_of temp:own)
 	match flag
 		some type
 			raised new_temp s:mut l:mut (type clone) span
@@ -866,6 +918,103 @@ fn closure s(p.Program):mut l(Lowerer):mut frame(int) params(list<int>) value(hi
 		put l:mut dest (mid.Rvalue.Closure (shared made:own) (mid.move_of lent:own)) span
 	else
 		put l:mut dest (mid.Rvalue.Closure (shared made:own) (mid.move_of held:own)) span
+
+fn taken_by l(Lowerer) captures(list<hir.Capture>) value(hir.Hir) -> list<Taken>
+	read(set<int>)
+	for capture in captures
+		if capture.mode == hir.CaptureMode.Ref or l.parts has capture.outer
+			read add capture.inner
+	looks looks_of value read l.body.frames
+	all(list<Taken>) []
+	for capture in captures
+		own (table.at l.body.locals capture.inner).type clone
+		paths(list<list<Hop>>) [[]]
+		match looks.(capture.inner)
+			some known -> paths = known clone
+			none -> pass
+		for path:own in paths:own
+			type own clone
+			if !path.is_empty
+				type = t.ref_of ((table.at path (path.len - 1)).type clone) false
+			all add (Taken capture.outer capture.inner capture.mode path:own type:own)
+	ret all
+
+// The fields on the way from a captured variable; none if it does not begin at one.
+fn way_of it(hir.Hir) -> option<Way>
+	path(list<Hop>) []
+	from hir.copy it
+	loop
+		match from.kind clone
+			hir.HirKind.Field base variant index
+				path add (Hop variant index (from.type clone))
+				from = hir.copy base
+			hir.HirKind.Deref base
+				match base.kind
+					hir.HirKind.Local id
+						path reverse
+						ret some (Way id path)
+					_ -> ret none
+			_ -> ret none
+
+fn is_start start(list<Hop>) path(list<Hop>) -> bool
+	if start.len > path.len
+		ret false
+	for at, step:ref in start
+		other(ref Hop) table.at path at
+		if other.index != step.index or other.variant != step.variant
+			ret false
+	ret true
+
+// Which parts of the variables a closure looks at; an empty path is the whole.
+fn looks_of value(hir.Hir) wanted(set<int>) frames(list<hir.Frame>) -> map<int, list<list<Hop>>>
+	looks(map<int, list<list<Hop>>>)
+	if !wanted.is_empty
+		look_in looks:mut value wanted frames
+	ret looks
+
+fn look_in looks(map<int, list<list<Hop>>>):mut it(hir.Hir) wanted(set<int>) frames(list<hir.Frame>)
+	match (way_of it)
+		some way
+			if wanted has way.local
+				add_look looks:mut way.local way.path
+				ret unit
+		none -> pass
+	match it.kind
+		hir.HirKind.Local id
+			if wanted has id
+				add_look looks:mut id []
+				ret unit
+		hir.HirKind.Closure frame _ value
+			within(set<int>)
+			captures (table.at frames frame).captures clone
+			for capture in captures
+				if wanted has capture.outer
+					within add capture.inner
+			inside looks_of value within frames
+			for capture in captures
+				if !(wanted has capture.outer)
+					next
+				match inside.(capture.inner)
+					some paths
+						for path:ref in paths
+							add_look looks:mut capture.outer path
+					none -> add_look looks:mut capture.outer []
+		_ -> pass
+	for child:ref in (hir.children_of it)
+		look_in looks:mut child wanted frames
+
+fn add_look looks(map<int, list<list<Hop>>>):mut local(int) path(list<Hop>)
+	left(list<list<Hop>>) []
+	match looks.(local)
+		some known
+			for one:ref in known
+				if (is_start one path)
+					ret unit
+				if !(is_start path one)
+					left add (one clone)
+		none -> pass
+	left add (path clone)
+	looks set local left:own
 
 // Not the reference in a variable, but what it looks at.
 fn lent_through place(mid.Place):own -> mid.Place
@@ -916,7 +1065,7 @@ fn enter_once l(Lowerer):mut flag(mid.Place):own span(diag.Span)
 	put l:mut flag (mid.Rvalue.Use (mid.const_bool true)) span
 	add_entry l:mut 0 (EntryKind.Unset (shared flag:own))
 
-fn lower_closure s(p.Program):mut l(Lowerer):mut captures(list<hir.Capture>) params(list<int>) value(hir.Hir) flag(option<t.Type>):own span(diag.Span) dest(mid.Place) -> mid.SirFn
+fn lower_closure s(p.Program):mut l(Lowerer):mut captures(list<Taken>) params(list<int>) value(hir.Hir) flag(option<t.Type>):own span(diag.Span) dest(mid.Place) -> mid.SirFn
 	gives value.type clone
 	match dest.type
 		t.Type.Fn _ result -> gives = t.copy result
@@ -928,6 +1077,7 @@ fn lower_closure s(p.Program):mut l(Lowerer):mut captures(list<hir.Capture>) par
 	source Source "{l.source.name}.fn" l.source.module (l.source.typeParams clone) gives:own span none false (some cancel)
 	inner lowerer s:mut (l.body clone) source:own true (mem.take l.places:mut)
 	inner.mistakes = mem.take l.mistakes:mut
+	inner.parts = mem.take l.parts:mut
 	inside add_env s:mut inner:mut captures flag span
 	for param in params
 		add_param s:mut inner:mut param
@@ -938,9 +1088,10 @@ fn lower_closure s(p.Program):mut l(Lowerer):mut captures(list<hir.Capture>) par
 		none -> pass
 	finish s:mut inner:mut value
 	l.places = mem.take inner.places:mut
+	l.parts = mem.take inner.parts:mut
 	l.mistakes = mem.take inner.mistakes:mut
 	match inner:own
-		Lowerer _ _ sir _ _ _ _ _ _ _ _ _ _
+		Lowerer _ _ sir _ _ _ _ _ _ _ _ _ _ _
 			made sir:own
 			found settle s:mut made:mut
 			if !found.is_empty
@@ -955,11 +1106,10 @@ fn:pub settle s(p.Program):mut sir(mid.SirFn):mut -> list<diag.Diag>
 		ret diags
 	ret borrow.check_borrows s:mut sir
 
-fn add_env s(p.Program):mut l(Lowerer):mut captures(list<hir.Capture>) flag(option<t.Type>) span(diag.Span) -> mid.Place
-	body l.body clone
+fn add_env s(p.Program):mut l(Lowerer):mut captures(list<Taken>) flag(option<t.Type>) span(diag.Span) -> mid.Place
 	types(list<t.Type>) []
-	for capture in captures
-		types add ((table.at body.locals capture.inner).type clone)
+	for one:ref in captures
+		types add (one.type clone)
 	match flag
 		some one -> types add (one clone)
 		none -> pass
@@ -968,8 +1118,18 @@ fn add_env s(p.Program):mut l(Lowerer):mut captures(list<hir.Capture>) flag(opti
 	id new_local s:mut l:mut (to clone) span none
 	l.sir.paramCount += 1
 	held mid.deref_place (mid.local_place id to:own) type:own
-	for index, capture in captures
-		set_place l:mut capture.inner (mid.field_place held 0 index ((table.at body.locals capture.inner).type clone))
+	for index, one:ref in captures
+		place mid.field_place held 0 index (one.type clone)
+		if one.path.is_empty
+			set_place l:mut one.inner place:own
+			next
+		part Part (one.path clone) (mid.deref_place place (t.deref_type one.type))
+		match l.parts get_mut one.inner
+			some known
+				known add part:own
+				next
+			none -> pass
+		l.parts set one.inner [part:own]
 	ret held
 
 // Changes of places.
@@ -1106,36 +1266,51 @@ fn release_first l(Lowerer):mut places(list<mid.Place>):own
 // how many of them it has taken care of, and goes on where none of them fits.
 fn jump_table s(p.Program):mut l(Lowerer):mut arms(list<hir.Arm>) from(mid.Place) after(int) dest(mid.Place) -> int
 	place follow from
-	count 0
+	numbers(list<list<wide.Wide>>) []
+	total 0
 	for arm:ref in arms
-		if arm.guard != none or (number_in arm.pattern) == none
+		found numbers_in arm.pattern
+		if arm.guard != none or found.is_empty
 			break
-		count += 1
-	if !(t.is_int place.type) or count < 4
+		total += found.len
+		numbers add found:own
+	count numbers.len
+	if !(t.is_int place.type) or total < 4
 		ret 0
 	otherwise new_block l:mut
+	starts(list<int>) []
+	for _ in numbers
+		starts add (new_block l:mut)
 	cases(list<mid.Case>) []
-	for at in 0..(count - 1)
-		match (number_in (table.at arms at).pattern)
-			some value -> cases add (mid.Case value (new_block l:mut))
-			none -> pass
-	end_with l:mut (mid.TermKind.Switch (mid.copy_of place:own) (cases clone) otherwise) (table.at arms 0).span otherwise
-	for at, one in cases
-		arm table.at arms at
-		l.current = one.to
+	for at, all:ref in numbers
+		for value in all
+			cases add (mid.Case value (starts get_clone at or otherwise))
+	end_with l:mut (mid.TermKind.Switch (mid.copy_of place:own) cases:own otherwise) (table.at arms 0).span otherwise
+	for at, start in starts
+		arm (table.at arms at)
+		l.current = start
 		open l:mut false
 		into s:mut l:mut arm.body dest
 		close s:mut l:mut arm.span
 		goto l:mut after arm.span otherwise
 	ret count
 
-fn number_in pattern(hir.Pattern) -> option<wide.Wide>
+// The numbers that the pattern names; empty when it is about something else too.
+fn numbers_in pattern(hir.Pattern) -> list<wide.Wide>
+	all(list<wide.Wide>) []
 	match pattern.kind
 		hir.PatternKind.Value value
 			match value
-				t.Scalar.Int number -> ret some number
-				_ -> ret none
-		_ -> ret none
+				t.Scalar.Int number -> all add number
+				_ -> pass
+		hir.PatternKind.Either patterns
+			for one:ref in patterns
+				found numbers_in one
+				if found.is_empty
+					ret []
+				all add found:own
+		_ -> pass
+	ret all
 
 // Goes on when the value has the shape of the pattern, otherwise jumps to `no`.
 fn check_shape s(p.Program):mut l(Lowerer):mut pattern(hir.Pattern) outer(mid.Place) no(int)
@@ -1159,6 +1334,17 @@ fn check_shape s(p.Program):mut l(Lowerer):mut pattern(hir.Pattern) outer(mid.Pl
 				compare s:mut l:mut ast.BinaryOp.Eq tag:own (t.Scalar.Int (wide.of variant)) no span
 			for index, field:ref in fields
 				check_shape s:mut l:mut field (part_of s place variant index) no
+		hir.PatternKind.Either patterns
+			yes new_block l:mut
+			for at, one:ref in patterns
+				isLast at == patterns.len - 1
+				other no
+				if !isLast
+					other = new_block l:mut
+				check_shape s:mut l:mut one outer other
+				if isLast
+					other = yes
+				goto l:mut yes span other
 
 fn variants_of s(p.Program) type(t.Type) -> int
 	match (d.adt_of s.defs type)

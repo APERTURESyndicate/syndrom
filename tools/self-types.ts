@@ -132,7 +132,6 @@ class Reading {
         else if (key === "Let") made[key] = { local: locals.of(one.local), init: visit(one.init) };
         else if (key === "Bind") made[key] = { ...one, local: locals.of(one.local) };
         else if (key === "Unpack") made[key] = { locals: (one.locals as unknown[]).map(locals.of), value: visit(one.value) };
-        else if (key === "guard") made[key] = { bindings: (one.bindings as unknown[]).map(locals.of), cond: visit(one.cond) };
         else if (key === "Label") made[key] = { id: labels.of(one.id), body: visit(one.body) };
         else if (key === "Leave") made[key] = { id: labels.of(one.id), value: visit(one.value) };
         else if (key === "Closure") made[key] = { frame: frames.of(one.frame), params: (one.params as unknown[]).map(locals.of), body: visit(one.body) };
@@ -183,8 +182,8 @@ type Wanted = { path: string; answer: Answer; numbers: Map<number, number>; diag
 function wantOf(path: string, modules: Module[], how: How): Wanted {
   const analysis = inspectModules(modules, { isTest: how === "tests" });
   const { program } = analysis;
-  let { diags } = analysis;
-  if (diags.length === 0) ({ diags } = checkOwners(analysis));
+  // What the check of owners finds stays in the order in which it was found, as in the compiler itself.
+  const diags = analysis.diags.length > 0 ? inOrder(analysis.diags, modules) : checkOwners(analysis).diags;
   if (how === "library") for (const fn of program.fns) checkFn(program, fn);
   const world = new World(program, { ...analysis, testSirs: [] });
   const everything = parseJson(toJson(world.all())) as Json;
@@ -197,7 +196,7 @@ function wantOf(path: string, modules: Module[], how: How): Wanted {
   } as unknown as Answer;
   const show = (all: Diag[]): string[] => all.map(({ code, span, message }) => showDiag(code, spanText(span), message));
   const numbers = new Map(program.fns.map((fn, at) => [fn.id, at]));
-  return { path, answer, numbers, diags: show(inOrder(diags, modules)), warnings: show(analysis.warnings) };
+  return { path, answer, numbers, diags: show(diags), warnings: show(analysis.warnings) };
 }
 
 function compare({ path, answer, numbers, diags, warnings }: Wanted, got: Answer): string[] {

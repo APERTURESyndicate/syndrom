@@ -161,7 +161,7 @@ test(
     expect(wrong).toEqual([]);
     if (only === undefined) {
       expect(missing.sort()).toEqual(
-        "atomic atomic-assign audio-limit chan-send-recv closure-again-task every every-task exit-tasks fs-watch-gone guard-cut limit-cut limit-text-cut mutex select-fair sql-marker task-await task-cancel-defer task-deadlock task-failed task-give task-parallel tasks-in-task ui-covered ui-same-key ui-spec".split(" "),
+        "any-format atomic atomic-assign audio-limit blocks-between-threads chan-send-recv closure-again-task every every-task exit-tasks fs-watch-gone guard-cut json-after-zip limit-cut limit-text-cut mutex select-fair sql-marker task-arguments task-await task-cancel-defer task-deadlock task-failed task-give task-parallel tasks-in-task temporary-task ui-covered ui-same-key ui-spec".split(" "),
       );
     }
   },

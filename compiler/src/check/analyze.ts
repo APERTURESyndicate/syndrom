@@ -14,7 +14,8 @@ import { ShaderMaker } from "../shader/program.ts";
 import { SirStore } from "../sir/store.ts";
 import { checkerOf, checkFields, checkFn, checkMain, checkTest } from "./stmt.ts";
 
-export type Test = { title: string; isIsolated: boolean; module: Module; span: Span; body: Body };
+// `isTried`: the test is run many times, each time with other values.
+export type Test = { title: string; isIsolated: boolean; isTried: boolean; module: Module; span: Span; body: Body };
 
 export type Analysis = { program: Program; store: SirStore; entry: Module; main?: Body; tests: Test[]; warnings: Diag[] };
 
@@ -63,9 +64,9 @@ export function inspectModules(modules: Module[], { isTest = false, isProfiled =
     if (module.isStd || isFromRegistry(module)) continue;
     for (const item of module.ast.items) {
       if (item.kind !== "test") continue;
-      const { title, isIsolated, span } = item;
+      const { title, isIsolated, params, span } = item;
       const body = checkTest(program, module, item);
-      if (body) tests.push({ title, isIsolated, module, span, body });
+      if (body) tests.push({ title, isIsolated, isTried: params.length > 0, module, span, body });
     }
   }
   const hasMain = entry.ast.mainSpan !== undefined || entry.ast.main.length > 0 || entry.ast.isScript;
@@ -77,7 +78,7 @@ export function inspectModules(modules: Module[], { isTest = false, isProfiled =
   const main = hasMain ? checkMain(program, entry) : undefined;
   for (const fn of program.fns) if (fn.shader && !fn.module.isStd) shaders.inspect(fn, program.diags);
   const foreign = new Set(modules.filter(isFromRegistry).map((module) => module.file));
-  const warnings = inOrder(program.warnings.filter(({ span }) => !foreign.has(span.file)), modules);
+  const warnings = oncePerFile(inOrder(program.warnings.filter(({ span }) => !foreign.has(span.file)), modules));
   // Computing at build time looks for mistakes of ownership too: some may be known already here.
   const diags = program.diags.length > 0 ? program.diags : store.diags;
   return { program, store, entry, ...(main && { main }), tests, warnings, diags };
@@ -105,6 +106,18 @@ export function inOrder(diags: Diag[], modules: Module[]): Diag[] {
   const files = new Map(modules.map((module, at) => [module.file, at]));
   const fileOf = (diag: Diag): number => files.get(diag.span.file) ?? -1;
   return distinct(diags).sort((a, b) => fileOf(a) - fileOf(b) || a.span.line - b.span.line || a.span.col - b.span.col);
+}
+
+// One line `use` at the top answers for the whole file: only the first place that needs it is shown.
+function oncePerFile(warnings: Diag[]): Diag[] {
+  const seen = new Set<string>();
+  return warnings.filter(({ code, span, message }) => {
+    if (code !== "W2002") return true;
+    const key = `${span.file} ${message.split("` comes ")[1]}`;
+    const isFirst = !seen.has(key);
+    seen.add(key);
+    return isFirst;
+  });
 }
 
 // The bodies of the library are checked when a program calls them; its own test wants all of them.

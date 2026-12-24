@@ -278,15 +278,15 @@ export abstract class Interfaces extends Commands {
   }
 
   private code(name: string, build: () => Hir, span: Span): Hir {
-    const { owner, loops, handler } = this;
+    const { owner, loops, handler, undos } = this;
     const end = this.newLabel(unitType);
     const own: Owner = { name, ok: unitType, ret: unitType, isSafe: false, isMain: false, end };
-    Object.assign(this, { owner: own, loops: [], handler: undefined });
+    Object.assign(this, { owner: own, loops: [], handler: undefined, undos: [] });
     try {
       const made = build();
       return end.isUsed ? { kind: "label", label: end, body: made, type: unitType, span } : made;
     } finally {
-      Object.assign(this, { owner, loops, handler });
+      Object.assign(this, { owner, loops, handler, undos });
     }
   }
 

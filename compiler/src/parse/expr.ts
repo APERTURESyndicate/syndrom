@@ -7,7 +7,7 @@ const levels = { or: 1, and: 2, compare: 3, sum: 5, product: 6 } as const;
 const binaryLevels = new Map<string, number>([
   ["or", levels.or],
   ["and", levels.and],
-  ...["==", "!=", "<", ">", "<=", ">=", "!has"].map((op): [string, number] => [op, levels.compare]),
+  ...["==", "!=", "<", ">", "<=", ">=", "in", "!in", "!has"].map((op): [string, number] => [op, levels.compare]),
   ["+", levels.sum],
   ["-", levels.sum],
   ["*", levels.product],
@@ -18,15 +18,61 @@ const wordOperators = new Set(["has", "starts", "ends", "matches"]);
 const valueWords = ["true", "false", "none", "unit", "fn", "await", "task"];
 
 // What a call may start with; any other value has to be in brackets for that.
+const maxInt = 2n ** 63n - 1n;
 const receivers = new Set<Expr["kind"]>(["name", "field", "index", "at", "slice", "generic", "marked", "list", "str"]);
+
+const isSign = (token: Token): boolean =>
+  token.kind === "op" ? !isOp(token, "(", "[") : binaryLevels.has(token.text) || wordOperators.has(token.text);
+
+// `!= n "no"`: where a value begins right after a name, with no operator behind it; the end when there is no such.
+function valueAfterName(rest: Token[]): number {
+  let depth = 0;
+  let found = rest.length;
+  for (const [at, token] of rest.entries()) {
+    if (depth === 0 && found === rest.length && at > 1 && rest[at - 1]?.kind === "id" && token.spaceBefore && !isSign(token)) found = at;
+    else if (depth === 0 && at > found && token.spaceBefore && isSign(token)) return rest.length;
+    if (isOp(token, "(", "[")) depth++;
+    if (isOp(token, ")", "]")) depth--;
+  }
+  return found;
+}
+
+// `== 2 "two"`: where the right side of an operator ends and one more argument of the call begins. After a name nobody
+// can tell: `== size "a"` may be a call.
+function endOfOperand(rest: Token[]): number {
+  let depth = 0;
+  for (const [at, token] of rest.entries()) {
+    const before = rest[at - 1];
+    const isEnd = before && (["int", "float", "str"].includes(before.kind) || isOp(before, ")", "]") || isKw(before, "true", "false", "none"));
+    if (depth === 0 && isEnd && token.spaceBefore && !isSign(token)) return at;
+    // `a: n * m b: 1`: a name with a colon begins the next argument.
+    if (depth === 0 && at > 1 && token.kind === "id" && token.spaceBefore && isOp(rest[at + 1], ":") && !rest[at + 1]?.spaceBefore && rest[at + 2]?.spaceBefore) return at;
+    if (isOp(token, "(", "[")) depth++;
+    if (isOp(token, ")", "]")) depth--;
+  }
+  return rest.length;
+}
+
+// Methods that people write after a whole expression.
+const limiters = new Set(["max", "min", "clamp"]);
+
+// `v is V.A`: a call of a method that nobody has.
+function aboutIs({ args }: ExprOf<"seq">): string {
+  const word = args[0]?.value;
+  return word?.kind === "name" && word.name === "is" ? "; a comparison is written `==`" : "";
+}
 
 function isPrefixSign(token: Token | undefined): boolean {
   return isOp(token, "-", "!");
 }
 
+const maxDigits = 100n;
+
 export class ExprParser extends Cursor {
   // A lambda whose body is the block under the line; the statement parser fills it in.
   openLambda: ExprOf<"lambda"> | undefined;
+  // A `match` that gives a value: its branches are the lines below.
+  openMatch: ExprOf<"match"> | undefined;
   // Calls that stand in brackets of their own.
   private readonly grouped = new WeakSet<Expr>();
   // Inside `filter <…>` a glued `>` closes the filter.
@@ -41,11 +87,23 @@ export class ExprParser extends Cursor {
     return { kind: "pipe", source: first, stages, span: joinSpans(first.span, this.lastSpan()) };
   }
 
+  // The right side of a line that may have more lines below.
+  readRight(): Expr {
+    const word = this.peek();
+    if (!isKw(word, "match")) return this.readWhole();
+    this.skip();
+    if (this.atEnd()) fail("E1101", word.span, "a value is expected after `match`");
+    const subject = this.readWhole();
+    this.expectEnd();
+    this.openMatch = { kind: "match", subject, arms: [], span: joinSpans(word.span, subject.span) };
+    return this.openMatch;
+  }
+
   // After `ret`: `200 "pong"` is an answer of a server, its status goes first.
   readResult(): Expr {
     const [status, body] = [this.peek(), this.peek(1)];
     const isPair = status?.kind === "int" && body && (body.kind !== "op" ? !isKw(body, "or", "and") : isOp(body, "(", "["));
-    if (!isPair) return this.readWhole();
+    if (!isPair) return this.readRight();
     const head = this.readAtomSlot();
     const value = this.readAtomSlot();
     return { kind: "seq", head, args: [{ value }], span: joinSpans(head.span, value.span) };
@@ -143,7 +201,12 @@ export class ExprParser extends Cursor {
 
   // After `->`: `int`, `int<0..100>`, `T:ref<xs>`, `int, int`.
   readRetType(): RetType {
+    const start = this.pos;
     const type = this.readType();
+    if (type.kind === "ref" && this.isMarker() && ["ref", "mut"].includes(this.peek(1)?.text ?? "")) {
+      this.readMarkers();
+      fail("E1101", type.span, `the marker makes the result a reference by itself: \`-> ${source(this.tokens.slice(start + 1, this.pos))}\``);
+    }
     if (isOp(this.peek(), "<") && this.isGlued()) {
       return { type, constraint: this.readConstraint(), markers: this.readMarkers() };
     }
@@ -186,16 +249,22 @@ export class ExprParser extends Cursor {
     return token.kind !== "op" || isOp(token, "(", "[", "-", "!");
   }
 
-  private readBinary(minLevel: number, isWhole: boolean): Expr {
+  // `from` is where the left side of the operator before this expression begins.
+  private readBinary(minLevel: number, isWhole: boolean, from?: number): Expr {
     const start = this.pos;
     let left = this.readPrefixed(() => this.readOperand());
     if (left.kind === "seq" && !this.grouped.has(left)) {
       const next = this.peek();
       if (!isWhole) {
-        fail("E1101", left.span, `a call inside an expression goes in parentheses: \`(${this.sourceFrom(start)})\``);
+        fail("E1101", left.span, `a call inside an expression goes in parentheses: ${this.waysToGroup(start, from)}${aboutIs(left)}`);
       }
       const isBinary = this.binaryLevel(next) !== undefined && next?.text !== "or";
       if (next && (isBinary || isOp(next, ".."))) this.failUngrouped(start, next);
+    }
+    const sign = this.peek();
+    if (left.kind === "unary" && left.op === "!" && !this.grouped.has(left) && sign && (isKw(sign, "in") || (sign.text === "has" && this.isWordOperator(sign)))) {
+      const item = this.sourceFrom(start + 1);
+      fail("E1101", left.span, `\`!\` goes with the word: \`${item} !${sign.text} …\``);
     }
     if (left.kind === "unary" && !this.grouped.has(left) && this.startsArg()) {
       const call = source([...this.tokens.slice(start + 1, this.pos), ...this.groupRest()]);
@@ -224,7 +293,7 @@ export class ExprParser extends Cursor {
         if (isTwice && isOp(op, "*")) fail("E1101", op.span, "a power is `math.pow` from std/math");
         fail("E1101", op.span, `the binary \`${op.text}\` is separated by spaces on both sides: \`a ${op.text} b\``);
       }
-      const right = this.readBinary(level + 1, false);
+      const right = this.readBinary(level + 1, false, start);
       left = { kind: "binary", op: op.text as BinaryOp, left, right, span: joinSpans(left.span, right.span) };
       const chained = this.peek();
       if (level === levels.compare && chained && this.binaryLevel(chained) === levels.compare) {
@@ -295,6 +364,7 @@ export class ExprParser extends Cursor {
     if (!token?.spaceBefore) return false;
     if (isPrefixSign(token)) return this.isGlued(1);
     if (isOp(token, "<")) return this.isGlued(1);
+    if (isOp(token, ".")) return this.isGlued(1) && (this.peek(1)?.kind === "id" || this.peek(1)?.kind === "int");
     if (isOp(token, "(", "[")) return true;
     if (token.kind === "id") return !this.isWordOperator(token) && !(token.text === "timeout" && this.isAwaiting);
     return token.kind === "int" || token.kind === "float" || token.kind === "str" || isKw(token, ...valueWords);
@@ -317,7 +387,8 @@ export class ExprParser extends Cursor {
         const parts = (token.parts ?? []).map((part) => {
           if (part.kind === "text") return { text: part.text, source: part.source, span: part.span };
           const inner = new ExprParser(part.tokens, span);
-          const expr = inner.readWhole();
+          const value = inner.readWhole();
+          const expr = inner.readDigits(value);
           inner.expectEnd();
           return { expr, span: part.span };
         });
@@ -330,12 +401,27 @@ export class ExprParser extends Cursor {
       case "op":
         if (token.text === "(") return this.readPath(this.readGroup(token));
         if (token.text === "[") return this.readList(token);
-        if (token.text === "." && this.peek()?.kind === "int" && this.isGlued()) {
+        if (token.text === "." && this.peek()?.kind === "int" && this.isGlued() && !/^(0|[1-9]\d*)$/.test(this.peek()?.text ?? "")) {
           fail("E1101", span, `a float has digits on both sides of the point: 0.${this.peek()?.text}`);
+        }
+        if (token.text === "." && (this.peek()?.kind === "id" || this.peek()?.kind === "int") && this.isGlued()) {
+          const body = this.readPath(this.readStep({ kind: "name", name: "", span }, () => joinSpans(span, this.lastSpan())));
+          return { kind: "member", body, span: body.span };
         }
         break;
     }
     fail("E1101", span, `a value is expected, not \`${token.text}\``);
+  }
+
+  // `:.2` after a value in a string: so many digits after the point.
+  private readDigits(value: Expr): Expr {
+    const [colon, dot, count] = [this.peek(), this.peek(1), this.peek(2)];
+    if (!colon || !isOp(colon, ":") || !isOp(dot, ".")) return value;
+    if (dot?.spaceBefore || count?.spaceBefore || count?.kind !== "int" || count.value === undefined || count.unit !== undefined || count.value > maxDigits) {
+      fail("E1101", colon.span, `the digits after the point are written \`{x:.2}\`, from 0 to ${maxDigits}`);
+    }
+    this.pos += 3;
+    return { kind: "fixed", value, digits: Number(count.value), span: value.span };
   }
 
   // `task.done`, `task:mut` and `task == 5` are written by those who have called a variable so.
@@ -439,7 +525,7 @@ export class ExprParser extends Cursor {
     const token = this.take();
     if (token.kind === "id") return { kind: "field", base, name: { name: token.text, span: token.span }, span: to() };
     if (token.kind === "int" && token.value !== undefined && token.unit === undefined) {
-      if (!isOp(this.peek(), "..")) return { kind: "index", base, at: Number(token.value), span: to() };
+      if (!isOp(this.peek(), "..")) return { kind: "index", base, at: token.value < maxInt ? token.value : maxInt, span: to() };
       this.pos++;
       const from: Expr = { kind: "int", value: token.value, span: token.span };
       const end = this.readAtomSlot();
@@ -466,7 +552,15 @@ export class ExprParser extends Cursor {
     const items = [first];
     while (this.takeOp(",")) items.push(this.readWhole());
     this.angles = outer;
-    const close = this.expectOp(")", `unexpected \`${this.peek()?.text ?? ""}\` after the value`);
+    const odd = this.peek();
+    if (odd?.text === "step" && first.kind === "range") fail("E1101", odd.span, "`step` goes after the range, with no parentheses around the two: `for i in 0..100 step 10`");
+    const before = this.tokens[this.pos - 1];
+    const after = this.peek(1);
+    if (odd && isOp(odd, ".") && !odd.spaceBefore && before && after?.kind === "id") {
+      fail("E1101", odd.span, `a method of such a value is written with parentheses: \`(${before.text === "]" ? "[…]" : before.text}).${after.text}\``);
+    }
+    if (odd) this.rejectAfterNumber(odd);
+    const close = this.expectOp(")", `unexpected \`${odd?.text ?? ""}\` after the value`);
     if (items.length === 1) {
       this.grouped.add(first);
       return first;
@@ -525,6 +619,20 @@ export class ExprParser extends Cursor {
     return source(this.tokens.slice(start, this.pos));
   }
 
+  // `600.0 * share max 8.0` counts one thing or the other, and only the writer knows which.
+  private waysToGroup(start: number, from?: number): string {
+    const call = this.sourceFrom(start);
+    let depth = 0;
+    const word = this.tokens.slice(start, this.pos).findIndex((token, at) => {
+      if (isOp(token, "(", "[")) depth++;
+      if (isOp(token, ")", "]")) depth--;
+      return at > 0 && depth === 0 && token.spaceBefore && limiters.has(token.text);
+    });
+    if (from === undefined || word < 0) return `\`(${call})\``;
+    const left = source(this.tokens.slice(from, start + word));
+    return `\`${source(this.tokens.slice(from, start))} (${call})\` or \`(${left}) ${this.sourceFrom(start + word)}\``;
+  }
+
   private failUngrouped(start: number, op: Token): never {
     // `Point a.x+b.x`: what stands together was meant together.
     if (!op.spaceBefore && !isOp(op, "..")) {
@@ -538,10 +646,27 @@ export class ExprParser extends Cursor {
     const whole = `(${call})${op.spaceBefore ? " " : ""}${source(this.groupRest())}`;
     // The other reading: the operator belongs to the last argument.
     const last = this.lastArgStart(start);
-    const tail = source([...this.tokens.slice(last, this.pos), ...this.groupRest()]);
-    const other = `${source(this.tokens.slice(start, last))} (${tail})`;
+    const rest = this.groupRest();
+    const end = endOfOperand(rest);
+    const more = rest.slice(end);
+    const tail = source([...this.tokens.slice(last, this.pos), ...rest.slice(0, end)]);
+    const other = `${source(this.tokens.slice(start, last))} (${tail})${more.length > 0 ? ` ${source(more)}` : ""}`;
+    // `expect xs.len == 2 "two"`: what comes after the comparison is one more argument, so nothing else was meant.
+    if (more.length > 0) fail("E1101", op.span, `an expression in an argument goes in parentheses: \`${other}\``);
+    const isPrint = this.tokens[start]?.text === "print";
+    // `need a != n "no"`: here nobody knows whether `n` is a function.
+    const next = this.pos + valueAfterName(rest);
+    if (next < this.pos + rest.length) {
+      const front = source(this.tokens.slice(start, last));
+      const callee = this.argStart(next, last);
+      const [called, all] = [source(this.tokens.slice(callee, next)), source(this.tokens.slice(callee, this.pos + rest.length))];
+      const asCall = `\`${front} (${source(this.tokens.slice(last, callee))} (${all}))\``;
+      const asArgument = `\`${front} (${source(this.tokens.slice(last, next))}) ${source(this.tokens.slice(next, this.pos + rest.length))}\``;
+      const both = isPrint ? asCall : `${asArgument}, or ${asCall} when \`${called}\` is a function`;
+      fail("E1101", op.span, `an expression in an argument goes in parentheses: ${both}`);
+    }
     // `print a > b`: what `print` gives has nothing to compare.
-    if (this.tokens[start]?.text === "print") fail("E1101", op.span, `an expression in an argument goes in parentheses: \`${other}\``);
+    if (isPrint) fail("E1101", op.span, `an expression in an argument goes in parentheses: \`${other}\``);
     const ways = `\`${whole}\` or \`${other}\``;
     fail("E1101", op.span, `a call before \`${op.text}\` goes in parentheses: ${ways}`);
   }
@@ -558,7 +683,12 @@ export class ExprParser extends Cursor {
   }
 
   private lastArgStart(start: number): number {
-    let at = this.pos - 1;
+    return this.argStart(this.pos, start);
+  }
+
+  // Where the argument that ends before `end` begins.
+  private argStart(end: number, start: number): number {
+    let at = end - 1;
     for (let depth = 0; at > start; at--) {
       if (isOp(this.tokens[at], ")", "]")) depth++;
       else if (isOp(this.tokens[at], "(", "[")) depth--;

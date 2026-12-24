@@ -144,8 +144,9 @@ async function writeHost(wasm: string, host: Host): Promise<void> {
 
 type LinkerArgs = (out: string, inputs: string[], output: Output) => string[];
 
+// As much stack as Linux gives: what is not deep enough for one system is not for the other.
 const windowsArgs: LinkerArgs = (out, inputs, output) => [
-  ...(output.hot?.role === "module" ? ["/dll", "/noentry"] : ["/entry:syn_start", "/subsystem:console"]),
+  ...(output.hot?.role === "module" ? ["/dll", "/noentry"] : ["/entry:syn_start", "/subsystem:console", "/stack:8388608"]),
   ...(output.hot ? ["/noimplib"] : []),
   "/nodefaultlib",
   "/opt:ref,icf",

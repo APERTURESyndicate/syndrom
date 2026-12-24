@@ -23,6 +23,7 @@ use check/limits
 use check/loops
 use check/match as patterns
 use check/names
+use check/results
 use check/server
 use check/tasks
 use check/ui
@@ -67,6 +68,13 @@ fn whole_body s(p.Program):mut stmts(list<ast.Stmt>) span(diag.Span) -> result<h
 	for at in 0..(stmts.len - 1)
 		if windows.parts has at
 			next
+		match (table.at stmts at).kind
+			ast.StmtKind.Decl it
+				if it.isTemp
+					cx.declare_broken s:mut it.name
+					p.report s:mut (wrong "E1101" (table.at stmts at).span "a temporary variable lives in a block such as `if` or `while`: here an ordinary one is enough, `{it.name.name} …`")
+					next
+			_ -> pass
 		outer tasks.own_children s:mut
 		one kept s:mut stmts at windows
 		made add (tasks.release s:mut outer one:own waited:mut (table.at stmts at).span)
@@ -98,23 +106,23 @@ fn:pub statement s(p.Program):mut stmt(ast.Stmt) -> result<list<hir.Hir>, diag.W
 		cx.note_scope s:mut span
 	match stmt.kind
 		ast.StmtKind.Decl it
-			head decls.Head (it.name clone) (it.type clone) (it.constraint clone) (it.markers clone) (it.init clone) span
+			head decls.Head (it.name clone) (it.type clone) (it.constraint clone) (it.markers clone) (it.init clone) span it.isTemp
 			ret decls.declaration s:mut head it.tail
 		ast.StmtKind.Line head init call tail -> ret line s:mut head init call tail span
 		ast.StmtKind.Expr it tail -> ret marked_line s:mut it tail span
 		ast.StmtKind.Assign target op value onFail -> ret assign.assignment s:mut target op value onFail span
 		ast.StmtKind.Unpack all value onFail -> ret assign.unpack s:mut all value onFail span
-		ast.StmtKind.If arms otherwise -> ret ok [(if_stmt s:mut arms otherwise 0 span)]
-		ast.StmtKind.While cond inside -> ret ok [(while_stmt:pass s:mut cond inside span)]
+		ast.StmtKind.If arms otherwise -> ret ok [(if_stmt:pass s:mut arms otherwise 0 span)]
+		ast.StmtKind.While name cond inside -> ret ok [(while_stmt:pass s:mut name cond inside span)]
 		ast.StmtKind.Loop inside
 			expect_end:pass s "loop" span
 			labels flow.start_loop s:mut
 			made block s:mut inside span
 			round flow.next_label s labels made:own
 			ret ok [(flow.end_loop s:mut labels [round:own] span)]
-		ast.StmtKind.For bindings iter inside
+		ast.StmtKind.For bindings iter step inside
 			cx.open_scope s:mut
-			made loops.for_stmt s:mut bindings iter inside span
+			made loops.for_stmt s:mut bindings iter step inside span
 			cx.close_scope s:mut
 			ret ok [made:own]
 		ast.StmtKind.Match subject arms -> ret ok [(patterns.match_stmt:pass s:mut subject arms span)]
@@ -154,6 +162,7 @@ fn:pub statement s(p.Program):mut stmt(ast.Stmt) -> result<list<hir.Hir>, diag.W
 		ast.StmtKind.Cli it -> ret ok [(cli.cli_stmt:pass s:mut it span)]
 		ast.StmtKind.Task markers inside -> ret ok [(tasks.task_stmt:pass s:mut markers inside span)]
 		ast.StmtKind.Select arms -> ret ok [(tasks.select_stmt:pass s:mut arms span)]
+		ast.StmtKind.Undo places inside -> ret ok [(undo_stmt:pass s:mut places inside span)]
 		ast.StmtKind.Every time inside -> ret ok [(tasks.every_stmt:pass s:mut time inside span)]
 		ast.StmtKind.Watch module path event inside onFail
 			ret ok [(tasks.watch_stmt:pass s:mut module path event inside onFail span)]
@@ -185,8 +194,22 @@ fn expect_end s(p.Program) what(str) span(diag.Span) -> result<unit, diag.Wrong>
 		ret err (wrong "E6001" span "a shader has no {what}: a loop needs a known end, as in `for i in 0..15`; to leave early use `break`")
 	ret ok
 
-fn while_stmt s(p.Program):mut cond(ast.Expr) inside(list<ast.Stmt>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+fn while_stmt s(p.Program):mut name(option<ast.Ident>) cond(shared<ast.Expr>) inside(list<ast.Stmt>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	expect_end:pass s "while" span
+	match name
+		some one
+			labels flow.start_loop s:mut
+			caught patterns.named_value:pass s:mut one cond "while" false
+			made block s:mut inside span
+			round flow.next_label s labels made:own
+			cx.close_scope s:mut
+			stop flow.leave_loop s:mut labels span
+			turns(list<hir.Hir>) []
+			match caught:own
+				some found -> turns add (patterns.either_way found:own round:own stop:own cond.span)
+				_ -> pass
+			ret ok (flow.end_loop s:mut labels turns:own span)
+		none -> pass
 	got(result<hir.Hir, diag.Wrong>) values.condition s:mut cond "the condition of `while`"
 	test_ p.keep s:mut got:own
 	labels flow.start_loop s:mut
@@ -200,20 +223,125 @@ fn while_stmt s(p.Program):mut cond(ast.Expr) inside(list<ast.Stmt>) span(diag.S
 		_ -> pass
 	ret ok (flow.end_loop s:mut labels [turn:own] span)
 
-fn if_stmt s(p.Program):mut arms(list<ast.IfArm>) otherwise(option<list<ast.Stmt>>) at(int) span(diag.Span) -> hir.Hir
+fn if_stmt s(p.Program):mut arms(list<ast.IfArm>) otherwise(option<list<ast.Stmt>>) at(int) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	if at == arms.len
 		match otherwise
-			some stmts -> ret block s:mut stmts span
-			none -> ret flow.empty span
+			some stmts -> ret ok (block s:mut stmts span)
+			none -> ret ok (flow.empty span)
 	arm(ref ast.IfArm) table.at arms at
+	match arm.name
+		some name
+			caught patterns.named_value:pass s:mut name arm.cond "if" otherwise.is_some
+			made block s:mut arm.body arm.cond.span
+			cx.close_scope s:mut
+			rest if_stmt:pass s:mut arms otherwise (at + 1) span
+			match caught:own
+				some found -> ret ok (patterns.either_way found:own made:own rest:own arm.cond.span)
+				_ -> ret ok (flow.empty span)
+		none -> pass
 	got(result<hir.Hir, diag.Wrong>) values.condition s:mut arm.cond "a condition"
 	cond p.keep s:mut got:own or (cx.bool_at true span)
 	then block s:mut arm.body arm.cond.span
-	other if_stmt s:mut arms otherwise (at + 1) span
+	other if_stmt:pass s:mut arms otherwise (at + 1) span
 	type t.Type.Unit
 	if (t.is_never then.type) and (t.is_never other.type)
 		type = t.Type.Never
-	ret cx.if_of cond:own then:own (some other:own) type:own span
+	ret ok (cx.if_of cond:own then:own (some other:own) type:own span)
+
+// What `undo` puts back: the place, and the variable with its copy.
+struct Kept
+	place(hir.Hir)
+	copy(int)
+	value(hir.Hir)
+
+// `undo hero, shop.stock`: copies are made in front of the block. An error leaves it with a label, so everything
+// inside has ended by the time the copies go back, `defer` too.
+fn undo_stmt s(p.Program):mut places(list<shared<ast.Expr>>) inside(list<ast.Stmt>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	if s.cx.deferDepth > 0
+		ret err (wrong "E1101" span "no error can leave `defer`, so `undo` has nothing to do there")
+	gives s.cx.owner.gives clone
+	if !(t.is_result gives)
+		where "`{s.cx.owner.name}` is not declared as `fn:safe`"
+		if s.cx.owner.isTest
+			where = "in a test an error is the end: call a function with `undo` inside"
+		elif s.cx.owner.isMain
+			where = "`main` cannot return an error"
+		ret err (wrong "E1101" span "`undo` puts the values back when an error leaves the function, but {where}")
+	errorType t.arg_at gives 1
+	kept_(list<Kept>) []
+	for place:ref in places
+		kept_ add (undo_place:pass s:mut place)
+	undo_ cx.new_label s:mut (errorType clone)
+	end cx.new_label s:mut t.Type.Unit
+	before s.diags.len
+	s.cx.undos add undo_
+	made block s:mut inside span
+	drop (s.cx.undos pop)
+	if !(cx.is_used s undo_)
+		if s.diags.len > before
+			ret ok made:own
+		ret err (wrong "E1101" span "no error leaves this block, so there is nothing to put back: `undo` is for a block with `:pass` or `fail`")
+	if !(t.is_never made.type)
+		leave cx.leave s:mut end none span
+		made = cx.block_of [made:own] (some leave:own) span
+	error cx.hidden s:mut "error" (errorType clone) span
+	steps_ [(cx.let_of error (cx.label_of undo_ made:own errorType:own span) span)]
+	lets(list<hir.Hir>) []
+	for one:own in kept_:own
+		match one:own
+			Kept place copy value
+				lets add (cx.let_of copy value:own span)
+				back cx.take:pass s:mut (cx.read_local s:mut copy span)
+				steps_ add (flow.assign_of place:own back:own span)
+	cause cx.take:pass s:mut (cx.read_local s:mut error span)
+	left results.leave_with s:mut cause:own span
+	round cx.block_of steps_:own (some left:own) span
+	if (cx.is_used s end)
+		round = cx.label_of end round:own t.Type.Unit span
+	lets add round:own
+	ret ok (cx.block_of lets:own none span)
+
+fn undo_place s(p.Program):mut target(shared<ast.Expr>) -> result<Kept, diag.Wrong>
+	span target.span
+	root root_of target
+	name ""
+	match root.kind
+		ast.ExprKind.Name one -> name = one clone
+		_ -> ret err (wrong "E1101" span "`undo` takes variables and their fields: `undo hero, shop.stock`")
+	what "`{assign.path_text target}`"
+	if (cx.lookup s name).is_none and !(is_const s:mut name)
+		ret err (cx.fail_unknown s:mut name root.span "unknown variable `{name}`{cx.suggestion s name}")
+	place cx.strip (assign.target_of:pass s:mut target)
+	while (t.is_adt place.type t.Lang.Locked)
+		place = cx.unbox s:mut place:own
+	type place.type clone
+	if (t.is_error type)
+		ret err (diag.quiet span)
+	if (stands_for s.defs type)
+		ret err (wrong "E2101" span "{what} is `{cx.show s type}`, and a copy of it stands for the same value: `undo` cannot put it back")
+	if !(cx.has s:mut type "clone")
+		ret err (wrong "E2101" span "`undo` keeps a copy of {what}, but `{cx.show s type}` cannot be copied: name the fields that change")
+	cx.expect_mutable:pass s:mut place span
+	copy cx.keeper s:mut "copy" place span
+	value calls.clone_of:pass s:mut (hir.copy place) span
+	ret ok (Kept place:own copy value:own)
+
+fn root_of it(shared<ast.Expr>) -> shared<ast.Expr>
+	match it.kind
+		ast.ExprKind.Field base _ -> ret root_of base
+		_ -> ret it clone
+
+fn is_const s(p.Program):mut name(str) -> bool
+	match (cx.find s:mut name)
+		some def
+			match (d.def_at s.defs def).kind
+				d.DefKind.Const _ -> ret true
+				_ -> ret false
+		none -> ret false
+
+// A copy of such a value is the same value.
+fn stands_for defs(d.Defs) type(t.Type) -> bool
+	ret t.has_part type (fn part(ref t.Type) => (cx.is_handle defs part) or (t.is_adt part t.Lang.Atomic))
 
 // `fs.watch`, whose block may have been forgotten.
 fn is_watch s(p.Program):mut head(ast.Expr) -> result<bool, diag.Wrong>
@@ -259,6 +387,12 @@ fn expr_stmt s(p.Program):mut it(shared<ast.Expr>) tail(ast.Tail) span(diag.Span
 	made p.expr:pass s:mut it none
 	if (t.is_error made.type)
 		ret ok (flow.empty span)
+	match head.kind
+		ast.ExprKind.Seq called args
+			if (names.is_with s:mut (cx.strip (hir.copy made)).type args)
+				name assign.path_text called
+				ret err (wrong "E1101" span "`with` makes a changed copy and leaves `{name}` as it is: write `{name} = {name} with …` or give the copy a name")
+		_ -> pass
 	match tail.onFail
 		some handler -> ret flow.handled s:mut made:own handler span
 		none -> pass
@@ -295,9 +429,13 @@ fn line s(p.Program):mut head(ast.Ident) init(option<ast.Reading>) call(ast.Read
 	match init
 		none
 			if !tail.block.is_empty and known.is_none and def.is_none
-				ret habitual head (decls.declaration s:mut (decls.Head (head clone) none none [] none span) tail) ""
+				ret habitual head (decls.declaration s:mut (decls.Head (head clone) none none [] none span false) tail) ""
 			ret ok [(expr_stmt:pass s:mut (read_as:pass call) tail span)]
 		some written
+			// `math match n` can only be meant as a variable, so the name is what is wrong with it.
+			isMatch is_match written
+			if isMatch and (is_module s def)
+				_ p.expr:pass s:mut (shared (ast.Expr head.span (ast.ExprKind.Name (name clone)) false)) none
 			isCall false
 			match known
 				some id -> isCall = is_operation s:mut id call
@@ -309,7 +447,8 @@ fn line s(p.Program):mut head(ast.Ident) init(option<ast.Reading>) call(ast.Read
 				ret ok [(expr_stmt:pass s:mut (read_as:pass call) tail span)]
 			match known
 				some id
-					read_as:pass call
+					if !isMatch
+						read_as:pass call
 					change "`{name}` is already declared on line {(cx.local_at s id).span.line}: a change is written `{name} = …`"
 					ret err (wrong "E2001" head.span "{change}, and a new variable with the same name is `{name}:shadow …`")
 				none -> pass
@@ -317,7 +456,7 @@ fn line s(p.Program):mut head(ast.Ident) init(option<ast.Reading>) call(ast.Read
 				ok it
 					method method_ahead s:mut name it
 					value(shared<ast.Expr>) it
-					got(result<list<hir.Hir>, diag.Wrong>) decls.declaration s:mut (decls.Head (head clone) none none [] (some (value clone)) span) tail
+					got(result<list<hir.Hir>, diag.Wrong>) decls.declaration s:mut (decls.Head (head clone) none none [] (some (value clone)) span false) tail
 					made(result<list<hir.Hir>, diag.Wrong>) habitual head (slip_in s head value got:own) method
 					if method != ""
 						match cx.lookup s name
@@ -329,6 +468,22 @@ fn line s(p.Program):mut head(ast.Ident) init(option<ast.Reading>) call(ast.Read
 				err why
 					cx.declare_broken s:mut head
 					ret habitual head (err why:own) ""
+
+fn is_match written(ast.Reading) -> bool
+	match written
+		ast.Reading.Fine it
+			match it.kind
+				ast.ExprKind.Match _ _ -> ret true
+				_ -> ret false
+		_ -> ret false
+
+fn is_module s(p.Program) def(option<int>) -> bool
+	match def
+		some id
+			match (d.def_at s.defs id).kind
+				d.DefKind.Module _ -> ret !(d.is_implied (d.def_at s.defs id))
+				_ -> ret false
+		none -> ret false
 
 // `sort xs` and `add xs 5` read as declarations, but in other languages they are calls.
 fn method_ahead s(p.Program):mut name(str) it(ast.Expr) -> str
@@ -433,6 +588,10 @@ fn marked_line s(p.Program):mut it(shared<ast.Expr>) tail(ast.Tail) span(diag.Sp
 			match base.kind
 				ast.ExprKind.Name name
 					if (cx.lookup s name).is_none and (cx.find s:mut name).is_none
+						for marker:ref in markers
+							if marker.name == "mut"
+								cx.declare_broken s:mut (ast.Ident (name clone) base.span)
+								ret err (wrong "E1101" marker.span "a variable needs no `:mut`, it can be changed as it is: `{name} …`; a reference for changing another one is `{name} value:mut`")
 						match (names.marks_of markers)
 							err why
 								cx.declare_broken s:mut (ast.Ident (name clone) base.span)
@@ -506,6 +665,9 @@ fn is_method_line s(p.Program):mut outer(t.Type) it(shared<ast.Expr>) -> bool
 				ret false
 			if (calls.methods_named s:mut (t.deref_type outer) name).len > 0
 				ret true
+			// `xs set 0 5`: a list has `set_at`, and the type `set` was not meant.
+			if name == "set" and (calls.methods_named s:mut (t.deref_type outer) "set_at").len > 0
+				ret true
 			ret (cx.find s:mut name).is_none
 		_ -> ret false
 
@@ -575,7 +737,17 @@ fn ret_stmt s(p.Program):mut given_(list<shared<ast.Expr>>) span(diag.Span) -> r
 	value calls.value_for:pass s:mut first okType "the result of `{name}`" limit
 	if (t.is_never value.type)
 		ret ok value:own
-	ret ok (flow.finish s value:own span)
+	gives s.cx.owner.gives clone
+	if s.cx.undos.is_empty or s.cx.owner.isSafe or !(t.is_result gives)
+		ret ok (flow.finish s value:own span)
+	// `ret err x` in a function that is not `:safe`.
+	opened results.open s:mut value:own span
+	good results.value_in:pass s:mut opened span
+	cause (results.error_in:pass s:mut opened span) or (results.missing_error s span)
+	left results.leave_with s:mut cause:own span
+	inside results.close s:mut opened:own good:own left:own (t.arg_at gives 0) span
+	whole hir.make (hir.HirKind.Make 0 [inside:own]) gives:own span
+	ret ok (flow.finish s whole:own span)
 
 fn fail_stmt s(p.Program):mut it(ast.Expr) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	if s.cx.deferDepth > 0
@@ -594,6 +766,4 @@ fn fail_stmt s(p.Program):mut it(ast.Expr) span(diag.Span) -> result<hir.Hir, di
 	else
 		said cx.fit:pass s:mut made:own type "fail"
 		error = values.call_hook s "_custom" [] [said:own] span
-	gives s.cx.owner.gives clone
-	whole hir.make (hir.HirKind.Make 1 [error:own]) gives:own span
-	ret ok (hir.make (hir.HirKind.Ret (shared whole:own)) t.Type.Never span)
+	ret ok (results.leave_with s:mut error:own span)

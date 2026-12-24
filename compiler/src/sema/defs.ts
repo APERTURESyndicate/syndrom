@@ -12,6 +12,8 @@ export type Module = {
   isStd: boolean;
   ast: ast.Program;
   scope: Map<string, Def>;
+  // How `use` names the files that lie in the same folder.
+  beside?: string[];
   allowsUnsafe: boolean;
   // Whether the file speaks of tasks, channels and the like at all.
   usesTasks: boolean;

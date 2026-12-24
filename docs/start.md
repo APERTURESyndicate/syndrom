@@ -1,6 +1,6 @@
 # First steps in Syndrom
 
-A half-hour introduction that takes you from your first program to tasks and a server. An automated test builds and runs every example on this page, so they work. For a reference on a standard module, run `synd doc` with its name, for example `synd doc std/fs`.
+A half-hour introduction that takes you from your first program to tasks and a server. An automated test builds and runs every example on this page, so they work. For a reference on a standard module, run `synd doc` with its name, for example `synd doc std/fs`. `synd doc core` lists what every program has without `use`, and `synd doc int` or `synd doc list` tells what a type can do.
 
 ## Your first program
 
@@ -39,8 +39,10 @@ SYNDROM 7
 ```
 
 - `name value` creates a variable, and `name = value` changes it. A type goes in parentheses right after the name. Usually you do not need one.
-- You call a function without parentheses or commas: `rand 1 6`. A method goes after the value: `text.trim`, `xs add 5`. When a call is inside another expression, put it in parentheses: `print (hp max 85)`.
+- You call a function without parentheses or commas: `rand (1..6)`. A method goes after the value: `text.trim`, `xs add 5`. When a call is inside another expression, put it in parentheses: `print (hp max 85)`.
 - Integer division drops the remainder. Overflow and division by zero stop the program and report where it happened, instead of giving a wrong number.
+- `float` becomes `int` only when it is whole: `x.to_int:safe` refuses 2.5, so choose the rounding first: `x.floor.to_int:safe`, `ceil` or `round`.
+- `"{price:.2}"` writes a fractional number with two digits after the point.
 
 ## Conditions and loops
 
@@ -77,6 +79,59 @@ FizzBuzz
 
 A range includes both ends: `1..3` is 1, 2, 3. Use `next` to skip to the next step of a loop.
 
+`step` takes every tenth number, and `in` asks whether a value is in a range or a list; `!in` is the opposite. To count down, write `(0..20).reverse`.
+
+```synd
+main
+	for n in 0..20 step 10
+		print n
+	age 30
+	print (age in 18..65)
+	print ("tea" in ["coffee", "water"])
+```
+
+```text
+0
+10
+20
+true
+false
+```
+
+### A variable for one block
+
+A name with a colon in front lives until the end of its block, then the value is freed and the name is gone. It may repeat a name from outside without touching it.
+
+```synd
+main
+	team ["Lyra", "Bo"]
+	for name in team
+		:line "{name} joins"
+		print line
+
+	if :first team.0
+		print "first: {first}"
+	if :third team.2
+		print "third: {third}"
+	else
+		print "nobody else"
+
+	jobs ["sweep", "cook"]
+	while :job jobs.pop
+		print job
+```
+
+```text
+Lyra joins
+Bo joins
+first: Lyra
+nobody else
+cook
+sweep
+```
+
+In `if`, `elif` and `while` the value on the right may be absent: the branch runs only when there is one, and it has it under the name. A value that has to outlive the block goes into an ordinary variable.
+
 ## Functions
 
 ```synd
@@ -100,6 +155,8 @@ main
 20
 3 and 2
 ```
+
+An argument can be given by name, in any order after the ones without names: `damage 10 crit: true`.
 
 ## Lists, maps, and sets
 
@@ -138,7 +195,7 @@ Ben: 25
 true
 ```
 
-There may be no element at a given index or key, so `xs.0` and `ages.("Ada")` give you an `option`. You unwrap it with `or fallback` or with `match`.
+There may be no element at a given index or key, so `xs.0` and `ages.("Ada")` give you an `option`. You unwrap it with `or fallback`, with `if :age ages.("Ada")` or with `match`.
 
 ## Your own types
 
@@ -175,6 +232,47 @@ waiting
 `match` must cover every variant: a missing one is a build error. `<0..100>` is a bound that the field never crosses. The compiler proves what it can, and the rest is checked while the program runs. A function that takes `:mut` may not know about the bound, so the value is checked after the call and only then stored in the field. You also cannot take a reference to such a field if the reference would stay alive.
 
 A branch can have a condition: `some name if name.len > 3 -> …`. Until the branch is chosen, the condition can only look at the value.
+
+Several variants share a branch when they are separated by commas, and `match` can give a value:
+
+```synd
+main
+	day 6
+	kind match day
+		6, 7 -> "weekend"
+		1..5 -> "work"
+		_ -> "no such day"
+	print kind
+```
+
+```text
+weekend
+```
+
+Fields can be named when you create a value, and `with` makes a copy where only the named fields differ:
+
+```synd
+struct:debug Hero
+	name(str)
+	hp(int) 100
+	gold(int) 0
+
+fn box width(int) height(int) 1 depth(int) 1 -> int
+	ret width * height * depth
+
+main
+	hero Hero "Lyra" gold: 5
+	rich hero with gold: 500
+	print hero
+	print rich
+	print (box 4 depth: 3)
+```
+
+```text
+Hero(name: "Lyra", hp: 100, gold: 5)
+Hero(name: "Lyra", hp: 100, gold: 500)
+12
+```
 
 ## When something can fail
 
@@ -213,6 +311,40 @@ error: age cannot be negative
 - `:pass` hands the error to the caller. It works inside an `fn:safe`.
 - `or` supplies a fallback value, `on_fail` runs a block, and `match` handles both cases.
 
+### All or nothing
+
+`undo` keeps a copy of what you name. If the block is left with an error, everything named goes back to what it was; any other way out keeps the changes.
+
+```synd
+struct Hero
+	gold(int)
+	items(list<str>)
+
+fn:safe buy hero(Hero):mut item(str) price(int)
+	undo hero
+		hero.items add (item clone)
+		hero.gold -= price
+		if hero.gold < 0
+			fail Error "shop" "not enough gold for {item}"
+
+main
+	hero Hero 50 []
+	buy:safe hero:mut "sword" 40
+		on_fail err
+			print err
+	buy:safe hero:mut "shield" 30
+		on_fail err
+			print err
+	print "{hero.gold} {hero.items}"
+```
+
+```text
+not enough gold for shield
+10 [sword]
+```
+
+Name only what the block changes: `undo hero.gold, shop.stock` copies two numbers and not the whole hero. Files, the network and what has been printed are not taken back.
+
 ## Who owns a value
 
 There is no garbage collector. Every value has one owner and is freed when the owner is done. Numbers are copied automatically, while strings, lists, and structs are passed by reference for reading. You state anything else with markers:
@@ -248,6 +380,7 @@ main
 - With no marker, a function only reads the value. With `:mut` it can change it. With `:own` it takes the value for good.
 - You write the marker both on the parameter and in the call, so the change is visible where it happens.
 - `clone` makes a copy. The compiler does not let you use a value you have given away.
+- A function can return a reference to a part of its parameter instead of a copy. The marker names the parameter: `fn items_of bag(Bag):ref -> list<str>:ref<bag>`, and inside it `ret bag.items`.
 
 To make something happen however the function exits, write it up front: `defer print "done"` runs after `ret`, after an error, and on `exit`.
 
@@ -309,6 +442,29 @@ main
 14
 ```
 
+A lambda that only takes a field or calls a method without arguments has a short form, a dot and the name:
+
+```synd
+struct Hero
+	name(str)
+	hp(int)
+
+main
+	team [Hero "Lyra" 40, Hero "Bo" 7]
+	team sort_by .hp
+	for hero in team
+		print hero.name
+	print (["Lyra", "Bo"] map .len)
+```
+
+```text
+Bo
+Lyra
+[4, 2]
+```
+
+A place in a tuple works the same way: `pairs sort_by .0`.
+
 To change a variable from outside, a lambda has to name it:
 
 ```synd
@@ -360,6 +516,38 @@ Settings(volume: 10, theme: "dark")
 - second
 ```
 
+SYNX, the format of `.synx` files, works the same way: mark the struct `:synx`. In your own generic function the bound is `<T:Synx>`, and for JSON it is `<T:Json>`.
+
+```synd
+use std/fs
+
+struct:synx:debug Server
+	host(str) "localhost"
+	port(int)<1..65535> 8080
+
+fn:safe keep<T:Synx> path(str) value(T)
+	save_synx:pass path value
+
+main
+	keep:safe "server.synx" (Server port: 9000)
+		on_fail err
+			print err
+	print (read_file:safe "server.synx" or "")
+	match load_synx<Server>:safe "server.synx"
+		ok server -> print server
+		err why -> print why
+	fs.remove:safe "server.synx" or unit
+```
+
+```text
+host localhost
+port 9000
+
+Server(host: "localhost", port: 9000)
+```
+
+`load_synxl<T>` and `append_synxl` read and write SYNXL, a file with one record per line. When there is no type for the data, `load_synx` without `<…>` gives a tree of values.
+
 ## Tasks
 
 ```synd
@@ -390,7 +578,57 @@ main
 6
 ```
 
-A task is lighter than a thread: you can have a hundred thousand of them. Put shared data in a `mutex` from `std/sync`. The compiler does not let you pass a task something it does not own.
+A task is lighter than a thread: you can have a hundred thousand of them.
+
+- **A task ends together with the function that started it.** A function that starts a `task` block and returns at once cancels it. Start it in the function that goes on, or return the job (`job task f x`, a `task<T>`) and keep it.
+- In `task slow_square n` the arguments are computed before the task starts, and the function itself runs inside it.
+- `task` runs on the same thread and switches when it waits. `task:parallel` runs on another one, for work that keeps the processor busy.
+- `every 5_s` with a block under it repeats the block until the function ends.
+
+Tasks on different threads share data through `mutex` and `atomic`, and the compiler does not let you pass a task something it does not own:
+
+```synd
+fn count hits(atomic<int>):ref names(mutex<list<str>>) name(str)
+	for _ in 1..1000
+		hits += 1
+	held names lock
+	held add (name clone)
+
+main
+	hits:atomic 0
+	names mutex (list<str>)
+	first task:parallel count hits names "first"
+	second task:parallel count hits names "second"
+	await first or unit
+	await second or unit
+	done names lock
+	print "{hits} {done.len}"
+```
+
+```text
+2000 2
+```
+
+`held names lock` waits its turn, and the lock is let go when `held` ends, here at the end of the function. An `:atomic` number needs no lock.
+
+`select` waits for whichever comes first:
+
+```synd
+main
+	news chan<str>
+	task
+		sleep 20
+		news send:pass "ready"
+	select
+		on news.recv text
+			print (text or "closed")
+		on timeout 1000
+			print "too late"
+```
+
+```text
+ready
+```
 
 ## A server
 
@@ -414,9 +652,34 @@ JSON that cannot be parsed is an error inside the route, and `:pass` turns it in
 
 Overflow, division by zero, and other traps are errors of the program, not of a request: they stop the whole server, not just one response. Put bounds on numbers that come from strangers (`count(int):<min:1, max:100>`) or do the arithmetic with `checked_add:safe`. Also run the server under a service manager that restarts it.
 
+## A program for the command line
+
+```synd check
+!script
+
+cli "greet" version "1.0"
+	command "hello" "Says hello"
+		arg name(str) "Whom to greet"
+		flag times(int)<1..10> 1 "How many times" short "-t"
+		flag loud(bool) "In capital letters"
+
+		run
+			text "Hello, {name}!"
+			if loud
+				text = text upper
+			for _ in 1..times
+				print text
+```
+
+`greet hello Ada -t 2` prints the greeting twice. `--help` and `--version` are there by themselves, and a mistake is answered with what was expected: ``--times: expected an integer from 1 to 10, not `20` ``.
+
+- `arg` is a word in its place and `flag` is a word with dashes. A type, a bound and a default value are written as in a struct, then goes the text for the help. `arg files(list<str>)` takes all the words that are left.
+- After the text of a flag there can be `short "-t"` and `aliases ["--count"]`. `exclusive json xml` lets in only one of the two.
+- A program that does one thing needs no `command`: write `arg`, `flag` and `run` right under `cli`.
+
 ## Tests and projects
 
-Tests live next to the code, and you run them with `synd test`:
+Tests live next to the code. `synd test` runs every test of the project, in whichever file it is:
 
 ```synd test
 fn is_even n(int) -> bool
@@ -427,7 +690,19 @@ test "even numbers"
 	assert !(is_even 7)
 ```
 
-When you have more than one file, put a `project.synx` next to them and bring in another file with a `use` line. `use game/hero` opens `game/hero.synd`, and you call a function marked `:pub` in it as `hero.name`.
+A test with parameters is run 200 times with different values. The ends of the bounds go first, then random numbers, the same ones every time. When it fails, the message has the values.
+
+```synd test
+fn hit hp(int) damage(int) -> int
+	ret (hp - damage) max 0
+
+test "damage never heals" hp(int)<0..100> damage(int)<0..50>
+	left hit hp damage
+	assert left in 0..100
+	assert left <= hp
+```
+
+When you have more than one file, put a `project.synx` next to them and bring in another file with a `use` line. `use game/hero` opens `game/hero.synd`, and you call a function marked `:pub` in it as `hero.name`. Paths start at the folder of `project.synx`, in every file of the project. Two modules cannot `use` each other: move what both need into a third one.
 
 ## C functions
 
@@ -471,6 +746,10 @@ A C string ends with a zero byte: `mem.c_text` prepares one, and `mem.from_c` re
 | `try`/`catch`, `throw` | `:safe`, `on_fail`, `fail` |
 | `class` with methods | `struct`, `trait`, and `impl` |
 | `x => x * 2` | `fn x(int) => x * 2` |
+| `x => x.name` | `.name` |
+| `if let Some(x) = y`, `if (x := y)` | `if :x y` |
+| `{...hero, hp: 40}` | `hero with hp: 40` |
+| `x in range(1, 51)` | `x in 1..50` |
 | `async`/`await` | `job task f x`, then `await job` |
 
 You can also write out of habit: the compiler recognizes words from other languages and tells you how to say the same thing in Syndrom.

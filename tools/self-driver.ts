@@ -276,6 +276,8 @@ function withClosures(sir: SirFn): SirFn[] {
   return [sir, ...inner.flatMap(withClosures)];
 }
 
+const questionsAtMost = 80;
+
 // Every variable of the entry: at the end of its function and in some lines near it.
 function questionsOf({ program, store, entry, mainSir, testSirs }: Checked): Question[] {
   const own = program.fns.filter((fn) => fn.module === entry && fn.body).map((fn) => store.of(fn));
@@ -286,7 +288,10 @@ function questionsOf({ program, store, entry, mainSir, testSirs }: Checked): Que
       for (const line of [undefined, span.line, span.line + 1, span.line + 3]) questions.set(`${name} ${line}`, { name, ...(line !== undefined && { line }) });
     }
   }
-  return [...questions.values()];
+  // Every question goes through its function anew, so a long program is asked about some of its variables.
+  const all = [...questions.values()];
+  const every = Math.ceil(all.length / questionsAtMost);
+  return all.filter((_, at) => at % every === 0);
 }
 
 export function compareInspect(files: string[]): string[] {

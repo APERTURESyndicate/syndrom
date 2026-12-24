@@ -192,13 +192,14 @@ export class ModuleEmitter {
   }
 
   // The program of tests: each run of it does the one test whose number the runner gives it.
-  emitTests(tests: SirFn[]): void {
-    const start = this.program.fns.find((fn) => fn.name === "_test_start");
-    if (!start) throw new Error("emit: no _test_start");
-    const { symbol } = this.instance(start, []);
-    const cases = tests.map((test, at) => {
-      this.queue.push({ sir: test, typeArgs: [], symbol: `@test.${at}`, signature: this.signatureOf(test, []) });
-      return `t${at}:\n  call void @test.${at}()\n  ret i64 0`;
+  emitTests(tests: { sir: SirFn; isTried: boolean }[]): void {
+    const { symbol } = this.instance(this.program.stdFn("std/core/sys", "_test_start"), []);
+    const isTried = tests.some((test) => test.isTried);
+    const more = isTried ? this.instance(this.program.stdFn("std/core/_tries", "_try_more"), []).symbol : "";
+    const cases = tests.map(({ sir, isTried }, at) => {
+      this.queue.push({ sir, typeArgs: [], symbol: `@test.${at}`, signature: this.signatureOf(sir, []) });
+      if (!isTried) return `t${at}:\n  call void @test.${at}()\n  ret i64 0`;
+      return `t${at}:\n  call void @test.${at}()\n  %more${at} = call i1 ${more}()\n  br i1 %more${at}, label %t${at}, label %none`;
     });
     const table = tests.map((_, at) => `i64 ${at}, label %t${at}`).join(" ");
     this.parts.push(

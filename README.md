@@ -47,7 +47,7 @@ Start with the [half-hour introduction](docs/start.md) ([in Russian](docs/start.
 |---|---|---|
 | `windows-x64` | an `.exe` that needs only the libraries of Windows | — |
 | `linux-x64` | a program for systems with glibc, checked on Ubuntu 24.04 | `std/gpu`, `std/ui`, `std/audio` |
-| `macos-arm64` | a program for a Mac on Apple Silicon; **it has never run on a real Mac**, the [guide](docs/std-guide.md) says how to check | `std/gpu`, `std/ui`, `std/audio`, `--hot` |
+| `macos-arm64` | a program for a Mac on Apple Silicon, checked on macOS 15 | `std/gpu`, `std/ui`, `std/audio`, `--hot` |
 | `wasm` | `.wasm`, `.js` and `.d.ts` for a web page | tasks, network, files, processes, databases, windows, sound |
 | `wasm-plugin` | a `.syndp` package for [`std/plugin`](docs/std-plugin.md) | the same as `wasm`; files go by permissions |
 
@@ -75,7 +75,7 @@ The folder in `out/release` can be moved anywhere: it needs neither Bun nor the 
 | `synd run`, `synd build [--release] [--target …]` | run, build |
 | `synd run --hot` | change `:hot` functions in a [running program](docs/hot.md) |
 | `synd check [--watch] [--var name]` | check; tell about a variable before running |
-| `synd test [--filter …]` | the tests next to the code and in the `tests` folder |
+| `synd test [--filter …]` | every test of the project: next to the code and in the `tests` folder |
 | `synd lint`, `synd fmt [--check]` | suspicious places; one look for all code |
 | `synd doc`, `synd doc std/fs`, `synd doc list` | a page about the project; help on a module or a type in the terminal |
 | `synd profile` | where the time went |

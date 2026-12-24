@@ -52,6 +52,7 @@ describe("rules", () => {
 describe("markers", () => {
   test.each([
     ["declarations", "main\n\tx:strict:var 1\n\ty(int)<0..9>:clamp:const 2\n", "main\n\tx:var:strict 1\n\ty(int)<0..9>:const:clamp 2\n"],
+    ["temporary variables", "main\n\tif true\n\t\t:x:strict:var 1\n\t\t:y(int)<0..9>:clamp:const 2\n", "main\n\tif true\n\t\t:x:var:strict 1\n\t\t:y(int)<0..9>:const:clamp 2\n"],
     ["functions", "fn:safe:pub a\n\tpass\n", "fn:pub:safe a\n\tpass\n"],
     ["structs and fields", "struct:debug:pub S\n\thp(int):secret:pub\n", "struct:pub:debug S\n\thp(int):pub:secret\n"],
   ])("%s are sorted", (_, source, expected) => {

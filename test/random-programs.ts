@@ -512,7 +512,7 @@ class Maker {
       ways.push(
         () => `(${own.name}.abs)`,
         () => `(${own.name} ${dice.of(["min", "max", "wrapping_add", "wrapping_sub", "wrapping_mul", "saturating_add", "saturating_sub"])} ${next()})`,
-        () => `((${own.name} ${dice.of(["checked_add", "checked_sub", "checked_mul", "checked_div"])}:safe ${next()}) or ${this.literal(type)})`,
+        () => `((${own.name} ${dice.of(["checked_add", "checked_sub", "checked_mul", "checked_div", "checked_rem"])}:safe ${next()}) or ${this.literal(type)})`,
       );
     }
     if (other.length > 0) ways.push(() => `(${dice.of(other).name}.to_${type} or ${this.literal(type)})`);

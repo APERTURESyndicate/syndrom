@@ -42,7 +42,7 @@ frame _dt
 - Ordinary code stands between the elements: `if`, `for`, `match`, variables, function calls.
 - Another component is just a line: `Card person:mut saved:mut`, and its key is given at the end: `key person.id`.
 - `ret` in a component ends it early. It returns no values.
-- `draw_ui Name parameters` is written only in `frame`. There may be several per frame: the next one is drawn on top. Each takes the whole window; it does not paint the window's background, `gpu.clear` does.
+- `draw_ui Name parameters` is written only in `frame`. There may be several per frame: the next one is drawn on top. Each may use the whole window; it does not paint the window's background, `gpu.clear` does.
 - `ui:hot Name` changes in a running program: [hot reload](hot.md).
 
 ## Handlers
@@ -111,6 +111,8 @@ A word that coincides with a variable is still a tag: `width width` is the width
 ## Sizes and places
 
 Numbers are units: pixels at 96 dots per inch. They are multiplied by `win.scale` and by `ui.zoom`.
+
+The first element is as tall as what is in it, not as the window. Write `column grow 1` to give it the height of the window; only then does `grow` inside it have room to share.
 
 - Across: `align start center end stretch`. Without it, in a column containers, texts and fields stretch, while buttons, checkboxes, tabs, images and `canvas` keep their own size at the left edge; in a row panels and columns stretch, the rest is in the middle.
 - Along: `justify start center end between`, without it `start`.

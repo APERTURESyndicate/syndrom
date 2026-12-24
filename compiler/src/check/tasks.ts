@@ -1,7 +1,7 @@
 import type { Span } from "../diag.ts";
 import type * as ast from "../parse/ast.ts";
 import { fail } from "../parse/cursor.ts";
-import type { CaptureMode, Frame, Hir, Label, Local } from "../sema/hir.ts";
+import { childrenOf, freeLocals, type CaptureMode, type Frame, type Hir, type Label, type Local } from "../sema/hir.ts";
 import { isResult } from "../sema/solve.ts";
 import { boolType, derefType, fnOf, intType, isAdt, showType, unitType, type Type } from "../sema/types.ts";
 import { blockOf, failQuietly, leave, readLocal, type Owner } from "./cx.ts";
@@ -10,13 +10,23 @@ import { Literals } from "./literals.ts";
 // `tasks` of the current statement and the handlers that `on` has started in it.
 export type Children = { local?: Local; listeners?: Local };
 
+const quiet: ReadonlySet<Hir["kind"]> = new Set([
+  "int", "float", "bool", "str", "unit", "static", "local", "field", "deref", "item", "temp", "copy", "move", "ref", "call", "make",
+  "negate", "not", "math", "compare", "both", "either", "convert", "limit", "block", "let", "if", "match",
+]);
+
+// Parts of the library that only work out values.
+const plainModules: ReadonlySet<string> = new Set([
+  "std/core/_derive", "std/core/_intrinsics", "std/core/_names", "std/core/_traits", "std/core/_words", "std/core/array", "std/core/float",
+  "std/core/list", "std/core/map", "std/core/num", "std/core/result", "std/core/str", "std/math", "std/text",
+]);
+
 // `task`, `await` and the tasks without a name. The scheduler is in std/core/_task.synd.
 export abstract class Tasks extends Literals {
   // The body of an arm; its value is dropped.
   abstract armBody(stmts: ast.Stmt[]): Hir;
 
   // Variables that the source declares, to report the ones nobody reads.
-  protected readonly declared: Local[] = [];
 
   // The tasks without a handle that the current statement of a function has started: they end together with it.
   protected children: Children | undefined;
@@ -27,7 +37,7 @@ export abstract class Tasks extends Literals {
     const isParallel = this.isParallel(expr.markers, span);
     const owner: Owner = { name: "task", ok: unitType, ret: unitType, isSafe: false, isMain: false };
     const { result, frame } = this.inFrame(owner, this.askedBy(expr.call), () => this.settle(this.expr(expr.call)), []);
-    const body = this.withGiven(frame, result);
+    const body = this.withGiven(frame, this.withReady(frame, result, isParallel));
     if (body.type.kind === "error") failQuietly();
     if (body.type.kind === "ref") fail("E3002", span, "the task returns a reference: return a copy with `… clone`");
     const type = body.type.kind === "never" ? unitType : body.type;
@@ -188,7 +198,7 @@ export abstract class Tasks extends Literals {
       fail("E2101", expr.task.span, `\`await\` waits for a task (\`job task …\`), but this is \`${showType(type)}\`: an ordinary call runs to the end anyway`);
     }
     const [made = unitType] = type.args;
-    const job = this.take(place);
+    const job = this.take(place, true);
     const timeout = expr.timeout && this.nanoseconds(expr.timeout, "timeout");
     const waited = this.callHook(timeout ? "_await_for" : "_await", [made], timeout ? [job, timeout] : [job], span);
     const inner = isResult(made) ? made.args[0] : undefined;
@@ -236,6 +246,65 @@ export abstract class Tasks extends Literals {
     };
     visit(body);
     return asked;
+  }
+
+  // `task work label.len`: an argument that only looks at what is outside is worked out before the task starts, so that
+  // the task has the value and not a reference to `label`. What may wait or do something is left to the task.
+  private withReady(frame: Frame, call: Hir, isParallel: boolean): Hir {
+    if (call.kind !== "call" && call.kind !== "invoke") return call;
+    const args = call.args.map((arg) => this.ready(frame, arg, isParallel));
+    if (args.every((arg, at) => arg === call.args[at])) return call;
+    const ready: Hir = { ...call, args };
+    const used = freeLocals(ready);
+    frame.captures = frame.captures.filter(({ inner }) => used.has(inner) || frame.handles?.some((one) => one.inner === inner && one.local !== inner));
+    return ready;
+  }
+
+  private ready(frame: Frame, arg: Hir, isParallel: boolean): Hir {
+    const isLent = arg.kind === "ref" && !arg.isMut && arg.place.kind === "temp";
+    const value = isLent && arg.place.kind === "temp" ? arg.place.value : arg;
+    const { type, span } = value;
+    const { handles = [], captures } = frame;
+    if (type.kind === "ref" || type.kind === "never" || this.solver.showsRefs(type) || this.solver.hidesLoans(type)) return arg;
+    if (isParallel && !this.solver.has(type, "send")) return arg;
+    const looked = captures.filter(({ inner, mode }) => mode === "ref" || (mode === "copy" && inner.type.kind === "ref"));
+    const free = [...freeLocals(value).keys()];
+    const [first] = free.filter((local) => looked.some(({ inner }) => inner === local));
+    if (!first || !free.every((local) => captures.some(({ inner, mode }) => inner === local && mode !== "own")) || !this.isQuiet(value)) return arg;
+    // The value has been made for the inside of the task: it finds there what the task would have.
+    for (const { outer, inner } of captures) {
+      if (!free.includes(inner) || handles.some(({ local }) => local === inner)) continue;
+      const read = readLocal(outer, span);
+      handles.push({ source: outer, local: inner, inner, value: inner.type.kind === "ref" ? this.borrow(read, false) : this.take(read) });
+    }
+    if (this.solver.isCopy(type)) {
+      const local = this.hidden(first.name, type, span);
+      const inner: Local = { ...this.hidden(first.name, type, span), frame };
+      this.locals.push(inner);
+      handles.push({ source: local, local, inner, value });
+      captures.push({ outer: local, inner, mode: "copy", span });
+      return isLent ? this.borrow(readLocal(inner, span), false) : this.take(readLocal(inner, span));
+    }
+    const held = this.program.langType("option", type);
+    const local = this.hidden(first.name, held, span);
+    const inner: Local = { ...this.hidden(first.name, held, span), frame };
+    const real: Local = { ...this.hidden(first.name, type, span), frame };
+    this.locals.push(inner, real);
+    handles.push({ source: real, local, inner, value: { kind: "make", variant: 0, fields: [value], type: held, span }, real });
+    captures.push({ outer: local, inner, mode: "own", span });
+    const read = readLocal(real, span);
+    return isLent ? this.borrow(read, false) : { kind: "move", place: read, type, span };
+  }
+
+  // Whether nobody can tell when the value is worked out: it waits for nothing and changes nothing. A task cannot change
+  // what is outside it, so a reference that allows changes is to something of its own here.
+  private isQuiet(hir: Hir): boolean {
+    if (!quiet.has(hir.kind)) return false;
+    if (hir.kind === "call") {
+      const { module, params } = hir.fn;
+      if (!module.isStd || !plainModules.has(module.path) || params.some(({ passed }) => derefType(passed).kind === "fn")) return false;
+    }
+    return childrenOf(hir).every((child) => this.isQuiet(child));
   }
 
   // The copies of channels and the like that the task gets are made before it starts.

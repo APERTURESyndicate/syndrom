@@ -130,7 +130,24 @@ describe("expressions", () => {
       ["a.has b", "(a.has b)"],
       ["has", "has"],
       ["x matches", "(x matches)"],
+      ["x in xs", "(in x xs)"],
+      ["x !in 1..n - 1", "(!in x (.. 1 (- n 1)))"],
+      ["x in 1..5 and y in ys", "(and (in x (.. 1 5)) (in y ys))"],
+      ["(!x) in xs", "(in (! x) xs)"],
     ]);
+    expect(diag("!x in xs").message).toBe("`!` goes with the word: `x !in …`");
+    expect(diag("!xs has x").message).toBe("`!` goes with the word: `xs !has …`");
+  });
+
+  test("a function of a field, a point and digits in a string", () => {
+    table([
+      ["xs map .hp", "(xs map (fn .hp))"],
+      ["xs sort_by .hero.hp", "(xs sort_by (fn .hero.hp))"],
+      ['"{x:.2}"', "'{x:.2}'"],
+      ['"{(f x):.0}"', "'{(f x):.0}'"],
+    ]);
+    expect(at('"{x:.2f}"')).toBe("E1001 6");
+    expect(at('"{x:.}"')).toBe("E1101 4");
   });
 
   test("a range", () => {

@@ -28,6 +28,8 @@ export type Local = {
   range?: { min: bigint; max: bigint };
   // Bound by a pattern whose condition is being checked: the arm is not chosen yet, so the value is only looked at.
   isLooked?: boolean;
+  // Written `:name value`: nobody can take the value away.
+  isTemp?: boolean;
 };
 
 export type CaptureMode = "copy" | "own" | "ref" | "mut";
@@ -107,6 +109,8 @@ export type Pattern = { span: Span; type: Type } & (
   | { kind: "range"; min: bigint; max: bigint }
   // A structure and a tuple have the only variant 0.
   | { kind: "variant"; variant: number; fields: Pattern[] }
+  // Any of them, without names.
+  | { kind: "either"; patterns: Pattern[] }
 );
 
 export type Body = { params: Local[]; value: Hir; frame: Frame };

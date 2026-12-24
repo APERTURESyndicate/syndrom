@@ -1,0 +1,161 @@
+// The variables that need no memory of their own.
+use table
+use sir/flow
+use sir/sir as mid
+
+struct:pub Passing
+	// A value only passes through: filled from a place, given on by the very next statement, never named again. By such
+	// variables, the place: the value may as well stay there.
+	stops(map<int, mid.Place>):pub
+	// By variables, whether they are filled once and read once, later in the same block.
+	brief(list<bool>):pub
+
+fn:pub nothing_passes -> Passing
+	stops(map<int, mid.Place>)
+	ret Passing stops []
+
+fn:pub find_passing sir(mid.SirFn) -> Passing
+	uses uses_of sir
+	passing nothing_passes
+	// By variables, the block that has filled them and leaves them to one reader; -1 for all the others.
+	filled(list<int>) []
+	for _ in sir.locals
+		filled add -1
+		passing.brief add false
+	for at, block:ref in sir.blocks
+		last(option<ref mid.SirStmt>) none
+		forgotten -1
+		for stmt:ref in block.stmts
+			match stmt.kind
+				mid.StmtKind.Forget local
+					forgotten = local
+					next
+				mid.StmtKind.Dead _ -> next
+				_ -> pass
+			for arg in (mid.operands_of stmt)
+				note_read passing.brief:mut filled at arg
+			match last
+				some first
+					match (stop_of first forgotten stmt)
+						some found
+							// Not one after another: what holds for two neighbours need not hold for the first and the last.
+							if (table.at filled found.0) == at and !(passing.stops has found.1.local)
+								passing.stops set found.0 (found.1 clone)
+						none -> pass
+				none -> pass
+			match (flow.dest_of stmt)
+				some dest
+					if dest.local > sir.paramCount and dest.proj.is_empty and (table.at uses dest.local) == 2
+						table.put filled:mut dest.local at
+				none -> pass
+			last = some stmt
+			forgotten = -1
+		match block.term.kind
+			mid.TermKind.If cond _ _ -> note_read passing.brief:mut filled at cond
+			mid.TermKind.Switch value _ _ -> note_read passing.brief:mut filled at value
+			_ -> pass
+	ret passing
+
+fn note_read brief(list<bool>):mut filled(list<int>) at(int) arg(mid.Operand)
+	match (mid.place_of arg)
+		some place
+			if (table.at filled place.local) == at
+				table.put brief:mut place.local true
+		none -> pass
+
+// The variable that `first` fills, and where its value lies, when `after` can take it from there.
+fn stop_of first(mid.SirStmt) forgotten(int) after(mid.SirStmt) -> option<tuple<int, ref mid.Place>>:ref<first>
+	match first.kind
+		mid.StmtKind.Assign dest value
+			match value
+				mid.Rvalue.Use arg
+					match (mid.place_of arg)
+						some from
+							if (is_plain from) and (is_taken dest.local arg from forgotten after)
+								ret some (dest.local, from)
+						none -> pass
+				_ -> pass
+		_ -> pass
+	ret none
+
+fn is_taken local(int) arg(mid.Operand) from(mid.Place) forgotten(int) after(mid.SirStmt) -> bool
+	match (flow.dest_of after)
+		some dest
+			// What is filled may not be what is read.
+			if !(is_plain dest) or dest.local == from.local
+				ret false
+		none -> ret false
+	match after.kind
+		mid.StmtKind.Assign _ value
+			match value
+				mid.Rvalue.Use _ -> pass
+				mid.Rvalue.Make _ _ -> pass
+				_ -> ret false
+		// A function does as it likes with what it is given: nobody else may count on the value.
+		_
+			match arg.kind
+				mid.OperandKind.Move _ -> pass
+				mid.OperandKind.Peek _
+					if forgotten != from.local
+						ret false
+				_ -> ret false
+	for one in (mid.operands_of after)
+		match (mid.place_of one)
+			some place
+				if place.local == local
+					ret true
+			none -> pass
+	ret false
+
+// No references on the way, so that two places are apart when their variables are.
+fn is_plain place(mid.Place) -> bool
+	for step:ref in place.proj
+		match step
+			mid.Proj.Field _ _ _ -> pass
+			_ -> ret false
+	ret true
+
+// How often each variable is named.
+fn uses_of sir(mid.SirFn) -> list<int>
+	uses(list<int>) []
+	for _ in sir.locals
+		uses add 0
+	for block:ref in sir.blocks
+		for stmt:ref in block.stmts
+			for arg in (mid.operands_of stmt)
+				count_read uses:mut arg
+			match (flow.dest_of stmt)
+				some dest -> count_place uses:mut dest
+				none -> pass
+			match stmt.kind
+				mid.StmtKind.Assign _ value
+					match value
+						mid.Rvalue.Ref place _ -> count_place uses:mut place
+						mid.Rvalue.Tag place -> count_place uses:mut place
+						_ -> pass
+				mid.StmtKind.Drop place flag
+					count_place uses:mut place
+					match flag
+						some local -> count uses:mut local
+						none -> pass
+				_ -> pass
+		match block.term.kind
+			mid.TermKind.If cond _ _ -> count_read uses:mut cond
+			mid.TermKind.Switch value _ _ -> count_read uses:mut value
+			_ -> pass
+	ret uses
+
+fn count uses(list<int>):mut local(int)
+	table.put uses:mut local ((table.at uses local) + 1)
+
+fn count_place uses(list<int>):mut place(mid.Place)
+	count uses:mut place.local
+	for step:ref in place.proj
+		match step
+			mid.Proj.Item index _ -> count_read uses:mut index
+			_ -> pass
+
+fn count_read uses(list<int>):mut arg(mid.Operand)
+	match (mid.place_of arg)
+		some place -> count_place uses:mut place
+		none -> pass

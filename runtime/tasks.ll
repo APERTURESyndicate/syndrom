@@ -111,11 +111,49 @@ no:
   ret void
 }
 
-; What a fiber or a thread starts with: the argument is the address of a function value.
+; What a fiber or a thread starts with: the argument is the address of a function value. Only a thread comes to the end.
 define internal i32 @syn_begin(ptr %value) nounwind {
   %code = load ptr, ptr %value
   %env_at = getelementptr inbounds i8, ptr %value, i64 8
   %env = load ptr, ptr %env_at
   call void %code(ptr %env)
+  call void @heap_leave()
   ret i32 0
+}
+
+; What the thread has kept goes to the others: the blocks, and the rest of the big one as blocks of 512 bytes.
+define internal void @heap_leave() nounwind noinline {
+entry:
+  %left_at = getelementptr inbounds i8, ptr @heap_kept, i64 8
+  br label %rest
+
+rest:
+  %left = load i64, ptr %left_at
+  %is_enough = icmp uge i64 %left, 512
+  br i1 %is_enough, label %cut, label %size
+
+cut:
+  %data = load ptr, ptr @heap_kept
+  %after = getelementptr inbounds i8, ptr %data, i64 512
+  store ptr %after, ptr @heap_kept
+  %left.next = sub i64 %left, 512
+  store i64 %left.next, ptr %left_at
+  call void @heap_free(ptr allocptr %data, i64 512)
+  br label %rest
+
+size:
+  %step = phi i64 [ 1, %rest ], [ %step, %size ], [ %step.next, %next ]
+  call void @heap_share(i64 %step)
+  %last_at = getelementptr inbounds [33 x { ptr, i64 }], ptr @heap_kept, i64 0, i64 %step
+  %last = load ptr, ptr %last_at
+  %is_given = icmp eq ptr %last, null
+  br i1 %is_given, label %next, label %size
+
+next:
+  %step.next = add i64 %step, 1
+  %is_last = icmp eq i64 %step, 32
+  br i1 %is_last, label %exit, label %size
+
+exit:
+  ret void
 }

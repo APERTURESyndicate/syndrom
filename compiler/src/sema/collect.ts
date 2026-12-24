@@ -280,8 +280,15 @@ export class Program {
   private readBounds(generics: ast.GenericParam[], scope: TypeScope): void {
     for (const { name, bounds } of generics) {
       const param = scope.params.get(name.name);
-      if (param) param.bounds = bounds.map((bound) => this.names.traitRef(bound, scope));
+      if (param) param.bounds = bounds.flatMap((bound) => this.wholeBound(this.names.traitRef(bound, scope)));
     }
+  }
+
+  // `T:Json` asks for the marker and for the code that it makes.
+  private wholeBound(bound: TraitRef): TraitRef[] {
+    const { lang } = bound.trait;
+    if (lang !== "json" && lang !== "synx") return [bound];
+    return [`_${lang}`, "_data"].map((name) => ({ trait: this.solver.trait(name), args: [] }));
   }
 
   private checkMarkers(markers: ast.Marker[], allowed: Set<string>, what: string, extra?: Set<string>): Set<string> {
@@ -322,7 +329,7 @@ export class Program {
             params: [...this.newParams(item.generics).values()],
             variants: [],
             // A type with a wrong marker is still there: its uses have nothing to answer for.
-            markers: this.attempt(() => this.checkMarkers(item.markers, isStd ? stdTypeMarkers : typeMarkers, "types")) ?? new Set(),
+            markers: this.attempt(() => this.checkMarkers(item.markers, isStd ? stdTypeMarkers : typeMarkers, "a type")) ?? new Set(),
             ...(isStd && { lang: isTask ? "task" : item.name.name.toLowerCase() }),
             span: item.name.span,
           };
@@ -564,7 +571,7 @@ export class Program {
 
   readHead(head: ast.FnHead, outer: TypeScope, ownerParams: TypeParam[], isExtern = false): Fn {
     const { module } = outer;
-    const markers = this.checkMarkers(head.markers, fnMarkers, "functions", module.isStd ? stdFnMarkers : undefined);
+    const markers = this.checkMarkers(head.markers, fnMarkers, "a function", module.isStd ? stdFnMarkers : undefined);
     if (markers.has("comptime") && markers.has("async")) {
       fail("E1101", head.name.span, "the `:comptime` and `:async` markers conflict");
     }
@@ -722,8 +729,8 @@ export class Program {
     if (!module.isStd && !isLocal) {
       fail("E2101", item.span, `both the contract \`${trait.name}\` and the type \`${showType(self)}\` are foreign: at least one of them must be your own`);
     }
-    if (["copy", "send", "sync"].includes(trait.lang ?? "") && !module.isStd) {
-      const how = trait.lang === "copy" ? "with a marker: struct:copy" : "by itself, from the fields of the type";
+    if (["copy", "send", "sync", "json", "synx"].includes(trait.lang ?? "") && !module.isStd) {
+      const how = trait.lang === "send" || trait.lang === "sync" ? "by itself, from the fields of the type" : `with a marker: struct:${trait.lang}`;
       fail("E2101", item.span, `the contract ${trait.name} is derived ${how}`);
     }
     if (trait.lang === "drop" && self.kind === "adt") {

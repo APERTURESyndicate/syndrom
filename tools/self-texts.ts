@@ -62,7 +62,7 @@ export function compareTexts(kind: Kind, paths: string[], id = "texts"): string[
 export function compareLibrary(): string[] {
   const modules = documentStd(hostSystem);
   const types = [...new Set(sourcesOf(["std/core"]).flatMap((path) => documentFile(path).items.map(({ name }) => name)))];
-  const names = [...modules.map(({ path }) => path), ...types, "std/core/list", "std/nothing", "nothing", "a.b", "~"];
+  const names = [...modules.map(({ path }) => path), ...types, "core", "int", "u8", "f32", "std/core/list", "std/nothing", "nothing", "a.b", "~"];
   const answers = names.map((name): [string, string | undefined] => {
     const found = documentLibrary(name, hostSystem);
     return [name, found && showDoc(found)];

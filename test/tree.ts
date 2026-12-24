@@ -6,8 +6,10 @@ import type {
   Expr,
   Item,
   Marker,
+  MatchArm,
   OnFail,
   Param,
+  Pattern,
   Reading,
   RetType,
   Stmt,
@@ -85,15 +87,31 @@ export function expr(e: Expr): string {
       const body = Array.isArray(e.body) ? block(e.body) : expr(e.body);
       return `(fn${captures}${params}${ret(e.ret)} => ${body})`;
     }
+    case "member":
+      return `(fn ${expr(e.body)})`;
+    case "fixed":
+      return `${expr(e.value)}:.${e.digits}`;
     case "angle":
       return `<${expr(e.body)}>`;
     case "pipe":
       return `(| ${expr(e.source)} ${list(e.stages, expr)})`;
+    case "match":
+      return `(${matchText(e)})`;
     case "await":
       return `(await ${expr(e.task)}${e.timeout ? ` timeout=${expr(e.timeout)}` : ""})`;
     case "task":
       return `(task${markers(e.markers)} ${expr(e.call)})`;
   }
+}
+
+function patternText(p: Pattern): string {
+  if (p.kind === "either") return list(p.patterns, patternText, ", ");
+  return p.kind === "wild" ? "_" : expr(p.expr);
+}
+
+function matchText({ subject, arms }: { subject: Expr; arms: MatchArm[] }): string {
+  const text = list(arms, (a) => `${patternText(a.pattern)}${a.guard ? ` if ${expr(a.guard)}` : ""} ${block(a.body)}`, " | ");
+  return `match ${expr(subject)} [${text}]`;
 }
 
 export function param(p: Param): string {
@@ -136,7 +154,7 @@ export function stmt(s: Stmt): string {
   switch (s.kind) {
     case "decl": {
       const head = `${s.name.name}${s.type ? `(${type(s.type)})` : ""}${constraint(s.constraint)}${markers(s.markers)}`;
-      return `decl ${head}${s.init ? ` ${expr(s.init)}` : ""}${tail(s)}`;
+      return `${s.isTemp ? "temp" : "decl"} ${head}${s.init ? ` ${expr(s.init)}` : ""}${tail(s)}`;
     }
     case "line":
       return `line ${s.head.name} init=${s.init ? reading(s.init) : "-"} call=${reading(s.call)}${tail(s)}`;
@@ -147,29 +165,21 @@ export function stmt(s: Stmt): string {
     case "unpack":
       return `unpack ${list(s.names, (n) => n.name)} ${expr(s.value)}${handler(s.onFail)}`;
     case "if": {
-      const arms = list(s.arms, (a) => `${expr(a.cond)} ${block(a.body)}`, " elif ");
+      const arms = list(s.arms, (a) => `${a.name ? `:${a.name.name} ` : ""}${expr(a.cond)} ${block(a.body)}`, " elif ");
       return `if ${arms}${s.else ? ` else ${block(s.else)}` : ""}`;
     }
     case "while":
-      return `while ${expr(s.cond)} ${block(s.body)}`;
+      return `while ${s.name ? `:${s.name.name} ` : ""}${expr(s.cond)} ${block(s.body)}`;
     case "loop":
     case "unsafe":
     case "defer":
       return `${s.kind} ${block(s.body)}`;
     case "for": {
       const bindings = list(s.bindings, (b) => b.name.name + markers(b.marker ? [b.marker] : []), ",");
-      return `for ${bindings} in ${expr(s.iter)} ${block(s.body)}`;
+      return `for ${bindings} in ${expr(s.iter)}${s.step ? ` step ${expr(s.step)}` : ""} ${block(s.body)}`;
     }
     case "match": {
-      const arms = list(
-        s.arms,
-        (a) => {
-          const pattern = a.pattern.kind === "wild" ? "_" : expr(a.pattern.expr);
-          return `${pattern}${a.guard ? ` if ${expr(a.guard)}` : ""} ${block(a.body)}`;
-        },
-        " | ",
-      );
-      return `match ${expr(s.subject)} [${arms}]`;
+      return matchText(s);
     }
     case "server": {
       const parts = list(s.parts, (p) => `${p.route ? `${p.route.method.name} ${expr(p.route.path)}` : "before"} ${p.name?.name ?? "-"} ${block(p.body)}`, " | ");
@@ -179,6 +189,8 @@ export function stmt(s: Stmt): string {
       return `frame ${s.name.name} ${block(s.body)}`;
     case "fixed_step":
       return `fixed_step ${expr(s.rate)} ${s.name.name} ${block(s.body)}`;
+    case "undo":
+      return `undo ${list(s.places, expr, ", ")} ${block(s.body)}`;
     case "every":
       return `every ${expr(s.time)} ${block(s.body)}`;
     case "cli": {
@@ -249,6 +261,6 @@ export function item(i: Item): string {
     case "use":
       return `use ${i.path}${i.alias ? ` as ${i.alias.name}` : ""}`;
     case "test":
-      return `test '${i.title}' ${block(i.body)}`;
+      return `test '${i.title}'${i.params.map((p) => ` ${param(p)}`).join("")} ${block(i.body)}`;
   }
 }

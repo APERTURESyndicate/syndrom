@@ -246,8 +246,16 @@ none:
   ret ptr %dangling
 
 some:
-  %data = call ptr @heap_alloc(i64 %bytes, i64 %align)
+  %is_wide = icmp ugt i64 %align, 16
+  br i1 %is_wide, label %wide, label %plain
+
+plain:
+  %data = call ptr @heap_alloc(i64 %bytes)
   ret ptr %data
+
+wide:
+  %data.wide = call ptr @heap_alloc_wide(i64 %bytes, i64 %align)
+  ret ptr %data.wide
 }
 
 define internal nonnull ptr @syn_realloc(ptr %data, i64 %old, i64 %count, i64 %size, i64 %align) nounwind {
@@ -260,18 +268,21 @@ lost:
   call void @syn_trap_at(ptr @out_of_memory, i64 13, ptr null)
   unreachable
 
+; A small block is not known to the system, and one that becomes small must not be.
 check:
   %old_bytes = mul nuw i64 %old, %size
-  %was_empty = icmp eq i64 %old_bytes, 0
-  %is_empty = icmp eq i64 %bytes, 0
+  %was_small = icmp ule i64 %old_bytes, 512
+  %is_small = icmp ule i64 %bytes, 512
   %is_wide = icmp ugt i64 %align, 16
-  %no_old = or i1 %was_empty, %is_empty
-  %anew = or i1 %no_old, %is_wide
+  %any_small = or i1 %was_small, %is_small
+  %anew = or i1 %any_small, %is_wide
   br i1 %anew, label %move, label %grow
 
 move:
   %fresh = call ptr @syn_alloc(i64 %count, i64 %size, i64 %align)
   %kept = call i64 @llvm.umin.i64(i64 %old_bytes, i64 %bytes)
+;profile  %grown_by = select i1 %is_wide, i64 0, i64 %kept
+;profile  call void @syn_note_less(i64 %grown_by)
   call void @llvm.memcpy.p0.p0.i64(ptr %fresh, ptr %data, i64 %kept, i1 false)
   call void @syn_free(ptr %data, i64 %old, i64 %size, i64 %align)
   ret ptr %fresh
@@ -290,23 +301,68 @@ done:
 define internal void @syn_free(ptr %data, i64 %count, i64 %size, i64 %align) nounwind {
   %bytes = mul nuw i64 %count, %size
   %empty = icmp eq i64 %bytes, 0
-  br i1 %empty, label %exit, label %free
+  br i1 %empty, label %exit, label %some
 
-free:
-  call void @heap_free(ptr allocptr %data, i64 %align)
+some:
+  %is_wide = icmp ugt i64 %align, 16
+  br i1 %is_wide, label %wide, label %plain
+
+plain:
+  call void @heap_free(ptr allocptr %data, i64 %bytes)
+  br label %exit
+
+wide:
+  call void @heap_free_wide(ptr allocptr %data)
   br label %exit
 
 exit:
   ret void
 }
 
-; LLVM may leave out a block that is taken and freed for nothing.
-define internal noalias nonnull ptr @heap_alloc(i64 %bytes, i64 allocalign %align) nounwind noinline allockind("alloc,uninitialized,aligned") allocsize(0) "alloc-family"="syn" {
-;profile  call void @syn_note(i64 %bytes)
-  %is_wide = icmp ugt i64 %align, 16
-  br i1 %is_wide, label %wide, label %plain
+; Small blocks, up to 512 bytes, are cut from big ones: to the system it is a long way. Their sizes go in steps of 16
+; bytes. A block that is given back waits for whoever asks for the same size next, and begins with the address of the one
+; that has come before it. Each thread has its own; a program of one thread does without `thread_local`.
+;
+; For every step the last block that has come and how many more have come than gone. The first place is for the big
+; block that is being cut: where its rest begins and how long that is.
+@heap_kept = internal thread_local(localexec) global [33 x { ptr, i64 }] zeroinitializer, align 16
+; What the threads have too much of, for all of them, in heaps of blocks: the second word of a block leads to the next heap.
+@heap_shared = internal global [33 x ptr] zeroinitializer, align 16
+@heap_taken = internal global i64 0
 
-plain:
+; LLVM may leave out a block that is taken and freed for nothing.
+define internal noalias nonnull align 16 ptr @heap_alloc(i64 %bytes) nounwind noinline allockind("alloc,uninitialized") allocsize(0) "alloc-family"="syn" {
+;profile  call void @syn_note(i64 %bytes)
+  %is_small = icmp ule i64 %bytes, 512
+  br i1 %is_small, label %small, label %big
+
+small:
+  %up = add i64 %bytes, 15
+  %step = lshr i64 %up, 4
+  %last_at = getelementptr inbounds [33 x { ptr, i64 }], ptr @heap_kept, i64 0, i64 %step
+  %last = load ptr, ptr %last_at
+  %none = icmp eq ptr %last, null
+  br i1 %none, label %more, label %take
+
+take:
+  %before = load ptr, ptr %last
+  store ptr %before, ptr %last_at
+  %count_at = getelementptr inbounds i8, ptr %last_at, i64 8
+  %count = load i64, ptr %count_at
+  %count.next = sub i64 %count, 1
+  store i64 %count.next, ptr %count_at
+  ret ptr %last
+
+more:
+  %cut = call ptr @heap_more(i64 %step)
+  ret ptr %cut
+
+big:
+  %data = call ptr @heap_ask(i64 %bytes)
+  ret ptr %data
+}
+
+define internal nonnull ptr @heap_ask(i64 %bytes) nounwind {
   %data = call ptr @raw_alloc(i64 %bytes)
   %failed = icmp eq ptr %data, null
   br i1 %failed, label %lost, label %done
@@ -314,14 +370,134 @@ plain:
 done:
   ret ptr %data
 
-; The system aligns to 16 bytes. For more, the real start of the block is kept right before the data.
-wide:
-  %more = add i64 %bytes, %align
-  %raw = call ptr @raw_alloc(i64 %more)
-  %wide_failed = icmp eq ptr %raw, null
-  br i1 %wide_failed, label %lost, label %place
+lost:
+  call void @syn_trap_at(ptr @out_of_memory, i64 13, ptr null)
+  unreachable
+}
 
-place:
+; The thread has no block of this size: it gets a heap of them from the others or cuts one more.
+define internal ptr @heap_more(i64 %step) nounwind noinline {
+  %shared_at = getelementptr inbounds [33 x ptr], ptr @heap_shared, i64 0, i64 %step
+  %seen = load atomic ptr, ptr %shared_at monotonic, align 8
+  %nothing = icmp eq ptr %seen, null
+  br i1 %nothing, label %cut, label %try
+
+; Nobody waits here: whoever comes second does without.
+try:
+  %pair = cmpxchg ptr @heap_taken, i64 0, i64 1 acquire monotonic, align 8
+  %is_mine = extractvalue { i64, i1 } %pair, 1
+  br i1 %is_mine, label %look, label %cut
+
+look:
+  %heap = load atomic ptr, ptr %shared_at monotonic, align 8
+  %gone = icmp eq ptr %heap, null
+  br i1 %gone, label %leave, label %have
+
+leave:
+  store atomic i64 0, ptr @heap_taken release, align 8
+  br label %cut
+
+have:
+  %next_at = getelementptr inbounds i8, ptr %heap, i64 8
+  %next = load ptr, ptr %next_at
+  store atomic ptr %next, ptr %shared_at monotonic, align 8
+  store atomic i64 0, ptr @heap_taken release, align 8
+  %before = load ptr, ptr %heap
+  %last_at = getelementptr inbounds [33 x { ptr, i64 }], ptr @heap_kept, i64 0, i64 %step
+  store ptr %before, ptr %last_at
+  %count_at = getelementptr inbounds i8, ptr %last_at, i64 8
+  store i64 0, ptr %count_at
+  ret ptr %heap
+
+cut:
+  %bytes = shl i64 %step, 4
+  %left_at = getelementptr inbounds i8, ptr @heap_kept, i64 8
+  %left = load i64, ptr %left_at
+  %fits = icmp uge i64 %left, %bytes
+  br i1 %fits, label %rest, label %fresh
+
+rest:
+  %rest_at = load ptr, ptr @heap_kept
+  br label %done
+
+fresh:
+  %big = call ptr @heap_ask(i64 65536)
+  br label %done
+
+done:
+  %data = phi ptr [ %rest_at, %rest ], [ %big, %fresh ]
+  %room = phi i64 [ %left, %rest ], [ 65536, %fresh ]
+  %after = getelementptr inbounds i8, ptr %data, i64 %bytes
+  store ptr %after, ptr @heap_kept
+  %room.next = sub i64 %room, %bytes
+  store i64 %room.next, ptr %left_at
+  ret ptr %data
+}
+
+define internal void @heap_free(ptr allocptr %data, i64 %bytes) nounwind noinline allockind("free") "alloc-family"="syn" {
+  %is_small = icmp ule i64 %bytes, 512
+  br i1 %is_small, label %small, label %big
+
+small:
+  %up = add i64 %bytes, 15
+  %step = lshr i64 %up, 4
+  %last_at = getelementptr inbounds [33 x { ptr, i64 }], ptr @heap_kept, i64 0, i64 %step
+  %last = load ptr, ptr %last_at
+  store ptr %last, ptr %data
+  store ptr %data, ptr %last_at
+  %count_at = getelementptr inbounds i8, ptr %last_at, i64 8
+  %count = load i64, ptr %count_at
+  %count.next = add i64 %count, 1
+  store i64 %count.next, ptr %count_at
+  %is_many = icmp sge i64 %count.next, 256
+  br i1 %is_many, label %share, label %exit
+
+share:
+  call void @heap_share(i64 %step)
+  ret void
+
+big:
+  call void @raw_free(ptr %data)
+  ret void
+
+exit:
+  ret void
+}
+
+; Gives all the blocks of this size that the thread has to whoever needs them. When another thread is at it, they stay
+; until the next time.
+define internal void @heap_share(i64 %step) nounwind noinline {
+  %last_at = getelementptr inbounds [33 x { ptr, i64 }], ptr @heap_kept, i64 0, i64 %step
+  %count_at = getelementptr inbounds i8, ptr %last_at, i64 8
+  store i64 0, ptr %count_at
+  %heap = load ptr, ptr %last_at
+  %nothing = icmp eq ptr %heap, null
+  br i1 %nothing, label %exit, label %try
+
+try:
+  %pair = cmpxchg ptr @heap_taken, i64 0, i64 1 acquire monotonic, align 8
+  %is_mine = extractvalue { i64, i1 } %pair, 1
+  br i1 %is_mine, label %give, label %exit
+
+give:
+  %shared_at = getelementptr inbounds [33 x ptr], ptr @heap_shared, i64 0, i64 %step
+  %next = load atomic ptr, ptr %shared_at monotonic, align 8
+  %next_at = getelementptr inbounds i8, ptr %heap, i64 8
+  store ptr %next, ptr %next_at
+  store atomic ptr %heap, ptr %shared_at monotonic, align 8
+  store atomic i64 0, ptr @heap_taken release, align 8
+  store ptr null, ptr %last_at
+  br label %exit
+
+exit:
+  ret void
+}
+
+; The system aligns to 16 bytes. For more, the real start of the block is kept right before the data.
+define internal noalias nonnull ptr @heap_alloc_wide(i64 %bytes, i64 allocalign %align) nounwind noinline allockind("alloc,uninitialized,aligned") allocsize(0) "alloc-family"="syn" {
+;profile  call void @syn_note(i64 %bytes)
+  %more = add i64 %bytes, %align
+  %raw = call ptr @heap_ask(i64 %more)
   %start = ptrtoint ptr %raw to i64
   %mask = sub i64 0, %align
   %base = and i64 %start, %mask
@@ -331,24 +507,12 @@ place:
   %note = getelementptr i8, ptr %aligned, i64 -8
   store ptr %raw, ptr %note
   ret ptr %aligned
-
-lost:
-  call void @syn_trap_at(ptr @out_of_memory, i64 13, ptr null)
-  unreachable
 }
 
-define internal void @heap_free(ptr allocptr %data, i64 %align) nounwind noinline allockind("free") "alloc-family"="syn" {
-  %is_wide = icmp ugt i64 %align, 16
-  br i1 %is_wide, label %wide, label %plain
-
-wide:
+define internal void @heap_free_wide(ptr allocptr %data) nounwind noinline allockind("free") "alloc-family"="syn" {
   %note = getelementptr i8, ptr %data, i64 -8
   %raw = load ptr, ptr %note
-  br label %plain
-
-plain:
-  %block = phi ptr [ %data, %0 ], [ %raw, %wide ]
-  call void @raw_free(ptr %block)
+  call void @raw_free(ptr %raw)
   ret void
 }
 

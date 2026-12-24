@@ -13,7 +13,9 @@ import {
   type Type,
   type TypeOf,
 } from "../sema/types.ts";
+import { callsOnce } from "../sir/flow.ts";
 import type { Operand, Place, Rvalue, SirFn, SirStmt, Term } from "../sir/sir.ts";
+import { findPassing, type Passing as PassingThrough } from "../sir/stops.ts";
 import { namedArguments, Registers, type Passing } from "./abi.ts";
 import { emitIntrinsic } from "./intrinsics.ts";
 import type { Layout } from "./layout.ts";
@@ -44,6 +46,11 @@ export class FnEmitter {
   private readonly isChecked: boolean;
   // The last function called in this block, as the search for cuts knows it.
   private lastCall: string | undefined;
+  // Whether the calls of this block are kept out of line.
+  private isApart = false;
+  private readonly passing: PassingThrough;
+  // The numbers among them, by the names that their places would have.
+  private readonly values = new Map<string, string>();
 
   constructor(
     readonly module: ModuleEmitter,
@@ -54,6 +61,7 @@ export class FnEmitter {
   ) {
     this.subst = substOf(sir.typeParams, typeArgs);
     this.types = sir.locals.map((local) => this.mono(local.type));
+    this.passing = findPassing(sir);
     this.isChecked = signature.isTracked || !sir.module.path.startsWith("std/core/");
   }
 
@@ -82,6 +90,11 @@ export class FnEmitter {
       }
       const name = `%l${id}`;
       this.addresses[id] = name;
+      if (this.passing.stops.has(id)) return;
+      if (this.passing.brief.has(id) && this.scalar(type)) {
+        this.values.set(name, "");
+        return;
+      }
       const scalar = this.module.layouts.scalar(type);
       this.allocas.push(`  ${name} = alloca ${scalar ?? `[${size} x i8]`}, align ${align}`);
       if (!isParam || !pieces) return;
@@ -94,7 +107,9 @@ export class FnEmitter {
     if (signature.isTracked) params.push("ptr %place");
     for (const step of prologue) step();
     this.line("br label %b0");
+    const once = callsOnce(sir);
     sir.blocks.forEach((block, at) => {
+      this.isApart = once?.[at] ?? false;
       this.lines.push(`b${at}:`);
       this.lastCall = undefined;
       for (const stmt of block.stmts) this.statement(stmt);
@@ -151,10 +166,16 @@ export class FnEmitter {
   }
 
   load(ll: string, address: Address): string {
+    const known = this.values.get(address.base);
+    if (known) return known;
     return this.temp(`load ${ll}, ptr ${this.pointer(address)}${this.alignment(ll, address)}`);
   }
 
   store(ll: string, value: string, address: Address): void {
+    if (this.values.has(address.base)) {
+      this.values.set(address.base, value);
+      return;
+    }
     this.line(`store ${ll} ${value}, ptr ${this.pointer(address)}${this.alignment(ll, address)}`);
   }
 
@@ -164,19 +185,20 @@ export class FnEmitter {
   }
 
   copyMemory(to: Address, from: Address, type: Type): void {
-    const { size, align } = this.layout(type);
+    const { size, used, align } = this.layout(type);
     if (size === 0 || (to.base === from.base && to.offset === from.offset)) return;
     const one = `ptr align ${Math.min(align, to.align)} ${this.pointer(to)}`;
     const other = `ptr align ${Math.min(align, from.align)} ${this.pointer(from)}`;
     this.module.declare("llvm.memcpy.p0.p0.i64", "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)");
-    this.line(`call void @llvm.memcpy.p0.p0.i64(${one}, ${other}, i64 ${size}, i1 false)`);
+    this.line(`call void @llvm.memcpy.p0.p0.i64(${one}, ${other}, i64 ${used}, i1 false)`);
   }
 
   placeAddress(place: Place): Address {
     let type = this.types[place.local];
     const base = this.addresses[place.local];
     if (!type || base === undefined) throw new Error("emit: unknown variable");
-    let address: Address = { base, offset: 0, align: this.layout(type).align };
+    const from = this.passing.stops.get(place.local);
+    let address: Address = from ? this.placeAddress(from) : { base, offset: 0, align: this.layout(type).align };
     for (const step of place.proj) {
       switch (step.kind) {
         case "field": {
@@ -282,6 +304,7 @@ export class FnEmitter {
     const { span } = stmt;
     switch (stmt.kind) {
       case "assign":
+        if (this.passing.stops.has(stmt.dest.local)) return;
         this.assign(this.placeAddress(stmt.dest), this.mono(stmt.dest.type), stmt.value, span);
         return;
       case "call": {
@@ -344,7 +367,7 @@ export class FnEmitter {
       this.line(`call void ${this.load("ptr", { base: table, offset: 0, align: 8 })}(ptr ${data})`);
       return;
     }
-    this.line(`call void ${this.module.glue("drop", type).symbol}(ptr ${this.pointer(address)})`);
+    this.line(`call void ${this.module.glue("drop", type).symbol}(ptr ${this.pointer(address)})${this.isApart ? " noinline" : ""}`);
   }
 
   private assign(dest: Address, type: Type, value: Rvalue, span: Span): void {
@@ -631,7 +654,11 @@ export class FnEmitter {
         return pieces.map((piece) => ({ ll: piece.ll, text: this.load(piece.ll, this.at(from, piece.offset)) }));
       }
       // The function owns the memory it gets: a value that is given away lends its own place.
-      if (arg.kind === "move" && arg.place.proj.length === 0) return [{ ll: "ptr", text: this.pointer(this.addressOf(arg)) }];
+      if (arg.kind === "move" && arg.place.proj.length === 0) {
+        const own = this.placeAddress(arg.place);
+        // In a packed structure it may lie where the function does not expect it.
+        if (own.align >= align) return [{ ll: "ptr", text: this.pointer(own) }];
+      }
       const copy = this.alloca(size, align);
       this.put(copy, arg);
       return [{ ll: "ptr", text: copy.base }];
@@ -652,7 +679,7 @@ export class FnEmitter {
     }
     // `exit` does return: its caller then releases what it has and returns too.
     const isLast = ret.kind === "never" && !this.module.program.canQuit;
-    const text = `call ${type} ${code}(${list.join(", ")})${isLast ? " noreturn" : ""}`;
+    const text = `call ${type} ${code}(${list.join(", ")})${isLast ? " noreturn" : ""}${this.isApart ? " noinline" : ""}`;
     if (type === "void") this.line(text);
     else this.spread(this.temp(text), type, layout, this.placeAddress(dest));
   }

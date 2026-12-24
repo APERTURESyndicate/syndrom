@@ -52,7 +52,7 @@ function tidyTree(value: unknown): unknown {
 const assigns: Record<string, string> = { Set: "=", Add: "+=", Sub: "-=", Mul: "*=", Div: "/=" };
 const operators: Record<string, string> = {
   Neg: "-", Not: "!", Add: "+", Sub: "-", Mul: "*", Div: "/", Rem: "%", Eq: "==", Ne: "!=", Lt: "<", Gt: ">", Le: "<=", Ge: ">=",
-  Has: "has", HasNot: "!has", Starts: "starts", Ends: "ends", Matches: "matches", And: "and", Or: "or",
+  Has: "has", HasNot: "!has", In: "in", InNot: "!in", Starts: "starts", Ends: "ends", Matches: "matches", And: "and", Or: "or",
 };
 const renamed: Record<string, string> = { gives: "ret", otherwise: "else", contract: "trait", job: "task", suffix: "unit", start: "main", startSpan: "mainSpan" };
 const snake = (name: string): string => name.replace(/(?!^)[A-Z]/g, (letter) => `_${letter}`).toLowerCase();
@@ -63,6 +63,7 @@ function fromSelf(text: string): unknown {
   const tree = JSON.parse(text.replace(/"(?:[^"\\]|\\.)*"|(?<![\d.])-?\d{16,}(?![\d.eE])/g, (one) => (one.startsWith('"') ? one : `"#${one}"`))) as Tree;
   const big = (value: unknown): bigint => BigInt(String(value).replace("#", ""));
   const bodies = new Map((tree.bodies as { token: number; body: unknown }[]).map(({ token, body }) => [token, body]));
+  const branches = new Map((tree.arms as { token: number; arms: unknown }[]).map(({ token, arms }) => [token, arms]));
   const variant = (value: unknown): Tree => {
     if (typeof value === "string") return { kind: snake(value) };
     const [[name, fields] = ["?", {}]] = Object.entries(value as Tree);
@@ -94,13 +95,21 @@ function fromSelf(text: string): unknown {
       else if (key !== "isGrouped") made[renamed[key] ?? key] = convert(one);
     }
     if ("isUi" in value) made.kind = "fn";
-    // `_` is a pattern without an expression.
-    if (isTree(value.pattern)) made.pattern = { ...(made.pattern as Tree), kind: value.pattern.expr === null ? "wild" : "expr" };
+    if ("either" in value) {
+      const { either, ...pattern } = made;
+      const parts = either as unknown[];
+      if (parts.length > 0) return { ...pattern, kind: "either", patterns: parts };
+      return { ...pattern, kind: value.expr === null ? "wild" : "expr" };
+    }
+    if ("subject" in value && "token" in value) {
+      made.arms = convert(branches.get(value.token as number));
+      delete made.token;
+    }
     const seq = isTree(value.kind) && isTree(value.kind.Seq) ? value.kind.Seq : undefined;
     if (seq) made.isGrouped = (seq.head as Tree).isGrouped;
     return made;
   };
-  const { bodies: _, ...rest } = tree;
+  const { bodies: _, arms: __, ...rest } = tree;
   return convert(rest);
 }
 

@@ -3,6 +3,7 @@
 import tables from "./core/_tables.synd" with { type: "text" };
 import intrinsics from "./core/_intrinsics.synd" with { type: "text" };
 import words from "./core/_words.synd" with { type: "text" };
+import tries from "./core/_tries.synd" with { type: "text" };
 import traits from "./core/_traits.synd" with { type: "text" };
 import result from "./core/result.synd" with { type: "text" };
 import num from "./core/num.synd" with { type: "text" };
@@ -215,6 +216,7 @@ const pluginFiles: Record<string, string> = { ...wasmFiles, "std/core/_os_port":
 // What is the same everywhere.
 const sharedFiles: Record<string, string> = {
   "std/core/_tables": tables,
+  "std/core/_tries": tries,
   "std/core/_intrinsics": intrinsics,
   "std/core/_words": words,
   "std/core/_traits": traits,

@@ -1,9 +1,10 @@
 import type { Span } from "../diag.ts";
 import type { Program } from "../sema/collect.ts";
 import type { Fn, Module } from "../sema/defs.ts";
-import { childrenOf, takesParts, type Body, type Hir, type HirOf, type Local, type Pattern } from "../sema/hir.ts";
+import { childrenOf, takesParts, type Body, type Capture, type Hir, type HirOf, type Local, type Pattern } from "../sema/hir.ts";
 import {
   boolType,
+  derefType,
   partType,
   refOf,
   showLimit,
@@ -60,11 +61,18 @@ const no: Rvalue = { kind: "use", arg: { kind: "const", value: false, type: bool
 
 type Target = { depth: number; block: number; dest: Place };
 
+type Step = Extract<Proj, { kind: "field" }>;
+
+// What a closure has of a variable from outside: with a path, a reference to that part of it only.
+type Taken = Capture & { path: Step[]; type: Type };
+
 class Lowerer {
   private readonly sir: SirFn;
   private current = 0;
   private scopes: Scope[] = [];
   private readonly places = new Map<Local, Place>();
+  // What a closure has of a variable of which it does not look at the whole.
+  private readonly parts = new Map<Local, { path: Step[]; place: Place }[]>();
   private readonly labels = new Map<number, Target>();
   // Blocks that release a frame bit by bit, shared by all calls that may be cut short: by what comes after them.
   private readonly releases = new Map<number, Map<Entry, number>>();
@@ -561,6 +569,8 @@ class Lowerer {
         return place;
       }
       case "field": {
+        const { local, path } = pathOf(hir);
+        if (local && this.parts.has(local)) return this.seen(local, path);
         const base = this.place(hir.base);
         return { ...base, proj: [...base.proj, { kind: "field", variant: hir.variant, index: hir.index, type }], type };
       }
@@ -578,6 +588,16 @@ class Lowerer {
         return temp;
       }
     }
+  }
+
+  // What the path leads to from the value of the variable, not from a reference to it.
+  private seen(local: Local, path: Step[]): Place {
+    const parts = this.parts.get(local);
+    const part = parts?.find((one) => isStart(one.path, path));
+    const place = part?.place ?? this.places.get(local);
+    if (!place) throw new Error(`lower: \`${local.name}\` is captured before it exists`);
+    const start = !part && local.type.kind === "ref" ? derefPlace(place, local.type.to) : place;
+    return path.slice(part?.path.length ?? 0).reduce((base, step) => ({ ...base, proj: [...base.proj, step], type: step.type }), start);
   }
 
   // What is decided while the program is built: the other way is not even in it.
@@ -644,27 +664,32 @@ class Lowerer {
 
   private closure(hir: HirOf<"closure">, dest: Place, isLent: boolean): void {
     const { frame, params, body, span } = hir;
-    const { captures } = frame;
     const { module, typeParams, name } = this.source;
+    // A variable that is only looked at does not have to be there as a whole: the other fields of it stay free.
+    const read = new Set(frame.captures.flatMap(({ outer, inner, mode }) => (mode === "ref" || this.parts.has(outer) ? [inner] : [])));
+    const looks = looksOf(body, read);
+    const captures = frame.captures.flatMap((capture) => {
+      return (looks.get(capture.inner) ?? [[]]).map((path): Taken => ({ ...capture, path, type: path.length > 0 ? refOf(path.at(-1)?.type ?? unitType, false) : capture.inner.type }));
+    });
     const ret = dest.type.kind === "fn" ? dest.type.ret : body.type;
     // A closure from `main` may run in a task of its own.
     const own = cancelOf(this.source);
     const cancel = own === "never" ? "leave" : own;
     const inner = new Lowerer(this.program, { name: `${name}.fn`, module, typeParams, ret, span, cancel }, true);
     const flagType = this.needsFlag(hir) ? this.program.langType("atomic", boolType) : undefined;
-    const envType = tupleOf([...captures.map((capture) => capture.inner.type), ...(flagType ? [flagType] : [])]);
-    const inside = inner.addEnv(envType, captures.map((capture) => capture.inner), span);
+    const envType = tupleOf([...captures.map((capture) => capture.type), ...(flagType ? [flagType] : [])]);
+    const inside = inner.addEnv(envType, captures, span);
     for (const param of params) inner.addParam(param);
     if (flagType) inner.enterOnce(partOf(partOf(inside, 0, captures.length), 0, 0), span);
     const made = inner.finish(body);
-    const parts = captures.map(({ outer, inner: { type }, mode }): Operand => {
-      const place = this.places.get(outer);
-      if (!place) throw new Error(`lower: \`${outer.name}\` is captured before it exists`);
-      if (mode === "copy") return { kind: "copy", place, type };
-      if (mode === "own") return { kind: "move", place, type };
+    const parts = captures.map(({ outer, type, mode, path }): Operand => {
+      if (mode === "own" || (mode === "copy" && path.length === 0)) {
+        const place = this.places.get(outer);
+        if (!place) throw new Error(`lower: \`${outer.name}\` is captured before it exists`);
+        return { kind: mode === "copy" ? "copy" : "move", place, type };
+      }
       const temp = this.newTemp(type, span);
-      const target = outer.type.kind === "ref" ? derefPlace(place, outer.type.to) : place;
-      this.assign(temp, { kind: "ref", place: target, isMut: mode === "mut" }, span);
+      this.assign(temp, { kind: "ref", place: this.seen(outer, path), isMut: mode === "mut" }, span);
       return { kind: "move", place: temp, type };
     });
     if (flagType) {
@@ -707,14 +732,15 @@ class Lowerer {
     this.scopes[0]?.entries.push({ kind: "unset", place: flag });
   }
 
-  private addEnv(type: Type, inner: Local[], span: Span): Place {
+  private addEnv(type: Type, captures: Taken[], span: Span): Place {
     const to = refOf(type, true);
     const id = this.newLocal(to, span);
     this.sir.paramCount++;
     const env = derefPlace(localPlace(id, to), type);
-    inner.forEach((local, index) => {
-      const step = { kind: "field" as const, variant: 0, index, type: local.type };
-      this.places.set(local, { ...env, proj: [...env.proj, step], type: local.type });
+    captures.forEach(({ inner, path, type }, index) => {
+      const place: Place = { ...env, proj: [...env.proj, { kind: "field", variant: 0, index, type }], type };
+      if (path.length === 0) this.places.set(inner, place);
+      else this.parts.set(inner, [...(this.parts.get(inner) ?? []), { path, place: derefPlace(place, derefType(type)) }]);
     });
     return env;
   }
@@ -817,16 +843,16 @@ class Lowerer {
   private jumpTable(arms: HirOf<"match">["arms"], outer: Place, join: number, dest: Place): number {
     const place = follow(outer);
     const { type } = place;
-    const end = arms.findIndex(({ pattern, guard }) => guard || pattern.kind !== "value" || typeof pattern.value !== "bigint");
+    const end = arms.findIndex(({ pattern, guard }) => guard || !numbersOf(pattern));
     const count = end === -1 ? arms.length : end;
-    if (type.kind !== "int" || count < 4) return 0;
+    const numbers = arms.slice(0, count).map(({ pattern }) => numbersOf(pattern) ?? []);
+    if (type.kind !== "int" || numbers.flat().length < 4) return 0;
     const rest = this.newBlock();
-    const cases = arms.slice(0, count).flatMap(({ pattern }) =>
-      pattern.kind === "value" && typeof pattern.value === "bigint" ? [{ value: pattern.value, to: this.newBlock() }] : [],
-    );
+    const starts = numbers.map(() => this.newBlock());
+    const cases = numbers.flatMap((values, at) => values.map((value) => ({ value, to: starts[at] ?? rest })));
     const span = arms[0]?.span ?? this.source.span;
     this.end({ kind: "switch", value: { kind: "copy", place, type }, cases, else: rest, span }, rest);
-    cases.forEach(({ to }, at) => {
+    starts.forEach((to, at) => {
       const arm = arms[at];
       if (!arm) return;
       this.current = to;
@@ -867,6 +893,16 @@ class Lowerer {
         check({ kind: "compare", op: ">=", left: mine, right: { kind: "const", value: pattern.min, type } });
         check({ kind: "compare", op: "<=", left: mine, right: { kind: "const", value: pattern.max, type } });
         return;
+      case "either": {
+        const yes = this.newBlock();
+        pattern.patterns.forEach((one, at) => {
+          const isLast = at === pattern.patterns.length - 1;
+          const other = isLast ? no : this.newBlock();
+          this.test(one, outer, other);
+          this.goto(yes, span, isLast ? yes : other);
+        });
+        return;
+      }
       case "variant": {
         const { variant, fields } = pattern;
         const count = type.kind === "adt" && type.def.kind === "enum" ? type.def.variants.length : 1;
@@ -892,6 +928,7 @@ class Lowerer {
       case "any":
       case "value":
       case "range":
+      case "either":
         keep(outer);
         return;
       case "variant": {
@@ -938,9 +975,56 @@ function follow(place: Place): Place {
   return to;
 }
 
+// The numbers that the pattern names, if it is about nothing else.
+function numbersOf(pattern: Pattern): bigint[] | undefined {
+  if (pattern.kind === "value") return typeof pattern.value === "bigint" ? [pattern.value] : undefined;
+  if (pattern.kind !== "either") return undefined;
+  const parts = pattern.patterns.map(numbersOf);
+  return parts.every((part) => part !== undefined) ? parts.flat() : undefined;
+}
+
 function partOf(place: Place, variant: number, index: number): Place {
   const type = partType(place.type, variant, index);
   return { ...place, proj: [...place.proj, { kind: "field", variant, index, type }], type };
+}
+
+// The fields on the way from a captured variable; without `local` when the way does not begin at one.
+function pathOf(hir: Hir): { local?: Local; path: Step[] } {
+  const path: Step[] = [];
+  let from = hir;
+  while (from.kind === "field") {
+    path.unshift({ kind: "field", variant: from.variant, index: from.index, type: from.type });
+    from = from.base;
+  }
+  return from.kind === "deref" && from.base.kind === "local" ? { local: from.base.local, path } : { path };
+}
+
+function isStart(start: Step[], path: Step[]): boolean {
+  return start.every(({ variant, index }, at) => path[at]?.index === index && path[at]?.variant === variant);
+}
+
+// Which parts of the variables a closure looks at; an empty path is the whole.
+function looksOf(body: Hir, wanted: Set<Local>): Map<Local, Step[][]> {
+  const looks = new Map<Local, Step[][]>();
+  if (wanted.size === 0) return looks;
+  const add = (local: Local, path: Step[]): void => {
+    const known = looks.get(local) ?? [];
+    if (known.some((one) => isStart(one, path))) return;
+    looks.set(local, [...known.filter((one) => !isStart(path, one)), path]);
+  };
+  const visit = (hir: Hir): void => {
+    const { local, path } = pathOf(hir);
+    if (local && wanted.has(local)) return add(local, path);
+    if (hir.kind === "local" && wanted.has(hir.local)) return add(hir.local, []);
+    if (hir.kind === "closure") {
+      const captures = hir.frame.captures.filter(({ outer }) => wanted.has(outer));
+      const inside = looksOf(hir.body, new Set(captures.map(({ inner }) => inner)));
+      for (const { outer, inner } of captures) for (const one of inside.get(inner) ?? [[]]) add(outer, one);
+    }
+    childrenOf(hir).forEach(visit);
+  };
+  visit(body);
+  return looks;
 }
 
 // A variable or a part of it that nothing has to be called for.

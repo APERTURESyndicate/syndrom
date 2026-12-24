@@ -51,6 +51,26 @@ function measure(exe: string): { ms: number; output: string } {
   return { ms: performance.now() - from, output: run.stdout.toString().replaceAll("\r\n", "\n") };
 }
 
+type Taken = { taken: number[][]; outputs: Set<string> };
+
+// Taking turns spreads what else the machine does over all of them.
+function takeTurns(exes: string[]): Taken {
+  const taken = exes.map((): number[] => []);
+  const outputs = new Set<string>();
+  for (let round = 0; round < rounds; round++) {
+    exes.forEach((exe, at) => {
+      const { ms: time, output } = measure(exe);
+      taken[at]?.push(time);
+      outputs.add(output);
+    });
+  }
+  return { taken, outputs };
+}
+
+// It has happened under Bun that a row came out as zeros or with half of its rounds: what has not been measured is no result.
+const isWhole = (taken: number[][], outputs: Set<string>): boolean =>
+  !outputs.has("") && taken.every((all) => all.length === rounds && all.every((time) => time >= 1));
+
 // Best, middle and worst of the rounds.
 type Times = { best: number; middle: number; worst: number };
 
@@ -79,15 +99,12 @@ for (const name of names) {
     process.exitCode = 1;
     continue;
   }
-  const taken = exes.map((): number[] => []);
-  const outputs = new Set<string>();
-  // Taking turns spreads what else the machine does over all three.
-  for (let round = 0; round < rounds; round++) {
-    exes.forEach((exe, at) => {
-      const { ms: time, output } = measure(exe);
-      taken[at]?.push(time);
-      outputs.add(output);
-    });
+  let { taken, outputs } = takeTurns(exes);
+  for (let again = 0; again < 3 && !isWhole(taken, outputs); again++) ({ taken, outputs } = takeTurns(exes));
+  if (!isWhole(taken, outputs)) {
+    console.log(`${name}: not measured: ${JSON.stringify(taken)}, answers ${JSON.stringify([...outputs])}`);
+    process.exitCode = 1;
+    continue;
   }
   const times = taken.map(timesOf);
   const share = ((times[0]?.best ?? 0) / (times[1]?.best || 1)).toFixed(2);
@@ -102,7 +119,9 @@ function versionOf(tool: string, ...given: string[]): string {
   return Bun.spawnSync([tool, ...given]).stdout.toString().split("\n")[0]?.trim() ?? "";
 }
 
-if (isDoc) {
+if (isDoc && process.exitCode) {
+  console.log("\ndocs/speed.md is left as it was: not every program has been measured");
+} else if (isDoc) {
   const clang = join(process.env.SYNDROM_LLVM ?? "C:/Program Files/LLVM/bin", "clang.exe");
   const heads = ["program", "Syndrom", "Rust", "Rust with checks", "Syndrom / Rust", ".exe, KB (Syndrom, Rust)"];
   const table = [heads, heads.map(() => "---"), ...rows].map((row) => `| ${row.join(" | ")} |`).join("\n");
@@ -116,11 +135,14 @@ The page is written by \`bun tools/bench.ts --rounds ${rounds} --doc\`; do not e
 
 ${table}
 
-Where the gap is noticeable, the machine code was compared on 2026-12-23:
+Where the gap is noticeable:
 
 - \`fib\`: the same instructions as Rust with checks. The difference in time comes from where the function sits in memory:
   aligned to 64 bytes it takes 767 ms. Without the overflow check Rust turns one of the two calls into a loop, which
   is why its time is half as long.
+- \`trees\` and \`words\` ask for memory in many small pieces. Syndrom cuts them from big blocks itself, Rust by default asks
+  Windows for each. With another allocator in Rust the gap would be smaller.
+- \`search\`: a long text is looked through at sixteen places at a time.
 - \`matrix\`: in Rust an out-of-bounds access ends the loop, so LLVM moves the check outside and computes two numbers at
   a time. Here \`set_at … or unit\` means skipping such an element and going on, so the check stays on every step.
 

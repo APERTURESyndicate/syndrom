@@ -6,6 +6,7 @@ import { hostSystem } from "../compiler/src/system.ts";
 import { isWindows } from "./host.ts";
 import { removeFolder } from "./remove.ts";
 import { command } from "./synd.ts";
+import manifest from "../package.json";
 
 const caseTimeoutMs = 60_000;
 const ending = isWindows ? ".exe" : "";
@@ -128,7 +129,7 @@ test(
     // A folder where the .exe has to go is something the linker cannot write to.
     const run = synd(["build", file, "--out", "."]);
     expect(run.exit).toBe(1);
-    expect(run.stderr).toMatch(/\n  (lld-link|ld\.lld): error: cannot open output file /);
+    expect(run.stderr).toMatch(/\n  (lld-link|ld\.lld|ld64\.lld): error: (cannot open output file|failed to open) /);
     expect(run.stderr).not.toMatch(stackFrame);
   },
   caseTimeoutMs,
@@ -140,7 +141,7 @@ test(
     const [help, version] = [synd(["help"]), synd(["--version"])];
     expect(help).toMatchObject({ exit: 0, stderr: "" });
     expect(help.stdout).toStartWith("usage:\n");
-    expect(version).toMatchObject({ exit: 0, stdout: "synd 1.0.0\n", stderr: "" });
+    expect(version).toMatchObject({ exit: 0, stdout: `synd ${manifest.version}\n`, stderr: "" });
   },
   caseTimeoutMs,
 );

@@ -31,11 +31,28 @@ function hasOuter(tokens: Token[], ...ops: string[]): boolean {
   });
 }
 
+// Where the word `step` of a loop over a range is; anywhere else it is a name like any other.
+export function stepAt(tokens: Token[]): number | undefined {
+  let depth = 0;
+  let isRange = false;
+  for (const [at, token] of tokens.entries()) {
+    const last = tokens[at - 1];
+    const isEnd = last !== undefined && (last.kind !== "op" || isOp(last, ")", "]"));
+    if (isRange && depth === 0 && isEnd && token.kind === "id" && token.text === "step" && token.spaceBefore) return at;
+    if (isOp(token, "(", "[")) depth++;
+    if (isOp(token, ")", "]")) depth--;
+    if (depth === 0 && isOp(token, "..")) isRange = true;
+    // `(0..100).reverse`
+    if (depth === 0 && token.text === "reverse" && isOp(tokens[0], "(") && hasOuter(tokens.slice(1, at), "..")) isRange = true;
+  }
+  return undefined;
+}
+
 // A line that a block of values cannot have: an operator, a name with its type, an arm of `match` with an action, a
 // name alone or one with a block of its own.
 function isCode({ tokens, children }: Line): boolean {
   const [first] = tokens;
-  if (isKw(first, ...codeWords) || hasOuter(tokens, "=", "+=", "-=", "*=", "/=")) return true;
+  if (isKw(first, ...codeWords) || isOp(first, ":") || hasOuter(tokens, "=", "+=", "-=", "*=", "/=")) return true;
   const arrowAt = tokens.findIndex((token) => isOp(token, "->"));
   if (arrowAt >= 0) return pairWords.includes(first?.text ?? "") || isKw(tokens[arrowAt + 1], ...codeWords);
   if (tokens.some((token, at) => isOp(token, "(") && !token.spaceBefore && tokens[at - 1]?.kind === "id")) return true;
@@ -52,9 +69,10 @@ export function strangeOpener({ tokens, children }: Line): string | undefined {
   const [first, second, third] = tokens;
   const word = first?.text ?? "";
   const native = foreignWords.get(word);
-  const isLoop = second?.kind === "id" && isKw(third, "in");
-  // `map fn x(int) -> int`: the block is the body of that function.
-  const isOverCode = children.some(isCode) && !tokens.some((token) => isKw(token, "fn"));
+  // Without a block it is a value: `found x in xs`.
+  const isLoop = second?.kind === "id" && isKw(third, "in") && children.length > 0;
+  // `map fn x(int) -> int`: the block is the body of that function. `word match n`: the branches are below.
+  const isOverCode = children.some(isCode) && !tokens.some((token) => isKw(token, "fn", "match"));
   const isHead = ((native === "fn" && second?.kind === "id") || native === "elif") && children.length > 0;
   if (word === "try" && !second && children.length > 0) return "there is no `try` block: an error is caught by `on_fail` below the line that may not succeed";
   const isChoice = native === "match" && children.some((child) => hasOuter(child.tokens, "->"));

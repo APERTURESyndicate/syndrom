@@ -1,5 +1,6 @@
 // Operators: both sides are brought to one type, a literal takes the type of the other side.
 use diag
+use table
 use wide
 use parse/ast
 use sema/defs as d
@@ -70,8 +71,8 @@ fn side s(p.Program):mut it(ast.Expr) want(option<t.Type>) -> result<hir.Hir, di
 	ret ok (cx.bare s:mut found:own)
 
 fn pair s(p.Program):mut left(ast.Expr) right(ast.Expr) want(option<t.Type>) -> result<Sides, diag.Wrong>
-	isLeftFree calls.is_flexible left
-	if isLeftFree and !(calls.is_flexible right)
+	isLeftFree calls.is_flexible s left
+	if isLeftFree and !(calls.is_flexible s right)
 		second side:pass s:mut right want
 		first side:pass s:mut left (some (second.type clone))
 		ret ok (Sides first:own second:own)
@@ -135,6 +136,10 @@ fn:pub binary s(p.Program):mut op(ast.BinaryOp) left(shared<ast.Expr>) right(sha
 		ast.BinaryOp.HasNot
 			found by_word:pass s:mut "has" left right span
 			ret ok (hir.make (hir.HirKind.Not (shared found:own)) t.Type.Bool span)
+		ast.BinaryOp.In -> ret is_in s:mut left right span
+		ast.BinaryOp.InNot
+			found is_in:pass s:mut left right span
+			ret ok (hir.make (hir.HirKind.Not (shared found:own)) t.Type.Bool span)
 		_ -> pass
 	if (method_of op) == ""
 		ret compare s:mut op left right span
@@ -149,6 +154,104 @@ fn:pub binary s(p.Program):mut op(ast.BinaryOp) left(shared<ast.Expr>) right(sha
 		ret err (diag.quiet span)
 	match sides:own
 		Sides a b -> ret math s:mut op a:own b:own span
+
+fn is_in s(p.Program):mut left(shared<ast.Expr>) right(shared<ast.Expr>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	match right.kind
+		ast.ExprKind.Range from to -> ret is_within s:mut left from to span
+		_ -> ret is_among s:mut left right span
+
+// `x in 1..50` is `x >= 1 and x <= 50`, but `x` is computed once.
+fn is_within s(p.Program):mut left(shared<ast.Expr>) from(shared<ast.Expr>) to(shared<ast.Expr>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	written [(left clone), (from clone), (to clone)]
+	lead -1
+	hasFloat false
+	for at, one:ref in written
+		if lead < 0 and !(calls.is_flexible s one)
+			lead = at
+		if (values.has_float one)
+			hasFloat = true
+	known(option<hir.Hir>) none
+	wish(option<t.Type>) none
+	if lead >= 0
+		found side:pass s:mut (table.at written lead) none
+		wish = some (found.type clone)
+		known = some found:own
+	elif hasFloat
+		wish = some (t.float_type)
+	sides(list<hir.Hir>) []
+	for at, one:ref in written
+		if at == lead
+			match (known.take)
+				some found -> sides add found:own
+				_ -> pass
+		else
+			sides add (side:pass s:mut one (wish clone))
+	for one:ref in sides
+		if (t.is_error one.type)
+			ret err (diag.quiet span)
+		if (cx.is_numeric s:mut one.type)
+			next
+		cx.reject_wrapped:pass s one "`in` needs the value itself"
+		ret err (wrong "E2101" one.span "`in` with a range works with numbers, but this is `{cx.show s one.type}`")
+	early(list<hir.Hir>) []
+	item hir.copy (table.at sides 0)
+	if !(is_calm item)
+		once cx.hidden s:mut "item" (item.type clone) span
+		early add (cx.let_of once (cx.take:pass s:mut item:own) span)
+		item = cx.read_local s:mut once span
+	low bound_by:pass s:mut ast.BinaryOp.Ge item (table.at sides 1) span
+	high bound_by:pass s:mut ast.BinaryOp.Le item (table.at sides 2) span
+	both hir.make (hir.HirKind.Both (shared low:own) (shared high:own)) t.Type.Bool span
+	if early.is_empty
+		ret ok both:own
+	ret ok (cx.block_of early:own (some both:own) span)
+
+fn bound_by s(p.Program):mut op(ast.BinaryOp) item(hir.Hir) bound(hir.Hir) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	match (join:pass s:mut (hir.copy item) (hir.copy bound) "in" span)
+		Sides a b -> ret ok (hir.make (hir.HirKind.Compare op (shared a:own) (shared b:own)) t.Type.Bool span)
+
+// `x in xs` is `xs has x`, but `x` is still computed first.
+fn is_among s(p.Program):mut left(shared<ast.Expr>) right(shared<ast.Expr>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	early(list<hir.Hir>) []
+	item calls.split_mark (ast.Arg none (left clone))
+	if !(is_steady left)
+		value p.expr:pass s:mut left none
+		if (t.is_error value.type)
+			ret err (diag.quiet span)
+		once cx.hidden s:mut "item" (value.type clone) span
+		early add (cx.let_of once (cx.take:pass s:mut value:own) span)
+		item = calls.given (cx.read_local s:mut once span)
+	receiver p.expr:pass s:mut right none
+	type (cx.strip (hir.copy receiver)).type clone
+	if (t.is_error type)
+		ret err (diag.quiet span)
+	if !(t.is_boxed type) and (calls.methods_named s:mut type "has").is_empty
+		cx.reject_wrapped:pass s receiver "`in` needs the value itself"
+		ret err (wrong "E2101" right.span "`in` looks into a list, a map, a set, a text or a range, but this is `{cx.show s type}`")
+	found method:pass s:mut "has" receiver:own [item:own] span
+	if early.is_empty
+		ret ok found:own
+	ret ok (cx.block_of early:own (some found:own) span)
+
+// Whether it is the same however many times it is read: nothing is called and nothing is made.
+fn is_calm it(hir.Hir) -> bool
+	match it.kind
+		hir.HirKind.Field base _ _ -> ret is_calm base
+		hir.HirKind.Deref base -> ret is_calm base
+		hir.HirKind.Local _ -> ret true
+		_ -> ret is_literal it
+
+fn is_steady it(ast.Expr) -> bool
+	match it.kind
+		ast.ExprKind.Field base _ -> ret is_steady base
+		ast.ExprKind.Unary _ arg -> ret is_steady arg
+		ast.ExprKind.Str parts _ -> ret (values.plain_text parts).is_some
+		ast.ExprKind.Int _ -> ret true
+		ast.ExprKind.Float _ _ -> ret true
+		ast.ExprKind.Bool _ -> ret true
+		ast.ExprKind.Name _ -> ret true
+		ast.ExprKind.None -> ret true
+		_ -> ret false
 
 fn by_word s(p.Program):mut name(str) left(shared<ast.Expr>) right(shared<ast.Expr>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	receiver p.expr:pass s:mut left none

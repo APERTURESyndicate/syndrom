@@ -13,6 +13,8 @@ export type Tag =
 
 export type Layout = {
   size: number;
+  // Up to where there is anything in the value; what follows only fills it up to its alignment.
+  used: number;
   align: number;
   // Offsets of the fields, by variant; a structure and a tuple have one.
   variants: number[][];
@@ -67,14 +69,14 @@ export class Layouts {
         return { ...scalarOf(pointer, 8), niche: 0 };
       case "unit":
       case "never":
-        return { size: 0, align: 1, variants: [[]], tag: { kind: "none" }, pieces: [] };
+        return { size: 0, used: 0, align: 1, variants: [[]], tag: { kind: "none" }, pieces: [] };
       // The code, what is captured, and what releases it.
       case "fn":
-        return { size: 24, align: 8, variants: [[]], tag: { kind: "none" }, niche: 0 };
+        return { size: 24, used: 24, align: 8, variants: [[]], tag: { kind: "none" }, niche: 0 };
       // The value and the table of its operations.
       case "dyn": {
         const pieces = [0, 8].map((offset) => ({ offset, ll: pointer, size: 8 }));
-        return { size: 16, align: 8, variants: [[]], tag: { kind: "none" }, niche: 0, pieces };
+        return { size: 16, used: 16, align: 8, variants: [[]], tag: { kind: "none" }, niche: 0, pieces };
       }
       case "tuple":
         return this.struct(type, type.items.length);
@@ -100,7 +102,7 @@ export class Layouts {
       for (let at = 0; at < count; at++) pieces.push(...shift(one.pieces, at * one.size));
     }
     const isSmall = one.pieces && one.pieces.length * count <= maxPieces;
-    return { size: one.size * count, align: one.align, variants: [[]], tag: { kind: "none" }, ...(isSmall && { pieces }) };
+    return { size: one.size * count, used: count > 0 ? one.size * (count - 1) + one.used : 0, align: one.align, variants: [[]], tag: { kind: "none" }, ...(isSmall && { pieces }) };
   }
 
   private struct(type: Type, count: number, def?: { markers: Set<string>; align?: number }): Layout {
@@ -114,6 +116,7 @@ export class Layouts {
     const pieces = piecesOf(parts, offsets);
     return {
       size: roundUp(placed.end, align),
+      used: placed.used,
       align,
       variants: [offsets],
       tag: { kind: "none" },
@@ -137,6 +140,7 @@ export class Layouts {
     const pieces = payload && payload.length < maxPieces ? [{ offset: 0, ll, size: width }, ...payload] : undefined;
     return {
       size: roundUp(end, align),
+      used: Math.max(width, ...placed.map((one) => one.used)),
       align,
       variants: placed.map((one) => one.offsets),
       tag: { kind: "number", offset: 0, ll },
@@ -150,13 +154,14 @@ export class Layouts {
     const empty = variants.findIndex((parts) => parts.every((part) => part.size === 0));
     const parts = variants[1 - empty];
     if (empty < 0 || !parts) return undefined;
-    const { offsets, align, end } = place(parts, 0, { isOrdered: false, isPacked: false });
+    const { offsets, align, end, used } = place(parts, 0, { isOrdered: false, isPacked: false });
     const at = parts.findIndex((part) => part.niche !== undefined);
     if (at < 0) return undefined;
     const pieces = piecesOf(parts, offsets);
     const none = (variants[empty] ?? []).map(() => 0);
     return {
       size: roundUp(end, align),
+      used,
       align,
       variants: empty === 0 ? [none, offsets] : [offsets, none],
       tag: { kind: "niche", offset: (offsets[at] ?? 0) + (parts[at]?.niche ?? 0), empty },
@@ -189,7 +194,7 @@ function isSame(a: Piece[], b: Piece[]): boolean {
 }
 
 function scalarOf(ll: string, size: number): Layout {
-  return { size, align: size, variants: [[]], tag: { kind: "none" }, pieces: [{ offset: 0, ll, size }] };
+  return { size, used: size, align: size, variants: [[]], tag: { kind: "none" }, pieces: [{ offset: 0, ll, size }] };
 }
 
 function shift(pieces: Piece[], by: number): Piece[] {
@@ -209,21 +214,24 @@ function piecesOf(parts: Layout[], offsets: number[]): Piece[] | undefined {
 type Order = { isOrdered: boolean; isPacked: boolean };
 
 // The biggest alignment goes first, so that no gaps are left; `start` bytes are taken by the tag.
-function place(parts: Layout[], start: number, order: Order): { offsets: number[]; align: number; end: number } {
+function place(parts: Layout[], start: number, order: Order): { offsets: number[]; align: number; end: number; used: number } {
   const offsets = parts.map(() => 0);
   const indices = parts.map((_, at) => at);
   const alignOf = (at: number): number => (order.isPacked ? 1 : (parts[at]?.align ?? 1));
   // After a tag the small ones come first: they fill the gap behind it.
   if (!order.isOrdered) indices.sort((a, b) => (start === 0 ? alignOf(b) - alignOf(a) : alignOf(a) - alignOf(b)) || a - b);
   let end = start;
+  let used = start;
   let align = 1;
   for (const at of indices) {
     align = Math.max(align, alignOf(at));
     end = roundUp(end, alignOf(at));
     offsets[at] = end;
-    end += parts[at]?.size ?? 0;
+    const part = parts[at];
+    if (part && part.used > 0) used = end + part.used;
+    end += part?.size ?? 0;
   }
-  return { offsets, align, end };
+  return { offsets, align, end, used };
 }
 
 export function roundUp(size: number, align: number): number {

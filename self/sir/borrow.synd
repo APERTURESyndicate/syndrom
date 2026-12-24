@@ -14,7 +14,9 @@ use sema/types as t
 use sir/flow
 use sir/sir as mid
 
-// `refs`: by the references on the way to the place, whether they allow changes.
+// `refs`: by the references on the way to the place, whether they allow changes. A loan that a reference holds only because
+// it lives no longer, while nothing can be put anywhere through it, is closed: it conflicts with the same things as the
+// open one and has its number after those of all the open ones.
 enum Loan
 	Lent place(mid.Place) refs(list<bool>) isMut(bool) isGuarded(bool) span(diag.Span)
 	Outer param(int) isMut(bool)
@@ -76,6 +78,8 @@ struct Work
 	// `option`, or with another function.
 	loose(flow.Bits)
 	carried(flow.Bits)
+	// By loans, those for functions after the others: the answers of `rooms_of`.
+	rooms(list<option<shared<list<t.Type>>>>)
 	diags(list<diag.Diag>)
 	reported(set<str>)
 
@@ -112,9 +116,13 @@ fn:pub check_borrows s(p.Program):mut sir(mid.SirFn) -> list<diag.Diag>
 			flow.put known.isCaller:mut id
 	count known.loans.len
 	passed(list<shared<list<int>>>) []
+	rooms(list<option<shared<list<t.Type>>>>) []
 	for _ in 1..count
 		passed add (known.nothing clone)
-	work Work (marks count) (marks count) (marks count) (marks count) (marks count) (marks count) (marks count) passed:own false (flow.bits count) (flow.bits count) diags:own reported:own
+		rooms add none
+		rooms add none
+	all count * 2
+	work Work (marks all) (marks all) (marks all) (marks all) (marks all) (marks all) (marks all) passed:own false (flow.bits count) (flow.bits count) rooms:own diags:own reported:own
 	states settled_states s:mut known work:mut sir entry:own
 	liveOut live_out s:mut known sir
 	for at, state:mut in states
@@ -123,7 +131,7 @@ fn:pub check_borrows s(p.Program):mut sir(mid.SirFn) -> list<diag.Diag>
 
 fn found_by work(Work):own -> list<diag.Diag>
 	match work:own
-		Work _ _ _ _ _ _ _ _ _ _ _ diags _ -> ret diags
+		Work _ _ _ _ _ _ _ _ _ _ _ _ diags _ -> ret diags
 
 fn no_state -> State
 	slots(map<int, Slot>)
@@ -181,10 +189,17 @@ fn check_types s(p.Program):mut known(Lending):mut sir(mid.SirFn) diags(list<dia
 						mid.Rvalue.Closure _ env -> add_env known:mut env block.stmts.(at - 1)
 						_ -> pass
 				_ -> pass
+	// Most variables of a function have one of a few types, and one message is enough for each of these.
+	met(set<t.Type>)
 	for id, local:ref in sir.locals
+		if (flow.has known.envs id)
+			next
+		isAll id == 0 or id > sir.paramCount
+		if isAll and !(met add (local.type clone))
+			next
 		// Of a parameter nobody would see that a part of it stays in itself.
-		bare solve.bare s.facts:mut s.defs local.type (id == 0 or id > sir.paramCount)
-		if (flow.has known.envs id) or !(solve.nests_open s.facts:mut s.defs bare)
+		bare solve.bare s.facts:mut s.defs local.type isAll
+		if !(solve.nests_open s.facts:mut s.defs bare)
 			next
 		name d.show s.defs (t.deref_type local.type)
 		if reported add "nested {name}"
@@ -256,6 +271,18 @@ fn is_lending stmt(mid.SirStmt) -> bool
 				mid.Rvalue.Ref _ _ -> ret true
 				_ -> ret false
 		_ -> ret false
+
+fn opened known(Lending) id(int) -> int
+	if id < known.loans.len
+		ret id
+	ret id - known.loans.len
+
+fn loan_at known(Lending) id(int) -> Loan:ref<known>
+	ret table.at known.loans (opened known id)
+
+fn is_among known(Lending) loans(list<int>) id(int) -> bool
+	wanted opened known id
+	ret loans has wanted or loans has (wanted + known.loans.len)
 
 // The number that stands for what the parameter points to.
 fn outside known(Lending) param(int) -> int
@@ -332,7 +359,7 @@ fn parts_of a(shared<list<int>>) b(shared<list<int>>) -> list<shared<list<int>>>
 
 // The loans inside of what one loan points to. The marks of `seen` tell where this has been already.
 fn behind known(Lending) work(Work):mut state(State) id(int) -> shared<list<int>>
-	match (table.at known.loans id)
+	match (loan_at known id)
 		Loan.Lent place refs _ _ _
 			loans held known state place.local
 			for _ in refs
@@ -380,7 +407,7 @@ fn owners_from s(p.Program):mut known(Lending) work(Work):mut state(State) local
 					next
 				if !(is_new work.owners:mut id)
 					next
-				match (table.at known.loans id)
+				match (loan_at known id)
 					Loan.Lent place more _ _ _
 						for one in (owners_from s:mut known work:mut state place.local more)
 							if !(further has one)
@@ -420,6 +447,20 @@ fn sources known(Lending) work(Work):mut state(State) sir(mid.SirFn) place(mid.P
 		passed = inside_anew known work:mut state passed
 	ret joined known work:mut parts
 
+fn of_ref s(p.Program):mut known(Lending) work(Work):mut state(State) sir(mid.SirFn) place(mid.Place) loan(int) -> shared<list<int>>
+	loans sources known work:mut state sir place [loan]
+	if solve.may_hold_loans s.facts:mut s.defs place.type
+		ret loans
+	begin work.once:mut
+	shut(list<int>) []
+	for id in loans
+		one id
+		if id != loan and id < known.loans.len
+			one = id + known.loans.len
+		if (is_new work.once:mut one)
+			shut add one
+	ret shared shut:own
+
 // Everything that can be reached from the loans.
 fn reach known(Lending) work(Work):mut state(State) loans(list<int>) -> list<int>
 	begin work.reached:mut
@@ -452,7 +493,7 @@ fn store s(p.Program):mut known(Lending) work(Work):mut state(State):mut sir(mid
 
 // Everything that holds the place of the loan and has room for others.
 fn add_behind s(p.Program):mut known(Lending) work(Work):mut state(State):mut sir(mid.SirFn) id(int) loans(shared<list<int>>)
-	match (table.at known.loans id)
+	match (loan_at known id)
 		Loan.Lent place refs _ _ _
 			for owner in (owners_of s:mut known work:mut state place.local refs)
 				if owner >= known.size or (solve.may_hold_loans s.facts:mut s.defs (table.at sir.locals owner).type)
@@ -463,24 +504,19 @@ fn add_behind s(p.Program):mut known(Lending) work(Work):mut state(State):mut si
 // Flows.
 
 fn is_mut_loan known(Lending) id(int) -> bool
-	match (table.at known.loans id)
+	match (loan_at known id)
 		Loan.Lent _ _ isMut _ _ -> ret isMut
 		Loan.Outer _ isMut -> ret isMut
 		Loan.Inner _ isMut -> ret isMut
 
 fn is_inner known(Lending) id(int) -> bool
-	match (table.at known.loans id)
+	match (loan_at known id)
 		Loan.Inner _ _ -> ret true
-		_ -> ret false
-
-fn is_outer known(Lending) id(int) -> bool
-	match (table.at known.loans id)
-		Loan.Outer _ _ -> ret true
 		_ -> ret false
 
 // The parameter that the loan stands for; -1 for the loan of a place.
 fn param_of known(Lending) id(int) -> int
-	match (table.at known.loans id)
+	match (loan_at known id)
 		Loan.Lent _ _ _ _ _ -> ret -1
 		Loan.Outer param _ -> ret param
 		Loan.Inner param _ -> ret param
@@ -492,7 +528,7 @@ fn spread s(p.Program):mut known(Lending) work(Work):mut state(State):mut sir(mi
 	for id in into
 		if !(is_open s:mut known id)
 			next
-		rooms rooms_of s:mut known sir id seen isBound
+		rooms rooms_of s:mut known work:mut sir id seen isBound
 		if rooms.is_empty
 			next
 		news(list<int>) []
@@ -508,7 +544,7 @@ fn spread s(p.Program):mut known(Lending) work(Work):mut state(State):mut sir(mi
 			if (is_new work.news:mut one)
 				news add one
 			// It lives no longer than the references that it goes through.
-			for from in (table.at work.passed one)
+			for from in (table.at work.passed (opened known one))
 				if (is_new work.news:mut from)
 					news add from
 		if !news.is_empty
@@ -518,7 +554,9 @@ fn spread s(p.Program):mut known(Lending) work(Work):mut state(State):mut sir(mi
 
 // Whether something can be put where the loan leads. A function changes what it owns whoever calls it.
 fn is_open s(p.Program):mut known(Lending) id(int) -> bool
-	match (table.at known.loans id)
+	if id >= known.loans.len
+		ret false
+	match (loan_at known id)
 		Loan.Lent place _ isMut _ _ -> ret isMut or (solve.keeps_fns s.facts:mut s.defs place.type)
 		Loan.Outer _ isMut -> ret isMut
 		Loan.Inner _ isMut -> ret isMut
@@ -574,10 +612,10 @@ fn sort_out s(p.Program):mut known(Lending) work(Work):mut loans(list<int>) type
 	for id in loans
 		if (is_env known id)
 			next
-		if isShown or !(is_mut_loan known id) or (flow.has work.loose id)
+		if isShown or !(is_mut_loan known id) or (flow.has work.loose (opened known id))
 			if (is_new work.free:mut id)
 				free add id
-		elif isBehind or (flow.has work.carried id)
+		elif isBehind or (flow.has work.carried (opened known id))
 			if (is_new work.bound:mut id)
 				bound add id
 
@@ -591,42 +629,59 @@ fn capture s(p.Program):mut known(Lending) work(Work):mut state(State) sir(mid.S
 		begin work.news:mut
 		for id in loans
 			if !(is_mut_loan known id)
-				for one in (table.at work.passed id)
-					drop (is_new work.news:mut one)
+				for one in (table.at work.passed (opened known id))
+					drop (is_new work.news:mut (opened known one))
 		isShown solve.shows_refs s.facts:mut s.defs part.type
 		for id in loans
-			if !(is_mut_loan known id) or (is_met work.news id)
+			open opened known id
+			if !(is_mut_loan known id) or (is_met work.news open)
 				next
 			if isShown
-				flow.put work.loose:mut id
+				flow.put work.loose:mut open
 			else
-				flow.put work.carried:mut id
+				flow.put work.carried:mut open
 
 // Whether the loan is that of a closure on what it has captured: nobody else ever gets it.
 fn is_env known(Lending) id(int) -> bool
-	match (table.at known.loans id)
+	match (loan_at known id)
 		Loan.Lent place _ _ _ _ -> ret flow.has known.envs place.local
 		_ -> ret false
 
 // The type of what the loan is of.
 fn loan_type known(Lending) sir(mid.SirFn) id(int) -> t.Type
-	match (table.at known.loans id)
+	match (loan_at known id)
 		Loan.Lent place _ _ _ _ -> ret place.type clone
 		Loan.Outer param _ -> ret t.deref_type (table.at sir.locals param).type
 		Loan.Inner param _ -> ret t.deref_type (table.at sir.locals param).type
 
 // The types of the places that are open to changes through the loan, as far as they have room for others.
-fn rooms_of s(p.Program):mut known(Lending) sir(mid.SirFn) id(int) seen(option<ref t.Type>) isBound(bool) -> list<t.Type>
-	rooms(list<t.Type>) []
+fn rooms_of s(p.Program):mut known(Lending) work(Work):mut sir(mid.SirFn) id(int) seen(option<ref t.Type>) isBound(bool) -> shared<list<t.Type>>
 	match seen
-		some type -> rooms add (type clone)
-		none
-			match (table.at known.loans id)
-				Loan.Lent place _ _ _ _ -> rooms add (place.type clone)
-				Loan.Outer param _ -> rooms add (t.deref_type (table.at sir.locals param).type)
-				Loan.Inner param _ -> rooms = solve.opened_by s.facts:mut s.defs (t.deref_type (table.at sir.locals param).type)
+		some type -> ret shared (roomy s:mut [(type clone)] isBound)
+		none -> pass
+	at opened known id
+	if isBound
+		at += known.loans.len
+	match (table.at work.rooms at)
+		some rooms -> ret rooms clone
+		none -> pass
+	open(list<t.Type>) []
+	match (loan_at known id)
+		Loan.Lent place _ isMut _ _
+			if isMut
+				open add (place.type clone)
+			else
+				// Behind a plain reference only the functions in there can put something away.
+				open = solve.opened_by s.facts:mut s.defs place.type
+		Loan.Outer param _ -> open add (t.deref_type (table.at sir.locals param).type)
+		Loan.Inner param _ -> open = solve.opened_by s.facts:mut s.defs (t.deref_type (table.at sir.locals param).type)
+	rooms(shared<list<t.Type>>) shared (roomy s:mut open:own isBound)
+	table.put work.rooms:mut at (some (rooms clone))
+	ret rooms
+
+fn roomy s(p.Program):mut types(list<t.Type>):own isBound(bool) -> list<t.Type>
 	left(list<t.Type>) []
-	for type:own in rooms:own
+	for type:own in types:own
 		hasRoom solve.may_hold_loans s.facts:mut s.defs type
 		if isBound
 			hasRoom = solve.keeps_fns s.facts:mut s.defs type
@@ -637,7 +692,7 @@ fn rooms_of s(p.Program):mut known(Lending) sir(mid.SirFn) id(int) seen(option<r
 // Whether a reference that comes from the loan has a place in one of such values.
 fn fits s(p.Program):mut known(Lending) sir(mid.SirFn) rooms(list<t.Type>) id(int) -> bool
 	from(t.Type) t.Type.Unit
-	match (table.at known.loans id)
+	match (loan_at known id)
 		Loan.Lent place _ _ _ _ -> from = place.type clone
 		Loan.Outer param _ -> from = t.deref_type (table.at sir.locals param).type
 		Loan.Inner _ _ -> ret true
@@ -648,7 +703,9 @@ fn fits s(p.Program):mut known(Lending) sir(mid.SirFn) rooms(list<t.Type>) id(in
 	ret false
 
 // Whether one of the two is surely made from the other: they cannot be in use side by side.
-fn is_near known(Lending) work(Work):mut state(State) sir(mid.SirFn) a(int) b(int) asked(list<tuple<int, int>>):mut -> bool
+fn is_near known(Lending) work(Work):mut state(State) sir(mid.SirFn) one(int) two(int) asked(list<tuple<int, int>>):mut -> bool
+	a opened known one
+	b opened known two
 	if a == b
 		ret true
 	key ((a min b), (a max b))
@@ -657,9 +714,9 @@ fn is_near known(Lending) work(Work):mut state(State) sir(mid.SirFn) a(int) b(in
 	asked add key
 	if (param_of known a) >= 0 and (param_of known b) >= 0
 		ret (param_of known a) == (param_of known b)
-	match (table.at known.loans a)
+	match (loan_at known a)
 		Loan.Lent mine _ _ _ _
-			match (table.at known.loans b)
+			match (loan_at known b)
 				Loan.Lent other _ _ _ _
 					if mine.local == other.local
 						ret !(are_places_apart mine other)
@@ -668,17 +725,17 @@ fn is_near known(Lending) work(Work):mut state(State) sir(mid.SirFn) a(int) b(in
 	ret (is_from known work:mut state sir a b asked:mut) or (is_from known work:mut state sir b a asked:mut)
 
 fn is_from known(Lending) work(Work):mut state(State) sir(mid.SirFn) id(int) from(int) asked(list<tuple<int, int>>):mut -> bool
-	match (table.at known.loans id)
+	match (loan_at known id)
 		Loan.Lent place _ _ _ _
 			// The reference that it goes through may be gone by now.
 			made (table.at work.passed id) clone
-			if made has from and (are_near known work:mut state sir made asked:mut)
+			if (is_among known made from) and (are_near known work:mut state sir made asked:mut)
 				ret true
 			passed held known state place.local
 			for at, step:ref in place.proj
 				if !(is_deref step) or !(t.is_ref (type_before sir place at))
 					next
-				if passed has from
+				if (is_among known passed from)
 					ret are_near known work:mut state sir passed asked:mut
 				passed = inside_anew known work:mut state passed
 			ret false
@@ -874,7 +931,7 @@ fn change s(p.Program):mut known(Lending) work(Work):mut state(State):mut sir(mi
 					if (flow.has known.envs dest.local)
 						capture s:mut known work:mut state sir value
 				mid.Rvalue.Ref place _
-					loans sources known work:mut state sir place [loan]
+					loans of_ref s:mut known work:mut state sir place loan
 					all joined known work:mut (parts_of (table.at work.passed loan) loans)
 					table.put work.passed:mut loan all:own
 					store s:mut known work:mut state:mut sir dest loans:own
@@ -925,9 +982,12 @@ fn settled_states s(p.Program):mut known(Lending) work(Work):mut sir(mid.SirFn) 
 		isChanged false
 		after mid.next_of block.term
 		for to in after
-			if (merge known work:mut (table.edit states:mut to):mut state) or !(table.at reached to)
+			if !(table.at reached to)
+				table.put reached:mut to true
+				table.put states:mut to (state clone)
 				isChanged = true
-			table.put reached:mut to true
+			elif merge known work:mut (table.edit states:mut to):mut state
+				isChanged = true
 		if isChanged
 			for to in after
 				flow.again waiting:mut to
@@ -952,6 +1012,8 @@ fn merge known(Lending) work(Work):mut into(State):mut from(State) -> bool
 	ret isChanged or !news.is_empty
 
 fn has_all work(Work):mut all(list<int>) some_of(list<int>) -> bool
+	if all == some_of
+		ret true
 	begin work.once:mut
 	for id in all
 		drop (is_new work.once:mut id)
@@ -1150,7 +1212,7 @@ fn check s(p.Program):mut known(Lending) work(Work):mut state(State) sir(mid.Sir
 		if holder < known.size and !(flow.has live holder)
 			next
 		for id in (reach known work:mut state slot.loans)
-			match (table.at known.loans id)
+			match (loan_at known id)
 				Loan.Lent lent _ isMut isGuarded _
 					if isGuarded and (isMut or look.access != Access.Read) and (is_reached sir lent place look.access)
 						found add (slot.since, found.len, holder, id)
@@ -1257,7 +1319,7 @@ fn check_closure known(Lending) work(Work):mut state(State) sir(mid.SirFn)
 
 fn note_kept known(Lending) work(Work):mut sir(mid.SirFn) loans(list<int>) how(str)
 	for id in loans
-		match (table.at known.loans id)
+		match (loan_at known id)
 			Loan.Outer param _
 				if param == 1
 					note work:mut "closure 1" sir.span "the lambda {how} a reference to what it captured: return or store a copy with `… clone`"
@@ -1306,7 +1368,7 @@ fn check_kept s(p.Program):mut known(Lending) work(Work):mut state(State) sir(mi
 		for one in (held known state (outside known id))
 			param 0
 			isInner false
-			match (table.at known.loans one)
+			match (loan_at known one)
 				Loan.Outer from _ -> param = from
 				Loan.Inner from _
 					param = from
@@ -1354,7 +1416,7 @@ fn check_result s(p.Program):mut known(Lending) work(Work):mut state(State) sir(
 		some id
 			target d.fn_of s.defs id
 			for loan in (held known state 0)
-				match (table.at known.loans loan)
+				match (loan_at known loan)
 					Loan.Lent _ _ _ _ _ -> pass
 					Loan.Outer param _ -> note_result work:mut target param
 					Loan.Inner param _
@@ -1389,11 +1451,12 @@ fn note work(Work):mut key(str):own span(diag.Span) message(str):own
 	if (work.reported add key:own)
 		work.diags add (diag.Diag "E3002" span message:own)
 
-fn report s(p.Program):mut known(Lending) work(Work):mut sir(mid.SirFn) id(int) look(Look) holder(int)
+fn report s(p.Program):mut known(Lending) work(Work):mut sir(mid.SirFn) one(int) look(Look) holder(int)
+	id opened known one
 	key "loan {id}"
 	if work.reported has key
 		ret unit
-	match (table.at known.loans id)
+	match (loan_at known id)
 		Loan.Lent place _ isMut _ span
 			lentLocal(ref mid.SirLocal) table.at sir.locals place.local
 			name lentLocal.name clone or (lentLocal.stands clone or "")

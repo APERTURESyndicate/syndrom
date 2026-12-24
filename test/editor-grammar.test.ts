@@ -94,6 +94,11 @@ describe("highlighting", () => {
     expect(scopeAt("fn:pub:safe read path(str) -> str", "str")).toStartWith("support.type");
     expect(scopeAt("struct:json Hero", "Hero")).toStartWith("entity.name.type");
     expect(scopeAt("use std/fs as files", "std")).toStartWith("entity.name.namespace");
+    expect(scopeAt("\tundo hero, shop", "undo")).toStartWith("keyword.operator.word");
+    expect(scopeAt("\trich hero with gold: 5", "with")).toStartWith("keyword.operator.word");
+    expect(scopeAt("\tfor n in 0..20 step 10", "step")).toStartWith("keyword.operator.word");
+    expect(scopeAt("\tstep hero", "step")).not.toStartWith("keyword");
+    expect(scopeAt("\t:line 5", ":line")).toStartWith("variable.other");
     expect(scopeAt("LIMIT:const 5", "LIMIT")).toStartWith("variable.other.constant");
   });
 });

@@ -26,7 +26,7 @@ export type Constraint = { span: Span } & (
 export type AssignOp = "=" | "+=" | "-=" | "*=" | "/=";
 export type ArithOp = "+" | "-" | "*" | "/" | "%";
 export type CompareOp = "==" | "!=" | "<" | ">" | "<=" | ">=";
-export type WordOp = "has" | "!has" | "starts" | "ends" | "matches";
+export type WordOp = "has" | "!has" | "in" | "!in" | "starts" | "ends" | "matches";
 export type BinaryOp = ArithOp | CompareOp | WordOp | "and" | "or";
 
 // `source` and `span` say where the characters of the text stand in the file; `span` of an expression is its brace.
@@ -44,7 +44,7 @@ export type Expr = { span: Span } & (
   | { kind: "unit" }
   | { kind: "name"; name: string }
   | { kind: "field"; base: Expr; name: Ident }
-  | { kind: "index"; base: Expr; at: number }
+  | { kind: "index"; base: Expr; at: bigint }
   // `scores."Ann"`, `items.(i)`.
   | { kind: "at"; base: Expr; key: Expr }
   | { kind: "slice"; base: Expr; from: Expr; to: Expr }
@@ -61,7 +61,13 @@ export type Expr = { span: Span } & (
   | { kind: "lambda"; captures: { name: Ident; marker: Marker }[]; params: Param[]; ret?: RetType; body: Expr | Stmt[] }
   // `<x.age >= 18>` after `filter` and `find`.
   | { kind: "angle"; body: Expr }
+  // `.pos.x`: a function of one value. The path in it starts at the name "", which nothing else can have.
+  | { kind: "member"; body: Expr }
+  // `{price:.2}`, only in a string.
+  | { kind: "fixed"; value: Expr; digits: number }
   | { kind: "pipe"; source: Expr; stages: Expr[] }
+  // `match n` on the right side of a line, with its branches below: a branch is one value or a way out.
+  | { kind: "match"; subject: Expr; arms: MatchArm[] }
   | { kind: "await"; task: Expr; timeout?: Expr }
   | { kind: "task"; markers: Marker[]; call: Expr }
 );
@@ -87,6 +93,8 @@ export type Reading<T> = { ok: T } | { error: Error };
 export type Pattern = { span: Span } & (
   | { kind: "wild" }
   | { kind: "expr"; expr: Expr }
+  // `1, 2 -> …`
+  | { kind: "either"; patterns: Pattern[] }
 );
 
 export type MatchArm = { pattern: Pattern; guard?: Expr; body: Stmt[]; span: Span };
@@ -100,16 +108,18 @@ export type SelectArm = { event: Expr; name?: Ident; body: Stmt[]; span: Span };
 export type Tail = { block: Line[]; onFail?: OnFail };
 
 export type Stmt = { span: Span } & (
-  | ({ kind: "decl"; name: Ident; type?: TypeExpr; constraint?: Constraint; markers: Marker[]; init?: Expr } & Tail)
+  // `isTemp`: written `:name value`, for a variable that never leaves its block.
+  | ({ kind: "decl"; name: Ident; type?: TypeExpr; constraint?: Constraint; markers: Marker[]; init?: Expr; isTemp?: true } & Tail)
   // `a b c`: a declaration of `a` or a call, whichever `a` allows. `init` is absent when nothing follows `a`.
   | ({ kind: "line"; head: Ident; init?: Reading<Expr>; call: Reading<Expr> } & Tail)
   | ({ kind: "expr"; expr: Expr } & Tail)
   | { kind: "assign"; target: Expr; op: AssignOp; value: Expr; onFail?: OnFail }
   | { kind: "unpack"; names: Ident[]; value: Expr; onFail?: OnFail }
-  | { kind: "if"; arms: { cond: Expr; body: Stmt[] }[]; else?: Stmt[] }
-  | { kind: "while"; cond: Expr; body: Stmt[] }
+  // `if :hero team.0`: the branch runs when there is a value, and `name` stands for it.
+  | { kind: "if"; arms: { name?: Ident; cond: Expr; body: Stmt[] }[]; else?: Stmt[] }
+  | { kind: "while"; name?: Ident; cond: Expr; body: Stmt[] }
   | { kind: "loop"; body: Stmt[] }
-  | { kind: "for"; bindings: Binding[]; iter: Expr; body: Stmt[] }
+  | { kind: "for"; bindings: Binding[]; iter: Expr; step?: Expr; body: Stmt[] }
   | { kind: "match"; subject: Expr; arms: MatchArm[] }
   | { kind: "ret"; values: Expr[] }
   | { kind: "fail"; value: Expr }
@@ -121,6 +131,8 @@ export type Stmt = { span: Span } & (
   | { kind: "select"; arms: SelectArm[] }
   // `every 1000` with a block.
   | { kind: "every"; time: Expr; body: Stmt[] }
+  // `undo hero, shop.stock` with a block: an error that leaves it puts the values back.
+  | { kind: "undo"; places: Expr[]; body: Stmt[] }
   // `frame dt` and `fixed_step 60 dt` with a block.
   | { kind: "frame"; name: Ident; body: Stmt[] }
   | { kind: "fixed_step"; rate: Expr; name: Ident; body: Stmt[] }
@@ -241,7 +253,7 @@ export type ExternDecl = { kind: "extern"; abi: string; library?: string; fns: F
 export type UseDecl = { kind: "use"; path: string; alias?: Ident; span: Span };
 
 // An isolated test starts in an empty folder of its own.
-export type TestDecl = { kind: "test"; title: string; isIsolated: boolean; body: Stmt[]; span: Span };
+export type TestDecl = { kind: "test"; title: string; isIsolated: boolean; params: Param[]; body: Stmt[]; span: Span };
 
 export type Item = FnDecl | StructDecl | EnumDecl | TraitDecl | ImplDecl | ExternDecl | UseDecl | TestDecl;
 

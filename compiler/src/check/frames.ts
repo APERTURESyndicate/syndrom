@@ -245,7 +245,7 @@ export abstract class Frames extends Servers {
     const isSame = (known: string): boolean => known.toLowerCase() === name.toLowerCase();
     const near = [...codes.keys()].find(isSame) ?? closestName(name, [...codes.keys()]);
     const all = choice === "key" ? "key names are listed in docs/std-gpu.md" : `there are: ${[...codes.keys()].join(", ")}`;
-    fail("E7001", span, `there is no ${choice === "key" ? "keys" : "mouse buttons"} \`${name}\`; ${near ? `did you mean \`${near}\`?` : all}`);
+    fail("E7001", span, `there is no ${choice === "key" ? "key" : "mouse button"} \`${name}\`; ${near ? `did you mean \`${near}\`?` : all}`);
   }
 
   override checkInputName(fn: Fn, bound: Bound[]): void {

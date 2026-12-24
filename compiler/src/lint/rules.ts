@@ -81,22 +81,23 @@ function unusedModules(file: LintFile, report: Report): void {
 
 function names({ ast: program }: LintFile, report: Report): void {
   const type = ({ name, span }: ast.Ident, what: string): void => {
-    if (!isUpper(name) && !name.startsWith("_")) report("W8002", span, `${what} \`${name}\` starts with an upper-case letter`);
+    if (!isUpper(name) && !name.startsWith("_")) report("W8002", span, `\`${name}\`: the name of ${what} starts with an upper-case letter`);
   };
   const value = ({ name, span }: ast.Ident, what: string): void => {
-    if (isUpper(name)) report("W8002", span, `${what} \`${name}\` starts with a lower-case letter: upper case is for types`);
+    if (isUpper(name)) report("W8002", span, `\`${name}\`: the name of ${what} starts with a lower-case letter, upper case is for types`);
   };
-  const fn = ({ name, params }: { name: ast.Ident; params: ast.Param[] }): void => {
-    value(name, "function");
-    for (const param of params) value(param.name, "parameter");
+  const fn = ({ name, params, isUi }: { name: ast.Ident; params: ast.Param[]; isUi?: true }): void => {
+    // A component is a type to those who write it in a tree.
+    if (!isUi) value(name, "a function");
+    for (const param of params) value(param.name, "a parameter");
   };
   for (const item of program.items) {
     if (item.kind === "struct") {
       type(item.name, "a type");
-      for (const field of item.fields) value(field.name, "field");
+      for (const field of item.fields) value(field.name, "a field");
     } else if (item.kind === "enum") {
       type(item.name, "a type");
-      for (const variant of item.variants) type(variant.name, "variant");
+      for (const variant of item.variants) type(variant.name, "a variant");
     } else if (item.kind === "trait") type(item.name, "a contract");
     else if (item.kind === "fn") fn(item);
     else if (item.kind === "impl") item.methods.forEach(fn);
@@ -139,6 +140,53 @@ function block(body: ast.Stmt[], report: Report): void {
   if (after) report("W8007", after.span, "this line is never reached: the line above ends the block");
 }
 
+// Whether the value is there at once: no call that could wait stands in it.
+function isReady(expr: ast.Expr): boolean {
+  switch (expr.kind) {
+    case "name":
+    case "int":
+    case "float":
+    case "measure":
+    case "bool":
+    case "none":
+    case "unit":
+      return true;
+    case "str":
+      return expr.parts.every((part) => !("expr" in part));
+    case "field":
+      return isReady(expr.base);
+    case "list":
+    case "tuple":
+      return expr.items.every(isReady);
+    case "seq": {
+      const { head, args } = expr;
+      const only = args[0]?.value;
+      if (args.length === 1 && only?.kind === "name" && only.name === "clone") return isReady(head);
+      return makes(head) && args.every(({ value }) => isReady(value));
+    }
+    default:
+      return false;
+  }
+}
+
+// `Player …`, `shop.Item<int> …`, `some …`: a value is put together, nothing is called.
+function makes(head: ast.Expr): boolean {
+  if (head.kind === "generic") return makes(head.base);
+  if (head.kind === "field") return isUpper(head.name.name);
+  return head.kind === "name" && (isUpper(head.name) || head.name === "some" || head.name === "ok");
+}
+
+// A task belongs to the function it is written in: at the end of the body nobody is left to wait for it.
+function lostTasks(body: ast.Stmt[], report: Report): void {
+  const last = body.at(-1);
+  let at = body.length - (last?.kind === "ret" && last.values.every(isReady) ? 2 : 1);
+  for (; at >= 0; at--) {
+    const stmt = body[at];
+    if (stmt?.kind !== "task" && stmt?.kind !== "every") return;
+    report("W8009", stmt.span, `\`${stmt.kind}\` stops when the function ends, and nothing after it waits: start it in the function that goes on, or keep the job (\`job task f x\`)`);
+  }
+}
+
 const isPass = (body: ast.Stmt[]): boolean => body.every((stmt) => stmt.kind === "pass");
 
 function branches({ arms, else: other, span }: ast.StmtOf<"if">, report: Report): void {
@@ -159,6 +207,9 @@ function statements({ ast: program }: LintFile, report: Report): void {
     if (failed && isPass(failed.body)) {
       report("W8005", failed.span, "the error disappears silently: write in the block what to do with it, or explain with `or unit`");
     }
+    // A function, a method, a test and a lambda with a block; the heads in a contract have no body.
+    const { kind, body } = node;
+    if ((kind === "fn" || kind === "test" || kind === "lambda") && Array.isArray(body)) lostTasks(body as ast.Stmt[], report);
     if (node["kind"] === "if") branches(node as ast.StmtOf<"if">, report);
     if (node["kind"] === "while") {
       const { cond } = node as ast.StmtOf<"while">;
@@ -170,11 +221,12 @@ function statements({ ast: program }: LintFile, report: Report): void {
     }
   });
   block(program.main, report);
+  lostTasks(program.main, report);
 }
 
 const statementKinds = new Set(
   (
-    "decl line expr assign unpack if while loop for match recover assert defer unsafe task select every frame fixed_step server on cli watch profile " +
+    "decl line expr assign unpack if while loop for match recover assert defer unsafe task select every undo frame fixed_step server on cli watch profile " +
     "element component draw_ui pass"
   )
     .split(" ")

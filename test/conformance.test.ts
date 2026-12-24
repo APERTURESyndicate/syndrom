@@ -105,6 +105,9 @@ describe("fail", () => {
         if (code === undefined) throw new Error(`${src}: the first line must be \`// expect EXXXX\``);
         const diags = diagsOf(src);
         expect(diags[0]?.code, renderDiags(diags)).toBe(code);
+        // The second line may have the text itself, where the advice in it is what the example is about.
+        const says = /^\/\/ says (.+)$/.exec(readLf(src).split("\n", 2)[1] ?? "")?.[1];
+        if (says !== undefined) expect(diags[0]?.message).toBe(says);
       },
       caseTimeoutMs,
     );

@@ -37,7 +37,18 @@ const statements: Table = [
   ["type typedef alias", "a type has no second name: your own type is a `struct` with one field"],
   ["global", "there are no global variables: pass the value as a parameter"],
   ["public private static export pub", "a marker opens a function to other files: `fn:pub name`"],
+  ["wait", "`sleep 10_ms` waits"],
 ];
+
+// `math.floor x`: what a number does by itself.
+const ofNumbers = "abs ceil clamp floor max min round".split(" ");
+
+export const isOfNumber = (name: string): boolean => ofNumbers.includes(name);
+
+// `x.sqrt`: what std/math does with a number.
+const ofMath = "atan2 cos exp fract hypot ln log pow sin sqrt tan trunc".split(" ");
+
+export const isOfMath = (name: string): boolean => ofMath.includes(name);
 
 // For a line that begins with this word and makes no sense otherwise.
 export function statementAdvice(name: string): string | undefined {
@@ -51,7 +62,7 @@ const outer = "package namespace module mod type typedef alias".split(" ");
 export const isOuter = (name: string): boolean => outer.includes(name);
 
 // Words that nobody takes for the name of a variable: a line with one of them would do nothing at all.
-const actions = "throw raise puts echo println printf yield del delete free import include require".split(" ");
+const actions = "throw raise puts echo println printf yield del delete free import include require wait".split(" ");
 
 export const isAction = (name: string): boolean => actions.includes(name);
 
@@ -66,7 +77,7 @@ const functions: Table = [
   ["open", "`io.open` from std/io opens a file, `read_file` reads it whole"],
   ["panic", "`exit` stops the program, `fail` returns an error, `assert` checks a condition"],
   ["typeof type_of", "`synd check --var name file` shows the type"],
-  ["random randint", "a random number is `rand 1..6`"],
+  ["random randint", "a random number is `rand (1..6)`"],
   ["sqrt pow exp log ln sin cos tan atan2 hypot", "this is a function of std/math: `math."],
   ["floor ceil round", "on a number it is a method: `x."],
   ["lambda", "a lambda is written `fn x(int) => x * 2`"],
@@ -84,6 +95,7 @@ export const isWord = (name: string): boolean => name === "lambda" || name === "
 
 const methods: Table = [
   ["push append push_back insert extend concat put enqueue", "add set"],
+  ["set", "set_at"],
   ["length size count", "len"],
   ["contains includes include contains_key has_key exists", "has"],
   ["to_string string str", "to_str"],
@@ -136,6 +148,7 @@ export function ownMethod(name: string, known: readonly string[]): string | unde
 
 const loops: Table = [
   ["each for_each", "a loop is written `for one in xs`"],
+  ["step step_by", "a step goes with a range: `for i in 0..100 step 10`"],
   ["enumerate with_index", "a loop gives the number and the element: `for at, one in xs`"],
   ["zip", "to walk two lists side by side, loop with a number: `for at, one in xs`, and inside it `ys.(at)`"],
   ["is equals", "a comparison is written `==`"],
@@ -145,16 +158,19 @@ const loops: Table = [
 
 const endings: Table = [["cancel abort kill stop", "`drop` cancels a task: `drop job`"]];
 
+// What others do with a value that may be absent without opening it.
+const chains: Table = [["map and_then flat_map map_or map_or_else filter then", "`if :x value` opens it, and `match` answers for both cases"]];
+
 // For methods that are not methods here; `kind` names the type in the library.
 export const methodAdvice = (name: string, kind: string): string | undefined =>
-  find(loops, inSnake(name)) ?? (kind === "task" ? find(endings, inSnake(name)) : undefined);
+  find(loops, inSnake(name)) ?? (kind === "task" ? find(endings, inSnake(name)) : kind === "option" || kind === "result" ? find(chains, inSnake(name)) : undefined);
 
 const modules = "audio cli crypto db fs gpu i18n io json log math mem net plugin proc regex sync synx tar text time ui zip".split(" ");
 
 export const isLibrary = (name: string): boolean => modules.includes(name);
 
 const homes: Table = [
-  ["random rand", "`rand 1..6` gives random numbers without `use`; a generator of your own is `Rng` in std/math"],
+  ["random rand", "`rand (1..6)` gives random numbers without `use`; a generator of your own is `Rng` in std/math"],
   ["http https web socket websocket url request server", "networking is in std/net"],
   ["string strings str unicode fmt", "strings and `{…}` in them are built in, the rest for text is in std/text"],
   ["os sys env process subprocess", "processes are in std/proc; `args` and `env` are built in"],

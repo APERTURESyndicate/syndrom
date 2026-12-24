@@ -444,8 +444,17 @@ export class Solver {
   // into what they have captured, though only what the types of their parameters show.
   openedBy(type: Type): Type[] {
     const parts = this.within(type);
-    if (parts.some((part) => part.kind === "dyn" || part.kind === "param" || isTask(part))) return [type];
-    return parts.flatMap((part) => (part.kind === "fn" ? part.params.map(derefType) : part.kind === "ref" && part.isMut ? [part.to] : []));
+    if (parts.some((part) => part.kind === "param" || isTask(part) || (part.kind === "dyn" && this.handsOut(part)))) return [type];
+    return parts.flatMap((part) => {
+      if (part.kind === "fn") return part.params.map(derefType);
+      if (part.kind === "dyn") return [...part.trait.methods.values()].flatMap(({ params, hasSelf }) => params.slice(hasSelf ? 1 : 0).map((param) => param.type));
+      return part.kind === "ref" && part.isMut ? [part.to] : [];
+    });
+  }
+
+  // Whether an operation of the contract gives something that may be open itself.
+  private handsOut({ trait }: TypeOf<"dyn">): boolean {
+    return [...trait.methods.values()].some((fn) => this.mayHoldLoans(fn.ret));
   }
 
   // The type and all the types of its parts, also behind references, though not behind plain ones with `isLent`, and as

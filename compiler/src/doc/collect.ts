@@ -65,6 +65,13 @@ class Reader {
 
 const nameOf = (type: ast.TypeExpr): string => (type.kind === "name" ? (type.path.at(-1)?.name ?? "") : type.kind);
 
+// Whose methods these are; `impl<T:_Int> T` is about everything that the bound lets in.
+function ownerOf({ generics, type }: ast.ImplDecl): { name: string; isBound: boolean } {
+  const name = nameOf(type);
+  const bound = generics.find((one) => one.name.name === name)?.bounds[0];
+  return bound ? { name: nameOf(bound), isBound: true } : { name, isBound: false };
+}
+
 export function documentModule(path: string, source: string, program: ast.Program, isLibrary = false): ModuleDoc {
   // Columns count from the first letter, not from the mark of the byte order.
   const reader = new Reader(source.replace(/^\uFEFF/, ""), program.items, isLibrary);
@@ -114,12 +121,12 @@ function written(type: ast.TypeExpr): string {
 }
 
 function addImpl(item: ast.ImplDecl, reader: Reader, items: Map<string, DocItem>, add: Add): void {
-  const name = nameOf(item.type);
+  const { name, isBound } = ownerOf(item);
   if (item.trait) {
     const trait = nameOf(item.trait);
     if (!trait.startsWith("_")) items.get(`type ${name}`)?.does.push(written(item.trait));
     return;
   }
   const open = item.methods.filter(({ markers, name: method }) => isPub(markers) && !method.name.startsWith("_"));
-  if (open.length > 0 && !name.startsWith("_")) add("type", name, undefined, open.map((method) => reader.member(method.name.span)));
+  if (open.length > 0 && (isBound || !name.startsWith("_"))) add("type", name, undefined, open.map((method) => reader.member(method.name.span)));
 }

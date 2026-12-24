@@ -18,10 +18,10 @@ function editDistance(from: string, to: string): number {
 }
 
 // The candidate that `name` may be a typo of: one or two edits away, and a swap of neighbours is one.
-// In a name of up to three letters two edits leave nothing of it: `foo` is no typo of `box`, nor `x` of `f`.
+// In a short name two edits leave nothing of it: `foo` is no typo of `box`, nor `mesh` of `Hash`.
 export function closestName(name: string, candidates: string[]): string | undefined {
   let closest: string | undefined;
-  let least = Array.from(name).length > 3 ? 3 : 2;
+  let least = Array.from(name).length > 5 ? 3 : 2;
   for (const candidate of candidates) {
     // What is hidden inside the library is no advice.
     if (candidate.startsWith("_") && !name.startsWith("_")) continue;

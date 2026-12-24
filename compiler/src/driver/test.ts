@@ -53,6 +53,17 @@ export async function runTests(file: string, options: TestOptions, known: Set<st
   }
 }
 
+const trySign = "\x1e";
+const afterSign = (text: string): string => text.slice(text.lastIndexOf(trySign) + 1);
+
+// A test that makes its own values says each time which ones: only the last matter, with what has been printed since.
+function lastTry(stderr: string): [string, string] {
+  if (!stderr.includes(trySign)) return ["", stderr];
+  const own = afterSign(stderr);
+  const end = own.indexOf("\n");
+  return [`with ${own.slice(0, end)}`, own.slice(end + 1)];
+}
+
 async function runOne(exe: string, at: number, cwd: string, seed?: number): Promise<{ isOk: boolean; ms: number; output: string }> {
   const env = { ...process.env, SYNDROM_TEST: `${at}`, ...(seed !== undefined && { SYNDROM_SEED: `${seed}` }) };
   const from = performance.now();
@@ -68,6 +79,7 @@ async function runOne(exe: string, at: number, cwd: string, seed?: number): Prom
     child.exited,
   ]);
   clearTimeout(timer);
-  const output = [stdout, stderr, isHung ? `stopped: ran longer than ${hangMs / 1000} s` : ""].map((text) => text.trimEnd()).filter(Boolean);
+  const [values, errors] = lastTry(stderr);
+  const output = [values, afterSign(stdout), errors, isHung ? `stopped: ran longer than ${hangMs / 1000} s` : ""].map((text) => text.trimEnd()).filter(Boolean);
   return { isOk: code === 0 && !isHung, ms: performance.now() - from, output: output.join("\n") };
 }

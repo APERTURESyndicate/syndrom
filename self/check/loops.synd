@@ -34,7 +34,7 @@ fn whole value(int) type(t.Type) span(diag.Span) -> hir.Hir
 	ret hir.make (hir.HirKind.Int (wide.of value)) (type clone) span
 
 // The caller has opened a scope for the variables.
-fn:pub for_stmt s(p.Program):mut bindings(list<ast.Binding>) iter(shared<ast.Expr>) body(list<ast.Stmt>) span(diag.Span) -> hir.Hir
+fn:pub for_stmt s(p.Program):mut bindings(list<ast.Binding>) iter(shared<ast.Expr>) step(option<shared<ast.Expr>>) body(list<ast.Stmt>) span(diag.Span) -> hir.Hir
 	source iter clone
 	mark ""
 	match iter.kind
@@ -44,7 +44,7 @@ fn:pub for_stmt s(p.Program):mut bindings(list<ast.Binding>) iter(shared<ast.Exp
 				mark = (table.at markers 0).name clone
 		_ -> pass
 	depth flow.depth s
-	got(result<hir.Hir, diag.Wrong>) for_source s:mut bindings source mark body span
+	got(result<hir.Hir, diag.Wrong>) for_source s:mut bindings source step mark body span
 	match (p.keep s:mut got:own)
 		some made -> ret made:own
 		none -> pass
@@ -58,11 +58,45 @@ fn:pub for_stmt s(p.Program):mut bindings(list<ast.Binding>) iter(shared<ast.Exp
 	end flow.leave_loop s:mut labels span
 	ret flow.end_loop s:mut labels [round:own, end:own] span
 
-fn for_source s(p.Program):mut bindings(list<ast.Binding>) source(ast.Expr) mark(str) body(list<ast.Stmt>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+// The range in `(0..9).reverse` and `(0..9) reverse`.
+fn reversed_range it(ast.Expr) -> option<shared<ast.Expr>>
+	match it.kind
+		ast.ExprKind.Field base name
+			if name.name == "reverse" and (is_range base)
+				ret some (base clone)
+		ast.ExprKind.Seq head args
+			if args.len == 1 and (is_range head)
+				only(ref ast.Arg) table.at args 0
+				match only.value.kind
+					ast.ExprKind.Name word
+						if word == "reverse" and only.tag.is_none
+							ret some (head clone)
+					_ -> pass
+		_ -> pass
+	ret none
+
+fn is_range it(ast.Expr) -> bool
+	match it.kind
+		ast.ExprKind.Range _ _ -> ret true
+		_ -> ret false
+
+fn for_source s(p.Program):mut bindings(list<ast.Binding>) source(ast.Expr) step(option<shared<ast.Expr>>) mark(str) body(list<ast.Stmt>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	if mark == ""
+		match (reversed_range source)
+			some range
+				match range.kind
+					ast.ExprKind.Range from to
+						sides range_of:pass s:mut from to
+						// `(0..9).reverse` gives whole numbers of the ordinary size.
+						low cx.fit:pass s:mut (hir.copy sides.from) t.int_type "a range end"
+						high cx.fit:pass s:mut (hir.copy sides.to) t.int_type "a range end"
+						ret counter s:mut bindings body step low:own high:own true span
+					_ -> pass
+			none -> pass
 	match source.kind
 		ast.ExprKind.Range from to
 			sides range_of:pass s:mut from to
-			ret counter s:mut bindings body (hir.copy sides.from) (hir.copy sides.to) span
+			ret counter s:mut bindings body step (hir.copy sides.from) (hir.copy sides.to) false span
 		_ -> pass
 	isOwned mark == "own"
 	for binding:ref in bindings
@@ -109,7 +143,7 @@ fn loop_over s(p.Program):mut bindings(list<ast.Binding>) place(hir.Hir):own mar
 		taken cx.take:pass s:mut place:own
 		from cx.take:pass s:mut (patterns.part_of s:mut kept 0 t.int_type span)
 		to cx.take:pass s:mut (patterns.part_of s:mut kept 1 t.int_type span)
-		run counter:pass s:mut bindings body from:own to:own span
+		run counter:pass s:mut bindings body none from:own to:own false span
 		ret ok (flow.plain_block [(cx.let_of kept taken:own span), run:own] span)
 	if isOwned and (calls.methods_named s:mut type "_drain").len > 0
 		taken cx.take:pass s:mut place:own
@@ -257,7 +291,7 @@ fn no_marker binding(ast.Binding) message(str) -> result<unit, diag.Wrong>
 		none -> ret ok
 
 // Both bounds are included, so the end is tested before the step: the counter never leaves the range.
-fn counter s(p.Program):mut bindings(list<ast.Binding>) body(list<ast.Stmt>) from(hir.Hir):own to(hir.Hir):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+fn counter s(p.Program):mut bindings(list<ast.Binding>) body(list<ast.Stmt>) step(option<shared<ast.Expr>>) from(hir.Hir):own to(hir.Hir):own isBack(bool) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	first(ref ast.Binding) table.at bindings 0
 	no_marker:pass first "a loop counter has no markers"
 	type from.type clone
@@ -277,31 +311,153 @@ fn counter s(p.Program):mut bindings(list<ast.Binding>) body(list<ast.Stmt>) fro
 	index(option<int>) none
 	if bindings.len > 1
 		index = loop_local:pass s:mut first t.int_type cx.plain
+	stride(option<hir.Hir>) none
+	match step
+		some it -> stride = some (stride_of:pass s:mut it type)
+		none -> pass
+	// Nothing but a plain loop can tell which iteration it is by the counter alone.
+	turn(option<int>) none
+	if index.is_some and (stride.is_some or isBack)
+		turn = some (cx.hidden s:mut "turn" t.int_type span)
+	by(option<int>) none
+	if stride.is_some
+		by = some (cx.hidden s:mut "step" (type clone) span)
 	labels flow.start_loop s:mut
 	local loop_local:pass s:mut item type more:own
 	lets(list<hir.Hir>) []
 	match index
 		some id
-			offset distance s:mut count start type span
-			if offset.type != t.int_type
-				offset = hir.make (hir.HirKind.Convert (shared offset:own)) t.int_type span
-			lets add (cx.let_of id offset:own span)
+			match turn
+				some at -> lets add (cx.let_of id (flow.read s:mut at span) span)
+				none
+					offset distance s:mut count start type span
+					if offset.type != t.int_type
+						offset = hir.make (hir.HirKind.Convert (shared offset:own)) t.int_type span
+					lets add (cx.let_of id offset:own span)
 		none -> pass
 	match local
 		some id -> lets add (cx.let_of id (flow.read s:mut count span) span)
 		none -> pass
 	lets add (p.block s:mut body span)
 	round flow.next_label s labels (flow.plain_block lets:own span)
-	isLast flow.compare ast.BinaryOp.Eq (flow.read s:mut count span) (flow.read s:mut end span) span
-	step flow.math ast.BinaryOp.Add (flow.read s:mut count span) (whole 1 type span) true span
-	leave flow.leave_loop s:mut labels span
-	stop cx.if_of isLast:own leave:own none t.Type.Unit span
-	advance flow.assign_of (cx.read_local s:mut count span) step:own span
-	turns flow.end_loop s:mut labels [round:own, stop:own, advance:own] span
+	first_ start
+	last end
+	forward ast.BinaryOp.Add
+	if isBack
+		first_ = end
+		last = start
+		forward = ast.BinaryOp.Sub
+	pace whole 1 type span
+	match by
+		some id -> pace = flow.read s:mut id span
+		none -> pass
+	moved flow.math forward (flow.read s:mut count span) pace:own true span
+	rounds [round:own]
+	match by
+		some id -> rounds add (near_end s:mut (Pacing count start end id isBack) moved (is_near type low high) labels span)
+		none
+			isLast flow.compare ast.BinaryOp.Eq (flow.read s:mut count span) (flow.read s:mut last span) span
+			rounds add (stop_when s:mut isLast:own labels span)
+	rounds add (flow.assign_of (cx.read_local s:mut count span) moved:own span)
+	match turn
+		some id
+			next_ flow.math ast.BinaryOp.Add (flow.read s:mut id span) (cx.int_at 1 span) true span
+			rounds add (flow.assign_of (cx.read_local s:mut id span) next_:own span)
+		none -> pass
+	turns flow.end_loop s:mut labels rounds:own span
 	isAny flow.compare ast.BinaryOp.Le (flow.read s:mut start span) (flow.read s:mut end span) span
-	run flow.plain_block [(cx.let_of count (flow.read s:mut start span) span), turns:own] span
-	guarded cx.if_of isAny:own run:own none t.Type.Unit span
-	ret ok (flow.steps [(cx.let_of start from:own span), (cx.let_of end to:own span), guarded:own] span)
+	runs [(cx.let_of count (flow.read s:mut first_ span) span)]
+	match turn
+		some id -> runs add (cx.let_of id (cx.int_at 0 span) span)
+		none -> pass
+	runs add turns:own
+	guarded cx.if_of isAny:own (flow.plain_block runs:own span) none t.Type.Unit span
+	bounds_ [(cx.let_of start from:own span), (cx.let_of end to:own span)]
+	match by
+		some id
+			match stride:own
+				some value
+					known limits.interval_of s value
+					at value.span
+					bounds_ add (cx.let_of id value:own span)
+					if !(is_step known)
+						bounds_ add (expect_step s:mut id type at)
+				_ -> pass
+		none -> pass
+	bounds_ add guarded:own
+	ret ok (flow.steps bounds_:own span)
+
+fn stop_when s(p.Program):mut cond(hir.Hir):own labels(p.Loop) span(diag.Span) -> hir.Hir
+	leave flow.leave_loop s:mut labels span
+	ret cx.if_of cond:own leave:own none t.Type.Unit span
+
+// The variables of a loop with a step.
+struct:copy Pacing
+	count(int)
+	start(int)
+	end(int)
+	by(int)
+	isBack(bool)
+
+// Whether the next step would leave the range. What is left may be more than the type holds when the range has both
+// negative and positive numbers; one step towards zero always fits.
+fn near_end s(p.Program):mut it(Pacing) moved(hir.Hir) isNear(bool) labels(p.Loop) span(diag.Span) -> hir.Hir
+	from it.end
+	to it.count
+	last it.end
+	beyond ast.BinaryOp.Gt
+	far ast.BinaryOp.Lt
+	if it.isBack
+		from = it.count
+		to = it.start
+		last = it.start
+		beyond = ast.BinaryOp.Lt
+		far = ast.BinaryOp.Gt
+	left flow.math ast.BinaryOp.Sub (flow.read s:mut from span) (flow.read s:mut to span) true span
+	type left.type clone
+	isShort flow.compare ast.BinaryOp.Lt left:own (flow.read s:mut it.by span) span
+	done stop_when s:mut isShort:own labels span
+	if isNear
+		ret done
+	isFar flow.compare far (flow.read s:mut it.count span) (whole 0 type span) span
+	isPast flow.compare beyond (hir.copy moved) (flow.read s:mut last span) span
+	ret cx.if_of isFar:own (stop_when s:mut isPast:own labels span) (some done:own) t.Type.Unit span
+
+fn is_near type(t.Type) low(option<t.Bounds>) high(option<t.Bounds>) -> bool
+	match type
+		t.Type.Int bits isSigned
+			if !isSigned
+				ret true
+			match low
+				some from
+					if !(wide.is_negative from.min)
+						ret true
+					match high
+						some to -> ret !(wide.less (t.int_range bits isSigned).max (wide.sub to.max from.min))
+						none -> ret false
+				none -> ret false
+		_ -> ret true
+
+fn is_step known(option<t.Bounds>) -> bool
+	match known
+		some it -> ret !(wide.less it.min (wide.of 1))
+		none -> ret false
+
+fn expect_step s(p.Program):mut by(int) type(t.Type) span(diag.Span) -> hir.Hir
+	isBad flow.compare ast.BinaryOp.Lt (flow.read s:mut by span) (whole 1 type span) span
+	trap_ hir.make (hir.HirKind.Trap "the step of a loop is less than 1") t.Type.Never span
+	ret cx.if_of isBad:own trap_:own none t.Type.Unit span
+
+fn stride_of s(p.Program):mut step(ast.Expr) type(t.Type) -> result<hir.Hir, diag.Wrong>
+	value cx.fit:pass s:mut (p.expr:pass s:mut step (some (type clone))) type "the step of a loop"
+	if (t.is_error value.type)
+		ret err (diag.quiet step.span)
+	match (limits.interval_of s value)
+		some known
+			if (wide.less known.max (wide.of 1))
+				ret err (wrong "E2201" step.span "the step of a loop is 1 or more; to count down write `for i in (0..100).reverse step 10`")
+		none -> pass
+	ret ok value:own
 
 // A narrow number may be too small for the distance between two others.
 fn distance s(p.Program):mut to(int) from(int) type(t.Type) span(diag.Span) -> hir.Hir

@@ -1,4 +1,5 @@
 // Reads values: calls, operators, strings with code inside, lambdas.
+use std/text as letters
 use diag
 use wide
 use table
@@ -11,6 +12,7 @@ AND:const 2
 COMPARE:const 3
 SUM:const 5
 PRODUCT:const 6
+MAX_DIGITS:const 100
 
 // What a call may start with; any other value has to be in brackets for that.
 fn is_receiver expr(ast.Expr) -> bool
@@ -48,6 +50,20 @@ fn:pub read_whole p(cur.Cursor):mut -> result<ast.Expr, diag.Wrong>
 	span cur.join first.span (cur.last_span p)
 	ret ok (made span (ast.ExprKind.Pipe (shared first:own) stages:own))
 
+// The right side of a line that may have more lines below.
+fn:pub read_right p(cur.Cursor):mut -> result<ast.Expr, diag.Wrong>
+	if (cur.sign p 0) != tok.Sign.Match
+		ret read_whole p:mut
+	number p.pos
+	word cur.skip p:mut
+	if cur.at_end p
+		ret err (wrong word.span "a value is expected after `match`")
+	subject read_whole:pass p:mut
+	cur.expect_end:pass p
+	p.openMatch = some number
+	span cur.join word.span subject.span
+	ret ok (made span (ast.ExprKind.Match (shared subject:own) number))
+
 // After `ret`: `200 "pong"` is an answer of a server, its status goes first.
 fn:pub read_result p(cur.Cursor):mut -> result<ast.Expr, diag.Wrong>
 	body cur.peek p 1
@@ -57,7 +73,7 @@ fn:pub read_result p(cur.Cursor):mut -> result<ast.Expr, diag.Wrong>
 	elif body.kind == tok.TokenKind.Op and body.sign != tok.Sign.Open and body.sign != tok.Sign.OpenList
 		isPair = false
 	if !isPair
-		ret read_whole p:mut
+		ret read_right p:mut
 	head read_atom_slot:pass p:mut
 	value read_atom_slot:pass p:mut
 	span cur.join head.span value.span
@@ -158,7 +174,15 @@ fn:pub read_constraint p(cur.Cursor):mut -> result<ast.Constraint, diag.Wrong>
 
 // After `->`: `int`, `int<0..100>`, `T:ref<xs>`, `int, int`.
 fn:pub read_ret_type p(cur.Cursor):mut -> result<ast.RetType, diag.Wrong>
+	start p.pos
 	type cur.read_type:pass p:mut
+	match type.kind
+		ast.TypeKind.Ref _ _
+			word cur.text p (cur.peek p 1)
+			if (cur.is_marker p) and (word == "ref" or word == "mut")
+				_ cur.read_markers:pass p:mut
+				ret err (wrong type.span "the marker makes the result a reference by itself: `-> {cur.source p.code (start + 1) p.pos}`")
+		_ -> pass
 	if (cur.sign p 0) == tok.Sign.Less and (cur.is_glued p 0)
 		constraint read_constraint:pass p:mut
 		limited cur.read_markers:pass p:mut
@@ -166,11 +190,11 @@ fn:pub read_ret_type p(cur.Cursor):mut -> result<ast.RetType, diag.Wrong>
 	markers cur.read_markers:pass p:mut
 	if (cur.sign p 0) != tok.Sign.Comma
 		ret ok (ast.RetType type:own none markers:own)
-	start type.span
+	first type.span
 	items [type:own]
 	while cur.take p:mut tok.Sign.Comma
 		items add (cur.read_type:pass p:mut)
-	span cur.join start (cur.last_span p)
+	span cur.join first (cur.last_span p)
 	ret ok (ast.RetType (ast.TypeExpr span (ast.TypeKind.Tuple items:own)) none markers:own)
 
 fn no_value p(cur.Cursor) -> diag.Wrong
@@ -190,6 +214,8 @@ fn level_of sign(tok.Sign) -> int
 		tok.Sign.AtMost -> ret COMPARE
 		tok.Sign.AtLeast -> ret COMPARE
 		tok.Sign.HasNot -> ret COMPARE
+		tok.Sign.In -> ret COMPARE
+		tok.Sign.InNot -> ret COMPARE
 		tok.Sign.Plus -> ret SUM
 		tok.Sign.Minus -> ret SUM
 		tok.Sign.Times -> ret PRODUCT
@@ -241,6 +267,8 @@ fn operator_of p(cur.Cursor) token(tok.Token) -> ast.BinaryOp
 		tok.Sign.AtMost -> ret ast.BinaryOp.Le
 		tok.Sign.AtLeast -> ret ast.BinaryOp.Ge
 		tok.Sign.HasNot -> ret ast.BinaryOp.HasNot
+		tok.Sign.In -> ret ast.BinaryOp.In
+		tok.Sign.InNot -> ret ast.BinaryOp.InNot
 		tok.Sign.Plus -> ret ast.BinaryOp.Add
 		tok.Sign.Minus -> ret ast.BinaryOp.Sub
 		tok.Sign.Times -> ret ast.BinaryOp.Mul
@@ -253,17 +281,23 @@ fn operator_of p(cur.Cursor) token(tok.Token) -> ast.BinaryOp
 		"ends" -> ret ast.BinaryOp.Ends
 		_ -> ret ast.BinaryOp.Matches
 
-fn read_binary p(cur.Cursor):mut minLevel(int) isWhole(bool) -> result<ast.Expr, diag.Wrong>
+// `from` is where the left side of the operator before this expression begins.
+fn read_binary p(cur.Cursor):mut minLevel(int) isWhole(bool) from(int) -1 -> result<ast.Expr, diag.Wrong>
 	start p.pos
 	left read_prefixed:pass p:mut true
 	if (is_seq left) and !left.isGrouped
 		if !isWhole
-			ret err (wrong left.span "a call inside an expression goes in parentheses: `({cur.source p.code start p.pos})`")
+			ret err (wrong left.span "a call inside an expression goes in parentheses: {ways_to_group p start from}{about_is left}")
 		after cur.peek p 0
 		if ((binary_level p) > 0 and after.sign != tok.Sign.Or) or after.sign == tok.Sign.Range
 			ret err (ungrouped p start after)
 	match left.kind
 		ast.ExprKind.Unary op _
+			next_ cur.peek p 0
+			isAbout next_.sign == tok.Sign.In or ((cur.is_word p.code next_ "has") and (is_word_operator p))
+			if op == ast.UnaryOp.Not and !left.isGrouped and isAbout
+				item cur.source p.code (start + 1) p.pos
+				ret err (wrong left.span "`!` goes with the word: `{item} !{cur.text p next_} …`")
 			if !left.isGrouped and (starts_arg p)
 				sign "-"
 				if op == ast.UnaryOp.Not
@@ -298,7 +332,7 @@ fn read_binary p(cur.Cursor):mut minLevel(int) isWhole(bool) -> result<ast.Expr,
 			if isTwice and text == "*"
 				ret err (wrong token.span "a power is `math.pow` from std/math")
 			ret err (wrong token.span "the binary `{text}` is separated by spaces on both sides: `a {text} b`")
-		right read_binary:pass p:mut (level + 1) false
+		right read_binary:pass p:mut (level + 1) false start
 		span cur.join left.span right.span
 		left = made span (ast.ExprKind.Binary op (shared left:own) (shared right:own))
 		if level == COMPARE and (binary_level p) == COMPARE
@@ -386,6 +420,9 @@ fn:pub starts_arg p(cur.Cursor) -> bool
 		tok.Sign.Minus -> ret cur.is_glued p 1
 		tok.Sign.Not -> ret cur.is_glued p 1
 		tok.Sign.Less -> ret cur.is_glued p 1
+		tok.Sign.Dot
+			after (cur.peek p 1).kind
+			ret (cur.is_glued p 1) and (after == tok.TokenKind.Id or after == tok.TokenKind.Int)
 		tok.Sign.Open -> ret true
 		tok.Sign.OpenList -> ret true
 		tok.Sign.True -> ret true
@@ -420,9 +457,20 @@ fn read_atom p(cur.Cursor):mut -> result<ast.Expr, diag.Wrong>
 		ret read_path p:mut group:own
 	if token.sign == tok.Sign.OpenList
 		ret read_list p:mut token
-	if token.sign == tok.Sign.Dot and (cur.peek p 0).kind == tok.TokenKind.Int and (cur.is_glued p 0)
+	number cur.text p (cur.peek p 0)
+	if token.sign == tok.Sign.Dot and (cur.peek p 0).kind == tok.TokenKind.Int and (cur.is_glued p 0) and !(is_place_number number)
 		ret err (wrong span "a float has digits on both sides of the point: 0.{cur.text p (cur.peek p 0)}")
+	after (cur.peek p 0).kind
+	if token.sign == tok.Sign.Dot and (after == tok.TokenKind.Id or after == tok.TokenKind.Int) and (cur.is_glued p 0)
+		first read_step:pass p:mut (made span (ast.ExprKind.Name "")) span
+		body read_path:pass p:mut first:own
+		place body.span
+		ret ok (made place (ast.ExprKind.Member (shared body:own)))
 	ret err (wrong span "a value is expected, not `{cur.text p token}`")
+
+// `.0` is a place in a tuple, and `.05` can only be meant as a float.
+fn is_place_number text(str) -> bool
+	ret text.is_digit and (text == "0" or !(text starts "0"))
 
 fn read_str p(cur.Cursor) token(tok.Token) -> result<ast.Expr, diag.Wrong>
 	parts(list<ast.StrPart>) []
@@ -432,10 +480,27 @@ fn read_str p(cur.Cursor) token(tok.Token) -> result<ast.Expr, diag.Wrong>
 			tok.StrPart.Text text source span -> parts add (ast.StrPart.Text (text clone) (source clone) span)
 			tok.StrPart.Code from to span
 				inner cur.begin p.code (p.code.count + from) (p.code.count + to) token.span
-				expr read_whole:pass inner:mut
+				value read_whole:pass inner:mut
+				expr read_digits:pass inner:mut value:own
 				cur.expect_end:pass inner
 				parts add (ast.StrPart.Code (shared expr:own) span)
 	ret ok (made token.span (ast.ExprKind.Str parts:own string.isRaw))
+
+// `:.2` after a value in a string: so many digits after the point.
+fn read_digits p(cur.Cursor):mut value(ast.Expr):own -> result<ast.Expr, diag.Wrong>
+	if (cur.sign p 0) != tok.Sign.Colon or (cur.sign p 1) != tok.Sign.Dot
+		ret ok value
+	count cur.peek p 2
+	digits -1
+	if count.kind == tok.TokenKind.Int and !(cur.peek p 1).hasSpace and !count.hasSpace
+		number table.at p.code.ints count.value
+		if number.suffix.is_empty
+			digits = number.value.to_int or -1
+	if digits < 0 or digits > MAX_DIGITS
+		ret err (wrong (cur.peek p 0).span "the digits after the point are written `{{x:.2}}`, from 0 to {MAX_DIGITS}")
+	p.pos += 3
+	span value.span
+	ret ok (made span (ast.ExprKind.Fixed (shared value:own) digits))
 
 fn read_word_value p(cur.Cursor):mut token(tok.Token) -> result<ast.Expr, diag.Wrong>
 	span token.span
@@ -582,7 +647,22 @@ fn read_group p(cur.Cursor):mut open(tok.Token) -> result<ast.Expr, diag.Wrong>
 	odd ""
 	if !(cur.at_end p)
 		odd = cur.text p (cur.peek p 0)
-	close cur.expect:pass p:mut tok.Sign.Close "unexpected `{odd}` after the value"
+	match first.kind
+		ast.ExprKind.Range _ _
+			if odd == "step"
+				ret err (wrong (cur.peek p 0).span "`step` goes after the range, with no parentheses around the two: `for i in 0..100 step 10`")
+		_ -> pass
+	why "unexpected `{odd}` after the value"
+	extra cur.peek p 0
+	if extra.sign == tok.Sign.Dot and !extra.hasSpace and (cur.peek p 1).kind == tok.TokenKind.Id
+		before cur.text p (cur.peek p -1)
+		if before == "]"
+			before = "[…]"
+		why = "a method of such a value is written with parentheses: `({before}).{cur.text p (cur.peek p 1)}`"
+	late cur.after_number p
+	if late != ""
+		why = late:own
+	close cur.expect:pass p:mut tok.Sign.Close why
 	if rest.is_empty
 		first.isGrouped = true
 		ret ok first
@@ -641,6 +721,36 @@ fn read_lambda p(cur.Cursor):mut word(tok.Token) -> result<ast.Expr, diag.Wrong>
 	span cur.join word.span (cur.last_span p)
 	ret ok (made span (ast.ExprKind.Lambda (shared (ast.Lambda captures:own params:own gives:own body:own))))
 
+// `600.0 * share max 8.0` counts one thing or the other, and only the writer knows which.
+// `v is V.A`: a call of a method that nobody has.
+fn about_is it(ast.Expr) -> str
+	match it.kind
+		ast.ExprKind.Seq _ args
+			if !args.is_empty
+				match (table.at args 0).value.kind
+					ast.ExprKind.Name name
+						if name == "is"
+							ret "; a comparison is written `==`"
+					_ -> pass
+		_ -> pass
+	ret ""
+
+fn ways_to_group p(cur.Cursor) start(int) from(int) -> str
+	call cur.source p.code start p.pos
+	depth 0
+	for at in start..(p.pos - 1)
+		token cur.token_at p.code at
+		if token.sign == tok.Sign.Open or token.sign == tok.Sign.OpenList
+			depth += 1
+		elif token.sign == tok.Sign.Close or token.sign == tok.Sign.CloseList
+			depth -= 1
+		if from >= 0 and at > start and depth == 0 and token.hasSpace and (LIMITERS has " {cur.text p token} ")
+			ret "`{cur.source p.code from start} ({call})` or `({cur.source p.code from at}) {cur.source p.code at p.pos}`"
+	ret "`({call})`"
+
+// Methods that people write after a whole expression.
+LIMITERS:const " max min clamp "
+
 fn ungrouped p(cur.Cursor) start(int) op(tok.Token) -> diag.Wrong
 	// `Point a.x+b.x`: what stands together was meant together.
 	if !op.hasSpace and op.sign != tok.Sign.Range
@@ -658,12 +768,88 @@ fn ungrouped p(cur.Cursor) start(int) op(tok.Token) -> diag.Wrong
 	ways "`({call}){space}{cur.source p.code p.pos (group_end p)}`"
 	// The other reading: the operator belongs to the last argument.
 	last last_arg_start p start
-	other "{cur.source p.code start last} ({cur.source p.code last (group_end p)})"
+	end operand_end p
+	other "{cur.source p.code start last} ({cur.source p.code last end})"
+	// `expect xs.len == 2 "two"`: what comes after the comparison is one more argument, so nothing else was meant.
+	if end < (group_end p)
+		ret wrong op.span "an expression in an argument goes in parentheses: `{other} {cur.source p.code end (group_end p)}`"
+	isPrint (cur.source p.code start (start + 1)) == "print"
+	// `need a != n "no"`: here nobody knows whether `n` is a function.
+	after value_after_name p
+	if after < end
+		front cur.source p.code start last
+		callee arg_start p after last
+		asCall "`{front} ({cur.source p.code last callee} ({cur.source p.code callee end}))`"
+		if isPrint
+			ret wrong op.span "an expression in an argument goes in parentheses: {asCall}"
+		asArgument "`{front} ({cur.source p.code last after}) {cur.source p.code after end}`"
+		called cur.source p.code callee after
+		ret wrong op.span "an expression in an argument goes in parentheses: {asArgument}, or {asCall} when `{called}` is a function"
 	// `print a > b`: what `print` gives has nothing to compare.
-	if (cur.source p.code start (start + 1)) == "print"
+	if isPrint
 		ret wrong op.span "an expression in an argument goes in parentheses: `{other}`"
 	ways add " or `{other}`"
 	ret wrong op.span "a call before `{cur.text p op}` goes in parentheses: {ways}"
+
+// `!= n "no"`: where a value begins right after a name, with no operator behind it; the end when there is no such.
+fn value_after_name p(cur.Cursor) -> int
+	end group_end p
+	depth 0
+	found end
+	for at in p.pos..(end - 1)
+		token cur.token_at p.code at
+		if depth == 0 and token.hasSpace
+			isSign is_sign p token
+			if found == end and at > p.pos + 1 and (cur.token_at p.code (at - 1)).kind == tok.TokenKind.Id and !isSign
+				found = at
+			elif at > found and isSign
+				ret end
+		if token.sign == tok.Sign.Open or token.sign == tok.Sign.OpenList
+			depth += 1
+		elif token.sign == tok.Sign.Close or token.sign == tok.Sign.CloseList
+			depth -= 1
+	ret found
+
+// `== 2 "two"`: where the right side of an operator ends and one more argument of the call begins. After a name nobody
+// can tell: `== size "a"` may be a call.
+fn operand_end p(cur.Cursor) -> int
+	end group_end p
+	depth 0
+	for at in p.pos..(end - 1)
+		token cur.token_at p.code at
+		if depth == 0 and at > p.pos and token.hasSpace and (ends_argument (cur.token_at p.code (at - 1))) and !(is_sign p token)
+			ret at
+		// `a: n * m b: 1`: a name with a colon begins the next argument.
+		if depth == 0 and at > p.pos + 1 and token.hasSpace and token.kind == tok.TokenKind.Id and (is_named_next p at end)
+			ret at
+		if token.sign == tok.Sign.Open or token.sign == tok.Sign.OpenList
+			depth += 1
+		elif token.sign == tok.Sign.Close or token.sign == tok.Sign.CloseList
+			depth -= 1
+	ret end
+
+fn is_named_next p(cur.Cursor) at(int) end(int) -> bool
+	if at + 2 >= end
+		ret false
+	colon cur.token_at p.code (at + 1)
+	ret colon.sign == tok.Sign.Colon and !colon.hasSpace and (cur.token_at p.code (at + 2)).hasSpace
+
+// None of these can be called, so what follows is not theirs.
+fn ends_argument token(tok.Token) -> bool
+	ret (ends_operand token) or token.sign == tok.Sign.True or token.sign == tok.Sign.False or token.sign == tok.Sign.None
+
+fn:pub ends_operand token(tok.Token) -> bool
+	if token.sign == tok.Sign.Close or token.sign == tok.Sign.CloseList
+		ret true
+	ret token.kind == tok.TokenKind.Int or token.kind == tok.TokenKind.Float or token.kind == tok.TokenKind.Str
+
+fn is_sign p(cur.Cursor) token(tok.Token) -> bool
+	if token.kind == tok.TokenKind.Op
+		ret token.sign != tok.Sign.Open and token.sign != tok.Sign.OpenList
+	ret (level_of token.sign) > 0 or (is_operator_word (cur.text p token))
+
+fn:pub is_operator_word word(str) -> bool
+	ret word == "has" or word == "starts" or word == "ends" or word == "matches"
 
 // Where the bracket that closes the current group stands.
 fn group_end p(cur.Cursor) -> int
@@ -684,7 +870,11 @@ fn group_end p(cur.Cursor) -> int
 	ret p.to
 
 fn last_arg_start p(cur.Cursor) start(int) -> int
-	at p.pos - 1
+	ret arg_start p p.pos start
+
+// Where the argument that ends before `end` begins.
+fn arg_start p(cur.Cursor) end(int) start(int) -> int
+	at end - 1
 	depth 0
 	while at > start
 		token cur.token_at p.code at

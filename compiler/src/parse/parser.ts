@@ -33,7 +33,7 @@ import { fail, isKw, isOp, source } from "./cursor.ts";
 import { statementAdvice } from "../habits.ts";
 import { ExprParser, failTaskName, parseExpr } from "./expr.ts";
 import { buildLines, type Line } from "./lines.ts";
-import { strangeOpener } from "./openers.ts";
+import { stepAt, strangeOpener } from "./openers.ts";
 import { expectElement, isTreeLine, isUi, readDrawUi, readTreeLine } from "./ui.ts";
 
 const assignOps = new Set<string>(["=", "+=", "-=", "*=", "/="] satisfies AssignOp[]);
@@ -45,6 +45,8 @@ export const declMarkers: ReadonlySet<string> = new Set(
 const typedNames = new Set(
   "int float bool str i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 list map set array buf option result chan".split(" "),
 );
+// What a branch of a `match` with a value may do instead of giving one.
+const exitWords = ["ret", "fail", "recover", "break", "next"];
 const itemWords = ["use", "fn", "struct", "enum", "trait", "impl", "extern", "test", "main"];
 
 // `else if` goes on with the chain, so that this one mistake does not leave the next `else` without its `if`.
@@ -65,6 +67,19 @@ function findOuter(tokens: Token[], test: (token: Token) => boolean): number {
 
 export function isOnFail(line: Line | undefined): line is Line {
   return isKw(line?.tokens[0], "on_fail");
+}
+
+// `assert n < 5 "too big"`: many languages have a message there.
+function rejectMessage(tokens: Token[]): void {
+  const [first] = tokens;
+  const [before, last] = tokens.slice(-2);
+  const isOperand = before && (["id", "int", "float", "str"].includes(before.kind) || isOp(before, ")", "]")) && !["has", "starts", "ends", "matches"].includes(before.text);
+  if (last?.kind !== "str" || !last.spaceBefore || !isOperand) return;
+  const inner = tokens.slice(0, -1);
+  const isCompared = findOuter(inner, (token) => isOp(token, "==", "!=", "<", ">", "<=", ">=")) >= 0;
+  const isGroup = isOp(first, "(") && findOuter(inner.slice(1), (token) => isOp(token, ")")) === inner.length - 2;
+  if (!isCompared && !isGroup && !isOp(first, "!")) return;
+  fail("E1101", last.span, "`assert` takes a condition only, with no message after it; a call inside the condition goes in parentheses");
 }
 
 // `frame dt`, but not a collection or a structure with this name: `frame words`, `frame Rect`.
@@ -188,6 +203,10 @@ class Parser {
     const body: Stmt[] = [];
     const next = this.readStatement(lines, at, body);
     const [stmt] = body;
+    if (stmt?.kind === "decl" && stmt.isTemp) {
+      this.attempt(() => fail("E1101", line.span, `a temporary variable lives in a block such as \`if\` or \`while\`: a module constant is written \`${stmt.name.name} …\``));
+      return next;
+    }
     const isBare = stmt?.kind === "line" && !stmt.init && stmt.block.length === 0;
     if (stmt?.kind === "decl" || (stmt?.kind === "line" && !isBare)) program.consts.push(stmt);
     else if (stmt && this.diags.length === from) {
@@ -244,8 +263,9 @@ class Parser {
           if (title?.kind !== "str" || more || part?.kind === "expr") {
             fail("E1101", title?.span ?? line.span, 'a test is written `test "name"`');
           }
-          cursor.expectEnd();
-          return { title: part?.text ?? "", isIsolated: markers.length > 0 };
+          const params: Param[] = [];
+          while (!cursor.atEnd()) params.push(cursor.readParam());
+          return { title: part?.text ?? "", isIsolated: markers.length > 0, params };
         });
         return read.head && { kind: "test", ...read.head, body: read.body, span: line.span };
       }
@@ -499,8 +519,20 @@ class Parser {
     return this.readBlockCall(line, first) ?? this.readServer(line, first) ?? this.readNameStmt(line, first);
   }
 
+  // What stands after `if`, `elif` and `while`: a condition, or `:hero team.0`, a value that may be absent with a name.
+  private readCond(tokens: Token[], word: Token): { name?: Ident; cond: Expr } {
+    if (!isOp(tokens[0], ":")) return { cond: this.readValue(tokens, word) };
+    const parser = new ExprParser(tokens.slice(1), word.span);
+    const name = parser.readIdent(`a value with a name is written \`${word.text} :hero team.0\``);
+    parser.rejectEquals(`:${name.name}`);
+    if (parser.atEnd()) fail("E1101", name.span, `a value is expected after \`:${name.name}\``);
+    const cond = parser.readWhole();
+    parser.expectEnd();
+    return { name, cond };
+  }
+
   private readIf(lines: Line[], at: number, into: Stmt[]): number {
-    const arms: { cond: Expr; body: Stmt[] }[] = [];
+    const arms: StmtOf<"if">["arms"] = [];
     let elseBody: Stmt[] | undefined;
     let next = at;
     let line = lines[next];
@@ -510,9 +542,9 @@ class Parser {
       if (!first) break;
       const read = this.readOpener(current, () => {
         if (isElseIf(current)) fail("E1101", first.span, "`else if` is written as one word: `elif`");
-        return this.readValue(current.tokens.slice(1), first);
+        return this.readCond(current.tokens.slice(1), first);
       });
-      if (read.head) arms.push({ cond: read.head, body: read.body });
+      if (read.head) arms.push({ ...read.head, body: read.body });
       line = lines[++next];
       if (!isKw(line?.tokens[0], "elif") && !isElseIf(line)) break;
     }
@@ -536,6 +568,7 @@ class Parser {
     const [under] = children;
     if (tokens.length < 2 || !under || isStage(under) || children.every(isOnFail)) return undefined;
     if (first.text === "every" && !isOnFail(under)) return this.readEvery(line, first);
+    if (first.text === "undo" && !isOnFail(under) && /^\p{Ll}/u.test(tokens[1]?.text ?? "")) return this.readUndo(line);
     if (first.text === "profile" && tokens[1]?.kind === "str") return this.readProfile(line);
     if (first.text === "fixed_step") return this.readFixedStep(line);
     if (first.text === "frame" && isFrame(tokens)) return this.readFrame(line);
@@ -545,6 +578,18 @@ class Parser {
   private readEvery(line: Line, first: Token): Stmt | undefined {
     const { head, body } = this.readOpener(line, () => this.readValue(line.tokens.slice(1), first));
     return head && { kind: "every", time: head, body, span: line.span };
+  }
+
+  private readUndo(line: Line): Stmt | undefined {
+    const { head, body } = this.readOpener(line, () => {
+      const parser = new ExprParser(line.tokens.slice(1), line.span);
+      const places: Expr[] = [];
+      do places.push(parser.readAtomSlot());
+      while (parser.takeOp(","));
+      parser.expectEnd();
+      return places;
+    });
+    return head && { kind: "undo", places: head, body, span: line.span };
   }
 
   private readFrame(line: Line): Stmt | undefined {
@@ -668,8 +713,7 @@ class Parser {
     const stages: Expr[] = [];
     while (parser.takeOp("|")) stages.push(parser.readStage());
     parser.expectEnd();
-    if (parser.openLambda) this.fillLambda(parser.openLambda, line);
-    else this.rejectChildren(line.children);
+    if (!this.fillOpen(parser, line)) this.rejectChildren(line.children);
     return stages;
   }
 
@@ -688,8 +732,8 @@ class Parser {
         this.readOpener(line, () => fail("E1101", span, `\`${word}\` without an \`if\``));
         return undefined;
       case "while": {
-        const { head, body } = this.readOpener(line, () => this.readValue(rest, first));
-        return head && { kind: "while", cond: head, body, span };
+        const { head, body } = this.readOpener(line, () => this.readCond(rest, first));
+        return head && { kind: "while", ...head, body, span };
       }
       case "loop":
       case "unsafe": {
@@ -715,8 +759,12 @@ class Parser {
         });
       case "fail":
       case "recover":
-      case "assert":
         return plain(() => ({ kind: word, value: this.readValue(rest, first), span }));
+      case "assert":
+        return plain(() => {
+          rejectMessage(rest);
+          return { kind: word, value: this.readValue(rest, first), span };
+        });
       case "break":
       case "next":
       case "pass":
@@ -756,7 +804,7 @@ class Parser {
       this.attempt(() => fail("E1101", span, `\`${word}\` only goes at the top level, without indentation`));
       return undefined;
     }
-    return plain(() => fail("E1101", first.span, `a line cannot start with \`${word}\``));
+    return plain(() => fail("E1101", first.span, `a line cannot start with \`${word}\`: it is a reserved word`));
   }
 
   private readBare(tokens: Token[], after: Span): true {
@@ -764,10 +812,12 @@ class Parser {
     return true;
   }
 
-  private readForHead(tokens: Token[], word: Token): { bindings: Binding[]; iter: Expr } {
+  private readForHead(tokens: Token[], word: Token): { bindings: Binding[]; iter: Expr; step?: Expr } {
     const shape = "a loop is written `for i in 0..10` or `for item in items`";
     const parser = new ExprParser(tokens, word.span);
     const bindings: Binding[] = [];
+    const [colon] = tokens;
+    if (isOp(colon, ":")) fail("E1101", colon.span, "a loop variable is there only in the loop anyway, so it has no colon: `for i in 0..10`");
     do {
       const name = parser.readIdent(shape);
       const [marker, extra] = parser.readMarkers();
@@ -778,9 +828,14 @@ class Parser {
     if (!isKw(link, "in")) fail("E1101", link?.span ?? parser.lastSpan(), shape);
     parser.skip();
     if (parser.atEnd()) fail("E1101", link.span, shape);
-    const iter = parser.readWhole();
-    parser.expectEnd();
-    return { bindings, iter };
+    const own = tokens.slice(tokens.indexOf(link) + 1);
+    const at = stepAt(own);
+    const by = at === undefined ? undefined : own[at];
+    if (!by) return { bindings, iter: parseExpr(own, link.span) };
+    const iter = parseExpr(own.slice(0, at), link.span);
+    const rest = own.slice(own.indexOf(by) + 1);
+    if (rest.length === 0) fail("E1101", by.span, "a number is expected after `step`: `for i in 0..100 step 10`");
+    return { bindings, iter, step: parseExpr(rest, by.span) };
   }
 
   private readMatch(line: Line, word: Token): Stmt | undefined {
@@ -789,7 +844,36 @@ class Parser {
     return subject && { kind: "match", subject, arms, span: line.span };
   }
 
-  private readArm(line: Line): MatchArm {
+  // The branches of a `match` that gives a value.
+  private fillMatch(match: ExprOf<"match">, line: Line): void {
+    match.arms = this.readMembers(line, "`match` has no branches", (child) => this.readArm(child, true));
+  }
+
+  // `1, 2 -> …` has two patterns.
+  private readPattern(tokens: Token[], after: Token): Pattern {
+    const or = tokens[findOuter(tokens, (token) => isOp(token, "|") || isKw(token, "or"))];
+    if (or) fail("E1101", or.span, "several patterns of one branch are separated by commas: `1, 2 -> …`");
+    const patterns: Pattern[] = [];
+    for (let rest = tokens, before = after; ; ) {
+      const end = findOuter(rest, (token) => isOp(token, ","));
+      const own = end < 0 ? rest : rest.slice(0, end);
+      const [first] = own;
+      const last = own.at(-1);
+      if (!first || !last) fail("E1101", before.span, "a pattern is expected next to the comma: `1, 2 -> …`");
+      const span = { ...first.span, len: last.span.col + last.span.len - first.span.col };
+      patterns.push(first.text === "_" && own.length === 1 ? { kind: "wild", span } : { kind: "expr", expr: parseExpr(own, first.span), span });
+      const comma = rest[end];
+      if (end < 0 || !comma) break;
+      rest = rest.slice(end + 1);
+      before = comma;
+    }
+    const [only, more] = patterns;
+    if (only && !more) return only;
+    const [from, to] = [tokens[0] ?? after, tokens.at(-1) ?? after];
+    return { kind: "either", patterns, span: { ...from.span, len: to.span.col + to.span.len - from.span.col } };
+  }
+
+  private readArm(line: Line, isValue = false): MatchArm {
     const { tokens, span } = line;
     const arrowAt = findOuter(tokens, (token) => isOp(token, "->"));
     const head = arrowAt < 0 ? tokens : tokens.slice(0, arrowAt);
@@ -797,16 +881,12 @@ class Parser {
     const shape = guardAt < 0 ? head : head.slice(0, guardAt);
     const [first] = shape;
     if (!first) fail("E1101", span, "a branch is written `pattern -> action`");
-    const or = shape[findOuter(shape, (token) => isOp(token, ",", "|") || isKw(token, "or"))];
-    if (or) fail("E1101", or.span, "a branch has one pattern: give each its own branch, or use one with a condition, `_ if x == 1 or x == 2 -> …`");
-    const patternSpan = { ...first.span, len: (shape.at(-1)?.span.col ?? 0) + (shape.at(-1)?.span.len ?? 0) - first.span.col };
-    const pattern: Pattern =
-      first.text === "_" && shape.length === 1
-        ? { kind: "wild", span: first.span }
-        : { kind: "expr", expr: parseExpr(shape, first.span), span: patternSpan };
+    if (isValue && isKw(first, "on_fail")) fail("E1101", first.span, "`match` with a value has no `on_fail`: handle the error in the branch or before `match`");
+    const pattern = this.readPattern(shape, first);
     const guardWord = head[guardAt];
     const guard = guardAt < 0 || !guardWord ? undefined : this.readValue(head.slice(guardAt + 1), guardWord);
     if (arrowAt < 0) {
+      if (isValue) fail("E1101", span, "a branch of `match` that gives a value is one line: `pattern -> value`");
       if (line.children.length === 0) fail("E1101", span, "the branch has no body: `-> action` or a block on the line below");
       return { pattern, ...(guard && { guard }), body: this.readBlock(line.children), span };
     }
@@ -815,12 +895,19 @@ class Parser {
     if (!start) fail("E1101", tokens[arrowAt]?.span ?? span, "an action is expected after `->`");
     const last = action.at(-1) ?? start;
     const body: Stmt[] = [];
-    this.readStatement(
-      [{ tokens: action, children: line.children, span: { ...start.span, len: last.span.col + last.span.len - start.span.col } }],
-      0,
-      body,
-    );
+    const own: Line = { tokens: action, children: line.children, span: { ...start.span, len: last.span.col + last.span.len - start.span.col } };
+    if (isValue && !isKw(start, ...exitWords)) body.push(this.readArmValue(own, start));
+    else this.readStatement([own], 0, body);
     return { pattern, ...(guard && { guard }), body, span };
+  }
+
+  // The value of a branch may be another `match` or a lambda with its lines below.
+  private readArmValue(line: Line, first: Token): Stmt {
+    const parser = new ExprParser(line.tokens, first.span);
+    const expr = parser.readRight();
+    parser.expectEnd();
+    if (!this.fillOpen(parser, line)) this.rejectChildren(line.children);
+    return { kind: "expr", expr, block: [], span: line.span };
   }
 
   private readSelect(line: Line, word: Token): Stmt | undefined {
@@ -854,13 +941,18 @@ class Parser {
     return { event: event.head, name: { name: arg.value.name, span: arg.value.span } };
   }
 
-  // A lambda at the end of the line may have its body below.
+  // A lambda at the end of the line may have its body below, and a `match` has its branches there.
   private withLambda(line: Line, read: () => { stmt: Stmt; parser?: ExprParser }): Stmt | undefined {
     const result = this.attempt(read);
-    const lambda = result?.parser?.openLambda;
-    if (lambda) this.fillLambda(lambda, line);
-    else this.rejectFields(line.children);
+    if (!result?.parser || !this.fillOpen(result.parser, line)) this.rejectFields(line.children);
     return result?.stmt;
+  }
+
+  // Gives the lines below to what the line has left open; false when they belong to nothing yet.
+  private fillOpen({ openLambda, openMatch }: ExprParser, line: Line): boolean {
+    if (openLambda) this.fillLambda(openLambda, line);
+    else if (openMatch) this.fillMatch(openMatch, line);
+    return openLambda !== undefined || openMatch !== undefined;
   }
 
   private fillLambda(lambda: ExprOf<"lambda">, line: Line): void {
@@ -873,14 +965,13 @@ class Parser {
   // A line that starts with a name or a value.
   private readNameStmt(line: Line, first: Token): Stmt | undefined {
     const { tokens } = line;
+    if (isOp(first, ":")) return this.readTemp(line, first);
     const assignAt = findOuter(tokens, (token) => token.kind === "op" && assignOps.has(token.text));
     if (assignAt >= 0) {
       const read = this.attempt(() => this.readAssign(line, assignAt));
       if (!read) return undefined;
-      const { stmt, lambda } = read;
-      if (!lambda) return { ...stmt, ...this.readHandler(line) };
-      this.fillLambda(lambda, line);
-      return stmt;
+      const { stmt, parser } = read;
+      return this.fillOpen(parser, line) ? stmt : { ...stmt, ...this.readHandler(line) };
     }
     if (first.kind !== "id") {
       const canStart = first.kind === "str" || isOp(first, "(", "[");
@@ -901,7 +992,25 @@ class Parser {
     return this.readDeclOrCall(line, first);
   }
 
-  private readAssign(line: Line, at: number): { stmt: StmtOf<"assign">; lambda?: ExprOf<"lambda"> } {
+  // `:time 5`: a variable that is there only until the end of its block.
+  private readTemp(line: Line, colon: Token): Stmt | undefined {
+    const parser = new ExprParser(line.tokens.slice(1), colon.span);
+    const read = this.attempt(() => {
+      const isTyped = parser.isTypedName();
+      const name = parser.readIdent("a temporary variable is written `:name value`");
+      parser.rejectEquals(`:${name.name}`);
+      return { name, typed: isTyped ? parser.readParenType() : {} };
+    });
+    if (!read) {
+      this.readTail(line.children);
+      return undefined;
+    }
+    const stmt = this.readDecl(line, read.name, parser, read.typed);
+    if (stmt) stmt.isTemp = true;
+    return stmt;
+  }
+
+  private readAssign(line: Line, at: number): { stmt: StmtOf<"assign">; parser: ExprParser } {
     const { tokens, span } = line;
     const op = tokens[at];
     if (!op) throw new Error("readAssign: no operator");
@@ -940,9 +1049,9 @@ class Parser {
     }
     if (at === tokens.length - 1) fail("E1101", op.span, `a value is expected after \`${op.text}\``);
     const parser = new ExprParser(tokens.slice(at + 1), op.span);
-    const stmt: StmtOf<"assign"> = { kind: "assign", target, op: op.text as AssignOp, value: parser.readWhole(), span };
+    const stmt: StmtOf<"assign"> = { kind: "assign", target, op: op.text as AssignOp, value: parser.readRight(), span };
     parser.expectEnd();
-    return { stmt, ...(parser.openLambda && { lambda: parser.openLambda }) };
+    return { stmt, parser };
   }
 
   // `w, h get_size`
@@ -952,6 +1061,9 @@ class Parser {
       const names: Ident[] = [];
       do names.push(parser.readIdent("unpacking is written `w, h get_size`"));
       while (parser.takeOp(","));
+      parser.startValue();
+      const word = parser.peek();
+      if (isKw(word, "match")) fail("E1101", word.span, `several names cannot be taken from a \`match\`: give its value one name, as in \`all ${source(parser.rest())}\`, and take it apart on a line of its own: \`${names.map(({ name }) => name).join(", ")} all\``);
       const value = parser.readWhole();
       parser.expectEnd();
       return { kind: "unpack", names, value, ...this.readHandler(line), span: line.span };
@@ -967,6 +1079,7 @@ class Parser {
       const constraint = isOp(parser.peek(), "<") ? parser.readConstraint() : undefined;
       const name = parser.readIdent("in `!typed` a declaration is written `int num 5`");
       const markers = parser.readMarkers();
+      parser.startValue();
       const init = parser.atEnd() ? undefined : parser.readWhole();
       parser.expectEnd();
       const value = init && this.addStages(init, tail.stages);
@@ -1030,17 +1143,15 @@ class Parser {
     name: Ident,
     parser: ExprParser,
     typed: Pick<StmtOf<"decl">, "type" | "constraint">,
-  ): Stmt | undefined {
+  ): StmtOf<"decl"> | undefined {
     const stmt = this.attempt((): StmtOf<"decl"> => {
       const markers = parser.readMarkers();
-      const init = parser.atEnd() ? undefined : parser.readWhole();
+      parser.startValue();
+      const init = parser.atEnd() ? undefined : parser.readRight();
       parser.expectEnd();
       return { kind: "decl", name, ...typed, markers, ...(init && { init }), block: [], span: line.span };
     });
-    if (stmt && parser.openLambda) {
-      this.fillLambda(parser.openLambda, line);
-      return stmt;
-    }
+    if (stmt && this.fillOpen(parser, line)) return stmt;
     const { stages, block, onFail } = this.readTail(line.children);
     if (!stmt) return undefined;
     stmt.block = block;
@@ -1071,12 +1182,12 @@ class Parser {
 
   private readAmbiguous(line: Line, name: Ident): Stmt | undefined {
     const { tokens, span } = line;
-    const read = (part: Token[]): { reading: Reading<Expr>; lambda?: ExprOf<"lambda"> } => {
+    const read = (part: Token[]): { reading: Reading<Expr>; lambda?: ExprOf<"lambda">; match?: ExprOf<"match"> } => {
       try {
         const parser = new ExprParser(part, name.span);
-        const ok = parser.readWhole();
+        const ok = part === tokens ? parser.readWhole() : parser.readRight();
         parser.expectEnd();
-        return { reading: { ok }, ...(parser.openLambda && { lambda: parser.openLambda }) };
+        return { reading: { ok }, ...(parser.openLambda && { lambda: parser.openLambda }), ...(parser.openMatch && { match: parser.openMatch }) };
       } catch (error) {
         if (!(error instanceof DiagError)) throw error;
         return { reading: { error } };
@@ -1084,6 +1195,10 @@ class Parser {
     };
     const call = read(tokens);
     const init = tokens.length > 1 ? read(tokens.slice(1)) : undefined;
+    if (init?.match) {
+      this.fillMatch(init.match, line);
+      return { kind: "line", head: name, init: init.reading, call: call.reading, block: [], span };
+    }
     const lambda = init?.lambda ?? call.lambda;
     if (lambda) {
       this.fillLambda(lambda, line);

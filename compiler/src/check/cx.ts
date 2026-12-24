@@ -38,6 +38,9 @@ type Scope = Map<string, Local | "broken">;
 
 export type Loop = { next: Label; end: Label };
 
+// A block under `undo`: an error leaves it with this label, so that the values can be put back first.
+export type Undo = { label: Label };
+
 export type Owner = {
   // The name for messages and the type of the values after `ret`.
   name: string;
@@ -54,10 +57,10 @@ export type Owner = {
   limit?: Limit;
 };
 
-export type NewLocal = Partial<Pick<Local, "limit" | "isFixed" | "isHidden" | "known" | "range" | "isSecret">>;
+export type NewLocal = Partial<Pick<Local, "limit" | "isFixed" | "isHidden" | "known" | "range" | "isSecret" | "isTemp">>;
 
 // Values that stand for something several tasks share.
-const isHandle = (type: Type): boolean => ["chan", "shared", "mutex", "weak", "server", "websocket"].some((lang) => isAdt(type, lang));
+export const isHandle = (type: Type): boolean => ["chan", "shared", "mutex", "weak", "server", "websocket"].some((lang) => isAdt(type, lang));
 
 // Types that stand for the value inside wherever that value is asked for.
 export const isGuarded = (type: Type | undefined): boolean => type !== undefined && (isAdt(type, "atomic") || isAdt(type, "locked"));
@@ -93,6 +96,7 @@ export class Cx {
   loops: Loop[] = [];
   // The label that `recover` leaves, inside `on_fail`.
   handler: { label: Label; what: Type } | undefined;
+  undos: Undo[] = [];
   unsafeDepth = 0;
   // Nothing may jump out of `defer`.
   deferDepth = 0;
@@ -153,14 +157,14 @@ export class Cx {
 
   // A body of its own: `break` and `recover` of the outside do not reach into it.
   inFrame<T>(owner: Owner, asked: Frame["asked"], run: () => T, handles?: Frame["handles"]): { result: T; frame: Frame } {
-    const { frame, loops, handler, element, deferDepth } = this;
+    const { frame, loops, handler, undos, element, deferDepth } = this;
     const outer = this.owner;
     const inner: Frame = { parent: frame, captures: [], asked, ...(handles && { handles }) };
-    Object.assign(this, { frame: inner, loops: [], handler: undefined, owner, deferDepth: 0 });
+    Object.assign(this, { frame: inner, loops: [], handler: undefined, undos: [], owner, deferDepth: 0 });
     try {
       return { result: this.scoped(run), frame: inner };
     } finally {
-      Object.assign(this, { frame, loops, handler, element, owner: outer, deferDepth });
+      Object.assign(this, { frame, loops, handler, undos, element, owner: outer, deferDepth });
     }
   }
 
@@ -261,6 +265,7 @@ export class Cx {
     };
     if (outer.isLooked && mode === "own" && !this.solver.isCopy(type)) this.failLooked(outer, span);
     if (outer.isLooked && mode === "mut") this.failLooked(outer, span);
+    if (outer.isTemp && mode === "own" && !this.solver.isCopy(type)) this.failTemp(outer, span);
     // A number given with `:own` is copied, and the one outside stays.
     const given = mode === "own" && this.solver.isCopy(type) ? "copy" : mode;
     const capture: Capture = { outer, inner, mode: isReborrow ? (mode === "mut" ? "mut" : "ref") : given, span };
@@ -306,6 +311,9 @@ export class Cx {
     return { type: refOf(to, mode === "mut"), isReborrow: outer.type.kind === "ref" };
   }
 
+  // Variables of the source by the order of their lines, without those that begin with `_`.
+  protected readonly declared: Local[] = [];
+
   failUnknown(name: string, span: Span, message: string): never {
     if (this.unknown.has(name)) failQuietly();
     this.unknown.add(name);
@@ -321,6 +329,8 @@ export class Cx {
     const { names } = this.program;
     const defs = [...this.module.scope.keys(), ...names.offered(this.module).map(([one]) => one), ...(this.module.shared?.names.keys() ?? [])];
     const parts = this.fn?.decl?.isUi ? elements.keys() : [];
+    const beside = this.module.beside?.find((path) => path.split("/").at(-1) === name);
+    if (beside) return `; if it is the module next to this file, \`use ${beside}\` brings it in`;
     const habit = functionAdvice(name);
     if (habit) return `; ${habit}`;
     if (isLibrary(name)) return `; if it is a module, \`use std/${name}\` brings it in`;
@@ -333,6 +343,14 @@ export class Cx {
     let place = hir;
     while (place.type.kind === "ref") place = { kind: "deref", base: place, type: place.type.to, span: hir.span };
     return place;
+  }
+
+  // The place that a function may change: of a `box` and of what a mutex guards, the value inside if that is what it takes.
+  roomIn(hir: Hir, want: Type): Hir {
+    const whole = this.strip(hir);
+    let place = whole;
+    while (place.type !== want && (isAdt(place.type, "box") || isAdt(place.type, "locked"))) place = this.unbox(place);
+    return place.type === want ? place : whole;
   }
 
   // What an operator works with: the value in a `box` or a `shared`, the number behind an atomic, what a mutex guards.
@@ -380,6 +398,11 @@ export class Cx {
     fail("E3002", span, `\`${local.name}\` can only be read in a branch condition: the branch is not chosen yet, so move this into the branch body`);
   }
 
+  private failTemp({ name, type }: Local, span: Span): never {
+    const how = this.solver.has(type, "clone") ? `give a copy, \`${name} clone\`, or declare it without the colon` : "declare it without the colon";
+    fail("E3001", span, `\`${name}\` is temporary and ends with its block, so nobody else can keep it: ${how}`);
+  }
+
   // Nothing changes behind a shared reference, not even what a `mut` reference in there leads to.
   private expectSole(place: Hir, span: Span): void {
     if (place.kind === "field" || place.kind === "item") this.expectSole(place.base, span);
@@ -396,6 +419,9 @@ export class Cx {
     const why = base.kind === "local" ? this.whyCaptured(base.local) : undefined;
     if (why && base.kind === "local") fail("E3002", span, `\`${base.local.name}\` cannot be changed: ${why}`);
     const name = base.kind === "local" ? `\`${base.local.name}\`` : "the value";
+    if (base.kind === "local" && this.declared.includes(base.local)) {
+      fail("E3002", span, `${name} only looks at a value that is owned elsewhere, so it cannot be changed: for a copy of its own declare it as \`${base.local.name} (…) clone\``);
+    }
     fail("E3002", span, `${name} is read-only: changing it needs \`:mut\``);
   }
 
@@ -522,8 +548,9 @@ export class Cx {
     return this.keepTemps(place, made);
   }
 
-  // Turns a place into its value: copied when the type allows, otherwise moved out.
-  take(hir: Hir): Hir {
+  // Turns a place into its value: copied when the type allows, otherwise moved out. `isSpent`: nobody gets the value, it
+  // ends right here.
+  take(hir: Hir, isSpent = false): Hir {
     const { type, span } = hir;
     if (!isPlace(hir) || type.kind === "error" || type.kind === "never") return hir;
     if (this.solver.isCopy(type)) return { kind: "copy", place: hir, type, span };
@@ -536,6 +563,7 @@ export class Cx {
     }
     if (hir.kind === "local") {
       if (hir.local.isLooked) this.failLooked(hir.local, span);
+      if (hir.local.isTemp && !isSpent) this.failTemp(hir.local, span);
       if (hir.local.isHidden && hir.local.frame.parent && this.isCaptured(hir.local)) {
         fail("E3001", span, `\`${hir.local.name}\` is captured by a closure and cannot be moved: use \`${hir.local.name} clone\``);
       }
@@ -549,6 +577,9 @@ export class Cx {
     }
     if (hir.kind === "deref" && hir.base.kind === "local") {
       const { name } = hir.base.local;
+      if (type.kind === "adt" && !this.solver.has(type, "clone")) {
+        fail("E3001", span, `\`${name}\` is a reference to a value owned elsewhere, and \`${showType(type)}\` has no copies: take it from its owner, as \`for ${name} in items:own\` does, or pass a reference`);
+      }
       fail("E3001", span, `\`${name}\` is a reference to a value owned elsewhere: copy it with \`${name} clone\` or pass a reference`);
     }
     const name = placeText(hir);
@@ -627,14 +658,14 @@ export class Cx {
   }
 
   // A result or an option in a place where the value itself is needed.
-  rejectWrapped(hir: Hir, what: string): void {
+  rejectWrapped(hir: Hir, what: string, more = ""): void {
     const type = derefType(hir.type);
     const outer = "`or` applies to the whole call here; for an argument it goes in parentheses: (value or fallback)";
     if (this.isBeforeOr && isResult(type)) fail("E2301", hir.span, `${what}, but this is still a wrapped \`${showType(type)}\`: ${outer}`);
     if (this.isBeforeOr && isOption(type)) fail("E2301", hir.span, `${what}, but this is \`${showType(type)}\`: ${outer}`);
     if (isResult(type)) {
       const ways = "`or fallback`, `on_fail` with `recover`, `:pass` inside `fn:safe`, or `match`";
-      fail("E2301", hir.span, `${what}, but this is still a wrapped \`${showType(type)}\`: handle the error with ${ways}`);
+      fail("E2301", hir.span, `${what}, but this is still a wrapped \`${showType(type)}\`: handle the error with ${ways}${more}`);
     }
     if (isOption(type)) {
       const way = this.written ? "to change the element in place, get it with `match (… get_mut …)`" : "unwrap it with `or` or `match`";

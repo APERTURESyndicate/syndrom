@@ -15,7 +15,10 @@ export function isKw(token: Token | undefined, ...words: string[]): token is Tok
   return token?.kind === "kw" && words.includes(token.text);
 }
 
-export const notValue = (word: string): string => `\`${word}\` is an action, not a value: declare the variable first and assign to it in the branches`;
+export const notValue = (word: string): string =>
+  word === "match"
+    ? "`match` gives a value only on the right side of a line, as in `word match n` with the branches below: put it into a variable first"
+    : `\`${word}\` is an action, not a value: declare the variable first and assign to it in the branches`;
 
 export function source(tokens: Token[]): string {
   return tokens.map((token, i) => (i > 0 && token.spaceBefore ? ` ${token.text}` : token.text)).join("");
@@ -36,6 +39,8 @@ const typeAdvice = new Map([
 // Reads the tokens of one line; types and markers are read here because expressions contain them too.
 export class Cursor {
   protected pos = 0;
+  // Where the value begins, after the name that it is given to.
+  private valueAt = 0;
 
   constructor(
     protected readonly tokens: Token[],
@@ -45,6 +50,10 @@ export class Cursor {
 
   peek(offset = 0): Token | undefined {
     return this.tokens[this.pos + offset];
+  }
+
+  startValue(): void {
+    this.valueAt = this.pos;
   }
 
   atEnd(): boolean {
@@ -91,6 +100,19 @@ export class Cursor {
     return { name: token.text, span: token.span };
   }
 
+  // `count - 1 max 0`: a method takes what stands right before it, and that cannot be a number.
+  protected rejectAfterNumber(extra: Token): void {
+    const before = this.tokens[this.pos - 1];
+    if (extra.kind !== "id" || !this.peek(1) || (before?.kind !== "int" && before?.kind !== "float")) return;
+    let from = this.pos;
+    for (let depth = 0; from > this.valueAt; from--) {
+      const token = this.tokens[from - 1];
+      if (isOp(token, ")", "]")) depth++;
+      else if ((isOp(token, "(", "[") && depth-- === 0) || (depth === 0 && isOp(token, ","))) break;
+    }
+    fail("E1101", extra.span, `a method does not go right after a number: \`(${source(this.tokens.slice(from, this.pos))}) ${extra.text} …\``);
+  }
+
   expectEnd(message?: string): void {
     const extra = this.peek();
     if (!extra) return;
@@ -100,7 +122,7 @@ export class Cursor {
       fail("E1101", extra.span, `a type goes in parentheses: \`${before.text}(${next.text})\``);
     }
     if (isOp(extra, ":") && next?.kind === "int") {
-      fail("E1101", extra.span, "there is no format after `:`: `pad_left` sets the width and `format_float` the digits after the point, both in std/text");
+      fail("E1101", extra.span, "a width is set by `pad_left` from std/text; the digits after the point are written `{x:.2}`");
     }
     if (isOp(extra, ":") && !next) fail("E1101", extra.span, "no colon goes before a block: a block is indentation");
     if (isOp(extra, ".") && !extra.spaceBefore && next?.kind === "id" && before && !message) {
@@ -115,13 +137,15 @@ export class Cursor {
     if (isOp(extra, "=>", "->") && !message) fail("E1101", extra.span, "a lambda is written `fn x(int) => x * 2`");
     if (isOp(extra, "!") && !extra.spaceBefore && before?.kind === "id") fail("E1101", extra.span, "`!` is not written after a name");
     if (extra.text === "as" && next?.kind === "id") fail("E1101", extra.span, `converting to another type is a method: \`x.to_${next.text}\``);
-    if (isKw(extra, "if")) fail("E1101", extra.span, notValue("if"));
-    if (isKw(extra, "in")) fail("E1101", extra.span, "`has` checks whether a value is in a list: `xs has x`");
+    if (isKw(extra, "if", "match")) fail("E1101", extra.span, notValue(extra.text));
+    if (extra.text === "step" && this.tokens.some((token) => isOp(token, ".."))) fail("E1101", extra.span, "`step` is only in a loop: `for i in 0..100 step 10`");
     if (extra.kind === "str" && !extra.spaceBefore && before?.kind === "id") {
       fail("E1101", before.span, `no letter is needed before a string: \`{x}\` values go into any string`);
     }
-    const word = extra.kind === "kw" ? " is a reserved word and cannot be a name" : "";
-    fail("E1101", extra.span, message ?? `unexpected \`${extra.text}\` in the line${word}`);
+    if (message === undefined && extra.text === "on_fail") fail("E1101", extra.span, "`on_fail` goes on the line below the call, one Tab deeper");
+    if (message === undefined && extra.kind === "kw") fail("E1101", extra.span, `\`${extra.text}\` is a reserved word and cannot be a name`);
+    if (message === undefined) this.rejectAfterNumber(extra);
+    fail("E1101", extra.span, message ?? `unexpected \`${extra.text}\` in the line`);
   }
 
   // `a(int) = 5`, where the value stands without the sign.
@@ -167,6 +191,8 @@ export class Cursor {
     const isWord = token?.kind === "id" || isKw(token, "unit", "task");
     if (!isWord) fail("E1101", token?.span ?? this.lastSpan(), `a type name is expected${typeAdvice.get(token?.text ?? "") ?? ""}`);
     this.pos++;
+    const next = this.peek();
+    if (token.text === "dyn" && next?.kind === "id" && next.spaceBefore) fail("E1101", token.span, `any type with a contract is written \`dyn<${next.text}>\``);
     const path: Ident[] = [{ name: token.text, span: token.span }];
     while (isOp(this.peek(), ".") && this.isGlued()) {
       this.pos++;

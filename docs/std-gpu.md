@@ -43,7 +43,7 @@ The order of one turn: events, video card errors, the `fixed_step` steps, the fr
 - A minimized window computes and draws nothing, but hears events.
 - `next` ends its own block, `break` the whole loop, `ret` works as usual.
 - While the loop waits for a frame, other tasks run. Whatever waits inside a frame (the network, `sleep`, reading a file) holds up the picture: the warning W7001 is about this.
-- `vsync false` gives frames without waiting. A hidden window and a loop without `gpu.present` run 60 times a second.
+- `vsync false` gives frames without waiting. A loop without `gpu.present` runs 60 times a second, and so does a hidden window, unless it presents with `vsync false`: then it runs as fast as the computer can, which is handy for tests.
 - While a person drags the window frame, the loop stands still: that is how Windows works.
 
 ## Events
@@ -64,7 +64,7 @@ The order of one turn: events, video card errors, the `fixed_step` steps, the fr
 
 Instead of a key name you can write a variable, `on key_press key`: every key comes here, and its name is in `key`. Mouse buttons: `left right middle back forward`, any of them is `any`. The names after an event are written all or none.
 
-Polling: `gpu.key_down "W"`, `gpu.mouse_down "left"`, `gpu.mouse`. A name from settings is checked by `gpu.is_key name`.
+Polling: `gpu.key_down "W"`, `gpu.mouse_down "left"`, `gpu.mouse`. In `frame` they tell what is so now, and inside a handler what was so at the moment of its event. A name from settings is checked by `gpu.is_key name`.
 
 ### Key names
 

@@ -1,5 +1,5 @@
 // Puts a heap that watches the program between it and the system: a block that is given back twice, a write past its end
-// and blocks that are left when `main` is over end the program. New blocks hold 0xCD and old ones 0xDD, so that whatever
+// a block given back as one of another size and blocks that are left when `main` is over end the program. New blocks hold 0xCD and old ones 0xDD, so that whatever
 // reads them prints something else. Blocks given back are kept, up to half a gigabyte of them.
 const live = "0x4C4956455F424C4B";
 const dead = "0x444541445F424C4B";
@@ -9,6 +9,7 @@ const heap = `
 @heap_dead = internal global i64 0
 @heap_twice = private constant [18 x i8] c"block freed twice "
 @heap_alien = private constant [12 x i8] c"not a block "
+@heap_size = private constant [20 x i8] c"block of other size "
 @heap_past = private constant [21 x i8] c"write past the block "
 @heap_leak = private constant [12 x i8] c"blocks left "
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
@@ -40,6 +41,26 @@ define internal ptr @raw_realloc(ptr %data, i64 %bytes) nounwind noinline {
   call void @llvm.memcpy.p0.p0.i64(ptr %fresh, ptr %data, i64 %kept, i1 false)
   call void @raw_free(ptr %data)
   ret ptr %fresh
+}
+
+; What a block was asked for with has to be what it is given back with.
+define internal void @sized_free(ptr %data, i64 %bytes) nounwind noinline {
+  %size_at = getelementptr i8, ptr %data, i64 -8
+  %size = load i64, ptr %size_at
+  %same = icmp eq i64 %size, %bytes
+  br i1 %same, label %good, label %other
+other:
+  ; A block given back twice, or no block at all, has a message of its own.
+  %raw = getelementptr i8, ptr %data, i64 -16
+  %mark = load i64, ptr %raw
+  %is_live = icmp eq i64 %mark, ${BigInt(live)}
+  br i1 %is_live, label %wrong, label %good
+wrong:
+  call void @syn_trap_at(ptr @heap_size, i64 19, ptr null)
+  unreachable
+good:
+  call void @raw_free(ptr %data)
+  ret void
 }
 
 define internal void @raw_free(ptr %data) nounwind noinline {
@@ -111,9 +132,20 @@ exit:
 }
 `;
 
+// Takes the place of a piece of the runtime, which has to be there.
+function swap(ll: string, old: string, now: string): string {
+  const parts = ll.split(old);
+  if (parts.length === 1) throw new Error(`watchHeap: the runtime has no \`${old}\``);
+  return parts.join(now);
+}
+
 export function watchHeap(ll: string): string {
-  const own = ll.replace(/^(define internal [^@]*@)raw_(alloc|realloc|free)\(/gm, "$1true_$2(");
+  let own = ll.replace(/^(define internal [^@]*@)raw_(alloc|realloc|free)\(/gm, "$1true_$2(");
+  if (own === ll) throw new Error("watchHeap: the runtime looks different");
+  // No block is small: each goes through here on its way to the system and back.
+  own = swap(own, "%is_small = icmp ule i64 %bytes, 512", "%is_small = icmp ugt i64 %bytes, -1");
+  own = swap(own, "big:\n  call void @raw_free(ptr %data)", "big:\n  call void @sized_free(ptr %data, i64 %bytes)");
   const start = "  %code = call i64 @syn_main()\n";
-  if (own === ll || !own.includes(start)) throw new Error("watchHeap: the runtime looks different");
-  return own.replace(start, `${start}  call void @heap_report()\n`) + (own.includes("declare void @llvm.memset.p0.i64(") ? heap.replace(/^declare .*\n/m, "") : heap);
+  own = swap(own, start, `${start}  call void @heap_report()\n`);
+  return own + (own.includes("declare void @llvm.memset.p0.i64(") ? heap.replace(/^declare .*\n/m, "") : heap);
 }

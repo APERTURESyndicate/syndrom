@@ -35,11 +35,13 @@ function readMarker<T extends Word>(words: T[], at: number): Marker<T> | undefin
 function findChain(words: Word[], isField: boolean): { from: number; order: string[] } | undefined {
   const [first] = words;
   if (first?.kind === "kw" && (first.text === "fn" || first.text === "struct")) return { from: 1, order: orders[first.text] };
-  if (first?.kind !== "id") return undefined;
-  let from = 1;
+  // `:time 5` begins with a colon of its own.
+  const at = isSign(first, ":") ? 1 : 0;
+  if (words[at]?.kind !== "id") return undefined;
+  let from = at + 1;
   if (isGlued(words, from, "(")) from = skipPair(words, from, "(", ")");
   else if (isField) return undefined;
-  if (from > 1 && isGlued(words, from, "<")) from = skipPair(words, from, "<", ">");
+  if (from > at + 1 && isGlued(words, from, "<")) from = skipPair(words, from, "<", ">");
   return { from, order: isField ? orders.field : orders.declaration };
 }
 

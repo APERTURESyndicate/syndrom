@@ -12,6 +12,7 @@ use sema/scope as names
 use sema/secret
 use sema/solve
 use sema/types as t
+use check/calls
 use check/coverage as cover
 use check/cx
 use check/limits
@@ -26,24 +27,19 @@ struct:copy Mode
 	isOwn(bool)
 	isMut(bool)
 
-struct Seen
-	row(list<shared<cover.Shape>>)
-	isGuarded(bool)
-
+// What `match` looks at: `whole` is what it works with, and the patterns name parts of `place`.
 struct Subject
-	it(shared<ast.Expr>)
-	mark(str)
+	place(hir.Hir)
+	whole(hir.Hir)
+	mode(Mode)
+
+// What the branches have to give. The first one that gives a value decides for the others.
+struct Wanted
+	isValue(bool)
+	type(option<t.Type>)
 
 fn is_mode name(str) -> bool
 	ret name == "own" or name == "mut" or name == "ref"
-
-fn subject_of it(shared<ast.Expr>) -> Subject
-	match it.kind
-		ast.ExprKind.Marked base markers
-			if markers.len == 1 and (is_mode (table.at markers 0).name)
-				ret Subject (base clone) ((table.at markers 0).name clone)
-		_ -> pass
-	ret Subject (it clone) ""
 
 fn is_item it(ast.Expr) -> bool
 	match it.kind
@@ -51,67 +47,128 @@ fn is_item it(ast.Expr) -> bool
 		ast.ExprKind.At _ _ -> ret true
 		_ -> ret false
 
-fn:pub match_stmt s(p.Program):mut it(shared<ast.Expr>) arms(list<ast.MatchArm>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
-	subject subject_of it
-	place cx.strip (p.expr:pass s:mut subject.it none)
+fn subject_of s(p.Program):mut it(shared<ast.Expr>) -> result<Subject, diag.Wrong>
+	source it clone
+	mark ""
+	match it.kind
+		ast.ExprKind.Marked base markers
+			if markers.len == 1 and (is_mode (table.at markers 0).name)
+				source = base clone
+				mark = (table.at markers 0).name clone
+		_ -> pass
+	place cx.strip (p.expr:pass s:mut source none)
 	// Like a field or a method, a pattern looks at what lies in a `box` or a `shared`; the library takes them apart itself.
 	if !(cx.module_of s).isStd
 		place = cx.bare s:mut place:own
-	type place.type clone
-	mode Mode (subject.mark == "own" or !(cx.is_place place)) (subject.mark == "mut")
-	if (t.is_error type)
-		ret ok (hir.make (hir.HirKind.Block [] none) type:own span)
-	if (t.is_unit type)
+	mode Mode (mark == "own" or !(cx.is_place place)) (mark == "mut")
+	whole hir.copy place
+	if (t.is_error place.type)
+		ret ok (Subject place:own whole:own mode)
+	if (t.is_unit place.type)
 		ret err (wrong "E2101" place.span "`match` needs a value, but this is `unit`")
 	if mode.isMut
-		cx.expect_mutable:pass s:mut place span
+		cx.expect_mutable:pass s:mut place it.span
 		// `xs.0` that may be missing is an option made on the way: what is written into it is lost.
-		if !(cx.is_place place) and (is_item subject.it)
-			ret err (wrong "E3002" span "indexing gives an element for reading only; to change it, get it with `get_mut`: `match (xs get_mut 0)`")
-	isSecret secret.is_secret s place
-	limit limits.limit_of s place
+		if !(cx.is_place place) and (is_item source)
+			ret err (wrong "E3002" it.span "indexing gives an element for reading only; to change it, get it with `get_mut`: `match (xs get_mut 0)`")
 	if mode.isOwn
-		place = cx.take:pass s:mut place:own
-	made(list<hir.Arm>) []
-	seen(list<Seen>) []
-	for arm:ref in arms
+		whole = cx.take:pass s:mut whole:own
+	ret ok (Subject place:own whole:own mode)
+
+fn:pub match_stmt s(p.Program):mut it(shared<ast.Expr>) arms(list<ast.MatchArm>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	order(list<int>) []
+	for at, _ in arms
+		order add at
+	wanted Wanted false none
+	made match_of:pass s:mut it arms order wanted:mut span
+	if arms.len > 0 and (is_endless made)
+		made.type = t.Type.Never
+	ret ok made:own
+
+// `word match n`: every branch gives a value of one type or leaves.
+fn:pub match_value s(p.Program):mut it(shared<ast.Expr>) token(int) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	arms calls.arms_at s token
+	// A number or `none` takes the type of the other branches, so those come first.
+	order(list<int>) []
+	for rank in 0..2
+		for at, arm:ref in arms
+			if (rank_of s arm) == rank
+				order add at
+	wanted Wanted true (want clone)
+	made match_of:pass s:mut it arms order wanted:mut span
+	if (t.is_error made.type)
+		ret err (diag.quiet span)
+	if (is_endless made)
+		made.type = t.Type.Never
+	else
+		made.type = wanted.type clone or t.Type.Never
+	ret ok made:own
+
+fn rank_of s(p.Program) arm(ast.MatchArm) -> int
+	match (calls.value_of arm)
+		some it
+			if !(calls.is_flexible s it)
+				ret 0
+			if (values.has_float it)
+				ret 1
+			ret 2
+		none -> ret 0
+
+fn is_endless made(hir.Hir) -> bool
+	match made.kind
+		hir.HirKind.Match _ _ arms
+			for arm:ref in arms
+				if !(t.is_never arm.body.type)
+					ret false
+			ret true
+		_ -> ret false
+
+// The branches in the order in which they are checked: it matters only where one gives the others their type.
+fn match_of s(p.Program):mut it(shared<ast.Expr>) arms(list<ast.MatchArm>) order(list<int>) wanted(Wanted):mut span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	subject subject_of:pass s:mut it
+	type subject.place.type clone
+	if (t.is_error type)
+		ret ok (hir.make (hir.HirKind.Block [] none) type:own span)
+	isSecret secret.is_secret s subject.place
+	limit limits.limit_of s subject.place
+	places(list<option<hir.Arm>>) []
+	for _ in arms
+		places add none
+	for at in order
 		cx.open_scope s:mut
-		got(result<hir.Arm, diag.Wrong>) arm_of s:mut arm type mode limit isSecret seen:mut
+		got(result<hir.Arm, diag.Wrong>) arm_of s:mut (table.at arms at) type subject.mode limit isSecret wanted:mut
 		cx.close_scope s:mut
-		match (p.keep s:mut got:own)
-			some one -> made add one:own
+		table.put places:mut at (p.keep s:mut got:own)
+	made(list<hir.Arm>) []
+	for place:own in places:own
+		match place:own
+			some arm -> made add arm:own
 			none -> pass
+	rows(list<list<shared<cover.Shape>>>) []
+	for arm:ref in made
+		match arm.pattern.kind
+			hir.PatternKind.Either patterns
+				for one:ref in patterns
+					see s:mut one arm.guard.is_some type rows:mut
+			_ -> see s:mut arm.pattern arm.guard.is_some type rows:mut
 	if made.len == arms.len
-		match (cover.missing s.defs (open_rows seen) [(type clone)])
+		match (cover.missing s.defs rows [(type clone)])
 			some found -> ret err (wrong "E2401" span "`match` does not cover everything: there is no branch for `{found.0 or ""}`")
 			none -> pass
-	gives t.Type.Unit
-	if made.len > 0 and (are_endless made)
-		gives = t.Type.Never
-	ret ok (hir.make (hir.HirKind.Match (shared place:own) mode.isOwn made:own) gives:own span)
+	match subject:own
+		Subject _ whole mode -> ret ok (hir.make (hir.HirKind.Match (shared whole:own) mode.isOwn made:own) t.Type.Unit span)
 
-fn are_endless arms(list<hir.Arm>) -> bool
-	for arm:ref in arms
-		if !(t.is_never arm.body.type)
-			ret false
-	ret true
+// `rows` are what the patterns above cover, except those with a condition.
+fn see s(p.Program):mut pattern(hir.Pattern) isGuarded(bool) type(t.Type) rows(list<list<shared<cover.Shape>>>):mut
+	row [(cover.shape_of pattern)]
+	if rows.len > 0 and !(cover.is_useful s.defs rows row [(type clone)])
+		p.report s:mut (wrong "E2401" pattern.span "unreachable branch: everything here is already matched above")
+	if !isGuarded
+		rows add row:own
 
-// What the arms without a condition cover.
-fn open_rows seen(list<Seen>) -> list<list<shared<cover.Shape>>>
-	rows(list<list<shared<cover.Shape>>>) []
-	for one:ref in seen
-		if !one.isGuarded
-			rows add (one.row clone)
-	ret rows
-
-fn arm_of s(p.Program):mut arm(ast.MatchArm) type(t.Type) mode(Mode) limit(option<shared<t.Limit>>) isSecret(bool) seen(list<Seen>):mut -> result<hir.Arm, diag.Wrong>
+fn arm_of s(p.Program):mut arm(ast.MatchArm) type(t.Type) mode(Mode) limit(option<shared<t.Limit>>) isSecret(bool) wanted(Wanted):mut -> result<hir.Arm, diag.Wrong>
 	pattern top_pattern:pass s:mut arm.pattern type mode limit
 	secret.hide_parts s:mut pattern isSecret
-	row [(cover.shape_of pattern)]
-	before open_rows seen
-	if before.len > 0 and !(cover.is_useful s.defs before row [(type clone)])
-		p.report s:mut (wrong "E2401" arm.pattern.span "unreachable branch: everything here is already matched above")
-	seen add (Seen row:own arm.guard.is_some)
 	guard(option<shared<hir.Hir>>) none
 	match arm.guard
 		some it
@@ -122,8 +179,76 @@ fn arm_of s(p.Program):mut arm(ast.MatchArm) type(t.Type) mode(Mode) limit(optio
 			s.cx.looked = s.cx.looked take before_
 			guard = some (shared got:pass)
 		none -> pass
-	body cx.arm_body s:mut arm.body
+	body body_of:pass s:mut arm wanted:mut
 	ret ok (hir.Arm pattern:own guard:own (shared body:own) arm.span)
+
+fn body_of s(p.Program):mut arm(ast.MatchArm) wanted(Wanted):mut -> result<hir.Hir, diag.Wrong>
+	what "a branch of `match`"
+	if wanted.isValue
+		match (calls.value_of arm)
+			some it
+				match wanted.type
+					some type -> ret calls.value_for s:mut it type what none
+					none -> pass
+				first cx.settle:pass s:mut (p.expr:pass s:mut it none)
+				values.expect_value:pass first what
+				if (t.is_result first.type)
+					cx.reject_wrapped:pass s first "{what} needs the value itself"
+				if !(t.is_never first.type)
+					wanted.type = some (first.type clone)
+				ret ok first:own
+			none -> pass
+	ret ok (cx.arm_body s:mut arm.body)
+
+// `if :hero team.0` and `while :job jobs.pop`: what is taken apart and the pattern that gives the name.
+struct:pub Caught
+	subject(Subject)
+	pattern(hir.Pattern)
+
+// Opens a scope in which the value has its name; the caller closes it. Nothing when the value has a mistake.
+fn:pub named_value s(p.Program):mut name(ast.Ident) value(shared<ast.Expr>) word(str) hasElse(bool) -> result<option<Caught>, diag.Wrong>
+	got(result<Subject, diag.Wrong>) wrapped_subject s:mut name value word hasElse
+	kept p.keep s:mut got:own
+	cx.open_scope s:mut
+	match kept:own
+		some subject
+			type subject.place.type clone
+			field binding:pass s:mut name (t.arg_at type 0) subject.mode none none true
+			pattern hir.Pattern type:own name.span (hir.PatternKind.Variant 0 [field:own])
+			secret.hide_parts s:mut pattern (secret.is_secret s subject.place)
+			ret ok (some (Caught subject:own pattern:own))
+		_ -> pass
+	cx.put_name s:mut name.name cx.BROKEN
+	ret ok none
+
+fn wrapped_subject s(p.Program):mut name(ast.Ident) value(shared<ast.Expr>) word(str) hasElse(bool) -> result<Subject, diag.Wrong>
+	span value.span
+	subject subject_of:pass s:mut value
+	type subject.place.type clone
+	if (t.is_error type)
+		ret err (diag.quiet span)
+	if (t.is_result type) and word == "while"
+		ret err (wrong "E2301" span "the loop would end at an error without a word about it: take the value with `:pass` or `or`, or write `loop` with `match` inside")
+	if (t.is_result type) and !hasElse
+		ret err (wrong "E2301" span "the error would be lost: add an `else` branch, or handle it with `on_fail`, `or` or `:pass`")
+	if !(t.is_result type) and !(t.is_option type)
+		advice ""
+		if (t.is_bool type)
+			advice = ": a condition has no name, `{word} …`"
+		ret err (wrong "E2101" span "`:{name.name}` takes the value out of an `option` or a `result`, but this is `{cx.show s type}`{advice}")
+	ret ok subject:own
+
+// The first branch runs with the name, the other one when there is no value.
+fn:pub either_way caught(Caught):own body(hir.Hir):own other(hir.Hir):own span(diag.Span) -> hir.Hir
+	gives t.Type.Unit
+	if (t.is_never body.type) and (t.is_never other.type)
+		gives = t.Type.Never
+	match caught:own
+		Caught subject pattern
+			arms [(hir.Arm pattern:own none (shared body:own) span)]
+			arms add (hir.Arm (any_of subject.place.type span) none (shared other:own) span)
+			match subject:own
+				Subject _ whole mode -> ret hir.make (hir.HirKind.Match (shared whole:own) mode.isOwn arms:own) gives:own span
 
 // Patterns.
 
@@ -131,6 +256,8 @@ fn any_of type(t.Type) span(diag.Span) -> hir.Pattern
 	ret hir.Pattern (type clone) span hir.PatternKind.Any
 
 fn top_pattern s(p.Program):mut it(ast.Pattern) type(t.Type) mode(Mode) limit(option<shared<t.Limit>>) -> result<hir.Pattern, diag.Wrong>
+	if it.either.len > 0
+		ret either_of s:mut it type mode limit
 	match it.expr
 		none -> ret ok (any_of type it.span)
 		some written
@@ -140,6 +267,19 @@ fn top_pattern s(p.Program):mut it(ast.Pattern) type(t.Type) mode(Mode) limit(op
 						ret err (bare_name s name type written.span)
 				_ -> pass
 			ret pattern_of s:mut written type mode limit
+
+// `1, 2`: any of them will do, so none of them may give a name.
+fn either_of s(p.Program):mut it(ast.Pattern) type(t.Type) mode(Mode) limit(option<shared<t.Limit>>) -> result<hir.Pattern, diag.Wrong>
+	patterns(list<hir.Pattern>) []
+	for one:ref in it.either
+		made top_pattern:pass s:mut one type mode limit
+		made.span = one.span
+		patterns add made:own
+	for one:ref in patterns
+		for id in (hir.bound_in one)
+			named(ref hir.Local) cx.local_at s id
+			ret err (wrong "E1101" named.span "a branch with several patterns gives no names: write `_` instead of `{named.name}`, or give this pattern its own branch")
+	ret ok (hir.Pattern (type clone) it.span (hir.PatternKind.Either patterns:own))
 
 fn bare_name s(p.Program) name(str) type(t.Type) span(diag.Span) -> diag.Wrong
 	match (d.adt_of s.defs type)
@@ -188,12 +328,12 @@ fn pattern_of s(p.Program):mut it(ast.Expr) outer(t.Type) whole(Mode) limit(opti
 				ret ok (any_of type span)
 			if (wrapper_of name) != ""
 				ret wrapped s:mut name [] type mode span
-			ret binding s:mut (ast.Ident (name clone) span) outer whole none limit
+			ret binding s:mut (ast.Ident (name clone) span) outer whole none limit false
 		ast.ExprKind.Marked base markers
 			match base.kind
 				ast.ExprKind.Name name
 					if markers.len == 1
-						ret binding s:mut (ast.Ident (name clone) base.span) outer whole (some ((table.at markers 0) clone)) limit
+						ret binding s:mut (ast.Ident (name clone) base.span) outer whole (some ((table.at markers 0) clone)) limit false
 				_ -> pass
 		ast.ExprKind.None -> ret wrapped s:mut "none" [] type mode span
 		ast.ExprKind.Unit
@@ -278,7 +418,7 @@ fn made_pattern s(p.Program):mut head(ast.Expr) args(list<ast.Arg>) type(t.Type)
 		ast.ExprKind.Marked _ _ -> ret err (wrong "E1101" head.span "a marker goes after the name it changes: `ok value:mut`")
 		_ -> ret err (no_pattern span)
 
-fn binding s(p.Program):mut name(ast.Ident) outer(t.Type) mode(Mode) mark(option<ast.Marker>) limit(option<shared<t.Limit>>) -> result<hir.Pattern, diag.Wrong>
+fn binding s(p.Program):mut name(ast.Ident) outer(t.Type) mode(Mode) mark(option<ast.Marker>) limit(option<shared<t.Limit>>) isShadow(bool) -> result<hir.Pattern, diag.Wrong>
 	type t.deref_type outer
 	asked ""
 	match mark
@@ -293,16 +433,17 @@ fn binding s(p.Program):mut name(ast.Ident) outer(t.Type) mode(Mode) mark(option
 		ret err (wrong "E3002" name.span "a field can only be changed in `match value:mut`")
 	if name.name == "_"
 		ret ok (any_of type name.span)
+	more cx.plain
+	more.isShadow = isShadow
 	isPlain asked != "ref" and asked != "mut" and !(mode.isMut and !(t.is_ref outer))
 	if isPlain and (cx.is_copy s:mut outer)
-		local cx.declare:pass s:mut name (outer clone) cx.plain
+		local cx.declare:pass s:mut name (outer clone) more:own
 		ret ok (hir.Pattern type:own name.span (hir.PatternKind.Bind local hir.BindMode.Copy))
 	if mode.isOwn and asked != "ref"
-		local cx.declare:pass s:mut name (outer clone) cx.plain
+		local cx.declare:pass s:mut name (outer clone) more:own
 		ret ok (hir.Pattern type:own name.span (hir.PatternKind.Bind local hir.BindMode.Own))
 	// What is written through the name goes into the field, so the limit of the field is that of the name.
 	isMut mode.isMut and asked != "ref"
-	more cx.plain
 	if isMut
 		more.limit = limit clone
 	local cx.declare:pass s:mut name (t.ref_of (type clone) isMut) more:own

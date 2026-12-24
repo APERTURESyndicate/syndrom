@@ -8,7 +8,7 @@ const needed = {
   VirtualQuery: "declare dllimport i64 @VirtualQuery(ptr, ptr, i64)\n",
 };
 const guarded = `
-define internal noalias nonnull ptr @heap_alloc(i64 %bytes, i64 %align) nounwind noinline {
+define internal noalias nonnull ptr @guard_alloc(i64 %bytes, i64 %align) nounwind noinline {
   %more = add i64 %bytes, 4095
   %room = and i64 %more, -4096
   %total = add i64 %room, 4096
@@ -30,7 +30,7 @@ done:
   ret ptr %place
 }
 
-define internal void @heap_free(ptr %data, i64 %align) nounwind noinline {
+define internal void @guard_free(ptr %data) nounwind noinline {
   %about = alloca [6 x i64]
   %size = call i64 @VirtualQuery(ptr %data, ptr %about, i64 48)
   %field = getelementptr i64, ptr %about, i64 1
@@ -40,21 +40,21 @@ define internal void @heap_free(ptr %data, i64 %align) nounwind noinline {
 }
 `;
 
-function without(ll: string, name: string): string {
-  const from = ll.search(new RegExp(`^define internal [^\\n]*@${name}\\(`, "m"));
-  if (from < 0) throw new Error(`the runtime has no ${name}`);
-  return ll.slice(0, from) + ll.slice(ll.indexOf("\n}\n", from) + 3);
+function swap(ll: string, old: string, now: string): string {
+  if (ll.split(old).length !== 2) throw new Error(`the runtime has changed: ${old}`);
+  return ll.replace(old, now);
 }
 
 export function guard(output: Output): Output {
   let ll = output.ll.replaceAll("\r\n", "\n");
   // A block that grows always moves.
-  const grow = ll.indexOf("@syn_realloc(ptr %data");
-  const wide = "%is_wide = icmp ugt i64 %align, 16";
-  const at = ll.indexOf(wide, grow);
-  if (grow < 0 || at < 0) throw new Error("syn_realloc changed");
-  ll = ll.slice(0, at) + "%is_wide = icmp ugt i64 %align, 0" + ll.slice(at + wide.length);
-  ll = without(without(ll, "heap_alloc"), "heap_free") + guarded;
+  ll = swap(ll, "%anew = or i1 %any_small, %is_wide", "%anew = or i1 true, %is_wide");
+  // Every block, of any size and any alignment.
+  ll = swap(ll, "call ptr @heap_alloc(i64 %bytes)", "call ptr @guard_alloc(i64 %bytes, i64 %align)");
+  ll = swap(ll, "call ptr @heap_alloc_wide(i64 %bytes, i64 %align)", "call ptr @guard_alloc(i64 %bytes, i64 %align)");
+  ll = swap(ll, "call void @heap_free(ptr allocptr %data, i64 %bytes)", "call void @guard_free(ptr %data)");
+  ll = swap(ll, "call void @heap_free_wide(ptr allocptr %data)", "call void @guard_free(ptr %data)");
+  ll += guarded;
   if (!/declare void @llvm\.memset\.p0\.i64/.test(ll)) ll += "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n";
   const imports = new Map([...output.imports].map(([library, names]) => [library, new Set(names)] as const));
   const kernel = imports.get("kernel32.dll") ?? new Set<string>();

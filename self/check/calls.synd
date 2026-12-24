@@ -1,6 +1,7 @@
 // Calls: which of the functions by one name is meant, what stands behind its `<T>`, and how each argument is handed over.
 use habits
 use std/mem
+use std/text as letters
 use diag
 use table
 use wide
@@ -95,29 +96,84 @@ fn mark_of arg(CallArg) -> str
 		none -> ret ""
 
 // Literals and lambdas take their type from the parameter, so they are typed after everything else.
-fn:pub is_flexible it(ast.Expr) -> bool
+fn:pub is_flexible s(p.Program) it(ast.Expr) -> bool
 	match it.kind
 		ast.ExprKind.Int _ -> ret true
 		ast.ExprKind.Float _ _ -> ret true
 		ast.ExprKind.None -> ret true
 		ast.ExprKind.Lambda _ -> ret true
 		ast.ExprKind.Angle _ -> ret true
-		ast.ExprKind.List items -> ret are_flexible items
-		ast.ExprKind.Tuple items -> ret are_flexible items
-		ast.ExprKind.Unary _ arg -> ret is_flexible arg
-		ast.ExprKind.Binary _ left right -> ret (is_flexible left) and (is_flexible right)
+		ast.ExprKind.Member _ -> ret true
+		ast.ExprKind.List items -> ret are_flexible s items
+		ast.ExprKind.Tuple items -> ret are_flexible s items
+		ast.ExprKind.Unary _ arg -> ret is_flexible s arg
+		ast.ExprKind.Binary _ left right -> ret (is_flexible s left) and (is_flexible s right)
+		ast.ExprKind.Match _ token
+			for arm:ref in (arms_at s token)
+				match (value_of arm)
+					some value
+						if !(is_flexible s value)
+							ret false
+					none -> pass
+			ret true
 		_ -> ret false
 
-fn are_flexible items(list<shared<ast.Expr>>) -> bool
+fn are_flexible s(p.Program) items(list<shared<ast.Expr>>) -> bool
 	for item:ref in items
-		if !(is_flexible item)
+		if !(is_flexible s item)
 			ret false
 	ret true
+
+// The branches of a `match` that gives a value are read apart from its line, see `ast.Bodies`.
+fn:pub arms_at s(p.Program) token(int) -> shared<list<ast.MatchArm>>
+	tree table.at s.trees s.cx.types.module
+	match tree.bodies.arms.(token)
+		some arms -> ret arms clone
+		none -> ret shared []
+
+// What the branch gives, when it is a value and not something that leaves.
+fn:pub value_of arm(ast.MatchArm) -> option<shared<ast.Expr>>
+	match arm.body.0
+		some first
+			match first.kind
+				ast.StmtKind.Expr it _ -> ret some (it clone)
+				_ -> pass
+		none -> pass
+	ret none
+
+// `.pos.x` as it is written, without the markers.
+fn:pub member_text it(ast.Expr) -> str
+	match it.kind
+		ast.ExprKind.Member inside -> ret member_text inside
+		ast.ExprKind.Marked base _ -> ret member_text base
+		ast.ExprKind.Generic base _ -> ret member_text base
+		_ -> ret paths.path_of it
+
+fn:pub no_member it(ast.Expr) -> diag.Wrong
+	text member_text it
+	if (text cut 1 text.bytes or "").is_digit
+		ret wrong "E1101" it.span "a float has digits on both sides of the point: 0{text}"
+	what "`{text}` is a function: it takes a value and gives its `{text cut 1 text.bytes or ""}`, as in `team sort_by .hp`"
+	ret wrong "E1101" it.span "{what}; a field is written without the space: `hero{text}`"
+
+fn is_member it(ast.Expr) -> bool
+	match it.kind
+		ast.ExprKind.Member _ -> ret true
+		_ -> ret false
+
+// A value of one's own out of a place, which stays as it is.
+fn:pub clone_of s(p.Program):mut place(hir.Hir):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	if (cx.is_copy s:mut place.type)
+		ret cx.take s:mut place:own
+	site plain_site "clone" [] span
+	site.receiver = some (Receiver place:own "")
+	ret call_method s:mut site:own span
 
 fn is_lambda it(ast.Expr) -> bool
 	match it.kind
 		ast.ExprKind.Lambda _ -> ret true
 		ast.ExprKind.Angle _ -> ret true
+		ast.ExprKind.Member _ -> ret true
 		_ -> ret false
 
 fn name_in it(ast.Expr) -> str
@@ -352,6 +408,10 @@ fn unbound s(p.Program):mut type(t.Type) contract(str) site(CallSite) -> diag.Wr
 		if contract == "_Json" or (contract == "_Data" and (name has "json"))
 			marker = "json"
 		advice unmarked s.defs type marker
+		if advice == "" and marker == "json"
+			advice = bound_advice s type "Json"
+		elif advice == ""
+			advice = bound_advice s type "Synx"
 		ret wrong "E2101" span "`{name}`: type `{shown}` cannot be turned into {marker.upper}{advice}"
 	match contract
 		"_Num" -> ret wrong "E2101" span "`{name}` works with numbers, but this is `{shown}`"
@@ -475,34 +535,60 @@ fn is_tag s(p.Program):mut names(set<str>) all(list<shared<d.Fn>>) arg(CallArg) 
 	if (cx.lookup s name).is_none or !(binds_any all site)
 		ret true
 	// Both a variable and a tag; `play volume pan` with two variables can only mean their values.
-	if !((may_name names after) and (cx.lookup s (name_in after.value)).is_some)
+	if !((may_name names after) and (cx.lookup s (name_in after.value)).is_some) and !(is_in_place all arg site)
 		p.warn s:mut false "W1101" arg.value.span "`{name}` is a variable here, not a tag: its value became an argument. To use a tag, rename the variable"
 	ret false
 
-// Whether the field is one of the first ones, which got their values without names.
-fn is_in_order one(d.Fn) name(str) count(int) -> bool
-	for at, param:ref in one.params
-		if param.name == name
-			ret at < count
+// `vec2 x at.y`: with a value for every parameter, `x` stands in its own place.
+fn is_in_place all(list<shared<d.Fn>>) arg(CallArg) site(CallSite) -> bool
+	from 0
+	if site.receiver.is_some
+		from = 1
+	for at, one:ref in site.args
+		if one.value.span != arg.value.span
+			next
+		for target:ref in all
+			if target.params.len - from == site.args.len and (table.at target.params (at + from)).name == (name_in arg.value)
+				ret true
 	ret false
 
-fn check_tags all(list<shared<d.Fn>>) site(CallSite) -> result<unit, diag.Wrong>
+// The place of the parameter among the arguments; `from` is 1 when the first one is the value in front of the call.
+fn place_of one(d.Fn) name(str) from(int) -> int
+	for at, param:ref in one.params
+		if at >= from and param.name == name
+			ret at - from
+	ret -1
+
+fn check_tags s(p.Program):mut all(list<shared<d.Fn>>) site(CallSite) -> result<unit, diag.Wrong>
 	first(ref d.Fn) table.at all 0
 	for at, arg:ref in site.args
 		match arg.tag
 			some tag
-				if !first.isStd and first.makes.is_none
-					ret err (wrong "E1101" tag.span "`{site.name}` has no tags: its arguments are given in order")
 				if (tag_at site tag.name) != (some at)
 					ret err (wrong "E2001" tag.span "`{tag.name}` is already given in this call")
 			none -> pass
-	if first.makes.is_none
+	if first.isStd and first.makes.is_none
 		ret ok
+	from 0
+	if site.receiver.is_some
+		from = 1
+	// `box 4 h 3`: a name without its colon.
+	for at in 0..(site.args.len - 2)
+		arg(ref CallArg) table.at site.args at
+		name name_in arg.value
+		if arg.tag.is_some or name == "" or (place_of first name from) < 0
+			next
+		if (cx.lookup s name).is_none and (cx.find s:mut name).is_none
+			ret err (wrong "E1101" arg.value.span "the name of an argument has a colon: `{name}: …`")
+	count site.args.len - (count_tags site)
 	for arg:ref in site.args
 		match arg.tag
 			some tag
-				if is_in_order first tag.name (site.args.len - (count_tags site))
-					ret err (wrong "E2001" tag.span "field `{tag.name}` is already given by position in the line with {site.name}")
+				place place_of first tag.name from
+				if place >= 0 and place < count
+					if first.makes.is_some
+						ret err (wrong "E2001" tag.span "field `{tag.name}` is already given by position in the line with {site.name}")
+					ret err (wrong "E2001" tag.span "`{tag.name}` is already given by position in the call of `{site.name}`")
 			none -> pass
 	ret ok
 
@@ -511,7 +597,7 @@ fn choose s(p.Program):mut all(list<shared<d.Fn>>) site(CallSite):mut -> result<
 	span site.span
 	if first.isStd and !(cx.module_of s).isStd
 		read_tags s:mut all site:mut
-	check_tags:pass all site
+	check_tags:pass s:mut all site
 	bySafety(list<shared<d.Fn>>) []
 	for one:ref in all
 		// `-> result<int, Why>` tells of an error as well as `fn:safe` does.
@@ -530,7 +616,7 @@ fn choose s(p.Program):mut all(list<shared<d.Fn>>) site(CallSite):mut -> result<
 	// Several library functions share the name: the first one that fits is taken.
 	for at in 0..(site.args.len - 1)
 		arg(ref CallArg) table.at site.args at
-		if arg.it.is_some or (is_flexible arg.value)
+		if arg.it.is_some or (is_flexible s arg.value)
 			next
 		value arg.value clone
 		if (wants_fn byCount site at) and (paths.names_fn:pass s:mut value)
@@ -603,6 +689,11 @@ fn meant s(p.Program) all(list<shared<d.Fn>>) site(CallSite) lack(option<diag.Wr
 	if types has "?"
 		ret err (diag.quiet site.span)
 	for arg:ref in site.args
+		if (is_member arg.value)
+			if !(takes_fn all)
+				ret err (no_member arg.value)
+			break
+	for arg:ref in site.args
 		match arg.it
 			some it -> cx.reject_wrapped:pass s it "`{site.name}` needs the value itself"
 			none -> pass
@@ -610,6 +701,13 @@ fn meant s(p.Program) all(list<shared<d.Fn>>) site(CallSite) lack(option<diag.Wr
 	match lack:own
 		some found -> ret err found:own
 		none -> ret err (wrong "E2101" site.span "`{sign_of site.name}` does not accept these arguments: {types join ", "}")
+
+fn takes_fn all(list<shared<d.Fn>>) -> bool
+	for one:ref in all
+		for param:ref in one.params
+			if (t.is_fn param.type)
+				ret true
+	ret false
 
 // The operators of the types of the library are methods with names that nobody else can see.
 fn sign_of name(str) -> str
@@ -670,6 +768,9 @@ fn miscounted s(p.Program):mut one(d.Fn) site(CallSite) -> diag.Wrong
 	from 0
 	if site.receiver.is_some
 		from = 1
+	match (changed_inside s site)
+		some found -> ret found:own
+		none -> pass
 	max 0
 	min 0
 	names(list<str>) []
@@ -685,15 +786,80 @@ fn miscounted s(p.Program):mut one(d.Fn) site(CallSite) -> diag.Wrong
 	shape ""
 	if names.len > 0
 		shape = ": {site.name} {names join " "}"
+	for arg:ref in site.args
+		match arg.tag
+			some tag
+				if (place_of one tag.name from) >= 0
+					next
+				known(list<str>) []
+				for at in from..(one.params.len - 1)
+					known add ((table.at one.params at).name clone)
+				near closest.near_hint tag.name known ""
+				if near == ""
+					near = shape clone
+				ret wrong "E2001" tag.span "`{site.name}` has no argument `{tag.name}`{near}"
+			none -> pass
 	// Enough of them, or some by name: then the number says nothing, and the one that is missing does.
 	tags count_tags site
 	missing missing_in one site from
 	if missing != "" and (tags > 0 or site.args.len >= min)
 		ret wrong "E2101" site.span "`{site.name}`: `{missing}` is missing{shape}"
 	chain nested s:mut site max
+	if chain == ""
+		chain = method_inside s:mut site
 	if chain == "" and (is_chain s:mut site)
 		chain = "; `|` chains calls one after another: xs | map … | join …"
 	ret wrong "E2101" site.span "wrong number of arguments for `{site.name}`: expected {wanted}, found {site.args.len}{shape}{chain}"
+
+// `points add a with x: 5`: the copy is an argument, and `with` got into the ones of `add`.
+fn changed_inside s(p.Program) site(CallSite) -> option<diag.Wrong>
+	if (cx.lookup s "with").is_some
+		ret none
+	for at, arg:ref in site.args
+		if arg.tag.is_some or (name_in arg.value) != "with" or at + 1 == site.args.len
+			next
+		span arg.value.span
+		match (table.at site.args (at + 1)).tag
+			some field
+				if at > 0
+					more ""
+					if at > 1
+						more = "… "
+					copied paths.path_of (table.at site.args (at - 1)).value
+					ret some (wrong "E1101" span "a changed copy inside a call goes in parentheses: `{site.name} {more}({copied} with {field.name}: …)`")
+				more ""
+				if site.receiver.is_some
+					more = "… "
+				ret some (wrong "E1101" span "a call goes in parentheses before `with`: `({more}{site.name}) with {field.name}: …`")
+			none -> ret none
+	ret none
+
+// `show name clone`: the method belongs to the variable before it, and with it makes one argument.
+fn method_inside s(p.Program):mut site(CallSite) -> str
+	for at in 1..(site.args.len - 1)
+		method name_in (table.at site.args at).value
+		before name_in (table.at site.args (at - 1)).value
+		if method == "" or before == "" or (cx.lookup s method).is_some
+			next
+		match (cx.lookup s before)
+			some id
+				if id == cx.BROKEN
+					next
+				type t.deref_type (cx.local_type s id)
+				if !((solve.method_names s.facts:mut s.defs type) has method)
+					next
+				front ""
+				if site.receiver.is_some
+					front = "… "
+				more ""
+				if at > 1
+					more = "… "
+				rest ""
+				if at + 1 < site.args.len
+					rest = " …"
+				ret "; a nested call goes in parentheses: `{front}{site.name} {more}({before} {method}{rest})`"
+			none -> pass
+	ret ""
 
 // `xs map (…) join ", "`: the second call is taken for an argument of the first.
 fn is_chain s(p.Program):mut site(CallSite) -> bool
@@ -925,7 +1091,7 @@ fn is_late s(p.Program):mut one(d.Fn) item(Bound) site(CallSite) -> result<bool,
 	match item.arg
 		some at
 			value(ref ast.Expr) (table.at site.args at).value
-			if (is_flexible value)
+			if (is_flexible s value)
 				ret ok true
 			if (t.is_fn (table.at one.params item.param).type)
 				ret paths.names_fn s:mut value
@@ -1039,7 +1205,14 @@ fn pass_arg s(p.Program):mut one(d.Fn) item(Bound) at(int) subst(t.Subst) site(C
 					how = "expects `:{passing_name param.passing}`"
 				ret err (wrong "E1101" mark.span "{what} {how}, but the call says `:{mark.name}`")
 		none -> pass
+	if site.name == "remove" and (is_list_call site) and (t.is_int (t.deref_type it.type)) and !(t.is_number (t.deref_type slot.type))
+		ret err (wrong "E2101" it.span "`remove` takes out the item equal to its argument, and the items here are `{cx.show s (t.deref_type slot.type)}`: by position it is `remove_at:safe …`")
 	ret hand_over s:mut it:own slot what rechecks:mut
+
+fn is_list_call site(CallSite) -> bool
+	match site.receiver
+		some receiver -> ret t.is_adt (t.deref_type receiver.it.type) t.Lang.List
+		none -> ret false
 
 fn passing_name passing(d.Passing) -> str
 	match passing
@@ -1057,7 +1230,9 @@ fn hand_over s(p.Program):mut it(hir.Hir):own slot(Slot) what(str) rechecks(list
 				// Only a variable of one's own can be given away: not what is borrowed, nor a part of a value.
 				how "pass a copy"
 				match place.kind
-					hir.HirKind.Local _ -> how = "write the `:own` marker or pass a copy"
+					hir.HirKind.Local id
+						if !(cx.local_at s id).isTemp
+							how = "write the `:own` marker or pass a copy"
 					_ -> pass
 				ret err (wrong "E3001" span "{what} takes the value: {how} (`{cx.place_text s place} clone`)")
 			value cx.fit:pass s:mut it:own slot.type what
@@ -1072,6 +1247,7 @@ fn hand_over s(p.Program):mut it(hir.Hir):own slot(Slot) what(str) rechecks(list
 				ret ok (cx.look_at s:mut checked:own (some span))
 			ret limits.limited s value:own slot.limit what
 		d.Passing.Mut -> pass
+	place = cx.room_in s:mut it slot.type
 	if place.type != slot.type and !(t.is_error place.type)
 		ret err (cx.mismatch s:mut it slot.type what)
 	if isNamed and slot.mark != "mut"
@@ -1084,7 +1260,7 @@ fn hand_over s(p.Program):mut it(hir.Hir):own slot(Slot) what(str) rechecks(list
 			if !(t.is_within slot.limit own)
 				ret lend s:mut place:own limit rechecks:mut
 		none -> pass
-	ret cx.lend_mut s:mut it:own span
+	ret cx.lend_mut s:mut place:own span
 
 // Lends a place with a limit to somebody who does not know it.
 fn:pub lend s(p.Program):mut place(hir.Hir):own limit(shared<t.Limit>) rechecks(list<hir.Hir>):mut -> result<hir.Hir, diag.Wrong>
@@ -1138,9 +1314,32 @@ fn:pub call_method s(p.Program):mut site(CallSite):own nameSpan(diag.Span) -> re
 		site.receiver = some (Receiver (hir.copy receiver.it) (mark clone))
 		one choose:pass s:mut found site:mut
 		expect_only:pass s:mut one found site nameSpan
+		expect_use s:mut one place.type name nameSpan
 		site.receiver = some (Receiver place:own mark:own)
 		made call_chosen:pass s:mut one site:own (some receiver:own)
 		ret recheck s:mut one made:own
+
+// A module adds its methods for the whole program: a file without its `use` works only thanks to another file.
+fn expect_use s(p.Program):mut one(d.Fn) type(t.Type) name(str) span(diag.Span)
+	module cx.module_of s
+	home(ref d.Module) table.at s.defs.modules one.module
+	if module.isStd or module.writtenFor.is_some or !home.isStd
+		ret
+	kind ""
+	match type
+		t.Type.Int _ _ -> kind = "int"
+		_
+			if t.is_str type
+				kind = "str"
+	if (closest.module_of kind name) != (some (home.path clone))
+		ret
+	for _, id in module.scope
+		match (d.def_at s.defs id).kind
+			d.DefKind.Module used
+				if used == one.module
+					ret
+			_ -> pass
+	p.warn s:mut false "W2002" span "`{name}` comes from the module {home.path}, and only another file has `use {home.path}`: add this line here too, with `as …` if its name is taken"
 
 fn taken_receiver site(CallSite):mut -> Receiver
 	span site.span
@@ -1221,6 +1420,35 @@ fn habit_of kind(str) name(str) names(list<str>) -> str
 		ret "here it is `{added}` from {home}"
 	ret habits.method_advice name kind
 
+// Whether the value in an option or a result has this method: then it is only not opened yet.
+fn is_inside s(p.Program):mut type(t.Type) name(str) -> bool
+	if !(t.is_option type) and !(t.is_result type)
+		ret true
+	inner t.deref_type (t.arg_at type 0)
+	kind ""
+	match inner
+		t.Type.Int _ _ -> kind = "int"
+		t.Type.Float _ -> kind = "float"
+		t.Type.Bool -> kind = "bool"
+		t.Type.Adt _ _ _
+			if t.is_str inner
+				kind = "str"
+			elif t.is_adt inner t.Lang.Task
+				kind = "task"
+		_ -> ret true
+	names solve.method_names s.facts:mut s.defs inner
+	match (d.adt_of s.defs inner)
+		some adt
+			if !adt.isEnum
+				for field:ref in (table.at adt.variants 0).fields
+					names add (field.name clone)
+		none -> pass
+	if names has name
+		ret true
+	if (closest.module_of kind name).is_some or ((t.is_number inner) and (habits.is_of_math name))
+		ret true
+	ret (habit_of kind name names) != ""
+
 // The contract that a type parameter would need for this operation.
 fn contract_with s(p.Program) name(str) -> option<str>
 	module cx.module_of s
@@ -1241,11 +1469,23 @@ fn is_contract_with s(p.Program) id(int) name(str) -> bool
 			ret false
 		_ -> ret false
 
+fn hides_module s(p.Program) name(str) member(str) -> bool
+	match (cx.module_of s).scope.(name)
+		some id
+			match (d.def_at s.defs id).kind
+				d.DefKind.Module module
+					match (d.module_at s.defs module).scope.(member)
+						some found -> ret (d.def_at s.defs found).isPub
+						none -> ret false
+				_ -> ret false
+		none -> ret false
+
 fn no_method s(p.Program):mut receiver(hir.Hir) name(str) span(diag.Span) -> diag.Wrong
 	type t.deref_type receiver.type
-	match (cx.reject_wrapped s receiver "`{name}` needs the value itself")
-		err failed -> ret failed clone
-		_ -> pass
+	if (is_inside s:mut type name)
+		match (cx.reject_wrapped s receiver "`{name}` needs the value itself")
+			err failed -> ret failed clone
+			_ -> pass
 	if (t.is_param type)
 		match (contract_with s name)
 			some contract
@@ -1260,6 +1500,10 @@ fn no_method s(p.Program):mut receiver(hir.Hir) name(str) span(diag.Span) -> dia
 				kind = "str"
 			elif t.is_adt type t.Lang.Task
 				kind = "task"
+			elif t.is_option type
+				kind = "option"
+			elif t.is_result type
+				kind = "result"
 	match (closest.module_of kind name)
 		some added -> ret wrong "E2001" span "type `{cx.show s type}` gets `{name}` from the module {added}: add `use {added}`"
 		none -> pass
@@ -1274,6 +1518,15 @@ fn no_method s(p.Program):mut receiver(hir.Hir) name(str) span(diag.Span) -> dia
 					if field.isPub or isInside
 						seen add (field.name clone)
 		none -> pass
+	if (t.is_number type) and (habits.is_of_math name)
+		ret wrong "E2001" span "type `{cx.show s type}` has no `{name}`: it is a function of std/math, `math.{name} x`"
+	// `fn show deck(int)` in a file with `use deck`.
+	match receiver.kind
+		hir.HirKind.Local id
+			local(ref hir.Local) cx.local_at s id
+			if (hides_module s local.name name)
+				ret wrong "E2001" span "type `{cx.show s type}` has no `{name}`: `{local.name}` is the variable from line {local.span.line} here and hides the module `{local.name}`, so give it another name"
+		_ -> pass
 	habit habit_of kind name names
 	if habit != ""
 		ret wrong "E2001" span "type `{cx.show s type}` has no `{name}`: {habit}"
@@ -1298,7 +1551,7 @@ fn check_sql_text s(p.Program):mut text(option<shared<ast.Expr>>) -> result<unit
 						match part
 							ast.StrPart.Code inner span
 								place p.expr:pass s:mut inner none
-								if !(cx.is_named s (t.deref_type place.type) "sqlname")
+								if !(cx.is_named s.defs (t.deref_type place.type) "sqlname")
 									ret err (wrong "E2101" span "a value is pasted into the text of the query: build it with the marker, `q:sql \"… {{id}}\"`; `db.name:safe` gives a table or column name")
 							_ -> pass
 				_ -> pass

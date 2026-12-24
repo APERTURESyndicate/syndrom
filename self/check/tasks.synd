@@ -88,6 +88,164 @@ fn after made(list<hir.Hir>):own value(hir.Hir):own -> hir.Hir
 	span value.span
 	ret hir.make (hir.HirKind.Block made:own (some (shared value:own))) type:own span
 
+// `task work label.len`: an argument that only looks at what is outside is worked out before the task starts, so that the
+// task has the value and not a reference to `label`. What may wait or do something is left to the task.
+fn with_ready s(p.Program):mut frame(int) call(hir.Hir):own isParallel(bool) -> result<hir.Hir, diag.Wrong>
+	args(list<hir.Hir>) []
+	match call.kind
+		hir.HirKind.Call _ _ given -> args = given clone
+		hir.HirKind.Invoke _ given -> args = given clone
+		_ -> ret ok call:own
+	made(list<hir.Hir>) []
+	isMoved false
+	for arg:ref in args
+		match (ready:pass s:mut frame arg isParallel)
+			some better
+				made add better:own
+				isMoved = true
+			none -> made add (hir.copy arg)
+	if !isMoved
+		ret ok call:own
+	kind(hir.HirKind) hir.HirKind.Unit
+	match call.kind
+		hir.HirKind.Call callee typeArgs _ -> kind = hir.HirKind.Call callee (typeArgs clone) made:own
+		hir.HirKind.Invoke callee _ -> kind = hir.HirKind.Invoke (callee clone) made:own
+		_ -> pass
+	done hir.make kind:own (call.type clone) call.span
+	used free_in s done
+	handles handles_of s frame
+	left(list<hir.Capture>) []
+	for capture in (table.at s.cx.frames frame).captures
+		isKept used has capture.inner
+		for one:ref in handles
+			if one.inner == capture.inner and one.local != capture.inner
+				isKept = true
+		if isKept
+			left add capture
+	here table.edit s.cx.frames:mut frame
+	here.captures = left:own
+	ret ok done:own
+
+fn free_in s(p.Program) it(hir.Hir) -> map<int, diag.Span>
+	frames(list<hir.Frame>) []
+	for frame:ref in s.cx.frames
+		frames add (hir.Frame frame.parent (frame.captures clone))
+	ret hir.free_locals it frames
+
+// None for an argument that stays as it is.
+fn ready s(p.Program):mut frame(int) arg(hir.Hir) isParallel(bool) -> result<option<hir.Hir>, diag.Wrong>
+	isLent false
+	value hir.copy arg
+	match arg.kind
+		hir.HirKind.Ref place isMut _
+			match place.kind
+				hir.HirKind.Temp inside
+					if !isMut
+						isLent = true
+						value = hir.copy inside
+				_ -> pass
+		_ -> pass
+	type value.type clone
+	span value.span
+	if (t.is_ref type) or (t.is_never type) or (solve.shows_refs s.facts:mut s.defs type) or (solve.hides_loans s.facts:mut s.defs type)
+		ret ok none
+	if isParallel and !(cx.has s:mut type "send")
+		ret ok none
+	captures (table.at s.cx.frames frame).captures clone
+	free free_in s value
+	first -1
+	for id, _ in free
+		mode mode_of captures id
+		match mode
+			none -> ret ok none
+			some one
+				if one == hir.CaptureMode.Own
+					ret ok none
+				if first < 0 and (one == hir.CaptureMode.Ref or (one == hir.CaptureMode.Copy and (t.is_ref (cx.local_type s id))))
+					first = id
+	if first < 0 or !(is_quiet s value)
+		ret ok none
+	// The value has been made for the inside of the task: it finds there what the task would have.
+	for capture in captures
+		if !(free has capture.inner) or (is_let s frame capture.inner)
+			next
+		read cx.read_local s:mut capture.outer span
+		if (t.is_ref (cx.local_type s capture.inner))
+			seen cx.borrow:pass s:mut read:own false
+			cx.add_handle s:mut frame (p.Handle capture.outer capture.inner capture.inner (shared seen:own) none)
+		else
+			copied cx.take:pass s:mut read:own
+			cx.add_handle s:mut frame (p.Handle capture.outer capture.inner capture.inner (shared copied:own) none)
+	name (cx.local_at s first).name clone
+	if (cx.is_copy s:mut type)
+		local cx.hidden s:mut name (type clone) span
+		inner cx.hidden_in s:mut name (type clone) span frame
+		cx.add_handle s:mut frame (p.Handle local local inner (shared value:own) none)
+		cx.add_capture s:mut frame (hir.Capture local inner hir.CaptureMode.Copy span)
+		read cx.read_local s:mut inner span
+		if isLent
+			ret ok (some (cx.borrow:pass s:mut read:own false))
+		ret ok (some (cx.take:pass s:mut read:own))
+	held cx.lang_type s "option" [(type clone)]
+	local cx.hidden s:mut name (held clone) span
+	inner cx.hidden_in s:mut name (held clone) span frame
+	real cx.hidden_in s:mut name (type clone) span frame
+	made hir.make (hir.HirKind.Make 0 [value:own]) held:own span
+	cx.add_handle s:mut frame (p.Handle real local inner (shared made:own) (some real))
+	cx.add_capture s:mut frame (hir.Capture local inner hir.CaptureMode.Own span)
+	read cx.read_local s:mut real span
+	if isLent
+		ret ok (some (cx.borrow:pass s:mut read:own false))
+	ret ok (some (hir.make (hir.HirKind.Move (shared read:own)) type:own span))
+
+fn mode_of captures(list<hir.Capture>) id(int) -> option<hir.CaptureMode>
+	for capture in captures
+		if capture.inner == id
+			ret some capture.mode
+	ret none
+
+fn is_let s(p.Program) frame(int) id(int) -> bool
+	for one:ref in (handles_of s frame)
+		if one.local == id
+			ret true
+	ret false
+
+// Parts of the library that only work out values.
+PLAIN_MODULES(list<str>):const [
+	"std/core/_derive", "std/core/_intrinsics", "std/core/_names", "std/core/_traits", "std/core/_words", "std/core/array",
+	"std/core/float", "std/core/list", "std/core/map", "std/core/num", "std/core/result", "std/core/str", "std/math", "std/text",
+]
+
+// Whether nobody can tell when the value is worked out: it waits for nothing and changes nothing. A task cannot change
+// what is outside it, so a reference that allows changes is to something of its own here.
+fn is_quiet s(p.Program) it(hir.Hir) -> bool
+	match it.kind
+		hir.HirKind.Call callee _ _
+			target d.fn_at s.defs callee
+			module d.module_at s.defs target.module
+			if !module.isStd or !(PLAIN_MODULES has module.path)
+				ret false
+			for param:ref in target.params
+				if (t.is_fn (t.deref_type param.passed))
+					ret false
+		hir.HirKind.Invoke _ _ -> ret false
+		hir.HirKind.FnValue _ _ -> ret false
+		hir.HirKind.Closure _ _ _ -> ret false
+		hir.HirKind.Dyn _ -> ret false
+		hir.HirKind.Assign _ _ -> ret false
+		hir.HirKind.Unpack _ _ -> ret false
+		hir.HirKind.Loop _ -> ret false
+		hir.HirKind.Label _ _ -> ret false
+		hir.HirKind.Leave _ _ -> ret false
+		hir.HirKind.Ret _ -> ret false
+		hir.HirKind.Defer _ -> ret false
+		hir.HirKind.Trap _ -> ret false
+		_ -> pass
+	for child:ref in (hir.children_of it)
+		if !(is_quiet s child)
+			ret false
+	ret true
+
 // The copies of channels and the like that the task gets are made before it starts.
 fn with_handles s(p.Program) frame(int) value(hir.Hir):own -> hir.Hir
 	made(list<hir.Hir>) []
@@ -135,7 +293,8 @@ fn:pub task_expr s(p.Program):mut markers(list<ast.Marker>) call(ast.Expr) span(
 	aside cx.enter_frame s:mut (p.plain_owner "task") asked:own (some [])
 	got(result<hir.Hir, diag.Wrong>) settled s:mut call
 	frame cx.leave_frame s:mut aside:own
-	body with_given:pass s:mut frame got:pass
+	ready_ with_ready:pass s:mut frame got:pass isParallel
+	body with_given:pass s:mut frame ready_:own
 	type body.type clone
 	if (t.is_error type)
 		ret err (diag.quiet span)
@@ -581,7 +740,7 @@ fn:pub await_expr s(p.Program):mut job(shared<ast.Expr>) timeout(option<shared<a
 	if !(t.is_adt type t.Lang.Task)
 		ret err (wrong "E2101" job.span "`await` waits for a task (`job task …`), but this is `{cx.show s type}`: an ordinary call runs to the end anyway")
 	made t.arg_at type 0
-	given [(cx.take:pass s:mut place:own)]
+	given [(cx.take:pass s:mut place:own true)]
 	hook "_await"
 	match timeout
 		some time

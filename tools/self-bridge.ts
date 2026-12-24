@@ -38,7 +38,7 @@ function answer(): object {
       const { tests, warnings, program } = checkProgram(file, { ...siteOf(file), isTest, isProfiled, isHot });
       return {
         warnings: warnings.map(shapeOf),
-        tests: tests.map(({ title, isIsolated, span }, at) => ({ title, isIsolated, file: span.file, line: span.line, at })),
+        tests: tests.map(({ title, isIsolated, isTried, span }, at) => ({ title, isIsolated, isTried, file: span.file, line: span.line, at })),
         places: program.profilePlaces.map(({ name, isFn, span }) => ({ name, isFn, file: span.file, line: span.line })),
       };
     }

@@ -18,6 +18,8 @@ enum:pub:copy:json Tag
 
 struct:pub:json Layout
 	size(int):pub
+	// Up to where there is anything in the value; what follows only fills it up to its alignment.
+	used(int):pub
 	align(int):pub
 	// Offsets of the fields, by variant; a structure and a tuple have one.
 	variants(list<list<int>>):pub
@@ -116,7 +118,7 @@ fn scalar_of defs(d.Defs) type(t.Type) layout(Layout) -> option<str>
 		none -> ret none
 
 fn one_number ll(str) size(int) niche(option<int>) -> Layout
-	ret Layout size size [[]] Tag.None niche (some [(Piece 0 (ll clone) size)]) none
+	ret Layout size size size [[]] Tag.None niche (some [(Piece 0 (ll clone) size)]) none
 
 fn compute layouts(Layouts):mut defs(d.Defs) type(t.Type) -> Layout
 	match type
@@ -125,12 +127,12 @@ fn compute layouts(Layouts):mut defs(d.Defs) type(t.Type) -> Layout
 		t.Type.Bool -> ret one_number "i8" 1 none
 		t.Type.Ptr _ -> ret one_number "ptr" 8 none
 		t.Type.Ref _ _ -> ret one_number "ptr" 8 (some 0)
-		t.Type.Unit -> ret Layout 0 1 [[]] Tag.None none (some []) none
-		t.Type.Never -> ret Layout 0 1 [[]] Tag.None none (some []) none
+		t.Type.Unit -> ret Layout 0 0 1 [[]] Tag.None none (some []) none
+		t.Type.Never -> ret Layout 0 0 1 [[]] Tag.None none (some []) none
 		// The code, what is captured, and what releases it.
-		t.Type.Fn _ _ -> ret Layout 24 8 [[]] Tag.None (some 0) none none
+		t.Type.Fn _ _ -> ret Layout 24 24 8 [[]] Tag.None (some 0) none none
 		// The value and the table of its operations.
-		t.Type.Dyn _ _ -> ret Layout 16 8 [[]] Tag.None (some 0) (some [(Piece 0 "ptr" 8), (Piece 8 "ptr" 8)]) none
+		t.Type.Dyn _ _ -> ret Layout 16 16 8 [[]] Tag.None (some 0) (some [(Piece 0 "ptr" 8), (Piece 8 "ptr" 8)]) none
 		t.Type.Tuple items -> ret of_struct (all_of layouts:mut defs items) none
 		t.Type.Array item size
 			match (count_of size)
@@ -175,7 +177,10 @@ fn is_never_null lang(t.Lang) -> bool
 
 fn of_array layouts(Layouts):mut defs(d.Defs) item(t.Type) count(int) -> Layout
 	one of layouts:mut defs item
-	made Layout (one.size * count) one.align [[]] Tag.None none none none
+	used 0
+	if count > 0
+		used = one.size * (count - 1) + one.used
+	made Layout (one.size * count) used one.align [[]] Tag.None none none none
 	match one.pieces
 		some pieces
 			if pieces.len * count <= MOST
@@ -207,7 +212,7 @@ fn of_struct parts(list<shared<Layout>>) adt(option<ref d.Adt>) -> Layout
 	pieces(option<list<Piece>>) none
 	if !isPacked
 		pieces = pieces_of parts placed.offsets
-	ret Layout size align [(placed.offsets clone)] Tag.None niche pieces none
+	ret Layout size placed.used align [(placed.offsets clone)] Tag.None niche pieces none
 
 fn niche_in parts(list<shared<Layout>>) offsets(list<int>) -> option<int>
 	for at, part:ref in parts
@@ -232,13 +237,15 @@ fn of_enum layouts(Layouts):mut defs(d.Defs) type(t.Type) adt(d.Adt) -> Layout
 		width = 2
 	align width max (adt.align or 1)
 	end width
+	used width
 	offsets(list<list<int>>) []
 	for parts:ref in variants
 		placed place parts width isC false
 		align = align max placed.align
 		end = end max placed.end
+		used = used max placed.used
 		offsets add [(placed.offsets clone)]
-	made Layout (round_up end align) align [] (Tag.Number 0 width) none none none
+	made Layout (round_up end align) used align [] (Tag.Number 0 width) none none none
 	match (shared_pieces variants offsets)
 		some payload
 			if payload.len < MOST
@@ -270,7 +277,7 @@ fn niched variants(list<list<shared<Layout>>>) -> option<Layout>
 			offsets [nothing, (placed.offsets clone)]
 			if empty == 1
 				offsets reverse
-			ret some (Layout size placed.align offsets (Tag.Niche niche empty) none pieces none)
+			ret some (Layout size placed.used placed.align offsets (Tag.Niche niche empty) none pieces none)
 		none -> ret none
 
 fn is_bare parts(list<shared<Layout>>) -> bool
@@ -319,6 +326,7 @@ struct Placed
 	offsets(list<int>)
 	align(int)
 	end(int)
+	used(int)
 
 // The biggest alignment goes first, so that no gaps are left; `start` bytes are taken by the tag. After a tag the small
 // ones come first: they fill the gap behind it.
@@ -335,6 +343,7 @@ fn place parts(list<shared<Layout>>) start(int) isOrdered(bool) isPacked(bool) -
 			order add (part.align, at)
 	order sort
 	end start
+	used start
 	align 1
 	for one in order
 		part table.at parts one.1
@@ -344,5 +353,7 @@ fn place parts(list<shared<Layout>>) start(int) isOrdered(bool) isPacked(bool) -
 		align = align max mine
 		end = round_up end mine
 		table.put offsets:mut one.1 end
+		if part.used > 0
+			used = end + part.used
 		end += part.size
-	ret Placed offsets align end
+	ret Placed offsets align end used

@@ -202,6 +202,8 @@ describe("directives", () => {
     expect(words(tokens("a !has b"))[1]).toBe("op !has");
     expect(words(tokens("!has"))[0]).toBe("op !has");
     expect(words(tokens("a !hash")).slice(1, 3)).toEqual(["op !", "id hash"]);
+    expect(words(tokens("a !in b"))[1]).toBe("op !in");
+    expect(words(tokens("a !inner")).slice(1, 3)).toEqual(["op !", "id inner"]);
   });
 });
 

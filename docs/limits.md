@@ -16,11 +16,14 @@ Whatever is missing either answers with the error `E6001` at build time or is na
   - Dozens of lambdas that capture each other's mutable lists of references take a long time to check: 60 of them in one function, about half a minute.
 - A lambda with `capture […:mut]` called again before it has returned stops the program: this is not ruled out statically.
 - A function that was given a bounded field through `:mut` works with a copy of that field.
+- The stack is 8 MB for the program and 1 MB for a task, and there is no way to ask for more. A debug build takes several times more of it than a release one. When it is over, the program stops with `trap: stack overflow`: count the depth yourself if a stranger's data decides it, in a parser for example.
+- Modules cannot `use` each other in a circle.
+- `undo` returns values and nothing else: files, the network and what has been printed stay as they are.
 - A `struct` without fields. `exit` from `drop`, from your own `cmp` under `sort`, and with `--hot` ends the program at once, without `defer`.
 
 ## Systems
 
-- macOS arm64: programs are built and checked by their contents, but have never run on a real Mac. The [guide](std-guide.md) says how to check.
+- macOS arm64: the tests of the language and of the library pass on a real Mac with macOS 15. There is no ready compiler for a Mac: programs for it are built on Windows or Linux with `--target macos-arm64`.
 - `std/audio`, `std/gpu`, `std/ui` are Windows only. Tasks, the network and files are not available on WebAssembly.
 - Hot reload works on Windows and Linux.
 - Programs for Windows are not signed: Defender now and then takes a fresh `.exe` for a virus (`Bearfoos.A!ml`) and deletes it. Signing cures this.
@@ -39,6 +42,7 @@ Whatever is missing either answers with the error `E6001` at build time or is na
 - A `trap` in a route (overflow, out of bounds, division by zero) stops the whole server, not one request.
 - TLS does not ask whether a certificate has been revoked.
 - A password that a function took as a parameter is no longer told apart from ordinary text by the log: `:secret` exists for variables and fields, not for parameters.
+- SYNX text has no form for some values, so `to_text`, `save_synx` and `append_synxl` answer with an error and never write less than they were given. They are: a text that has an empty line, ends with a line break or has spaces before one; a list inside a list; an empty record in a list; an item of a list of strings with a line break, ` #` or ` //` in it. Put the inner list or the text into a field of a struct, and keep texts with paragraphs as JSON or in a database.
 - A `:secret` field is hidden in printing and in the log, and `append_synxl` and `synx.to_text` write `[SECRET]` instead of it, but `to_json` writes the value itself: there is no other way to send it.
 - The sandbox, `std/crypto`, TLS, the server and the memory safety of the compiler have had a review apart from the writing of the code, and what it found is fixed. There has been no external audit by people: without one, do not trust it with hostile code or with money.
 

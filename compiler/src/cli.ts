@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, parse, relative } from "node:path";
+import { basename, dirname, join, parse, relative, resolve } from "node:path";
 import { complaint, defaultOut, helpFor, isPlanned, readArgs, UsageError, version, type Command, type Common } from "./args.ts";
 import { DiagError, diagToJson, renderDiag, type Diag } from "./diag.ts";
 import { buildExe, buildProfiled } from "./driver/build.ts";
@@ -16,7 +16,7 @@ import { docPage } from "./doc/html.ts";
 import type { ModuleDoc } from "./doc/collect.ts";
 import { documentFile, documentLibrary, documentProgram, documentStd } from "./doc/library.ts";
 import { showDoc, showModules } from "./doc/text.ts";
-import { runFmt } from "./fmt/command.ts";
+import { listPath, runFmt } from "./fmt/command.ts";
 import { lintPaths } from "./lint/command.ts";
 import { runTests, type TestResult } from "./driver/test.ts";
 import { add, fetchLocked, install, lock, remove } from "./packages/commands.ts";
@@ -157,6 +157,12 @@ function profileProgram(target: Target, command: Command & { kind: "profile" }, 
   });
 }
 
+// Files of the project itself with tests in them, wherever they lie.
+function filesWithTests(root: string): string[] {
+  const own = listPath(root, [".synd"]).filter((file) => /^test(?::isolated)? "/m.test(readFileSync(file, "utf8")));
+  return own.filter((file) => findProjectRoot(dirname(file)) === resolve(root)).map((file) => relative(process.cwd(), file));
+}
+
 async function testAll(target: Target, command: Command & { kind: "test" }, warnings: Warnings): Promise<number> {
   expectHost(target);
   const files = [target.file];
@@ -171,10 +177,16 @@ async function testAll(target: Target, command: Command & { kind: "test" }, warn
   };
   const known = new Set<string>();
   const results: TestResult[] = [];
-  for (const file of files) {
-    results.push(...(await runTests(file, { ...target, ...command, warn: warnings.add, onResult }, known)));
+  const read = new Set<string>();
+  const run = async (file: string): Promise<void> => {
+    const onFile = (name: string): void => void read.add(resolve(name));
+    results.push(...(await runTests(file, { ...target, ...command, warn: warnings.add, onResult, onFile }, known)));
     warnings.expectNone();
-  }
+  };
+  for (const file of files) await run(file);
+  // Nothing uses these files, so the entry has not led to them.
+  const others = target.project && command.file === undefined ? filesWithTests(target.project.root) : [];
+  for (const file of others) if (!read.has(resolve(file))) await run(file);
   const failed = results.filter((result) => !result.isOk).length;
   if (results.length === 0) console.log(command.filter ? `there are no tests with \`${command.filter}\` in their name` : "there are no tests");
   else console.log(`\npassed: ${results.length - failed}, failed: ${failed}`);
@@ -250,7 +262,7 @@ async function doc({ subject, out }: Command & { kind: "doc" }): Promise<number>
   }
   if (subject !== undefined && out === undefined) {
     const found = existsSync(subject) && subject.endsWith(".synd") ? documentFile(subject) : documentLibrary(subject, hostSystem);
-    if (!found) throw new Refusal(`there is no file, module or type \`${subject}\`: write \`std/fs\`, \`list\` or a path to a .synd file`);
+    if (!found) throw new Refusal(`there is no file, module or type \`${subject}\`: write \`std/fs\`, \`list\`, \`core\` or a path to a .synd file`);
     process.stdout.write(cleanLines(showDoc(found)));
     return 0;
   }

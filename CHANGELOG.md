@@ -2,6 +2,54 @@
 
 To add an entry: put a new section above the others with the heading `## 1.0.1 — 2027-01-15` (version, dash, ISO date). Write what changes for people who use the language, one line per change, grouped under Language, Library, Tools, Platforms, Packages and Known limits. Start a line with **Breaking** if old code stops building, and say what to write instead. The site shows this file, so the text above the first version is not published.
 
+## 1.0.1 — 2026-12-24
+
+Shorter code, clearer errors, faster programs. Everything that built with 1.0.0 still builds.
+
+### Language
+
+- A variable for one block: `:time 5` is freed and forgotten where its block ends, and it may repeat a name from outside.
+- `if :hero team.0`, `elif :hero …` and `while :job jobs.pop` run the branch when there is a value and give it a name.
+- `undo hero, shop.stock` puts back what you named when the block under it fails.
+- `match` gives a value: `kind match day`. Variants with one answer go together: `6, 7 -> "weekend"`.
+- `team sort_by .hp`, `names map .len` and `pairs map .0` instead of a lambda that only takes a field or calls a method.
+- `"{price:.2}"` writes two digits after the point.
+- Arguments of your own functions can be named: `damage 10 crit: true`.
+- `hero with hp: 40` makes a copy where only the named fields differ.
+- `age in 18..65`, `word !in list`, and `for n in 0..100 step 10`.
+- `test "name" hp(int)<0..100>` tries 200 sets of values, the ends of the bounds first, and shows the ones that fail.
+- `<T:Json>` and `<T:Synx>` are bounds that your own generic functions can use.
+
+### Library
+
+- `checked_rem` for whole numbers.
+- `gpu.key_down`, `gpu.mouse_down` and `gpu.mouse` inside a handler answer for the moment of its event.
+- A program that takes in `std/zip` before its first JSON type builds again: it stopped with an empty error.
+- An archive on a disk that does not tell upper and lower case apart no longer packs itself.
+
+### Speed
+
+- A debug build runs 12 to 25 % faster, and recursion in it goes 1.6 times deeper.
+- The time of a release build no longer grows by the square of the length of a function: one that writes out 2000 pairs builds in 2 seconds instead of 22.
+- Lists, trees and words made of many small pieces are built 1.5 to 6 times faster. The memory of small pieces stays with the program until it ends.
+- Searching in a long text, reading a file by lines, starting thousands of tasks and base64 are 2 to 3.5 times faster.
+
+### Tools
+
+- Error messages name what is nearby: the module you forgot to `use`, the module next to yours, the bound that is missing, the method you probably meant.
+- A circle of modules is shown as a circle: who uses whom.
+- A file that uses the methods of a module without its `use` line gets a warning (W2002): it built only because another file had that line.
+- `synd test` runs every test of the project, also in the files that nothing uses. They were skipped without a word.
+- `synd lint` finds a `task` that the end of its function would cut off (W8009).
+- The VS Code extension colors the new words, and Enter after `undo` indents.
+- `synd doc core` lists everything that needs no `use`, and `synd doc int` tells about numbers.
+- The guide covers `cli` blocks, SYNX files, `select`, `every`, `atomic` and `mutex`.
+
+### Platforms
+
+- Programs for Windows have 8 MB of stack instead of 1 MB.
+- Tests now run on a real Mac.
+
 ## 1.0.0 — 2026-12-24
 
 The first public release of Syndrom: a compiled language for programs that take in other people's data and code. The compiler is written in Syndrom and builds itself.

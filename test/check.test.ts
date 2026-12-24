@@ -279,9 +279,16 @@ describe("modules", () => {
     expect(codes("use lib/none.synd\nmain\n\tpass\n")).toEqual(["E2001"]);
   });
 
-  test("modules in a cycle", () => {
-    const { diags } = checkSource("use a.synd\nmain\n\tpass\n", { "a.synd": "use b.synd\n", "b.synd": "use a.synd\n" });
-    expect(diags.map(({ code, message }) => [code, message.includes("in a cycle")])).toEqual([["E2001", true]]);
+  test("modules in a cycle: every one of them is named", () => {
+    const { diags } = checkSource("use a.synd\nmain\n\tpass\n", { "a.synd": "use b.synd\n", "b.synd": "use c.synd\n", "c.synd": "use a.synd\n" });
+    expect(diags.map(({ code, message }) => [code, message])).toEqual([["E2001", "modules use each other in a cycle: a -> b -> c -> a"]]);
+  });
+
+  test("a module next to the file that nobody brought in", () => {
+    const others = { "render/mesh.synd": "fn:pub empty -> int\n\tret 0\n", "parts.synd": "fn:pub empty -> int\n\tret 0\n" };
+    const said = (text: string) => checkSource(text, others).diags[0]?.message;
+    expect(said("main\n\tprint parts.empty\n")).toBe("unknown name `parts`; if it is the module next to this file, `use parts` brings it in");
+    expect(said("main\n\tprint mesh.empty\n")).toBe("unknown name `mesh`");
   });
 });
 

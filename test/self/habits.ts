@@ -25,8 +25,12 @@ export const inside: Habit[] = [
   ["try\n\t\tprint 1", "on_fail"],
   ["def f\n\t\tprint 1", "`fn` in Syndrom"],
   ["switch a\n\t\t1 -> print 1", "match"],
-  ["match a\n\t\t1, 2 -> print 1\n\t\t_ -> pass", "a branch has one pattern"],
-  ["x a in xs", "xs has x"],
+  ["match a\n\t\t1 | 2 -> print 1\n\t\t_ -> pass", "separated by commas"],
+  ["match a\n\t\t1 or 2 -> print 1\n\t\t_ -> pass", "separated by commas"],
+  ["print match a\n\t\t_ -> 1", "only on the right side of a line"],
+  ["if :b = xs.0\n\t\tprint b", "written without `=`"],
+  ["for :i in 0..3\n\t\tprint i", "it has no colon"],
+  ["x a in 5", "looks into a list"],
   ["x a is 1", "=="],
   ["x not a", "`!`"],
   ['print f"{a}"', "no letter is needed before a string"],
@@ -81,7 +85,7 @@ export const outside: Habit[] = [
   ["class Foo\n\tname str", "struct"],
   ["interface Foo\n\tfn a", "trait"],
   ["const X = 5", "X:const 5"],
-  ["use std/random", "rand 1..6"],
+  ["use std/random", "rand (1..6)"],
   ["use std/http", "std/net"],
   ["struct A\n\tx: int", "x(int)"],
   ["fn f(a int)\n\tprint a", "fn f a(int)"],
@@ -112,7 +116,7 @@ export const outside: Habit[] = [
 
 // Whole programs, where the advice depends on what is declared.
 const whole: [code: string, advice: string][] = [
-  ["struct Item\n\tprice(float)\n\nmain\n\txs [Item 1.5]\n\txs sort_by price\n\tprint xs.len\n", "fn x(Item) => x.price"],
+  ["struct Item\n\tprice(float)\n\nmain\n\txs [Item 1.5]\n\txs sort_by price\n\tprint xs.len\n", "written with a dot: `.price`"],
   ["struct Item\n\tprice(float)\n\nmain\n\txs [Item 1.5]\n\txs sort_by <price>\n\tprint xs.len\n", "use a lambda: `fn x(Item)"],
   ["struct P\n\tx(int)\n\ty(int)\n\nmain\n\ta P 1 2\n\tb P a.x+a.y a.y\n\tprint b.x\n", "(a.x + a.y)"],
   ["enum Token\n\tNumber\n\tSign\n\nmain\n\tall [Token.Number, Token.Sign]\n\tprint all\n", "enum:debug Token"],

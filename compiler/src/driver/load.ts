@@ -57,8 +57,19 @@ function refuseTasks(tokens: Token[]): void {
 
 const isStart = (before: Token | undefined): boolean => !before || ["nl", "indent", "dedent"].includes(before.kind);
 
+// `use render/mesh` for every other source file in the folder of this one.
+function besideOf(file: string, home: Home): string[] {
+  const folder = dirname(file);
+  const from = relative(home.root, folder).replaceAll("\\", "/");
+  if (from.startsWith("..") || isAbsolute(from)) return [];
+  const names = readdirSync(folder).filter((name) => name.endsWith(".synd") && name !== basename(file));
+  return names.sort().map((name) => `${from === "" ? "" : `${from}/`}${name.replace(/\.synd$/, "")}`);
+}
+
 class Loader {
   private readonly loaded: Module[] = [];
+  // The files that are being read now, by the order in which one asks for the next.
+  private readonly opening: string[] = [];
   // Modules by the file behind them: one file may be named by several paths.
   private readonly known = new Map<string, Module | "busy" | "broken">();
   private readonly diags: Diag[] = [];
@@ -84,6 +95,8 @@ class Loader {
     const source = readSource(entry);
     const module = this.parse(file.replace(/^.*\//, "").replace(/\.synd$/, ""), file, source, false);
     if (module) this.homes.set(module, home);
+    if (module) module.beside = besideOf(entry, home);
+    this.opening.push(entry);
     if (module) this.follow(module);
     if (module) this.addLog(module, source);
     if (this.known.has("std/i18n")) this.addLocales();
@@ -121,6 +134,8 @@ class Loader {
   }
 
   private std(path: string): Module | undefined {
+    // One of the parts that std/json needs uses std/json itself. It has to begin, or it would find the module half read.
+    if (path === "std/json" && !this.known.has(path)) for (const file of dataFiles) this.std(file);
     const known = this.known.get(path);
     if (known) return typeof known === "string" ? undefined : known;
     const source = this.files[path];
@@ -234,7 +249,11 @@ class Loader {
     expectSameLetters(path, file, home, span);
     const key = keyOf(file);
     const known = this.known.get(key);
-    if (known === "busy") fail("E2001", span, `modules use each other in a cycle: ${path}`);
+    if (known === "busy") {
+      const circle = this.opening.slice(this.opening.findIndex((one) => keyOf(one) === key));
+      const shownPath = (one: string): string => relative(home.root, one).replaceAll("\\", "/").replace(/\.synd$/, "");
+      fail("E2001", span, `modules use each other in a cycle: ${[...circle, file].map(shownPath).join(" -> ")}`);
+    }
     if (known) return known === "broken" ? undefined : known;
     this.known.set(key, "busy");
     const shown = file.replaceAll("\\", "/");
@@ -245,11 +264,14 @@ class Loader {
     if (!module) this.known.set(key, "broken");
     if (!module) return undefined;
     this.homes.set(module, home);
+    module.beside = besideOf(file, home);
     if (module.ast.mainSpan) this.attempt(() => fail("E1101", module.ast.mainSpan ?? span, "`main` is only allowed in the main file"));
     // The statements of a script that another file uses would never run, and nobody would learn of it.
     const idle = module.ast.isScript ? module.ast.main.find((stmt) => !isConstDecl(stmt)) : undefined;
     if (idle) this.attempt(() => fail("E1101", idle.span, "code outside of functions only runs in the main file: move it into a function"));
+    this.opening.push(file);
     this.follow(module);
+    this.opening.pop();
     this.addLog(module, source ?? "");
     this.known.set(key, module);
     this.loaded.push(module);
@@ -287,7 +309,7 @@ const dataFiles = new Set(
 );
 // The calls to the system that one module needs are read together with it.
 const isSystemPart = (path: string): boolean =>
-  /^std\/core\/(_http$|_hot$|_net$|_sha$|_aes$|_mix$|_vorbis$|_wav$|_sqlite$|_ui_|_wasm(?:_run)?$|_os_(?!time$|task$|port$|profile$))/.test(path);
+  /^std\/core\/(_http$|_hot$|_net$|_sha$|_aes$|_mix$|_vorbis$|_wav$|_sqlite$|_tries$|_ui_|_wasm(?:_run)?$|_os_(?!time$|task$|port$|profile$))/.test(path);
 export const moreParts: Record<string, string[]> = {
   "std/fs": ["_os_watch"],
   "std/net": ["_net", "_os_tls", "_http"],
@@ -305,8 +327,8 @@ export const moreParts: Record<string, string[]> = {
 const dataWords = /json|synx|:debug|:export\b/i;
 // The structures that a program reads rows of a database into.
 const rowTypes = /\b(?:query|one)<(?:\w+\.)*(\w+)>/g;
-// `num_re:regex raw "…"`, `q:sql "…"` and `format_float ms 3` work without `use`.
-const markerModules: [RegExp, string][] = [[/:regex\b/, "std/regex"], [/:sql\b/, "std/db"], [/\bformat_float\b/, "std/text"]];
+// `num_re:regex raw "…"`, `q:sql "…"` `format_float ms 3` and `{ms:.3}` work without `use`.
+const markerModules: [RegExp, string][] = [[/:regex\b/, "std/regex"], [/:sql\b/, "std/db"], [/\bformat_float\b|:\.\d/, "std/text"], [/^test\b.*\(/m, `${corePrefix}_tries`]];
 const taskWords = /\b(task|await|select|every|chan|mutex)\b|\.watch\b/;
 
 const plannedModules = new Set(

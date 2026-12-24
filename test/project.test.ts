@@ -30,6 +30,10 @@ beforeAll(() => {
   put("app/src/main.synd", "use pkg/geo", "use src/tax", "main", "\tprint (geo.area 3 4)", "\tprint (tax.of 200 10)", "\tfor a in args", "\t\tprint a");
   put("app/src/tax.synd", "fn:pub of sum(int) rate(int) -> int", "\tret sum * rate / 100", 'test "tax"', "\tassert (of 200 10) == 20");
   put("app/tests/more.synd", "use src/tax", 'test "separate file"', "\tassert (tax.of 100 5) == 5");
+  // Nothing uses the first of these files, and the second belongs to another project.
+  put("app/src/alone/round.synd", "use src/tax", 'test "a file that nothing uses"', "\tassert (tax.of 10 10) == 1");
+  put("app/other/project.synx", "project", '  name "other"', '  entry "main.synd"');
+  put("app/other/main.synd", 'test "of another project"', "\tassert false");
 });
 afterAll(() => removeFolder(dir));
 
@@ -40,6 +44,21 @@ describe.concurrent("project", () => {
       expect(await synd("app", "run", "--", "one", "two words")).toEqual({ exit: 0, stdout: "12\n20\none\ntwo words\n", stderr: "" });
       // From a folder inside the project the paths still start at its root.
       expect((await synd("app/src", "run")).stdout).toBe("12\n20\n");
+    },
+    caseTimeoutMs,
+  );
+
+  test(
+    "W2002: methods of a module that only another file brings in, told once for a file",
+    async () => {
+      put("lines/main.synd", "use words", "use std/text", "main", '\tprint (words.first "one two")', '\tprint ("ab" pad_left 4)');
+      put("lines/words.synd", "fn:pub first s(str) -> int", "\tgap (s index_of \" \") or 0", "\tret gap + s.words.len");
+      const { exit, stdout, stderr } = await synd("lines", "run", "main.synd");
+      expect({ exit, stdout, warnings: stderr.match(/\S+: warning\[W\d+\]: `\w+` comes from the module \S+,/g) }).toEqual({
+        exit: 0,
+        stdout: "5\n  ab\n",
+        warnings: ["words.synd:2:9: warning[W2002]: `index_of` comes from the module std/text,"],
+      });
     },
     caseTimeoutMs,
   );
@@ -57,10 +76,10 @@ describe.concurrent("project", () => {
   );
 
   test(
-    "test: the tests of modules, packages and the tests folder, each once",
+    "test: the tests of modules, packages, the tests folder and files that nothing uses, each once",
     async () => {
       const run = await synd("app", "test");
-      expect(run.stdout.replace(/ \(\d+ ms\)/g, "")).toBe("ok   area\nok   tax\nok   separate file\n\npassed: 3, failed: 0\n");
+      expect(run.stdout.replace(/ \(\d+ ms\)/g, "")).toBe("ok   area\nok   tax\nok   separate file\nok   a file that nothing uses\n\npassed: 4, failed: 0\n");
       expect(run.exit).toBe(0);
       const one = await synd("app", "test", "--filter", "TAX");
       expect(one.stdout).toContain("passed: 1,");
@@ -90,6 +109,24 @@ describe.concurrent("project", () => {
         "FAIL sum\n     a.synd:1\n     before\n     trap: assertion failed at a.synd:3:2\nok   folder\nFAIL error\n     a.synd:8\n     trap: error: `x` is not int at a.synd:9:4\n\npassed: 1, failed: 2\n",
       );
       expect(await Bun.file(join(dir, "bad/x.txt")).exists()).toBe(false);
+    },
+    caseTimeoutMs,
+  );
+
+  test(
+    "test: values that a test makes itself",
+    async () => {
+      const lines = ['test "small" n(int)<1..9> isOn(bool)', "\tassert n in 1..9 and (isOn or !isOn)", 'test "sum" a(int)<0..100> b(int)<0..50>', '\tprint "{a} {b}"', "\tassert a + b < 150"];
+      put("tries/a.synd", ...lines, 'test "text" of(str) kind(str)<enum: one, two>', "\tassert kind != of", "\tassert of != \"\\n\"");
+      const shown = async (...more: string[]): Promise<string> => (await synd("tries", "test", "a.synd", ...more)).stdout.replace(/ \(\d+ ms\)/g, "");
+      const wanted = [
+        "ok   small",
+        "FAIL sum\n     a.synd:3\n     with a: 100, b: 50\n     100 50\n     trap: assertion failed at a.synd:5:2",
+        'FAIL text\n     a.synd:6\n     with of: "\\n", kind: "one"\n     trap: assertion failed at a.synd:8:2',
+        "\npassed: 1, failed: 2\n",
+      ].join("\n");
+      // The same values every time, whatever the build is.
+      expect(await Promise.all([shown(), shown("--release")])).toEqual([wanted, wanted]);
     },
     caseTimeoutMs,
   );

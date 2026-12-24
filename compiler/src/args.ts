@@ -33,7 +33,7 @@ export const usage = `usage:
 without a file, the project is used: the nearest folder with project.synx
 for all commands: --deny-warnings, --diagnostic-format text|json`;
 
-export const version = "synd 1.0.0";
+export const version = "synd 1.0.1";
 
 // The lines about one command; nothing when there is no such command.
 function usageOf(command: string): string {

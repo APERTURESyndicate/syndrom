@@ -52,7 +52,7 @@ afterAll(() => process.chdir(previousCwd));
 // Files, tasks, the network, processes: a page has none of them. Whatever is missing here must not get lost unseen.
 const withoutTests = new Set(["core `a file is written and read`"]);
 const without = {
-  run: "atomic atomic-assign audio-limit chan-send-recv closure-again-task every every-task exit-tasks fs-watch-gone guard-cut limit-cut limit-text-cut mutex select-fair sql-marker task-await task-cancel-defer task-deadlock task-failed task-give task-parallel tasks-in-task ui-covered ui-same-key ui-spec",
+  run: "any-format atomic atomic-assign audio-limit blocks-between-threads chan-send-recv closure-again-task every every-task exit-tasks fs-watch-gone guard-cut json-after-zip limit-cut limit-text-cut mutex select-fair sql-marker task-arguments task-await task-cancel-defer task-deadlock task-failed task-give task-parallel tasks-in-task temporary-task ui-covered ui-same-key ui-spec",
   std: "audio db db-fake db-pool derive fs fs-tasks fs-watch gpu gpu-buffer gpu-errors gpu-loop gpu-shader http https i18n-locale io log net proc proc-tasks server synx ui ui-draw ui-edge ui-keys ui-look ui-text websocket zip",
 };
 

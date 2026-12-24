@@ -11,6 +11,7 @@ import { readStaticSynx } from "../compiler/src/driver/synx.ts";
 import { findSystem, systems } from "../compiler/src/system.ts";
 import { commandLines, compareArgs, compareInspect, compareModules, compareOutputs, compareShapes, exe, linkBySelf, linkByTs, root, type Job } from "../tools/self-driver.ts";
 import { buildSelf } from "../tools/self-check.ts";
+import { isWindows } from "./host.ts";
 import { parseExpect } from "./expect.ts";
 import { hasLinux, linuxPath, linuxShell } from "./wsl.ts";
 
@@ -149,6 +150,9 @@ test("projects and packages: the module table and the errors", () => {
     put(`${name}/src/main.synd`, "main", "\tpass");
     for (const [path, text] of Object.entries(files)) put(`${name}/${path}`, ...text);
   }
+  put("circle/project.synx", ...manifest("circle"));
+  put("circle/src/main.synd", "use src/shop", "main", "\tpass");
+  for (const [name, next] of [["shop", "price"], ["price", "limits"], ["limits", "shop"]]) put(`circle/src/${name}.synd`, `use src/${next}`);
   put("alone/a.synd", "use b", "use sub/c", "main", "\tpass");
   put("alone/b.synd", "use sub/c.synd", "use ./b2", "use B2 as big");
   put("alone/b2.synd", "a 1");
@@ -156,7 +160,7 @@ test("projects and packages: the module table and the errors", () => {
   writeFileSync(join(folder, "alone/bom.synd"), "\ufeffuse b\r\nmain\r\n\tpass\r\n");
   writeFileSync(join(folder, "alone/bytes.synd"), Buffer.from([0x61, 0xff, 0x0a]));
   writeFileSync(join(folder, "alone/uses.synd"), "use bytes\nuse bytes as c\n");
-  const paths = [...["app", "geo", ...wrong.map(([name]) => name)].map((name) => (name === "geo" ? "geo/src/lib.synd" : `${name}/src/main.synd`)), ...["a", "b", "bom", "bytes", "uses", "none"].map((name) => `alone/${name}.synd`)];
+  const paths = [...["app", "geo", "circle", ...wrong.map(([name]) => name)].map((name) => (name === "geo" ? "geo/src/lib.synd" : `${name}/src/main.synd`)), ...["a", "b", "bom", "bytes", "uses", "none"].map((name) => `alone/${name}.synd`)];
   const lines = ["windows-x64", "linux-x64", "wasm", "wasm-plugin"].flatMap((system) => paths.map((path) => `${system} ${folder}/${path}`));
   lines.push(`windows-x64 ${folder}/alone`);
   expect(compareModules(lines, "projects")).toEqual([]);
@@ -312,8 +316,17 @@ test("code for the driver, types for .d.ts and data about variables", () => {
     ]),
   ).toEqual([]);
   expect(compareShapes(exports)).toEqual([]);
-  const programs = sources("conformance/run").filter((_, at) => at % 5 === 0);
+  // Windows and sound are not there on other systems.
+  const isHere = (file: string): boolean => isWindows || !/^use std\/(?:gpu|ui|audio)$/m.test(readFileSync(file, "utf8"));
+  const programs = sources("conformance/run").filter((file, at) => at % 5 === 0 && isHere(file));
   expect(compareInspect([...programs, "conformance/std/regex.synd"])).toEqual([]);
+}, caseTimeoutMs);
+
+test("a chain of 600 branches is as deep as it is long, and the compiler gets through it", () => {
+  const branches = Array.from({ length: 600 }, (_, at) => `\telif asked == ${at}\n\t\tprint ${at * 2}`);
+  put("long-elif.synd", "main", "\tasked args.len + 450", "\tif asked == -1", "\t\tprint 0", ...branches, "\telse", "\t\tprint -1");
+  const { exitCode, stdout, stderr } = Bun.spawnSync([exe, "run", `${folder}/long-elif.synd`], { cwd: root });
+  expect([exitCode, `${stdout}`.trim(), `${stderr}`]).toEqual([0, "900", ""]);
 }, caseTimeoutMs);
 
 test("the whole command line: the same output, errors and exit codes", async () => {
@@ -326,6 +339,8 @@ test("the whole command line: the same output, errors and exit codes", async () 
     "moved.synd": ["fn eat xs(list<int>):own", "\tprint xs.len", "main", "\txs [1]", "\teat xs:own", "\tprint xs"],
     "tests.synd": ['test "right"', "\tassert 1 + 1 == 2", 'test "wrong"', "\tassert 1 == 2", 'test:isolated "in its own folder"', "\tpass"],
     "nothing.synd": ["fn f", "\tpass"],
+    "beside.synd": ["main", "\tprint parts.empty"],
+    "parts.synd": ["fn:pub empty -> int", "\tret 0"],
   };
   mkdirSync(dir, { recursive: true });
   for (const [name, lines] of Object.entries(files)) writeFileSync(join(dir, name), `${lines.join("\n")}\n`);
@@ -338,6 +353,8 @@ test("the whole command line: the same output, errors and exit codes", async () 
     ["check", "wrong.synd", "--diagnostic-format", "json"],
     ["check", "moved.synd"],
     ["check", "none.synd"],
+    ["check", "beside.synd"],
+    ["check", `${root}/${dir}/beside.synd`],
     ["check"],
     ["run", "exit.synd", "--", "two words", ""],
     ["run", "nothing.synd"],

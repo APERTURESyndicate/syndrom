@@ -1,6 +1,7 @@
 import { DiagError, type Span } from "../diag.ts";
 import type * as ast from "../parse/ast.ts";
 import { fail } from "../parse/cursor.ts";
+import { isOfNumber } from "../habits.ts";
 import { closestName, isAddedBy } from "./closest-name.ts";
 import type { Const, Def, Module } from "./defs.ts";
 import type { Solver } from "./solve.ts";
@@ -87,9 +88,10 @@ export class Names {
 
   // The declaration that `a.b` names inside another module.
   // `math.vec2` for `vec2`: what a connected module has is named together with it.
-  elsewhere(module: Module, name: string): string | undefined {
+  elsewhere(module: Module, name: string, kind?: Def["kind"]): string | undefined {
     for (const [known, def] of module.scope) {
-      if (def.kind === "module" && !name.startsWith("_") && def.module.scope.get(name)?.isPub) return `${known}.${name}`;
+      const own = def.kind === "module" && !name.startsWith("_") ? def.module.scope.get(name) : undefined;
+      if (own?.isPub && (!kind || own.kind === kind)) return `${known}.${name}`;
     }
     return undefined;
   }
@@ -104,7 +106,7 @@ export class Names {
       fail("E6001", name.span, `\`${name.name}\` from ${module.path} is needed before the file is read: write the number itself in type bounds for now`);
     }
     if (!def || (def.kind === "module" && !module.data)) {
-      if (isAddedBy(module.path, name.name)) fail("E2001", name.span, `\`${name.name}\` is a method and goes after the value: \`x.${name.name}\``);
+      if (isAddedBy(module.path, name.name) || (module.path === "std/math" && isOfNumber(name.name))) fail("E2001", name.span, `\`${name.name}\` is a method and goes after the value: \`x.${name.name}\``);
       const near = closestName(name.name, [...module.scope.keys()].filter((known) => !isInside(known)));
       fail("E2001", name.span, `the module ${module.path} has no \`${name.name}\`${near ? `; did you mean \`${near}\`?` : module.isStd ? `; \`synd doc ${module.path}\` shows what it has` : ""}`);
     }
@@ -203,7 +205,10 @@ export class Names {
       this.expectArgs(expr, 1);
       const [arg] = expr.args;
       if (arg?.kind !== "type") fail("E2101", expr.span, "`dyn<…>` expects a contract");
-      return dynOf(this.traitRef(arg.type, scope));
+      const contract = this.traitRef(arg.type, scope);
+      const { lang, name: title } = contract.trait;
+      if (lang === "json" || lang === "synx") fail("E2101", arg.type.span, `\`${title}\` has no functions of its own, so it is only a bound: \`<T:${title}>\``);
+      return dynOf(contract);
     }
     const args = expr.args.map((arg) => this.typeArg(arg, scope));
     if (name === "tuple") return tupleOf(args);

@@ -348,8 +348,58 @@ describe("blocks", () => {
     ]);
   });
 
+  test("match: several patterns of one branch", () => {
+    expect(main("match x\n\t1, 2 if a -> pass\n\tA.B, A.C _ -> pass\n\t_ -> pass")).toEqual([
+      "match x [1, 2 if a { pass } | A.B, (A.C _) { pass } | _ { pass }]",
+    ]);
+  });
+
+  test("match with a value", () => {
+    expect(main('word match n\n\t1 -> "a"\n\t_ -> ret 5')).toEqual(["line word init=(match n [1 { expr 'a' } | _ { ret 5 }]) call=!E1101@6"]);
+    expect(main("x(int):const match n\n\t_ -> 1")).toEqual(["decl x(int):const (match n [_ { expr 1 }])"]);
+    expect(main("x += match n\n\t_ -> match m\n\t\t_ -> 1")).toEqual(["x += (match n [_ { expr (match m [_ { expr 1 }]) }])"]);
+    expect(main("ret match (a b)\n\t_ -> 1")).toEqual(["ret (match (a b) [_ { expr 1 }])"]);
+    for (const src of ["x match n", "x match n\n\t1\n\t\t5", "x match n\n\t1 -> pass", "x match n\n\t1 -> 5\n\ton_fail e\n\t\tpass"]) {
+      expect([src, codes(`!script\n${src}`)]).toEqual([src, ["E1101"]]);
+    }
+  });
+
+  test("temporary variables and conditions with a name", () => {
+    expect(main("if a\n\t:t 5\n\t:u(int)<0..9>:clamp 5\n\t:v(list<int>)\n\t:w:words [a]")).toEqual([
+      "if a { temp t 5; temp u(int)<0..9>:clamp 5; temp v(list<int>); temp w:words [a] }",
+    ]);
+    expect(main("if :a xs.0\n\tpass\nelif :b (f x)\n\tpass\nelse\n\tpass")).toEqual(["if :a xs.0 { pass } elif :b (f x) { pass } else { pass }"]);
+    expect(main("while :a xs.pop\n\tpass")).toEqual(["while :a xs.pop { pass }"]);
+    for (const src of ["if a\n\t:t = 5", "if a\n\t: t 5 6 =", "if a\n\t:5", "if :a\n\tpass", "if :a = b\n\tpass", "for :a in b\n\tpass"]) {
+      expect([src, codes(`!script\n${src}`)]).toEqual([src, ["E1101"]]);
+    }
+    expect(codes(":a 5")).toEqual(["E1101"]);
+  });
+
+  test("a test that makes its own values", () => {
+    expect(items('test "a" hp(int)<0..9> name(str)\n\tpass')).toEqual(["test 'a' hp(int)<0..9> name(str) { pass }"]);
+    for (const src of ['test "a" hp\n\tpass', 'test hp(int) "a"\n\tpass', 'test "a" (int)\n\tpass']) expect([src, codes(src)]).toEqual([src, ["E1101"]]);
+  });
+
+  test("a loop with a step", () => {
+    expect(main("for i in 0..n step 10\n\tpass")).toEqual(["for i in (.. 0 n) step 10 { pass }"]);
+    expect(main("for i in 0..step step step - 1\n\tpass")).toEqual(["for i in (.. 0 step) step (- step 1) { pass }"]);
+    expect(main("for i in (0..9).reverse step 2\n\tpass")).toEqual(["for i in (.. 0 9).reverse step 2 { pass }"]);
+    expect(main("for x in xs step 2\n\tpass")).toEqual(["for x in (xs step 2) { pass }"]);
+    for (const src of ["for i in 0..9 step\n\tpass", "for i in (0..9 step 2)\n\tpass"]) {
+      expect([src, codes(`!script\n${src}`)]).toEqual([src, ["E1101"]]);
+    }
+  });
+
+  test("`undo` with a block; without a block it is an ordinary name", () => {
+    expect(main("undo hero, shop.stock\n\tpass")).toEqual(["undo hero, shop.stock { pass }"]);
+    expect(main("undo 5")[0]).toStartWith("line undo init=5");
+    expect(main("undo(Hero)\n\tname 5")[0]).toStartWith("decl undo(Hero)");
+    for (const src of ["undo a b\n\tpass", "undo a,\n\tpass"]) expect([src, codes(`!script\n${src}`)]).toEqual([src, ["E1101"]]);
+  });
+
   test("match: errors", () => {
-    for (const arm of ["-> pass", "a ->", "a if -> pass", "a", "if a -> pass"]) {
+    for (const arm of ["1, -> pass", "1 | 2 -> pass", "1 or 2 -> pass", "-> pass", "a ->", "a if -> pass", "a", "if a -> pass"]) {
       expect([arm, codes(`!script\nmatch x\n\t${arm}`)]).toEqual([arm, ["E1101"]]);
     }
     expect(codes("!script\nmatch x")).toEqual(["E1101"]);

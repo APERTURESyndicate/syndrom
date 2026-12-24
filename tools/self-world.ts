@@ -200,6 +200,7 @@ export class World {
         rows: [...(module.rows ?? [])],
         isScript: module.ast.isScript,
         shared: module.shared && { names: scope(module.shared.names), by: module.shared.use && this.defs.of(module.shared.use) },
+        beside: [...(module.beside ?? [])],
       })),
       loaded: program.modules.length,
       defs,
@@ -421,13 +422,13 @@ export class World {
     }
   }
 
-  private layout(type: Type, { size, align, variants, tag, niche, pieces }: Layout): Shape {
+  private layout(type: Type, { size, used, align, variants, tag, niche, pieces }: Layout): Shape {
     const tagShape = (): Shape => {
       if (tag.kind === "none") return "None";
       if (tag.kind === "number") return make("Number", { offset: tag.offset, size: Number(tag.ll.slice(1)) / 8 });
       return make("Niche", { offset: tag.offset, empty: tag.empty });
     };
-    return { size, align, variants, tag: tagShape(), niche, pieces, scalar: new Layouts().scalar(type) };
+    return { size, used, align, variants, tag: tagShape(), niche, pieces, scalar: new Layouts().scalar(type) };
   }
 
   private static(data: StaticData): number {
@@ -457,6 +458,8 @@ export class World {
           return make("Range", { min: wide(value.min), max: wide(value.max) });
         case "variant":
           return make("Variant", { variant: value.variant, fields: value.fields.map(pattern) });
+        case "either":
+          return make("Either", { patterns: value.patterns.map(pattern) });
       }
     };
     const arm = ({ pattern: value, guard, body: inside, span }: Arm): Shape => ({
@@ -562,6 +565,7 @@ export class World {
         isWritten: local.isWritten,
         frame: frames.has(local.frame) ? frames.of(local.frame) : 0,
         isSecret: local.isSecret ?? false,
+        isTemp: local.isTemp ?? false,
         known: maybe(local.known),
         range: local.range && { min: wide(local.range.min), max: wide(local.range.max) },
       })),
