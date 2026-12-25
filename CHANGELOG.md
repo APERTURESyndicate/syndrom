@@ -2,6 +2,82 @@
 
 To add an entry: put a new section above the others with the heading `## 1.0.1 — 2027-01-15` (version, dash, ISO date). Write what changes for people who use the language, one line per change, grouped under Language, Library, Tools, Platforms, Packages and Known limits. Start a line with **Breaking** if old code stops building, and say what to write instead. The site shows this file, so the text above the first version is not published.
 
+## 1.1.0 — 2026-12-25
+
+Servers that outlive a mistake in one request, deeper recursion, builds and loops that take a part of the time, and many holes closed. Two things ask for a look at old code: a file needs its own `use` line for the methods of a module, and code that could read freed memory no longer builds.
+
+### Language
+
+- A stack overflow names the function that used the stack up: `trap: stack overflow in parse_value at json.synd:40:4`.
+- The stack is 64 MB for the program instead of 8, and 8 MB for a task instead of 1: recursion goes eight times deeper. Memory is taken only as the stack grows.
+- A `task` or an `every` that the end of its function cuts off is a warning of every build (W8009); before, only `synd lint` said so.
+- **Breaking.** A file that calls the methods of a module without its own `use` line does not build (E2002). It was a warning: such a file built only as long as another file had the line. The error says which line to add.
+- `assert` takes a message after a comma: `assert left <= hp, "{left} of {hp} left"`. The message is made only when the condition does not hold.
+- A function of your own can say that it does not come back: `fn die why(str) -> never`. It ends an `on_fail`, a branch and an `or`, as `exit` does.
+- A value can be chosen in place: `color cream if isOwned else dim`. Only the chosen side is worked out, and whoever only reads the result leaves both values where they are.
+- After `or` you can leave instead of giving a value: `job jobs.pop or break`, `name names.0 or next`, `user (find id) or ret 404 "no such user"`, `n text.to_int or fail "not a number"`.
+- `result<int>` is short for `result<int, Error>`; an error of your own is still written out.
+- `%=`, also for a counter shared by tasks.
+
+### Library
+
+- A `trap` in a route (overflow, division by zero, an index out of bounds, a failed `assert`) ends that request with a 500 and a line in the log; the other requests and the server go on. In a chat over WebSocket it closes that one connection with the code 1011. A program without `server` is built as before.
+- `retain` keeps a part of a list, a map or a set in place: `ages retain (fn _name(str):ref age(int):ref => age >= 18)`.
+
+### Packages
+
+- `language "1.0"` in `project.synx` means Syndrom 1.0 or any later 1.x, so packages made for 1.0 go on building. A package that needs more says so: `language "1.0.1"`.
+
+### Speed
+
+- Loops that go through lists by index run faster: adding one list to another takes a third of the time it took, blurring a picture 40 %, multiplying matrices two thirds. Every index is still checked.
+- `zip.gzip` takes 40 % of the time, for a file that is as small as before.
+- A number becomes text up to a quarter faster.
+- A large program is built in parts on several processors at once. With `--release` an app of 3,500 lines takes 1.8 seconds instead of 5.5, and one of 1,300 lines 1.1 instead of 2.4. Without it a build takes 13 to 25 % less time.
+- After a small change only the parts of a program that are different are compiled again: with `--release` the next build of an app of 3,500 lines takes 1.5 seconds instead of 2.1, and one without a change half a second. What clang has made stays in `~/.synd/objects` for a week, 512 MB of it at most.
+
+### Fixed
+
+- **Security.** On Windows a certificate could name an address, and the program went there before it knew whether to trust anybody: a stranger chose the address and held the program for up to 22 seconds. Now nobody is asked. A server that leaves out the certificate in the middle of its chain is refused, as it is on Linux.
+- **Security.** Messages of TLS with nothing in them, such as endless news about new keys, no longer hold a server up nor get past the time limit of a connection: after a few of them in a row the connection is closed.
+- **Security.** The compiler let a list be changed or freed while a reference into it was still read by a `match` with four or more numbers, and the program read freed memory. Such a program is now an error, as it was with fewer numbers.
+- **Security.** Reading SYNXL one record at a time went on after a wrong `!fields` line with the fields from before it and wrote past the end of a block of memory. Now the records after such a line are errors.
+- **Security.** A database connection and its transaction, held by two tasks, spoke to PostgreSQL at the same time and ended the program with a crash. Now the second one waits until the first has its answer.
+- **Security.** `fs.remove_all` on Windows could empty a folder outside of the one it was given: when somebody put a junction on its way while it ran, and also without that when a name that ends with a dot or a space stood beside a junction of the same name. Everything is now deleted through folders that are held open.
+- **Security.** `gpu.on_error` took a function that looks at the variables of its caller and went on calling it after they were gone. Such a function is now an error (E3002): write `fn capture [name:own] …`.
+- **Security.** `fn capture [x:mut]` could change what may only be read, and `fn capture [x:own]` inside another function took the same value again at every call. Both let a program read freed memory and are now errors (E3002, E3001).
+- **Security.** The compiler did not follow a `:mut` reference that a function from elsewhere lets out inside of another one, nor a value whose `Drop` looks through references when a generic function puts it away in a function or a `dyn`. Such programs could read freed memory and are now errors (E3002).
+- **Security.** `match o:mut` with `some x:mut` changed a value behind a reference that only looks at it. Now that is an error (E3002).
+- **Security.** When the condition of a `match` arm changed the index of the matched element, the arm took its names from another element than the one that had fitted. Now the element is chosen once.
+- **Security.** `synx.parse_tool` gave back the name of the tool as a look at memory that had already been freed.
+- Code that goes thousands of levels deep is an ordinary error with its place (E1101) and no longer ends the compiler or the language server: an expression, a type, blocks and strings inside one another go no more than 1000 levels deep.
+- `project.synx` takes a `description |` with two lines that begin with the same word.
+- `count = 1` works for a parameter `count(atomic<int>):ref`, as `count += 1` does.
+- `for i in (low..0).reverse step n` ended after 0 when `low` was the lowest number of its type.
+- `zip.unpack` refuses an archive whose Zip64 record names a place far outside of it; the program ended with a trap.
+- An address with a very long server name in foreign letters is refused at once; before, it kept a processor busy for a time that grew with the square of its length.
+- The error of a request that did not get a connection in time no longer shows the question of its address, where a token may stand.
+- A file of SYNXL whose bytes are no UTF-8 is an error, as a file of SYNX is; before, they became a text with a broken letter at its end.
+- A SYNXB file of a few kilobytes could keep the reader busy for hours: the paths of its records have a limit now.
+- The rules of an `!active` SYNX document no longer take memory that grows with the square of its size: eighty kilobytes of it asked for gigabytes.
+- A regular expression with `(?i)` and thousands of ranges in one class no longer takes gigabytes to compile.
+- A program with `task:parallel` that ended by a trap or by `exit` while another thread was printing could lose a part of the output or write it twice.
+- `held flag lock` followed by `held = true` is no longer called a variable that is never read.
+- An operation that only some types have, called on a `T` that may be any type, is explained; the error advised to write the same word again.
+- `synd add path:../mine` says where a folder of your own is written.
+- A `NaN` read from SYNXB or a database into a field with a limit, such as `ratio(float)<0..1>`, ended the program inside of a `:safe` reading. Now it is an error like any other value outside of the limit; `:clamp` takes the lower edge.
+- `append_synxl` did not see a line of fields with a tab after `!fields`, and the record came back with its values under other names.
+- The longest possible time limit of a process ended the program with an integer overflow.
+- Formatting a `.synx` file with Windows line ends and comments in the editor added an empty mark to every line, once more each time.
+- A text of an absurd length in a constant, such as `"a" repeat 9223372036854775807`, ended the compiler and the language server. Now it is an error (E4001).
+- `child.poll` and `child.wait` gave 0 instead of the exit code after `child.result`.
+- `conn.finish` of a TLS connection that another task closes meanwhile no longer uses the closed socket.
+- `synd run --hot` took a new version of a function whose result looks at another parameter than before. Now it asks for a restart.
+- A function that returns a reference to a number with a limit, such as `-> int<0..3>:ref<a>`, did not build.
+- Thousands of misspelled names in one file are reported several times faster.
+- `free net.listen "127.0.0.1" 0` named the word `free` as the mistake; now it names the argument that is wrong.
+- The last screen of the installer names the command that works: `synd --version`.
+
 ## 1.0.1 — 2026-12-24
 
 Shorter code, clearer errors, faster programs. Everything that built with 1.0.0 still builds.

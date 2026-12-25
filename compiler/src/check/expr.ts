@@ -67,6 +67,13 @@ export abstract class Exprs extends Plugins {
   abstract constValue(value: Const): Hir;
   abstract taskExpr(expr: ast.ExprOf<"task">): Hir;
   abstract matchValue(expr: ast.ExprOf<"match">, want: Type | undefined): Hir;
+  abstract choice(expr: ast.ExprOf<"choice">, want: Type | undefined, isHint?: boolean): Hir;
+  abstract leaving(expr: ast.ExprOf<"leave">): Hir;
+
+  // One side of an operator: the type of the other one is a hint for literals, not a demand, `tint * (0.5 if isDim else 1.0)`.
+  hinted(expr: ast.Expr, want: Type | undefined): Hir {
+    return expr.kind === "choice" ? this.choice(expr, want, true) : this.expr(expr, want);
+  }
   abstract awaitExpr(expr: ast.ExprOf<"await">): Hir;
   abstract sqlLiteral(expr: ast.ExprOf<"str">): Hir;
   // `fn:shader` named by the processor: the shader with its parameters.
@@ -172,6 +179,10 @@ export abstract class Exprs extends Plugins {
         return this.pipe(expr);
       case "match":
         return this.matchValue(expr, want);
+      case "leave":
+        return this.leaving(expr);
+      case "choice":
+        return this.choice(expr, want);
       case "await":
         return this.awaitExpr(expr);
       case "task":
@@ -1068,7 +1079,7 @@ export abstract class Exprs extends Plugins {
     const known = shape && !hasPart(shape.ret, (part) => part.kind === "error") ? shape.ret : undefined;
     const isBlock = Array.isArray(expr.body);
     const ret = declared ?? known ?? (isBlock ? unitType : undefined);
-    const owner: Owner = { name: "lambda", ok: ret ?? unitType, ret: ret ?? unitType, isSafe: false, isMain: false };
+    const owner: Owner = { name: "lambda", ok: ret ?? unitType, ret: ret ?? unitType, isSafe: false, isMain: false, isValue: !Array.isArray(expr.body) };
     const { result, frame } = this.inFrame(owner, asked, () => {
       const prologue: Hir[] = [];
       // What is written in `capture` goes into the closure even if the body does not name it.
@@ -1125,7 +1136,7 @@ export abstract class Exprs extends Plugins {
     if (wanted?.kind !== "fn" || !param || wanted.params.length !== 1) {
       fail("E1101", span, "a condition in `<…>` only goes after `filter`, `find` and similar operations");
     }
-    const owner: Owner = { name: "the filter", ok: boolType, ret: boolType, isSafe: false, isMain: false };
+    const owner: Owner = { name: "the filter", ok: boolType, ret: boolType, isSafe: false, isMain: false, isValue: true };
     const { result, frame } = this.inFrame(owner, new Map(), () => {
       const element = this.hidden("x", param, span);
       this.scopes.at(-1)?.set("x", element);
@@ -1146,7 +1157,7 @@ export abstract class Exprs extends Plugins {
     const [param] = wanted?.kind === "fn" ? wanted.params : [];
     if (wanted?.kind !== "fn" || !param || wanted.params.length !== 1) this.failMember(expr);
     const known = hasPart(wanted.ret, (part) => part.kind === "error") ? undefined : wanted.ret;
-    const owner: Owner = { name: `\`${text}\``, ok: known ?? unitType, ret: known ?? unitType, isSafe: false, isMain: false };
+    const owner: Owner = { name: `\`${text}\``, ok: known ?? unitType, ret: known ?? unitType, isSafe: false, isMain: false, isValue: true };
     const { result, frame } = this.inFrame(owner, new Map(), () => {
       const element = this.hidden("", param, span);
       this.scopes.at(-1)?.set("", element);
@@ -1193,7 +1204,7 @@ export abstract class Exprs extends Plugins {
   private unary(expr: ast.ExprOf<"unary">, want: Type | undefined): Hir {
     const { op, span } = expr;
     if (op === "!") return { kind: "not", arg: this.condition(expr.arg, "the operand of `!`"), type: boolType, span };
-    const place = this.bare(this.expr(expr.arg, want));
+    const place = this.bare(this.hinted(expr.arg, want));
     const { type } = place;
     if (type.kind === "error") failQuietly();
     if (type.kind === "adt" && this.methodsNamed(type, "_neg")) {
@@ -1218,12 +1229,12 @@ export abstract class Exprs extends Plugins {
     const { left, right } = expr;
     const isLeftFree = isFlexible(left);
     if (isLeftFree && !isFlexible(right)) {
-      const second = this.bare(this.expr(right, want));
-      return [this.bare(this.expr(left, second.type)), second];
+      const second = this.bare(this.hinted(right, want));
+      return [this.bare(this.hinted(left, second.type)), second];
     }
     const wish = isLeftFree ? (want ?? (hasFloat(left) || hasFloat(right) ? floatType : undefined)) : want;
-    const first = this.bare(this.expr(left, wish));
-    return [first, this.bare(this.expr(right, first.type))];
+    const first = this.bare(this.hinted(left, wish));
+    return [first, this.bare(this.hinted(right, first.type))];
   }
 
   // Brings two numbers to the wider of their types.
@@ -1288,7 +1299,7 @@ export abstract class Exprs extends Plugins {
     const lead = sides.find((side) => !isFlexible(side));
     const known = lead && this.bare(this.expr(lead));
     const wish = known?.type ?? (sides.some(hasFloat) ? floatType : undefined);
-    const [left, low, high] = sides.map((side) => (side === lead && known ? known : this.bare(this.expr(side, wish)))) as [Hir, Hir, Hir];
+    const [left, low, high] = sides.map((side) => (side === lead && known ? known : this.bare(this.hinted(side, wish)))) as [Hir, Hir, Hir];
     for (const side of [left, low, high]) {
       if (side.type.kind === "error") failQuietly();
       if (this.isNumeric(side.type)) continue;
@@ -1450,6 +1461,10 @@ export abstract class Exprs extends Plugins {
       if (type !== boolType) {
         fail("E2101", left.span, `the left side of \`or\` is a bool, option or result, but this is \`${showType(type)}\``);
       }
+      if (expr.right.kind === "leave") {
+        const { word } = expr.right;
+        fail("E2101", expr.right.span, `\`or ${word}\` goes after a value that may be absent, but this is a \`bool\`: write a line with \`if\` and \`${word}\` under it`);
+      }
       const right = this.condition(expr.right, "an operand of `or`");
       return { kind: "either", left: this.take(this.strip(left)), right, type: boolType, span };
     }
@@ -1565,5 +1580,6 @@ function isPlain(expr: ast.Expr): boolean {
 export function hasFloat(expr: ast.Expr): boolean {
   if (expr.kind === "float") return true;
   if (expr.kind === "unary") return hasFloat(expr.arg);
+  if (expr.kind === "choice") return hasFloat(expr.then) || hasFloat(expr.other);
   return expr.kind === "binary" && (hasFloat(expr.left) || hasFloat(expr.right));
 }

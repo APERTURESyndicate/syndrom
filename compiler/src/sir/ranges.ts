@@ -210,7 +210,9 @@ class RangeFinder {
     if (!block) return [];
     const { term, stmts } = block;
     if (term.kind === "goto") return [[term.to, facts]];
-    if (term.kind === "check") return [[term.to, facts], [term.unwind, facts]];
+    // A trap leaves the block somewhere in the middle, before what is known at its end.
+    if (term.kind === "check") return [[term.to, facts], [term.unwind, term.isTrap ? new Map() : facts]];
+    if (term.kind === "trap" && term.unwind !== undefined) return [[term.unwind, new Map()]];
     if (term.kind === "switch") return this.choose(term, facts);
     if (term.kind !== "if") return [];
     const cond = this.operand(facts, term.cond);

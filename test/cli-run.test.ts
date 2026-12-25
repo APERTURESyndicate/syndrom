@@ -72,6 +72,35 @@ test(
   caseTimeoutMs,
 );
 
+test(
+  "a trap lets another thread finish what it is printing",
+  async () => {
+    const own = freshRun(
+      "flood.synd",
+      'fn flood text(str)\n\tprint text\n\n' +
+        'main\n\ttext "0123456789abcde\\n" repeat 1000000\n\ttalker task:parallel flood text\n' +
+        '\tcount(u8):input ""\n\t_small count + 255\n\tawait talker or unit\n',
+    );
+    const child = Bun.spawn([...command, "run", "flood.synd"], {
+      cwd: own.cwd,
+      env: { ...process.env, ...own.env },
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const reader = child.stdout.getReader();
+    let size = (await reader.read()).value?.length ?? 0;
+    // The other thread is in the middle of its text, and nobody reads it while the program traps.
+    child.stdin.write("1\n");
+    child.stdin.end();
+    await Bun.sleep(100);
+    for (let next = await reader.read(); !next.done; next = await reader.read()) size += next.value.length;
+    const [stderr, exit] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+    expect({ size, stderr, exit }).toEqual({ size: 16_000_001, stderr: "trap: integer overflow at flood.synd:8:9\n", exit: 101 });
+  },
+  caseTimeoutMs,
+);
+
 test.skipIf(!isWindows)(
   "run: Ctrl+C ends the program, the folder is removed, a second copy does not interfere",
   async () => {

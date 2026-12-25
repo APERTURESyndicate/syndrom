@@ -43,7 +43,7 @@ test.if(process.platform === "win32")(
   "C functions: an enum, text there and back, your own memory",
   () => {
     writeFileSync(join(dir, "main.synd"), program);
-    const { stdout, stderr } = Bun.spawnSync([...command, "run", "main.synd"], { cwd: dir });
+    const { stdout, stderr } = Bun.spawnSync([...command, "run", "main.synd"], { cwd: dir, env: process.env });
     expect(stderr.toString()).toBe("");
     expect(stdout.toString()).toBe("2\n12\nпривет\nzero inside\n");
   },

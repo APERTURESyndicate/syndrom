@@ -14,14 +14,19 @@ import { hostSystem, type System } from "../system.ts";
 
 export type Checked = Analysis & { mainSir?: SirFn; testSirs: SirFn[] };
 
-// The lines `;profile …` of the runtime are for `synd profile` alone, the lines `;quit…` for programs with `exit`.
-function runtimeOf({ hasTasks, canQuit, isProfiled, modules }: Program, { runtime }: System): string {
+// The lines `;profile …` of the runtime are for `synd profile` alone, the lines `;quit…` for programs with `exit`, the lines
+// `;tasks…` for programs with tasks, the lines `;guard…` for those with a server. The lines `;deep…` wait until the whole
+// program is written down.
+function runtimeOf({ hasTasks, canQuit, hasGuard, isProfiled, modules }: Program, { runtime }: System): string {
   const hasWindows = modules.some((module) => module.path === "std/gpu");
-  const parts = [runtime.base, ...(hasTasks ? [runtime.tasks ?? ""] : canQuit ? [runtime.quit] : []), ...(hasWindows ? [runtime.windows ?? ""] : [])];
+  const deep = runtime.deep === undefined ? [] : [runtime.deep.replace(/^/gm, ";deep")];
+  const parts = [runtime.base, ...(hasTasks ? [runtime.tasks ?? ""] : canQuit ? [runtime.quit] : []), ...(hasWindows ? [runtime.windows ?? ""] : []), ...deep];
   const lines = parts
     .join("\n")
     .split("\n")
-    .flatMap((line) => (!line.startsWith(";quit") ? [line] : canQuit ? [line.slice(";quit".length)] : []));
+    .flatMap((line) => (!line.startsWith(";quit") ? [line] : canQuit ? [line.slice(";quit".length)] : []))
+    .flatMap((line) => (!/^(?:;deep)?;tasks/.test(line) ? [line] : hasTasks ? [line.replace(";tasks", "")] : []))
+    .flatMap((line) => (!line.startsWith(";guard") ? [line] : hasGuard ? [line.slice(";guard".length)] : []));
   const mark = ";profile";
   if (isProfiled && runtime.profile === undefined) throw new Error("`synd profile` does not work on this system yet");
   const text = isProfiled
@@ -81,6 +86,7 @@ export function emitProgram({ program, store, mainSir }: Checked, options: Site)
   const emitter = new ModuleEmitter(program, store, system, runtimeOf(program, system));
   if (mainSir) emitter.emitEntry(mainSir, "@syn_main");
   if (system.family === "wasm") emitter.emitHost(exported, mainSir !== undefined);
+  if (program.hasGuard) emitter.emitHook("@syn_guard_note", "_guard_note");
   if (program.isProfiled) {
     emitter.emitHook("@syn_profile_start", "_profile_start");
     emitter.emitHook("@syn_profile_end", "_profile_end");
@@ -112,7 +118,7 @@ export function hotBuildNumber(system: System): bigint {
 }
 
 function hotRuntime({ runtime: { base, tasks = "", windows = "" } }: System): string {
-  return [base, tasks, windows].join("\n").replace(/^;(?:profile|quit).*\n/gm, "");
+  return [base, tasks, windows].join("\n").replace(/^;(?:profile|quit|guard).*\n|^;tasks/gm, "");
 }
 
 export function emitHotBuild({ program, store, mainSir }: Checked, system: System): Omit<HotBuild, "files"> {
@@ -158,6 +164,7 @@ export function compileTests(path: string, options: Site & { warn?: Warn } = {})
 export function emitTests({ program, store, testSirs, tests }: Checked, options: Site): Output {
   const system = options.system ?? hostSystem;
   const emitter = new ModuleEmitter(program, store, system, runtimeOf(program, system));
+  if (program.hasGuard) emitter.emitHook("@syn_guard_note", "_guard_note");
   emitter.emitTests(testSirs.map((sir, at) => ({ sir, isTried: tests[at]?.isTried ?? false })));
   if (system.family === "wasm") emitter.emitHost([], true);
   return emitter.finish();

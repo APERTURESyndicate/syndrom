@@ -2,14 +2,14 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { gzipSync } from "node:zlib";
-import { languageVersion, lockName, manifestName, ProjectError, readManifest } from "../driver/project.ts";
+import { lockName, manifestName, ProjectError, readManifest } from "../driver/project.ts";
 import { complain, say } from "../voice.ts";
 import { dropToken, readToken, writeToken } from "./home.ts";
 import { mostPacked, Registry, usualAddress } from "./registry.ts";
 import { isPackageName } from "./spec.ts";
 import { integrityOf, mostFiles, mostUnpacked } from "./store.ts";
 import { packTar, type PackedFile } from "./tar.ts";
-import { parseVersion } from "./version.ts";
+import { languageVersion, parseVersion } from "./version.ts";
 
 const refuse = (message: string): never => {
   throw new ProjectError(message);

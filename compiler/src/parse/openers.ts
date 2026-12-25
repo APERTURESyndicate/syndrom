@@ -52,7 +52,7 @@ export function stepAt(tokens: Token[]): number | undefined {
 // name alone or one with a block of its own.
 function isCode({ tokens, children }: Line): boolean {
   const [first] = tokens;
-  if (isKw(first, ...codeWords) || isOp(first, ":") || hasOuter(tokens, "=", "+=", "-=", "*=", "/=")) return true;
+  if (isKw(first, ...codeWords) || isOp(first, ":") || hasOuter(tokens, "=", "+=", "-=", "*=", "/=", "%=")) return true;
   const arrowAt = tokens.findIndex((token) => isOp(token, "->"));
   if (arrowAt >= 0) return pairWords.includes(first?.text ?? "") || isKw(tokens[arrowAt + 1], ...codeWords);
   if (tokens.some((token, at) => isOp(token, "(") && !token.spaceBefore && tokens[at - 1]?.kind === "id")) return true;

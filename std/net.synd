@@ -25,6 +25,14 @@ fn _net_close socket(ptr<u8>):mut
 		_os_net_close socket
 		socket = _null<u8>
 
+// So many messages of TLS may come one after the other with nothing in them: news about the keys, tickets. Each of them
+// costs the other side a few bytes and this one much more.
+_NET_MOST_EMPTY:const 32
+
+// Of one record there are 16 KB at most, so whoever has sent more than this has sent something, or never will. OpenSSL does
+// not say how many messages it has gone through.
+_NET_MOST_IDLE:const 65536
+
 fn _net_until ns(int) -> int
 	if ns == 0
 		ret 0
@@ -128,6 +136,8 @@ impl Conn
 
 	fn:safe:cut _fill_sealed self:mut until(int) -> bool
 		before self.data.len
+		empty 0
+		idle 0
 		loop
 			state _TLS_MORE
 			match self.tls:mut
@@ -139,12 +149,27 @@ impl Conn
 				ret false
 			if self.data.len > before
 				ret true
-			if state == _TLS_MORE
-				if !(_net_more:pass:safe self.socket self.sealed:mut until self.peer)
-					fail Error.IO "{self.peer}: the connection broke off"
+			if state != _TLS_MORE
+				empty += 1
+			if empty > _NET_MOST_EMPTY or idle > _NET_MOST_IDLE
+				fail Error.IO "{self.peer}: TLS: the other side goes on sending messages with nothing in them"
+			if state != _TLS_MORE
+				next
+			if idle > 0
+				self._expect_time:pass until
+			left self.sealed.len
+			if !(_net_more:pass:safe self.socket self.sealed:mut until self.peer)
+				fail Error.IO "{self.peer}: the connection broke off"
+			idle += self.sealed.len - left
+
+	// Whoever has always something to send never lets anybody wait, so a loop has to look at the clock itself.
+	fn:safe _expect_time self:ref until(int)
+		if until > 0 and _os_now >= until
+			fail Error.Timeout "{self.peer}: timed out"
 
 	// The handshake: steps back and forth until both sides agree.
 	fn:safe:cut _shake self:mut until(int)
+		turns 0
 		loop
 			output(list<u8>) []
 			state _TLS_DONE
@@ -168,6 +193,9 @@ impl Conn
 			if state == _TLS_DONE
 				ret
 			if state == _TLS_MORE or self.sealed.len == 0
+				if turns > 0
+					self._expect_time:pass until
+				turns += 1
 				if !(_net_more:pass:safe self.socket self.sealed:mut until self.peer)
 					fail Error.IO "{self.peer}: the connection broke off while the encryption was being set up"
 
@@ -303,6 +331,9 @@ impl Conn
 		output self._farewell
 		if output.len > 0
 			_os_net_send:safe self.socket output.data output.len (_net_until (self.timeoutNs max 1000000000)) self.peer or unit
+			// While this one waited, another task may have closed the connection.
+			if _is_null self.socket
+				ret
 		_os_net_finish self.socket
 
 	fn:pub close self:mut
@@ -837,7 +868,7 @@ fn:safe:cut _net_open_conn url(_http_Url):ref root(str):ref until(int) -> Conn
 	ret conn
 
 fn:cold _net_late url(_http_Url):ref -> Error
-	ret Error.Timeout "{url._text}: timed out"
+	ret Error.Timeout "{_http_shown url._text}: timed out"
 
 struct _net_Answer
 	status(int)
@@ -1548,7 +1579,7 @@ enum _ServerFound
 	Chat at(int)
 
 fn:safe:cut _server_answer plan(_ServerPlan):ref conn(Conn):mut asked(_ServerAsked):own -> bool
-	found _server_find plan asked:mut
+	found _server_ask plan asked:mut
 	until _net_until plan.rules.timeoutNs
 	canStay asked.canStay and !plan.server.is_stopping
 	bond "close"
@@ -1586,6 +1617,16 @@ fn _server_pick plan(_ServerPlan):ref asked(_ServerAsked):mut isChat(bool) allow
 				allowed add (route.method clone)
 		at += 1
 	ret -1
+
+// A trap in a route ends the request and not the program.
+fn:cut _server_ask plan(_ServerPlan):ref asked(_ServerAsked):mut -> _ServerFound
+	mine _addr plan
+	theirs _addr_mut asked:mut
+	match _guarded (fn => _server_find (_ref mine) (_ref_mut theirs))
+		ok found -> ret found:own
+		err wrong
+			log.err "{asked.request.method} {asked.request.path}: trap: {wrong}"
+			ret _ServerFound.Answer (_reply 500)
 
 // Finds the route and asks it; everything that goes wrong inside becomes an answer 500 without details.
 fn:cut _server_find plan(_ServerPlan):ref asked(_ServerAsked):mut -> _ServerFound
@@ -1660,13 +1701,19 @@ fn:safe:cut _server_converse plan(_ServerPlan):ref conn(Conn):mut request(Reques
 	match (_ref (_at plan.routes.data at)).chat
 		none -> pass
 		some chat
-			match chat (socket clone)
-				ok _ -> socket.close
+			talk(func<result<unit, Error>>) (fn => chat (socket clone))
+			match _guarded talk
 				err wrong
-					// The other side has only gone away.
-					if wrong.code != "IO" or (_ref socket.core).state == 0
-						log.err "WS {path}: {wrong}"
+					log.err "WS {path}: trap: {wrong}"
 					socket close 1011
+				ok over
+					match over:own
+						ok _ -> socket.close
+						err wrong
+							// The other side has only gone away.
+							if wrong.code != "IO" or (_ref socket.core).state == 0
+								log.err "WS {path}: {wrong}"
+							socket close 1011
 
 // `bond` is the header Connection, if there has to be one.
 fn:safe:cut _server_send conn(Conn):mut made(Response):ref isHead(bool) bond(str):ref until(int)

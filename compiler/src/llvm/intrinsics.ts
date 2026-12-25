@@ -156,7 +156,7 @@ export function emitIntrinsic(e: FnEmitter, name: string, typeArgs: Type[], args
       const data = e.load("ptr", from);
       const length = e.load("i64", e.at(from, 8));
       const place = name === "_trap" ? e.location(span) : value(1);
-      return e.line(`call void @syn_trap_at(ptr ${data}, i64 ${length}, ptr ${place})`);
+      return e.trapAt(data, length, place);
     }
     case "_place":
       return give(e.location(span));
@@ -217,6 +217,8 @@ export function emitIntrinsic(e: FnEmitter, name: string, typeArgs: Type[], args
     }
     case "_has_tasks":
       return flag(e.module.program.hasTasks);
+    case "_has_guard":
+      return flag(e.module.program.hasGuard);
     case "_is_profiled":
       return flag(e.module.program.isProfiled);
     case "_at_build":

@@ -233,6 +233,11 @@ describe("W2001: a variable is never read", () => {
     expect(warned("!script", "x 5", "x = x + 1")).toEqual([]);
   });
 
+  test("what a lock gives is written through", () => {
+    expect(warned("!script", "flag mutex false", "held flag lock", "held = true")).toEqual([]);
+    expect(warned("!script", "flag mutex false", "held flag lock")).toEqual(["W2001 3:1"]);
+  });
+
   test("parameters, the `for` variable and names with `_` are left alone", () => {
     expect(warned("fn f a(int)", "\tpass", "main", "\tfor i in 0..1", "\t\tpass", "\t_x 5", "\t_y(int)")).toEqual([]);
   });

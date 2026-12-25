@@ -16,8 +16,9 @@ Whatever is missing either answers with the error `E6001` at build time or is na
   - Dozens of lambdas that capture each other's mutable lists of references take a long time to check: 60 of them in one function, about half a minute.
 - A lambda with `capture […:mut]` called again before it has returned stops the program: this is not ruled out statically.
 - A function that was given a bounded field through `:mut` works with a copy of that field.
-- The stack is 8 MB for the program and 1 MB for a task, and there is no way to ask for more. A debug build takes several times more of it than a release one. When it is over, the program stops with `trap: stack overflow`: count the depth yourself if a stranger's data decides it, in a parser for example.
+- The stack is 64 MB for the program and 8 MB for a task, and there is no way to ask for more; in WebAssembly it is 1 MB. A debug build takes several times more of it than a release one. When it is over, the whole program stops and names the function that used it up, `trap: stack overflow in parse_value at json.synd:40:4`: count the depth yourself if a stranger's data decides it, in a parser for example.
 - Modules cannot `use` each other in a circle.
+- Code goes no more than 1000 levels deep: an expression, a type, blocks and strings inside one another, and as many branches of `elif` in a row.
 - `undo` returns values and nothing else: files, the network and what has been printed stay as they are.
 - A `struct` without fields. `exit` from `drop`, from your own `cmp` under `sort`, and with `--hot` ends the program at once, without `defer`.
 
@@ -39,7 +40,7 @@ Whatever is missing either answers with the error `E6001` at build time or is na
 - `std/gpu` has one window, no 3D graphics and no vertex shaders; no color emoji and no Arabic script. `std/ui` is not visible to screen readers.
 - `std/plugin` does not check signatures; a plugin cannot be given the permissions `net`, `proc`, `ui`.
 - `server` keeps the whole body of a request in memory: up to `max_body` (8 MiB) per request and up to `max_connections` (10,000) connections, with no overall limit. On a machine with little memory, lower both.
-- A `trap` in a route (overflow, out of bounds, division by zero) stops the whole server, not one request.
+- A `trap` in a route ends that request with a 500, but some still stop the whole server: no memory left, a stack that is too deep, and a trap inside `drop` or inside your own `cmp`, `hash`, `fmt` or `clone` while the library is calling it. The same goes for every trap under `synd run --hot`.
 - TLS does not ask whether a certificate has been revoked.
 - A password that a function took as a parameter is no longer told apart from ordinary text by the log: `:secret` exists for variables and fields, not for parameters.
 - SYNX text has no form for some values, so `to_text`, `save_synx` and `append_synxl` answer with an error and never write less than they were given. They are: a text that has an empty line, ends with a line break or has spaces before one; a list inside a list; an empty record in a list; an item of a list of strings with a line break, ` #` or ` //` in it. Put the inner list or the text into a field of a struct, and keep texts with paragraphs as JSON or in a database.

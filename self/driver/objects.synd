@@ -1,0 +1,188 @@
+// The text of a program for LLVM made into machine code. A large program goes in parts, a clang of its own for each, and
+// what they have made stays for the next build: see kept.synd.
+use std/fs
+use std/io
+use std/mem
+use std/proc
+use std/text
+use driver/kept
+use driver/toolchain
+use driver/trouble
+use llvm/split
+use table
+
+// The first clang that reads the text as it is written.
+WHOLE_CLANG:const 21
+// The objects of more parts than this do not stay: Windows has a limit for the command line, and their names are long.
+MOST_KEPT:const 128
+
+struct Job
+	number(int)
+	// Whether it has got the text for an older clang.
+	isOlder(bool)
+	child(proc.Child)
+
+// A new object: of what it is made, where it lies and how it will be called among those that stay.
+struct Made
+	key(str)
+	path(str)
+	name(str)
+
+struct:pub Work
+	clang(str)
+	args(list<str>)
+	dir(str)
+	plan(option<split.Plan>)
+	store(option<kept.Store>)
+	jobs(list<Job>)
+	// Whether this clang needs the older text, and the parts that it has refused before that was known.
+	isOlder(bool)
+	refused(list<int>)
+	// The files for the linker, in the order of the parts.
+	objects(list<str>)
+	// Those of them that come from earlier builds, and the others.
+	taken(list<str>)
+	made(list<Made>)
+
+fn part_of work(Work) text(str) number(int) -> str
+	match work.plan
+		some plan -> ret split.text_of plan text number
+		none -> ret text clone
+
+// `args` say everything but the names of the files. Without `isKept` nothing comes from earlier builds or stays for others.
+fn:pub start clang(str) args(list<str>):own text(str) plan(option<split.Plan>):own dir(str) isKept(bool) -> result<Work, trouble.Trouble>
+	work Work (clang clone) args:own (dir clone) plan:own none [] false [] [] [] []
+	sizes(list<tuple<int, int>>) []
+	match work.plan
+		some parts
+			for number in 0..((split.count parts) - 1)
+				sizes add (split.bytes_of parts number, number)
+				work.objects add (fs.join [dir clone, "part{number}.obj"])
+		none
+			sizes add (0, 0)
+			work.objects add (fs.join [dir clone, "program.obj"])
+	if isKept and sizes.len <= MOST_KEPT
+		// A folder that cannot be used is no reason not to build.
+		match (kept.open:safe clang work.args):own
+			ok store:own -> work.store = some store:own
+			err _ -> pass
+	// The largest go first: nobody waits for the last one that way.
+	sizes sort_desc
+	for one in sizes
+		part part_of work text one.1
+		if !(take work:mut one.1 part)
+			make_room:pass work:mut
+			add_job:pass work:mut one.1 part
+	ret ok work:own
+
+// Whether an earlier build has made this object.
+fn take work(Work):mut number(int) part(str) -> bool
+	match work.store
+		some store
+			key kept.key_of:safe store part or ""
+			if key.is_empty
+				ret false
+			match kept.find store key
+				some path:own
+					table.put work.objects:mut number (path clone)
+					work.taken add path:own
+					ret true
+				none -> work.made add (Made key:own ((table.at work.objects number) clone) "")
+		none -> pass
+	ret false
+
+fn add_job work(Work):mut number(int) part(str) -> result<unit, trouble.Trouble>
+	object (table.at work.objects number) clone
+	source "{object cut 0 (object.bytes - 4) or ""}.ll"
+	if work.isOlder
+		trouble.kept:pass (write_file:safe source (older_text part))
+	else
+		trouble.kept:pass (write_file:safe source part)
+	line work.args clone
+	line add [source:own, "-o", object:own]
+	child toolchain.start:pass work.clang line
+	work.jobs add (Job number work.isOlder child:own)
+	ret ok unit
+
+// Waits until one more clang may run.
+fn make_room work(Work):mut -> result<unit, trouble.Trouble>
+	while work.jobs.len >= proc.processors
+		ended(option<int>) none
+		for at, job:mut in work.jobs
+			if (trouble.kept:pass (job.child.poll:safe)).is_some
+				ended = some at
+				break
+		match ended
+			some at
+				job trouble.kept:pass (work.jobs.remove_at:safe at)
+				end_job:pass work:mut job:own
+			none -> sleep 1
+	ret ok unit
+
+// Waits for all that is left. What comes back is the files for the linker.
+fn:pub finish work(Work):mut text(str) -> result<list<str>, trouble.Trouble>
+	loop
+		while :job work.jobs.pop
+			end_job:pass work:mut job:own
+		if work.refused.is_empty
+			ret ok (work.objects clone)
+		for number in mem.take work.refused:mut
+			part part_of work text number
+			make_room:pass work:mut
+			add_job:pass work:mut number part
+
+// Two words that only help to optimize, for a clang that does not know them.
+fn older_text text(str) -> str
+	lines(list<str>) []
+	for one:own in text split "\n"
+		if one starts "  %"
+			lines add (one replace " = trunc nuw " " = trunc ")
+		elif one starts "declare " or one starts "define "
+			lines add (one replace "captures(none)" "nocapture")
+		else
+			lines add one:own
+	ret lines join "\n"
+
+fn end_job work(Work):mut job(Job):own -> result<unit, trouble.Trouble>
+	match toolchain.finish work.clang job.child:mut
+		ok _ -> ret ok unit
+		err why
+			match why
+				trouble.Trouble.Refused _ _ -> pass
+				_ -> ret err why:own
+			if job.isOlder
+				ret err why:own
+			// The text may be too new for this clang: it is asked once, and what it has refused goes again.
+			if !work.isOlder
+				version toolchain.version_of:pass work.clang
+				if version == 0 or version >= WHOLE_CLANG
+					ret err why:own
+				work.isOlder = true
+			work.refused add job.number
+			ret ok unit
+
+// ---- What stays ----
+
+// Reads what is new: there is time for that while the linker is at work.
+fn:pub weigh work(Work):mut
+	for one:mut in work.made
+		one.name = kept.name_of:safe one.key one.path or ""
+
+// The linker has taken all of it, so the next build may have what is new.
+fn:pub keep work(Work):mut
+	match (mem.take work.store:mut):own
+		some store:own
+			for one:ref in work.made
+				if !one.name.is_empty
+					kept.add:safe store:mut one.path one.name or unit
+			if !work.made.is_empty
+				kept.tidy store:own
+		none -> pass
+
+fn:pub has_taken work(Work) -> bool
+	ret !work.taken.is_empty
+
+// Throws away what this program has taken from earlier builds.
+fn:pub forget work(Work)
+	for path:ref in work.taken
+		fs.remove:safe path or unit

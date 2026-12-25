@@ -41,14 +41,62 @@ fn wrong span(diag.Span) message(str):own -> diag.Wrong
 
 // The whole right side, condition, brackets or `{…}`: the only place where a call needs no grouping.
 fn:pub read_whole p(cur.Cursor):mut -> result<ast.Expr, diag.Wrong>
-	first read_binary:pass p:mut OR true
+	first read_choice:pass p:mut true -1
 	if (cur.sign p 0) != tok.Sign.Pipe
 		ret ok first
+	if (is_choice first) and !first.isGrouped
+		ret err (wrong (cur.peek p 0).span "`|` after a choice: put the choice in parentheses, `(a if ready else b) | …`")
 	stages(list<shared<ast.Expr>>) []
 	while cur.take p:mut tok.Sign.Pipe
 		stages add (shared (read_stage:pass p:mut))
 	span cur.join first.span (cur.last_span p)
 	ret ok (made span (ast.ExprKind.Pipe (shared first:own) stages:own))
+
+fn is_choice expr(ast.Expr) -> bool
+	match expr.kind
+		ast.ExprKind.Choice _ _ _ -> ret true
+		_ -> ret false
+
+// `cream if isOwned else dim`, `"-" if n < 0 else "+" if n > 0 else ""`.
+fn read_choice p(cur.Cursor):mut isWhole(bool) from(int) -> result<ast.Expr, diag.Wrong>
+	start p.pos
+	then read_binary:pass p:mut OR isWhole from
+	word cur.peek p 0
+	if word.sign != tok.Sign.If
+		ret ok then
+	if !(has_else p)
+		ret err (wrong word.span "a choice of two has both values: `a if ready else b`; what is done only sometimes goes under a line with `if`")
+	if (is_seq then) and !then.isGrouped
+		ret err (before_if p start word)
+	p.pos += 1
+	cond read_binary:pass p:mut OR true
+	next_ cur.peek p 0
+	if next_.sign != tok.Sign.Else
+		at word.span if cur.at_end p else next_.span
+		ret err (wrong at "`else` is expected after the condition: `a if ready else b`")
+	p.pos += 1
+	if cur.at_end p
+		ret err (wrong next_.span "a value is expected after `else`")
+	outer cur.enter:pass p:mut
+	other read_choice:pass p:mut false start
+	cur.leave:pass p:mut outer
+	span cur.join then.span other.span
+	ret ok (made span (ast.ExprKind.Choice (shared cond:own) (shared then:own) (shared other:own)))
+
+fn has_else p(cur.Cursor) -> bool
+	for at in p.pos..((group_end p) - 1)
+		if (cur.token_at p.code at).sign == tok.Sign.Else
+			ret true
+	ret false
+
+// `say "yes" if ready else "no"`: the choice is an argument, or the call is one of the two values.
+fn before_if p(cur.Cursor) start(int) word(tok.Token) -> diag.Wrong
+	last last_arg_start p start
+	rest cur.source p.code p.pos (group_end p)
+	ways "`{cur.source p.code start last} ({cur.source p.code last p.pos} {rest})`"
+	if (cur.source p.code start (start + 1)) != "print"
+		ways add " or `({cur.source p.code start p.pos}) {rest}`"
+	ret wrong word.span "a choice of two and a call go in parentheses: {ways}"
 
 // The right side of a line that may have more lines below.
 fn:pub read_right p(cur.Cursor):mut -> result<ast.Expr, diag.Wrong>
@@ -68,7 +116,7 @@ fn:pub read_right p(cur.Cursor):mut -> result<ast.Expr, diag.Wrong>
 fn:pub read_result p(cur.Cursor):mut -> result<ast.Expr, diag.Wrong>
 	body cur.peek p 1
 	isPair (cur.peek p 0).kind == tok.TokenKind.Int
-	if body.kind == tok.TokenKind.End or body.sign == tok.Sign.Or or body.sign == tok.Sign.And
+	if body.kind == tok.TokenKind.End or body.sign == tok.Sign.Or or body.sign == tok.Sign.And or body.sign == tok.Sign.If
 		isPair = false
 	elif body.kind == tok.TokenKind.Op and body.sign != tok.Sign.Open and body.sign != tok.Sign.OpenList
 		isPair = false
@@ -283,6 +331,13 @@ fn operator_of p(cur.Cursor) token(tok.Token) -> ast.BinaryOp
 
 // `from` is where the left side of the operator before this expression begins.
 fn read_binary p(cur.Cursor):mut minLevel(int) isWhole(bool) from(int) -1 -> result<ast.Expr, diag.Wrong>
+	outer p.tall
+	p.tall = 0
+	whole read_chain:pass p:mut minLevel isWhole from
+	p.tall = p.tall max outer
+	ret ok whole
+
+fn read_chain p(cur.Cursor):mut minLevel(int) isWhole(bool) from(int) -> result<ast.Expr, diag.Wrong>
 	start p.pos
 	left read_prefixed:pass p:mut true
 	if (is_seq left) and !left.isGrouped
@@ -314,6 +369,7 @@ fn read_binary p(cur.Cursor):mut minLevel(int) isWhole(bool) from(int) -1 -> res
 			if (cur.sign p 0) == tok.Sign.Less or (cur.sign p 0) == tok.Sign.Assign
 				ret err (wrong (cur.peek p 0).span "both ends are part of a range: 0..9; up to the length of a list it is 0..(xs.len - 1)")
 			to read_binary:pass p:mut SUM false
+			cur.grow:pass p:mut
 			span cur.join left.span to.span
 			left = made span (ast.ExprKind.Range (shared left:own) (shared to:own))
 			if (cur.sign p 0) == tok.Sign.Range
@@ -332,11 +388,36 @@ fn read_binary p(cur.Cursor):mut minLevel(int) isWhole(bool) from(int) -1 -> res
 			if isTwice and text == "*"
 				ret err (wrong token.span "a power is `math.pow` from std/math")
 			ret err (wrong token.span "the binary `{text}` is separated by spaces on both sides: `a {text} b`")
-		right read_binary:pass p:mut (level + 1) false start
+		isLeaving op == ast.BinaryOp.Or and ([tok.Sign.Break, tok.Sign.Next, tok.Sign.Ret, tok.Sign.Fail] has (cur.sign p 0))
+		right (read_leave:pass p:mut) if isLeaving else (read_binary:pass p:mut (level + 1) false start)
+		cur.grow:pass p:mut
 		span cur.join left.span right.span
 		left = made span (ast.ExprKind.Binary op (shared left:own) (shared right:own))
 		if level == COMPARE and (binary_level p) == COMPARE
 			ret err (wrong (cur.peek p 0).span "comparisons do not chain: write `a < b and b < c`")
+
+// `xs.0 or next`, `find id or ret 404 "no such"`: what stands after `ret` and `fail` goes on to the end of the group.
+fn read_leave p(cur.Cursor):mut -> result<ast.Expr, diag.Wrong>
+	token cur.peek p 0
+	span token.span
+	word cur.text p token
+	p.pos += 1
+	after cur.peek p 0
+	ends [tok.Sign.Close, tok.Sign.CloseList, tok.Sign.Comma, tok.Sign.Pipe, tok.Sign.If, tok.Sign.Else]
+	isBare after.kind == tok.TokenKind.End or (ends has after.sign)
+	if word == "break" or word == "next"
+		if !isBare
+			ret err (wrong after.span "nothing goes after `{word}`: it only leaves the {"loop" if word == "break" else "step of the loop"}")
+		ret ok (made span (ast.ExprKind.Leave word:own none))
+	if isBare
+		if word == "fail"
+			ret err (wrong span "a value is expected after `fail`")
+		ret ok (made span (ast.ExprKind.Leave word:own none))
+	if after.sign == tok.Sign.Match
+		ret err (wrong after.span (cur.not_value "match"))
+	value (read_result:pass p:mut) if word == "ret" else (read_whole:pass p:mut)
+	whole cur.join span value.span
+	ret ok (made whole (ast.ExprKind.Leave word:own (some (shared value:own))))
 
 // A value with its sign; `isOperand` when arguments may stand after it.
 fn read_prefixed p(cur.Cursor):mut isOperand(bool) -> result<ast.Expr, diag.Wrong>
@@ -366,7 +447,9 @@ fn read_prefixed p(cur.Cursor):mut isOperand(bool) -> result<ast.Expr, diag.Wron
 		p.pos += 1
 		value table.at p.code.floats after.value
 		ret ok (made (cur.join sign.span after.span) (ast.ExprKind.Float (-value) "-{cur.text p after}"))
+	outer cur.enter:pass p:mut
 	arg read_prefixed:pass p:mut false
+	cur.leave:pass p:mut outer
 	span cur.join sign.span arg.span
 	op ast.UnaryOp.Not
 	if isMinus
@@ -435,6 +518,12 @@ fn:pub starts_arg p(cur.Cursor) -> bool
 		_ -> ret false
 
 fn read_atom p(cur.Cursor):mut -> result<ast.Expr, diag.Wrong>
+	outer cur.enter:pass p:mut
+	atom read_atom_inside:pass p:mut
+	cur.leave:pass p:mut outer
+	ret ok atom
+
+fn read_atom_inside p(cur.Cursor):mut -> result<ast.Expr, diag.Wrong>
 	if cur.at_end p
 		ret err (no_value p)
 	token cur.skip p:mut
@@ -448,7 +537,7 @@ fn read_atom p(cur.Cursor):mut -> result<ast.Expr, diag.Wrong>
 		tok.TokenKind.Float
 			value table.at p.code.floats token.value
 			ret ok (made span (ast.ExprKind.Float value (cur.text p token)))
-		tok.TokenKind.Str -> ret read_str p token
+		tok.TokenKind.Str -> ret read_str p:mut token
 		tok.TokenKind.Id -> ret read_path p:mut (made span (ast.ExprKind.Name (cur.text p token)))
 		tok.TokenKind.Kw -> ret read_word_value p:mut token
 		_ -> pass
@@ -472,7 +561,7 @@ fn read_atom p(cur.Cursor):mut -> result<ast.Expr, diag.Wrong>
 fn is_place_number text(str) -> bool
 	ret text.is_digit and (text == "0" or !(text starts "0"))
 
-fn read_str p(cur.Cursor) token(tok.Token) -> result<ast.Expr, diag.Wrong>
+fn read_str p(cur.Cursor):mut token(tok.Token) -> result<ast.Expr, diag.Wrong>
 	parts(list<ast.StrPart>) []
 	string table.at p.code.strings token.value
 	for part:ref in string.parts
@@ -480,9 +569,11 @@ fn read_str p(cur.Cursor) token(tok.Token) -> result<ast.Expr, diag.Wrong>
 			tok.StrPart.Text text source span -> parts add (ast.StrPart.Text (text clone) (source clone) span)
 			tok.StrPart.Code from to span
 				inner cur.begin p.code (p.code.count + from) (p.code.count + to) token.span
+				inner.deep = p.deep
 				value read_whole:pass inner:mut
 				expr read_digits:pass inner:mut value:own
 				cur.expect_end:pass inner
+				p.tall = p.tall max inner.tall
 				parts add (ast.StrPart.Code (shared expr:own) span)
 	ret ok (made token.span (ast.ExprKind.Str parts:own string.isRaw))
 
@@ -532,7 +623,7 @@ fn read_word_value p(cur.Cursor):mut token(tok.Token) -> result<ast.Expr, diag.W
 		_ -> pass
 	word cur.text p token
 	if ["ret", "fail", "next", "break"] has word
-		ret err (wrong span "`{word}` is an action, not a value: you can leave from here in a `match` branch (none -> {word} …) or in `on_fail`")
+		ret err (wrong span "`{word}` is an action, not a value: you can leave from here after `or` (`x xs.0 or {word}`), in a `match` branch and in `on_fail`")
 	if word == "if" or word == "match"
 		ret err (wrong span (cur.not_value word))
 	ret err (wrong span "a value is expected, but `{word}` is a reserved word")
@@ -561,6 +652,7 @@ fn read_path p(cur.Cursor):mut head(ast.Expr):own -> result<ast.Expr, diag.Wrong
 		if sign == tok.Sign.Dot and (cur.is_glued p 1) and p.pos + 1 < p.to
 			p.pos += 1
 			base = read_step:pass p:mut base:own start
+			cur.grow:pass p:mut
 		elif sign == tok.Sign.Less and p.pos + 1 < p.to and (cur.is_glued p 1) and isNamed
 			given cur.read_type_args:pass p:mut "; a comparison is written with spaces: a < b"
 			base = made (cur.join start (cur.last_span p)) (ast.ExprKind.Generic (shared base:own) given:own)
@@ -622,7 +714,7 @@ fn read_step p(cur.Cursor):mut base(ast.Expr):own start(diag.Span) -> result<ast
 				to read_atom_slot:pass p:mut
 				ret ok (made (cur.join start (cur.last_span p)) (ast.ExprKind.Slice (shared base:own) (shared from:own) (shared to:own)))
 		tok.TokenKind.Str
-			key read_str:pass p token
+			key read_str:pass p:mut token
 			ret ok (made (cur.join start (cur.last_span p)) (ast.ExprKind.At (shared base:own) (shared key:own)))
 		_ -> pass
 	if token.sign != tok.Sign.Open
@@ -718,6 +810,7 @@ fn read_lambda p(cur.Cursor):mut word(tok.Token) -> result<ast.Expr, diag.Wrong>
 	else
 		cur.expect_nothing:pass p "the lambda has no body: `=> expression` or a block on the line below"
 		p.openLambda = some number
+		p.openDeep = p.deep
 	span cur.join word.span (cur.last_span p)
 	ret ok (made span (ast.ExprKind.Lambda (shared (ast.Lambda captures:own params:own gives:own body:own))))
 

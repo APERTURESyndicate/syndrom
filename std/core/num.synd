@@ -69,9 +69,53 @@ fn _digit_count value(u64) -> int
 		ret count + 1
 	ret count
 
+// The eight digits of a number below 10^8, one to a byte, the first of them in the lowest: all are cut out at the same
+// time, by multiplications that stand for divisions by 100 and by 10.
+fn:inline _eight_digits value(u64) -> u64
+	fours value / 10000
+	halves _or fours (_shl (value - fours * 10000) 32)
+	hundreds _and (_shr (halves * 10486) 20) 0x0000007F0000007F
+	pairs _or hundreds (_shl (halves - hundreds * 100) 16)
+	tens _and (_shr (pairs * 103) 10) 0x000F000F000F000F
+	ret _or tens (_shl (pairs - tens * 10) 8)
+
+fn:inline _store_eight to(ptr<u8>) digits(u64)
+	text digits + 0x3030303030303030
+	_copy_mem to (_ptr_cast<u8, u64> (_addr text)) 8
+
+// Writes the number without zeros in front and says how many digits it has; eight bytes are written in any case.
+fn:inline _store_first to(ptr<u8>) digits(u64) -> int
+	empty _and (_trailing_zeros (_or digits 0x0100000000000000)) 0x38
+	text _shr (digits + 0x3030303030303030) (_cast<u64, int> empty)
+	_copy_mem to (_ptr_cast<u8, u64> (_addr text)) 8
+	ret 8 - (_shr empty 3)
+
 fn _put_digits out(str):mut value(u64)
-	count _digit_count value
-	_put_padded out:mut value count
+	drop (_put_number out:mut value)
+
+// Gives the last eight digits as `_eight_digits` has them: whoever wants no zeros behind sees there how many they are.
+fn _put_number out(str):mut value(u64) -> u64
+	if value < 100000000
+		last _eight_digits value
+		out._reserve 8
+		out.len += _store_first (_at out.data out.len) last
+		ret last
+	above value / 100000000
+	last _eight_digits (value - above * 100000000)
+	// Sixteen bytes come from the heap faster than more do.
+	out._reserve (16 if above < 100000000 else 24)
+	place _at out.data out.len
+	size 0
+	if above < 100000000
+		size = _store_first place (_eight_digits above)
+	else
+		top above / 100000000
+		size = _store_first place (_eight_digits top)
+		_store_eight (_at place size) (_eight_digits (above - top * 100000000))
+		size += 8
+	_store_eight (_at place size) last
+	out.len += size + 8
+	ret last
 
 // Exactly `count` digits, with zeros in front.
 fn _put_padded out(str):mut value(u64) count(int)
@@ -186,14 +230,14 @@ impl<T:_Int> T
 				ret near
 		elif near < 18446744073709551616.0 and (_cast<u64, float> near) == (_cast<u64, T> self)
 			ret near
-		fail Error.Convert "{self} cannot be represented exactly in a float"
+		fail _no_match self "cannot be represented exactly in a float"
 
 	fn:pub:safe to_bool self -> bool
 		if self == 0
 			ret false
 		if self == 1
 			ret true
-		fail Error.Convert "{self} is neither 0 nor 1"
+		fail _no_match self "is neither 0 nor 1"
 
 	fn:pub:safe to_int self -> int
 		ret _narrow<int, T>:pass self "int"
@@ -230,7 +274,14 @@ fn:safe _narrow<To:_Int, From:_Int> value(From) name(str) -> To
 	// The way back shows lost bits, the sign shows a change of meaning.
 	if (_cast<From, To> small) == value and (small < 0) == (value < 0)
 		ret small
-	fail Error.Convert "{value} does not fit in {name}"
+	fail _no_fit value name
+
+// Out of the way: a conversion itself is a few instructions, and it stands in the middle of loops.
+fn:cold _no_fit<T:Display> value(T) name(str) -> Error
+	ret Error.Convert "{value} does not fit in {name}"
+
+fn:cold _no_match<T:Display> value(T) why(str) -> Error
+	ret Error.Convert "{value} {why}"
 
 impl<T:_Float> T
 	fn:pub abs self -> T
@@ -253,7 +304,7 @@ impl<T:_Float> T
 		wide _cast<float, T> self
 		if wide >= -9223372036854775808.0 and wide < 9223372036854775808.0 and (_trunc wide) == wide
 			ret _cast<int, float> wide
-		fail Error.Convert "{self} is not a whole number within the range of int"
+		fail _no_match self "is not a whole number within the range of int"
 
 	fn:pub to_f32 self -> f32
 		ret _cast<f32, T> self

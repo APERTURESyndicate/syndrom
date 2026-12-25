@@ -1,5 +1,6 @@
 import common from "../../runtime/common.ll" with { type: "text" };
 import quit from "../../runtime/quit.ll" with { type: "text" };
+import deep from "../../runtime/deep.ll" with { type: "text" };
 import commonTasks from "../../runtime/tasks.ll" with { type: "text" };
 import commonProfile from "../../runtime/profile.ll" with { type: "text" };
 import windowsRuntime from "../../runtime/win64/rt.ll" with { type: "text" };
@@ -34,7 +35,10 @@ export type System = {
   // The end of the name of a program.
   exe: string;
   // What is missing does not work there yet; `windows` are those on the screen, `quit` is for `exit` without tasks.
-  runtime: { base: string; quit: string; tasks?: string; profile?: string; windows?: string };
+  // `deep` is for functions that can use up the stack.
+  runtime: { base: string; quit: string; tasks?: string; profile?: string; windows?: string; deep?: string };
+  // Where these functions lie.
+  deepSection?: string;
   // The same libraries have other names on other systems. `?` in front: the program starts without it too, and takes the
   // first of these that is there when it needs one.
   libraries: Record<string, string>;
@@ -81,7 +85,9 @@ export const systems: Record<SystemName, System> = {
       tasks: `${commonTasks}\n${windowsTasks}`,
       profile: `${commonProfile}\n${windowsProfile}`,
       windows: windowsGpu,
+      deep,
     },
+    deepSection: ".text$synr",
     libraries: { libc: "ucrtbase.dll", libm: "ucrtbase.dll", sqlite: "winsqlite3.dll" },
   },
   "linux-x64": {
@@ -98,7 +104,9 @@ export const systems: Record<SystemName, System> = {
       quit,
       tasks: `${commonTasks}\n${linuxTasks}`,
       profile: `${commonProfile}\n${linuxProfile}`,
+      deep,
     },
+    deepSection: "synr",
     libraries: {
       libc: "libc.so.6",
       libm: "libm.so.6",
@@ -123,7 +131,9 @@ export const systems: Record<SystemName, System> = {
       quit,
       tasks: `${commonTasks}\n${macosTasks}`,
       profile: `${commonProfile}\n${macosProfile}`,
+      deep,
     },
+    deepSection: "__TEXT,__synr,regular,pure_instructions",
     libraries: {
       libc: libSystem,
       libm: libSystem,

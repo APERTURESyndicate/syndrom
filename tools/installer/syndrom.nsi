@@ -62,7 +62,7 @@ Page custom ShowStart LeaveStart
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_TITLE "Syndrom ${VERSION} is installed"
-!define MUI_FINISHPAGE_TEXT "Open a new terminal and try it:$\r$\n$\r$\n    synd version$\r$\n$\r$\nTerminals that were open before do not know the command yet."
+!define MUI_FINISHPAGE_TEXT "Open a new terminal and try it:$\r$\n$\r$\n    synd --version$\r$\n$\r$\nTerminals that were open before do not know the command yet."
 !define MUI_FINISHPAGE_LINK "Write your first program"
 !define MUI_FINISHPAGE_LINK_LOCATION "${SITE}/guide/first-program/"
 !define MUI_FINISHPAGE_LINK_COLOR 7C2FF2

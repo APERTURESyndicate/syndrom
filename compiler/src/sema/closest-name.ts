@@ -1,32 +1,43 @@
-function editDistance(from: string, to: string): number {
-  const wanted = Array.from(to);
-  const own = Array.from(from);
-  let before: number[] = [];
+// How many edits make one word of the other, or `limit` where it takes that many or more.
+function editDistance(own: string[], wanted: string[], limit: number): number {
+  if (Math.abs(own.length - wanted.length) >= limit) return limit;
+  let before = wanted.map(() => limit);
   let row = [0, ...wanted.map((_, at) => at + 1)];
-  own.forEach((char, line) => {
-    const next = [line + 1];
-    wanted.forEach((other, at) => {
-      const replaced = (row[at] ?? 0) + (char === other ? 0 : 1);
-      const isSwap = line > 0 && at > 0 && char === wanted[at - 1] && own[line - 1] === other;
-      const swapped = isSwap ? (before[at - 1] ?? 0) + 1 : replaced;
-      next.push(Math.min(replaced, swapped, (row[at + 1] ?? 0) + 1, (next[at] ?? 0) + 1));
-    });
-    before = row;
-    row = next;
-  });
-  return row.at(-1) ?? 0;
+  let next = row.map(() => limit);
+  let leastBefore = 0;
+  for (let line = 1; line <= own.length; line++) {
+    // A place whose two numbers are `limit` apart takes no fewer edits than that, so a narrow band of places is enough.
+    const first = Math.max(1, line - limit + 1);
+    next[first - 1] = first === 1 ? line : limit;
+    let least = next[first - 1] ?? limit;
+    for (let at = first; at <= Math.min(wanted.length, line + limit - 1); at++) {
+      let edits = (row[at - 1] ?? limit) + (own[line - 1] === wanted[at - 1] ? 0 : 1);
+      // Two neighbours that have changed places.
+      if (line > 1 && at > 1 && own[line - 1] === wanted[at - 2] && own[line - 2] === wanted[at - 1]) edits = Math.min(edits, (before[at - 2] ?? limit) + 1);
+      edits = Math.min(edits, (row[at] ?? limit) + 1, (next[at - 1] ?? limit) + 1);
+      next[at] = edits;
+      least = Math.min(least, edits);
+    }
+    // A row follows from the two before it, so from here on it can only be more.
+    if (least >= limit && leastBefore >= limit) return limit;
+    leastBefore = least;
+    [before, row, next] = [row, next, before];
+  }
+  return Math.min(row[wanted.length] ?? limit, limit);
 }
 
 // The candidate that `name` may be a typo of: one or two edits away, and a swap of neighbours is one.
 // In a short name two edits leave nothing of it: `foo` is no typo of `box`, nor `mesh` of `Hash`.
 export function closestName(name: string, candidates: string[]): string | undefined {
   let closest: string | undefined;
-  let least = Array.from(name).length > 5 ? 3 : 2;
+  const own = Array.from(name);
+  let least = own.length > 5 ? 3 : 2;
   for (const candidate of candidates) {
     // What is hidden inside the library is no advice.
     if (candidate.startsWith("_") && !name.startsWith("_")) continue;
-    const distance = editDistance(name, candidate);
-    if (distance < least && distance < Math.max(Array.from(name).length, Array.from(candidate).length)) {
+    const other = Array.from(candidate);
+    const distance = editDistance(own, other, least);
+    if (distance < least && distance < Math.max(own.length, other.length)) {
       closest = candidate;
       least = distance;
     }

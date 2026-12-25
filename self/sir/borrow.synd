@@ -31,14 +31,18 @@ enum:copy Access
 
 // The loans that a variable may hold, and when it was met: mistakes are told in this order.
 struct Slot
-	loans(shared<list<int>>)
+	local(int)
 	since(int)
+	loans(shared<list<int>>)
 
-// By variables; those that hold no loans are left out. What the reference in a parameter points to has a number of
-// its own after those of the variables.
+// The variables that hold loans, one after the other by their numbers. What the reference in a parameter points to has
+// a number of its own after those of the variables.
 struct State
-	held(map<int, Slot>)
+	// Most blocks change nothing, so many states have the same list. It is copied for the first change.
+	held(shared<list<Slot>>)
 	count(int)
+	// Two states with the same number are the same.
+	version(int)
 
 // Numbers that have been met: starting anew costs nothing.
 struct Marks
@@ -63,6 +67,8 @@ struct Lending
 	size(int)
 
 struct Work
+	// How many changes of states there have been.
+	changes(int)
 	seen(Marks)
 	once(Marks)
 	reached(Marks)
@@ -122,7 +128,7 @@ fn:pub check_borrows s(p.Program):mut sir(mid.SirFn) -> list<diag.Diag>
 		rooms add none
 		rooms add none
 	all count * 2
-	work Work (marks all) (marks all) (marks all) (marks all) (marks all) (marks all) (marks all) passed:own false (flow.bits count) (flow.bits count) rooms:own diags:own reported:own
+	work Work 0 (marks all) (marks all) (marks all) (marks all) (marks all) (marks all) (marks all) passed:own false (flow.bits count) (flow.bits count) rooms:own diags:own reported:own
 	states settled_states s:mut known work:mut sir entry:own
 	liveOut live_out s:mut known sir
 	for at, state:mut in states
@@ -131,11 +137,10 @@ fn:pub check_borrows s(p.Program):mut sir(mid.SirFn) -> list<diag.Diag>
 
 fn found_by work(Work):own -> list<diag.Diag>
 	match work:own
-		Work _ _ _ _ _ _ _ _ _ _ _ _ diags _ -> ret diags
+		Work _ _ _ _ _ _ _ _ _ _ _ _ _ diags _ -> ret diags
 
 fn no_state -> State
-	slots(map<int, Slot>)
-	ret State slots 0
+	ret State (shared []) 0 0
 
 // Marks.
 
@@ -183,7 +188,7 @@ fn check_types s(p.Program):mut known(Lending):mut sir(mid.SirFn) diags(list<dia
 	for block:ref in sir.blocks
 		for at, stmt:ref in block.stmts
 			match stmt.kind
-				mid.StmtKind.Call _ callee typeArgs _ _ -> check_keeper s:mut callee typeArgs stmt.span diags:mut reported:mut
+				mid.StmtKind.Call _ callee typeArgs _ _ _ -> check_keeper s:mut callee typeArgs stmt.span diags:mut reported:mut
 				mid.StmtKind.Assign _ value
 					match value
 						mid.Rvalue.Closure _ env -> add_env known:mut env block.stmts.(at - 1)
@@ -226,11 +231,11 @@ fn add_param s(p.Program):mut known(Lending):mut sir(mid.SirFn) id(int) entry(St
 		// Nothing can be put behind plain references: `list<ref str>` is only read, whoever it is passed on to.
 		isOpen (solve.changes_inside s.facts:mut s.defs type) or (solve.keeps_fns s.facts:mut s.defs type)
 		known.loans add (Loan.Inner id (isOpen or (t.is_generic type)))
-		put_loans entry:mut (outside known id) (inner clone)
+		set_loans entry:mut (outside known id) (inner clone)
 		if !isRef
-			put_loans entry:mut id inner:own
+			set_loans entry:mut id inner:own
 	if isRef
-		put_loans entry:mut id (shared [known.loans.len])
+		set_loans entry:mut id (shared [known.loans.len])
 		known.loans add (Loan.Outer id (t.is_mut_ref local.type))
 
 fn add_lent known(Lending):mut sir(mid.SirFn)
@@ -326,19 +331,62 @@ fn is_guarded sir(mid.SirFn) place(mid.Place) -> bool
 
 // States.
 
-fn held known(Lending) state(State) local(int) -> shared<list<int>>
-	match state.held.(local)
-		some slot -> ret slot.loans clone
-		none -> ret known.nothing clone
+// Where the variable stands, or would stand.
+fn place_in slots(list<Slot>) local(int) -> int
+	from 0
+	to slots.len
+	while from < to
+		middle (from + to) / 2
+		if (table.at slots middle).local < local
+			from = middle + 1
+		else
+			to = middle
+	ret from
 
-fn put_loans state(State):mut local(int) loans(shared<list<int>>):own
-	match state.held get_mut local
-		some slot
-			slot.loans = loans:own
-			ret unit
-		none -> pass
-	state.held set local (Slot loans:own state.count)
+fn is_at slots(list<Slot>) at(int) local(int) -> bool
+	match slots.(at)
+		some slot -> ret slot.local == local
+		none -> ret false
+
+fn held known(Lending) state(State) local(int) -> shared<list<int>>
+	at place_in state.held local
+	if is_at state.held at local
+		ret (table.at state.held at).loans clone
+	ret known.nothing clone
+
+// The list of the state for a change: from now on no other state has it.
+fn slots_of state(State):mut -> list<Slot>:mut<state>
+	if state.held.owners > 1
+		state.held = shared (copy_of state.held)
+	match state.held get_mut
+		some slots -> ret slots
+		none -> exit 70
+
+fn copy_of slots(list<Slot>) -> list<Slot>
+	ret slots clone
+
+fn set_loans state(State):mut local(int) loans(shared<list<int>>):own
+	at place_in state.held local
+	if is_at state.held at local
+		slot table.edit (slots_of state:mut) at
+		slot.loans = loans:own
+		ret unit
+	since state.count
 	state.count += 1
+	(slots_of state:mut) insert:safe at (Slot local since loans:own) or unit
+
+fn put_loans work(Work):mut state(State):mut local(int) loans(shared<list<int>>):own
+	work.changes += 1
+	state.version = work.changes
+	set_loans state:mut local loans:own
+
+fn drop_loans work(Work):mut state(State):mut local(int)
+	at place_in state.held local
+	if !(is_at state.held at local)
+		ret unit
+	work.changes += 1
+	state.version = work.changes
+	drop ((slots_of state:mut) remove_at:safe at)
 
 fn add_loans known(Lending) work(Work):mut state(State):mut owner(int) loans(shared<list<int>>)
 	if has_all work:mut (held known state owner) loans
@@ -347,7 +395,8 @@ fn add_loans known(Lending) work(Work):mut state(State):mut owner(int) loans(sha
 	join_loans known work:mut state:mut owner loans
 
 fn join_loans known(Lending) work(Work):mut state(State):mut owner(int) loans(shared<list<int>>)
-	put_loans state:mut owner (joined known work:mut (parts_of (held known state owner) loans))
+	all joined known work:mut (parts_of (held known state owner) loans)
+	put_loans work:mut state:mut owner all:own
 
 fn parts_of a(shared<list<int>>) b(shared<list<int>>) -> list<shared<list<int>>>
 	parts(list<shared<list<int>>>) []
@@ -482,9 +531,9 @@ fn reach known(Lending) work(Work):mut state(State) loans(list<int>) -> list<int
 fn store s(p.Program):mut known(Lending) work(Work):mut state(State):mut sir(mid.SirFn) dest(mid.Place) loans(shared<list<int>>):own
 	if dest.proj.is_empty
 		if loans.is_empty
-			state.held del dest.local
+			drop_loans work:mut state:mut dest.local
 		else
-			put_loans state:mut dest.local loans:own
+			put_loans work:mut state:mut dest.local loans:own
 			if (flow.has known.isCaller dest.local)
 				work.isStirred = true
 	elif !loans.is_empty
@@ -607,7 +656,7 @@ fn mix_captured s(p.Program):mut known(Lending) work(Work):mut state(State):mut 
 fn sort_out s(p.Program):mut known(Lending) work(Work):mut loans(list<int>) type(option<ref t.Type>) isBehind(bool) free(list<int>):mut bound(list<int>):mut
 	isShown false
 	match type
-		some one -> isShown = solve.shows_refs s.facts:mut s.defs one
+		some one -> isShown = (solve.shows_refs s.facts:mut s.defs one) or (solve.hands_mut s.facts:mut s.defs one)
 		none -> pass
 	for id in loans
 		if (is_env known id)
@@ -622,7 +671,9 @@ fn sort_out s(p.Program):mut known(Lending) work(Work):mut loans(list<int>) type
 // What a function captures: the parts of a value can be taken out of it, unlike a reference that allows changes.
 fn capture s(p.Program):mut known(Lending) work(Work):mut state(State) sir(mid.SirFn) value(mid.Rvalue)
 	for part in (mid.operands_in value)
-		if (t.is_fn part.type) or (t.is_mut_ref part.type)
+		// A function that has come from elsewhere may give away what it holds: this one gets it by a call.
+		isGiven solve.hands_mut s.facts:mut s.defs part.type
+		if ((t.is_fn part.type) and !isGiven) or (t.is_mut_ref part.type)
 			next
 		loans of_operand s:mut known work:mut state sir part
 		// Those that a plain reference goes through follow it anyway.
@@ -631,7 +682,7 @@ fn capture s(p.Program):mut known(Lending) work(Work):mut state(State) sir(mid.S
 			if !(is_mut_loan known id)
 				for one in (table.at work.passed (opened known id))
 					drop (is_new work.news:mut (opened known one))
-		isShown solve.shows_refs s.facts:mut s.defs part.type
+		isShown isGiven or (solve.shows_refs s.facts:mut s.defs part.type)
 		for id in loans
 			open opened known id
 			if !(is_mut_loan known id) or (is_met work.news open)
@@ -946,10 +997,10 @@ fn change s(p.Program):mut known(Lending) work(Work):mut state(State):mut sir(mi
 				store s:mut known work:mut state:mut sir dest (known.nothing clone)
 			else
 				store s:mut known work:mut state:mut sir dest (joined known work:mut parts)
-		mid.StmtKind.Call dest callee _ _ _ -> call s:mut known work:mut state:mut sir dest (mid.operands_of stmt) (some callee)
+		mid.StmtKind.Call dest callee _ _ _ _ -> call s:mut known work:mut state:mut sir dest (mid.operands_of stmt) (some callee)
 		mid.StmtKind.Invoke dest _ _ _ -> call s:mut known work:mut state:mut sir dest (mid.operands_of stmt) none
-		mid.StmtKind.Forget local -> state.held del local
-		mid.StmtKind.Dead local -> state.held del local
+		mid.StmtKind.Forget local -> drop_loans work:mut state:mut local
+		mid.StmtKind.Dead local -> drop_loans work:mut state:mut local
 		_ -> pass
 
 fn can_hold s(p.Program):mut dest(mid.Place) value(mid.Rvalue) -> bool
@@ -961,8 +1012,9 @@ fn can_hold s(p.Program):mut dest(mid.Place) value(mid.Rvalue) -> bool
 fn settled_states s(p.Program):mut known(Lending) work(Work):mut sir(mid.SirFn) entry(State):own -> list<State>
 	states [entry:own]
 	reached [true]
+	nothing no_state
 	for _ in 1..(sir.blocks.len - 1)
-		states add no_state
+		states add (nothing clone)
 		reached add false
 	waiting flow.all_blocks sir.blocks.len true
 	loop
@@ -994,22 +1046,50 @@ fn settled_states s(p.Program):mut known(Lending) work(Work):mut sir(mid.SirFn) 
 
 // Returns whether anything was new.
 fn merge known(Lending) work(Work):mut into(State):mut from(State) -> bool
-	isChanged false
+	if into.version == from.version
+		ret false
+	// By the numbers in `from`: when it was met, for those that are new here.
 	news(list<tuple<int, int>>) []
-	for local, slot:ref in from.held
-		match into.held.(local)
-			some old
-				if has_all work:mut old.loans slot.loans
-					next
-			none
-				news add (slot.since, local)
-				next
-		join_loans known work:mut into:mut local slot.loans
-		isChanged = true
+	more(list<int>) []
+	at 0
+	for index, slot:ref in from.held
+		while at < into.held.len and (table.at into.held at).local < slot.local
+			at += 1
+		if !(is_at into.held at slot.local)
+			news add (slot.since, index)
+		elif !(has_all work:mut (table.at into.held at).loans slot.loans)
+			more add index
+	for index in more
+		slot table.at from.held index
+		join_loans known work:mut into:mut slot.local slot.loans
+	if news.is_empty
+		ret !more.is_empty
+	take_in work:mut into:mut from news:own
+	ret true
+
+// Puts those variables of `from` into the state that it does not have yet, in the order in which they were met there.
+fn take_in work(Work):mut into(State):mut from(State) news(list<tuple<int, int>>):own
 	news sort
+	places(list<tuple<int, int>>) []
 	for one in news
-		put_loans into:mut one.1 (held known from one.1)
-	ret isChanged or !news.is_empty
+		places add (one.1, into.count)
+		into.count += 1
+	places sort
+	all(list<Slot>) []
+	all reserve (into.held.len + places.len)
+	at 0
+	for one in places
+		slot table.at from.held one.0
+		while at < into.held.len and (table.at into.held at).local < slot.local
+			all add ((table.at into.held at) clone)
+			at += 1
+		all add (Slot slot.local one.1 (slot.loans clone))
+	while at < into.held.len
+		all add ((table.at into.held at) clone)
+		at += 1
+	into.held = shared all:own
+	work.changes += 1
+	into.version = work.changes
 
 fn has_all work(Work):mut all(list<int>) some_of(list<int>) -> bool
 	if all == some_of
@@ -1071,14 +1151,25 @@ fn step_back s(p.Program):mut known(Lending) live(flow.Bits):mut stmt(mid.SirStm
 
 fn live_at_end block(mid.Block) out(flow.Bits) -> flow.Bits
 	live out clone
-	match block.term.kind
-		mid.TermKind.Ret -> flow.put live:mut 0
+	if block.term.kind == mid.TermKind.Ret
+		flow.put live:mut 0
+	read read_by block.term
+	if read >= 0
+		flow.put live:mut read
+	ret live
+
+// The variable that the end of a block looks at to choose the way, or -1.
+fn read_by term(mid.Term) -> int
+	match term.kind
 		mid.TermKind.If cond _ _
 			match (mid.place_of cond)
-				some place -> flow.put live:mut place.local
-				none -> pass
-		_ -> pass
-	ret live
+				some place -> ret place.local
+				none -> ret -1
+		mid.TermKind.Switch value _ _
+			match (mid.place_of value)
+				some place -> ret place.local
+				none -> ret -1
+		_ -> ret -1
 
 // The variables that may still be read after each block.
 fn live_out s(p.Program):mut known(Lending) sir(mid.SirFn) -> list<flow.Bits>
@@ -1125,12 +1216,16 @@ fn check_block s(p.Program):mut known(Lending) work(Work):mut sir(mid.SirFn) at(
 			some life
 				check_stmt s:mut known work:mut state sir block at index life.before life.after
 				check_hidden s:mut known work:mut state sir block index
+				check_hidden_behind s:mut known work:mut state sir stmt
+				check_lasting s:mut known work:mut state sir stmt
 				follow s:mut known work:mut state:mut sir stmt loan
 				match (flow.dest_of stmt)
 					some dest -> check s:mut known work:mut state sir dest life.after (Look Access.Dead Access.Write stmt.span at index)
 					none -> pass
 			none
 				check_hidden s:mut known work:mut state sir block index
+				check_hidden_behind s:mut known work:mut state sir stmt
+				check_lasting s:mut known work:mut state sir stmt
 				follow s:mut known work:mut state:mut sir stmt loan
 		if is_lending stmt
 			loan += 1
@@ -1208,14 +1303,14 @@ fn check s(p.Program):mut known(Lending) work(Work):mut state(State) sir(mid.Sir
 		ret unit
 	// By the order of the variables that hold the loans: when they were met, the number of the conflict, variable, loan.
 	found(list<tuple<int, int, int, int>>) []
-	for holder, slot:ref in state.held
-		if holder < known.size and !(flow.has live holder)
+	for slot:ref in state.held
+		if slot.local < known.size and !(flow.has live slot.local)
 			next
 		for id in (reach known work:mut state slot.loans)
 			match (loan_at known id)
 				Loan.Lent lent _ isMut isGuarded _
 					if isGuarded and (isMut or look.access != Access.Read) and (is_reached sir lent place look.access)
-						found add (slot.since, found.len, holder, id)
+						found add (slot.since, found.len, slot.local, id)
 				_ -> pass
 	found sort
 	for one in found
@@ -1298,6 +1393,42 @@ fn captured block(mid.Block) index(int) env(mid.Operand) -> list<mid.Operand>
 				_ -> pass
 		none -> pass
 	ret [(env clone)]
+
+// The same behind a type parameter: the function that puts a `T` away does not know what it is.
+fn check_hidden_behind s(p.Program):mut known(Lending) work(Work):mut state(State) sir(mid.SirFn) stmt(mid.SirStmt)
+	match stmt.kind
+		mid.StmtKind.Call _ id typeArgs args _ _
+			isLooking false
+			for type:ref in typeArgs
+				if (solve.looks_on_drop s.facts:mut s.defs type)
+					isLooking = true
+			if !isLooking
+				ret
+			if !(solve.leaves_fns s.facts:mut s.defs (d.fn_at s.defs id))
+				ret
+			isHeld false
+			for arg:ref in args
+				if (solve.looks_on_drop s.facts:mut s.defs arg.type) and !(of_operand s:mut known work:mut state sir arg).is_empty
+					isHeld = true
+			if isHeld
+				name (d.fn_at s.defs id).name clone
+				note work:mut "hidden {stmt.span.line}" stmt.span "`{name}` may put away in a function what it is given, and here that is a value whose Drop looks through references: let it own everything itself, with `:own` parameters and copies (`… clone`)"
+		_ -> pass
+
+// What such a function of the library is given stays there until the program ends, longer than any variable.
+fn check_lasting s(p.Program):mut known(Lending) work(Work):mut state(State) sir(mid.SirFn) stmt(mid.SirStmt)
+	match stmt.kind
+		mid.StmtKind.Call _ id _ args _ _
+			if !((d.fn_at s.defs id).markers has "lasting")
+				ret
+			isHeld false
+			for arg:ref in args
+				if !(of_operand s:mut known work:mut state sir arg).is_empty
+					isHeld = true
+			if isHeld
+				name (d.fn_at s.defs id).name clone
+				note work:mut "lasting {stmt.span.line}" stmt.span "`{name}` keeps the function until the program ends, so it cannot hold references: let it capture copies (`… clone`) with `:own`"
+		_ -> pass
 
 fn check_hidden_in s(p.Program):mut known(Lending) work(Work):mut state(State) sir(mid.SirFn) parts(list<mid.Operand>) what(str) span(diag.Span)
 	isHidden false
@@ -1524,6 +1655,8 @@ fn use_of s(p.Program):mut known(Lending) sir(mid.SirFn) holder(int) look(Look) 
 			add_reads s:mut known reads:mut stmt
 			if (flow.has reads holder)
 				ret stmt.span.line
+		if (read_by block.term) == holder
+			ret block.term.span.line
 		for to in (mid.next_of block.term)
 			if (seen add to)
 				queue add (to, 0)

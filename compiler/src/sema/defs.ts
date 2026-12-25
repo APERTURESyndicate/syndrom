@@ -19,6 +19,8 @@ export type Module = {
   usesTasks: boolean;
   // Whether it has the word `exit` in it.
   usesExit: boolean;
+  // Whether it has the word `server` in it.
+  usesServer?: boolean;
   // The file for whose types this one was written by the compiler: it sees their closed fields.
   writtenFor?: Module;
   // A `.synx` file or a record in it: the text of the file, the keys on the way to the record and whether the names are

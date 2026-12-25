@@ -1,5 +1,21 @@
 ; What Windows adds to runtime/tasks.ll.
 
+declare dllimport i8 @TryAcquireSRWLockExclusive(ptr)
+declare dllimport void @Sleep(i32)
+
+; Takes a lock of the library when it is free: see std/os/task_win64.synd.
+define internal i1 @syn_out_try(ptr %lock) nounwind {
+  %tried = call i8 @TryAcquireSRWLockExclusive(ptr %lock)
+  %is_free = icmp ne i8 %tried, 0
+  ret i1 %is_free
+}
+
+; Waits for a millisecond.
+define internal void @syn_nap() nounwind {
+  call void @Sleep(i32 1)
+  ret void
+}
+
 ; What tells Windows about thread_local variables, usually a part of the CRT.
 @_tls_index = global i32 0
 @_tls_start = global i8 0, section ".tls"

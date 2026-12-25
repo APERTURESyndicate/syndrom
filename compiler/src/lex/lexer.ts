@@ -1,5 +1,5 @@
 import { DiagError, type Diag, type Span } from "../diag.ts";
-import { reservedWords, unitSuffixes, type Inspect, type StrPart, type Token, type TokenKind } from "./token.ts";
+import { mostDeep, reservedWords, unitSuffixes, type Inspect, type StrPart, type Token, type TokenKind } from "./token.ts";
 
 // `fn paint tone(str)<enum: dark, light>`.
 const limitWords = new Set(["min", "max", "enum"]);
@@ -7,7 +7,7 @@ const limitWords = new Set(["min", "max", "enum"]);
 const deniedWords = new Set(["has", "in"]);
 const blockOpeners = new Set(["main", "fn", "if", "elif", "else", "while", "loop", "for", "match", "unsafe"]);
 const directives = new Set(["script", "typed", "no_autoconst", "unsafe"]);
-const longOps = new Set(["..", "->", "=>", "==", "!=", "<=", ">=", "+=", "-=", "*=", "/="]);
+const longOps = new Set(["..", "->", "=>", "==", "!=", "<=", ">=", "+=", "-=", "*=", "/=", "%="]);
 const shortOps = new Set("+ - * / % = < > ! ( ) [ ] | : , .".split(" "));
 // How the signs of other languages are written here.
 const foreignSigns: ReadonlyMap<string, string> = new Map([
@@ -19,7 +19,7 @@ const foreignSigns: ReadonlyMap<string, string> = new Map([
   ["'", "a string is written in double quotes"],
   ["#", "a comment starts with `//`"],
   ["&", "\"and\" is written `and`, and a reference is the `:ref` marker"],
-  ["?", "a choice of two is `if`, and a value that may be absent is `option<int>`"],
+  ["?", "a choice of two is `a if ready else b`, and a value that may be absent is `option<int>`"],
   ["@", "markers after a word set its properties: `fn:safe name`"],
   ["`", "a string is written in double quotes, and values in it as `{x}`"],
   ["$", "`{x}` puts a value into a string"],
@@ -503,6 +503,7 @@ class Lexer {
 
   private readInterpolation(): Token[] {
     const brace = this.span(this.pos, this.pos + 1);
+    if (this.braces.length >= mostDeep) this.fail("E1101", brace, `strings go no more than ${mostDeep} levels deep: put a part of this one into a variable`);
     const tokens: Token[] = [];
     this.braces.push({ span: brace, tokens });
     this.pos++;

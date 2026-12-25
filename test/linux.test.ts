@@ -48,6 +48,8 @@ async function runAll(cases: Case[], preload = ""): Promise<Map<string, Run>> {
     `  echo $? > "$work/$id.code"`,
     "}",
     "export -f one",
+    // Looking for a program in the folders of Windows, which WSL adds, takes seconds.
+    `export PATH=$(tr ':' '\\n' <<< "$PATH" | grep -v '^/mnt/' | paste -sd:)`,
     "export work=$(mktemp -d)",
     `cp "${home}"/*.elf "$work" && chmod +x "$work"/*.elf`,
     `export preload=${preload === "" ? "" : `"$work/${preload}"`}`,

@@ -1,0 +1,290 @@
+// A loop that asks lists for items usually goes on when one is missing: `xs get i or 0`, `ys set_at:safe i x or unit`. As a
+// rule these ways back into the loop are never taken, and yet LLVM has to reckon with them at every step. So such a loop is
+// written down a second time without them: the program stays in this smooth copy as long as every item is there, and the
+// first missing one leads out of it, through the rest of that round and on to the loop as it was. All the copies have the
+// same statements with the same checks, so what the program does is the same as well.
+use table
+use wide
+use parse/ast
+use sema/defs as d
+use sema/program as p
+use sema/types as t
+use sir/flow
+use sir/resolve
+use sir/sir as mid
+
+struct:pub Twice
+	// For each block the one that it was made of, first of all those of the function itself; empty when there are no such
+	// loops in it.
+	origin(list<int>):pub
+	// By blocks, their ends where these lead to others than in the function itself.
+	terms(map<int, mid.Term>):pub
+
+// So many statements at most: a longer round gains little from it.
+_MOST:const 64
+// So many in a function, and calls so deep in it, still make it small.
+_FEW:const 24
+_DEEP:const 2
+
+fn:pub write_twice s(p.Program):mut sir(mid.SirFn) subst(t.Subst) -> Twice
+	terms(map<int, mid.Term>)
+	made Twice [] terms
+	answers answers_in s.defs sir
+	if answers.is_empty
+		ret made
+	// By blocks, where they lead when an item is missing; -1 for all the others.
+	ways(list<int>) []
+	for block:ref in sir.blocks
+		ways add (missing block answers)
+	size sir.blocks.len
+	loops flow.innermost_loops sir
+	// By loops, the first block of the smooth copy.
+	fronts(list<int>) []
+	for one:ref in loops
+		smooth smooth_part s:mut sir one ways subst
+		if smooth.is_empty
+			fronts add -1
+			next
+		if made.origin.is_empty
+			for at in 0..(size - 1)
+				made.origin add at
+		rest rest_of sir one smooth ways
+		inRest numbers_of size rest made.origin.len
+		inSmooth numbers_of size smooth (made.origin.len + rest.len)
+		for at in rest
+			copy_block made:mut sir at inRest
+		for at in smooth
+			way table.at ways at
+			if way < 0
+				copy_block made:mut sir at inSmooth
+				next
+			usual table.at inSmooth way
+			table.put inSmooth:mut way (table.at inRest way)
+			copy_block made:mut sir at inSmooth
+			table.put inSmooth:mut way usual
+		fronts add (table.at inSmooth one.head)
+	// Whoever comes into such a loop from outside begins with the smooth copy.
+	for at, one:ref in loops
+		front table.at fronts at
+		if front < 0
+			next
+		numbers numbers_of made.origin.len [one.head] front
+		for number in 0..(made.origin.len - 1)
+			from table.at made.origin number
+			block table.at sir.blocks from
+			term made.terms get number or block.term
+			if (flow.has one.body from) or !((mid.next_of term) has one.head)
+				next
+			changed term clone
+			mid.renumber changed:mut numbers
+			made.terms set number changed:own
+	ret made
+
+// Every block keeps its number, only those of the part follow one another from `first` on.
+fn numbers_of size(int) part(list<int>) first(int) -> list<int>
+	numbers(list<int>) []
+	for at in 0..(size - 1)
+		numbers add at
+	for index, at in part
+		table.put numbers:mut at (first + index)
+	ret numbers
+
+fn copy_block made(Twice):mut sir(mid.SirFn) at(int) numbers(list<int>)
+	term (table.at sir.blocks at).term clone
+	mid.renumber term:mut numbers
+	made.terms set made.origin.len term:own
+	made.origin add at
+
+// The blocks that are run while no item is missing; none when it is not worth it to have them twice.
+fn smooth_part s(p.Program):mut sir(mid.SirFn) one(flow.Loop) ways(list<int>) subst(t.Subst) -> list<int>
+	smooth flow.bits sir.blocks.len
+	queue [one.head]
+	isRound false
+	isBroken false
+	count 0
+	while !queue.is_empty
+		at queue.pop or 0
+		if (flow.has smooth at)
+			next
+		flow.put smooth:mut at
+		block table.at sir.blocks at
+		for stmt:ref in block.stmts
+			match stmt.kind
+				mid.StmtKind.Dead _ -> next
+				mid.StmtKind.Forget _ -> next
+				mid.StmtKind.Invoke _ _ _ _ -> ret []
+				mid.StmtKind.Call _ callee typeArgs _ _ _
+					if !(is_asking s.defs stmt) and !(is_small s:mut callee typeArgs subst 0)
+						ret []
+				_ -> pass
+			count += 1
+		for to in (mid.next_of block.term)
+			if !(flow.has one.body to)
+				next
+			if to == (table.at ways at)
+				isBroken = true
+			elif to == one.head
+				isRound = true
+			else
+				queue add to
+	if !isRound or !isBroken or count > _MOST
+		ret []
+	ret all_in smooth sir.blocks.len
+
+// What is run after a missing item until the round is over.
+fn rest_of sir(mid.SirFn) one(flow.Loop) smooth(list<int>) ways(list<int>) -> list<int>
+	rest flow.bits sir.blocks.len
+	queue(list<int>) []
+	for at in smooth
+		if (table.at ways at) >= 0
+			queue add (table.at ways at)
+	while !queue.is_empty
+		at queue.pop or 0
+		if at == one.head or !(flow.has one.body at) or (flow.has rest at)
+			next
+		flow.put rest:mut at
+		queue add (mid.next_of (table.at sir.blocks at).term)
+	ret all_in rest sir.blocks.len
+
+fn all_in set(flow.Bits) size(int) -> list<int>
+	all(list<int>) []
+	for at in 0..(size - 1)
+		if (flow.has set at)
+			all add at
+	ret all
+
+// Where the block leads when the item that has been asked for is missing, if that is what its end depends on; or -1.
+fn missing block(mid.Block) answers(map<int, bool>) -> int
+	match block.term.kind
+		mid.TermKind.If cond then otherwise
+			match (asked_about block answers cond)
+				// `some` and `ok` are the first of their kinds.
+				some 0 -> ret otherwise
+				some _ -> ret then
+				none -> pass
+		_ -> pass
+	ret -1
+
+// The variant that the condition asks about, if that is one of an answer.
+fn asked_about block(mid.Block) answers(map<int, bool>) cond(mid.Operand) -> option<int>
+	match (value_in block cond)
+		some asked
+			match asked
+				mid.Rvalue.Compare op left right
+					if op == ast.BinaryOp.Eq and (is_tag block answers left)
+						match right.kind
+							mid.OperandKind.Const value
+								match value
+									t.Scalar.Int number -> ret wide.to_int number
+									_ -> pass
+							_ -> pass
+				_ -> pass
+		none -> pass
+	ret none
+
+fn is_tag block(mid.Block) answers(map<int, bool>) arg(mid.Operand) -> bool
+	match (value_in block arg)
+		some value
+			match value
+				mid.Rvalue.Tag place -> ret place.proj.is_empty and (answers has place.local)
+				_ -> pass
+		none -> pass
+	ret false
+
+// What the block has put into the variable that the operand reads.
+fn value_in block(mid.Block) arg(mid.Operand) -> option<ref mid.Rvalue>:ref<block>
+	found(option<ref mid.Rvalue>) none
+	match (mid.place_of arg)
+		some read
+			if !read.proj.is_empty
+				ret none
+			for stmt:ref in block.stmts
+				match (flow.dest_of stmt)
+					some dest
+						if dest.local == read.local
+							found = value_of stmt
+					none -> pass
+		none -> pass
+	ret found
+
+fn value_of stmt(mid.SirStmt) -> option<ref mid.Rvalue>:ref<stmt>
+	match stmt.kind
+		mid.StmtKind.Assign _ value -> ret some value
+		_ -> ret none
+
+// The variables that receive the answers.
+fn answers_in defs(d.Defs) sir(mid.SirFn) -> map<int, bool>
+	answers(map<int, bool>)
+	for block:ref in sir.blocks
+		for stmt:ref in block.stmts
+			match stmt.kind
+				mid.StmtKind.Call dest _ _ _ _ _
+					if (is_asking defs stmt)
+						answers set dest.local true
+				_ -> pass
+	ret answers
+
+fn is_asking defs(d.Defs) stmt(mid.SirStmt) -> bool
+	match stmt.kind
+		mid.StmtKind.Call _ callee _ _ _ _
+			it d.fn_of defs callee
+			if !it.isStd
+				ret false
+			match it.name
+				"get" -> pass
+				"get_mut" -> pass
+				"set_at" -> pass
+				"swap" -> pass
+				"read" -> pass
+				"byte" -> pass
+				_ -> ret false
+			match (d.module_at defs it.module).path
+				"std/core/list" -> ret it.name != "read" and it.name != "byte"
+				"std/core/array" -> ret it.name == "get" or it.name == "set_at"
+				"std/mem" -> ret it.name == "read"
+				"std/text" -> ret it.name == "byte"
+				_ -> ret false
+		_ -> ret false
+
+// Whether the call becomes a few instructions in the place where it stands. With others in it a loop stays as it is: LLVM
+// copies in what is called in one place rather than what is called in three.
+fn is_small s(p.Program):mut callee(int) typeArgs(list<t.Type>) subst(t.Subst) depth(int) -> bool
+	args(list<t.Type>) []
+	for type:ref in typeArgs
+		args add (t.substitute type subst)
+	match (resolve.resolve_call s:mut callee args)
+		resolve.Resolved.Intrinsic _ -> ret true
+		resolve.Resolved.Fn id own
+			it d.fn_of s.defs id
+			// What is cold is never copied in.
+			if (d.has_marker it "inline") or (d.has_marker it "cold")
+				ret true
+			if (d.has_marker it "hot") or depth > _DEEP
+				ret false
+			match (p.sir_of s:mut id):own
+				ok sir -> ret is_small_inside s:mut sir own depth
+				err _ -> ret false
+		_ -> ret false
+
+fn is_small_inside s(p.Program):mut sir(mid.SirFn) typeArgs(list<t.Type>) depth(int) -> bool
+	count 0
+	for block:ref in sir.blocks
+		for stmt:ref in block.stmts
+			match stmt.kind
+				mid.StmtKind.Dead _ -> next
+				mid.StmtKind.Forget _ -> next
+				mid.StmtKind.Assign _ _ -> pass
+				mid.StmtKind.Call _ _ _ _ _ _ -> pass
+				_ -> ret false
+			count += 1
+	if count > _FEW or !(flow.innermost_loops sir).is_empty
+		ret false
+	subst t.subst_of sir.typeParams typeArgs
+	for block:ref in sir.blocks
+		for stmt:ref in block.stmts
+			match stmt.kind
+				mid.StmtKind.Call _ callee args _ _ _
+					if !(is_small s:mut callee args subst (depth + 1))
+						ret false
+				_ -> pass
+	ret true

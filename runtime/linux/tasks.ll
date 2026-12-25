@@ -53,6 +53,8 @@ module asm "  popq %rbp"
 module asm "  retq"
 
 ; A new fiber comes here from its first change: rbx is the address of the function value it runs.
+module asm ".globl syn_fiber"
+module asm ".hidden syn_fiber"
 module asm ".type syn_fiber, @function"
 module asm "syn_fiber:"
 module asm "  movq %rbx, %rdi"
@@ -61,6 +63,19 @@ module asm "  hlt"
 
 declare hidden void @syn_switch(ptr, ptr)
 declare hidden void @syn_fiber()
+
+; Takes a lock of the library when it is free: see std/os/linux_port.synd.
+define internal i1 @syn_out_try(ptr %lock) nounwind {
+  %tried = cmpxchg ptr %lock, i64 0, i64 1 seq_cst seq_cst, align 8
+  %is_free = extractvalue { i64, i1 } %tried, 1
+  ret i1 %is_free
+}
+
+; Waits for a millisecond.
+define internal void @syn_nap() nounwind {
+  %nothing = call i32 @poll(ptr null, i64 0, i32 1)
+  ret void
+}
 
 define hidden void @syn_begin_fiber(ptr %value) nounwind {
   %code = call i32 @syn_begin(ptr %value)

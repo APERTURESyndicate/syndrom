@@ -1,0 +1,235 @@
+// A trap in a route ends the request and not the server: the client gets 500, what the route has is released.
+use std/net
+use std/text
+
+fn:safe wait_for port(int)
+	loop
+		match net.connect:safe "127.0.0.1" port
+			ok _ -> ret
+			err _ -> sleep 10
+
+struct Loud
+	name(str)
+	heard(chan<str>)
+
+impl Drop for Loud
+	fn drop self:mut
+		self.heard try_send:safe (self.name clone) or unit
+
+fn divide a(int) b(int) heard(chan<str>) -> int
+	_mine Loud "divide" (heard clone)
+	ret a / b
+
+fn number req(net.Request) -> int
+	ret (req.params get_clone "n" or "0").to_int or 0
+
+fn all_of heard(chan<str>) -> str
+	names(list<str>) []
+	loop
+		match heard.try_recv
+			some name -> names add name:own
+			none -> break
+	ret names join " "
+
+fn:safe status url(str) -> int
+	ret (net.get:pass url).status
+
+test "every kind of trap ends one request"
+	port 27871
+	base "http://127.0.0.1:{port}"
+	heard chan<str> 64
+	inner heard clone
+	task
+		server port
+			route get "/div/{{n}}" req
+				_mine Loud "route" (inner clone)
+				ret "{divide 100 (number req) inner}"
+			route get "/over/{{n}}" req
+				ret "{9223372036854775807 + (number req)}"
+			route get "/clamp/{{n}}" req
+				n 5
+				ret "{n clamp (number req) 2}"
+			route get "/assert/{{n}}" req
+				assert (number req) != 0
+				ret "fine"
+			route get "/map/{{n}}" req
+				n number req
+				ret "{[1, 2, 3] | map fn x(int) => 10 / (x - n)}"
+			route get "/fold/{{n}}" req
+				n number req
+				ret "{[1, 2, 3] | fold 0 fn a(int) x(int) => a + 10 / (x - n)}"
+			route get "/sort/{{n}}" req
+				n number req
+				names ["c", "a", "b"]
+				names sort_by fn x(str):ref => 10 / (x.len - n)
+				ret names join ","
+	wait_for:pass port
+	for path in ["div/0", "over/1", "clamp/3", "assert/0", "map/2", "fold/3", "sort/1"]
+		got net.get:pass "{base}/{path}"
+		assert "{path} {got.status} {got.body}" == "{path} 500 Internal Server Error"
+	assert (all_of heard) == "divide route"
+	for pair in [("div/5", "20"), ("over/0", "9223372036854775807"), ("clamp/1", "2"), ("assert/1", "fine"), ("map/0", "[10, 5, 3]"), ("fold/0", "18"), ("sort/0", "c,a,b")]
+		assert (net.get:pass "{base}/{pair.0}").body == pair.1
+
+test "the connection goes on after a trap"
+	port 27872
+	task
+		server port
+			route get "/{{n}}" req
+				ret "{10 / (number req)}"
+	wait_for:pass port
+	conn net.connect:pass "127.0.0.1" port
+	conn.set_timeout 3_s
+	answers(list<str>) []
+	for n in [0, 5, 0, 2]
+		conn.write:pass "GET /{n} HTTP/1.1\r\nhost: a\r\n\r\n"
+		first conn.read_line:pass or ""
+		loop
+			line conn.read_line:pass or ""
+			if line.is_empty
+				break
+		size 21
+		if first has "200"
+			size = 1
+		body (conn.read_exact:pass size).to_text or ""
+		answers add "{first cut 9 12 or ""} {body}"
+	assert (answers join "|") == "500 Internal Server Error|200 2|500 Internal Server Error|200 5"
+
+test "a lock is given back, and the tasks of the request end with it"
+	port 27873
+	base "http://127.0.0.1:{port}"
+	heard chan<str> 64
+	inner heard clone
+	total shared (mutex 0)
+	mine total clone
+	task
+		server port
+			route get "/lock/{{n}}" req
+				held mine lock
+				held += 10 / (number req)
+				ret "{held clone}"
+			route get "/task/{{n}}" req
+				n number req
+				other inner clone
+				task
+					_mine Loud "slow" (other clone)
+					sleep 60000
+				broken task divide 1 n other
+				sum await broken or -1
+				ret "{sum}"
+			route get "/parallel/{{n}}" req
+				n number req
+				other inner clone
+				broken task:parallel divide 1 n other
+				ret "{await broken or -1}"
+	wait_for:pass port
+	assert (status:pass "{base}/lock/0") == 500
+	assert (net.get:pass "{base}/lock/5").body == "2"
+	assert (status:pass "{base}/task/0") == 500
+	names (all_of heard) split " "
+	assert (names has "slow") and (names has "divide")
+	assert (net.get:pass "{base}/task/1").body == "1"
+	drop (all_of heard)
+	assert (status:pass "{base}/parallel/0") == 500
+	assert (net.get:pass "{base}/parallel/1").body == "1"
+
+test "a trap in a chat closes that chat alone"
+	port 27874
+	task
+		server port
+			route ws "/" client
+				for word in client.messages
+					client send:pass "{10 / (word.to_int or 0)}"
+			route get "/"
+				ret "up"
+	wait_for:pass port
+	one net.ws_connect:pass "ws://127.0.0.1:{port}/"
+	two net.ws_connect:pass "ws://127.0.0.1:{port}/"
+	one send:pass "5"
+	assert (one.messages.recv:pass) == "2"
+	one send:pass "0"
+	assert (one.messages.recv:safe) is_err
+	assert one.close_code == 1011
+	two send:pass "2"
+	assert (two.messages.recv:pass) == "5"
+	assert (net.get:pass "http://127.0.0.1:{port}/").body == "up"
+
+test "what a route has put off is done before the answer"
+	port 27875
+	base "http://127.0.0.1:{port}"
+	heard chan<str> 64
+	inner heard clone
+	task
+		server port
+			route get "/{{n}}" req
+				n number req
+				twice n * 2
+				defer inner try_send:safe "later {twice}" or unit
+				part 20 / n
+				assert part + n <= 20
+				ret "{part}"
+	wait_for:pass port
+	assert (status:pass "{base}/0") == 500
+	assert (all_of heard) == "later 0"
+	assert (status:pass "{base}/1") == 500
+	assert (all_of heard) == "later 2"
+	assert (net.get:pass "{base}/5").body == "4"
+	assert (all_of heard) == "later 10"
+
+// A trap can stand right before the line of `defer`, with nothing in between.
+fn before n(int) names(list<str>) heard(chan<str>):ref -> int
+	part 100 / n
+	first names:ref
+	defer
+		heard try_send:safe (first get_clone 0 or "none") or unit
+	ret part
+
+fn after n(int) count(atomic<int>):ref -> int
+	defer
+		count += 1
+	ret 100 / n
+
+fn in_loop n(int) count(atomic<int>):ref -> int
+	total 0
+	for i in 0..2
+		defer
+			count += 1
+		total = total + 100 / (n - i)
+	ret total
+
+// The `defer` traps by itself: it is not begun again, and the one before it runs.
+fn itself n(int) count(atomic<int>):ref -> int
+	left 0
+	defer
+		count += 100
+	defer
+		count += 1
+		left = 100 / n
+	left = 1
+	ret left
+
+test "a defer counts from its own line on, and once"
+	port 27876
+	heard chan<str> 64
+	inner heard clone
+	count:atomic 0
+	task
+		server port
+			route get "/before/{{n}}" req
+				ret "{before (number req) ["one that is long enough"] inner}"
+			route get "/after/{{n}}" req
+				ret "{after (number req) count}"
+			route get "/loop/{{n}}" req
+				ret "{in_loop (number req) count}"
+			route get "/itself/{{n}}" req
+				ret "{itself (number req) count}"
+	wait_for:pass port
+	base "http://127.0.0.1:{port}"
+	assert (status:pass "{base}/before/0") == 500
+	assert (all_of heard) == ""
+	assert (status:pass "{base}/before/5") == 200
+	assert (all_of heard) == "one that is long enough"
+	for item in [("after/0", 500, 1), ("after/5", 200, 1), ("loop/1", 500, 2), ("loop/5", 200, 3), ("itself/0", 500, 101), ("itself/5", 200, 101)]
+		was count + 0
+		assert (status:pass "{base}/{item.0}") == item.1
+		assert count - was == item.2, "{item.0}: {count - was}"

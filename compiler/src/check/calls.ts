@@ -3,7 +3,7 @@ import type * as ast from "../parse/ast.ts";
 import { isOfMath, methodAdvice, ownMethod } from "../habits.ts";
 import { fail } from "../parse/cursor.ts";
 import { addedMethods, closestName, moduleOf, nearHint } from "../sema/closest-name.ts";
-import { type Adt, seesInside, type Def, type Fn, type ParamDef, type Trait } from "../sema/defs.ts";
+import { type Adt, isFromRegistry, seesInside, type Def, type Fn, type ParamDef, type Trait } from "../sema/defs.ts";
 import type { Hir } from "../sema/hir.ts";
 import { isBoxed, isOption, isResult, type Solver, unify } from "../sema/solve.ts";
 import {
@@ -94,6 +94,10 @@ export function isFlexible(expr: ast.Expr): boolean {
       return isFlexible(expr.left) && isFlexible(expr.right);
     case "match":
       return expr.arms.every(({ body: [value] }) => value?.kind !== "expr" || isFlexible(value.expr));
+    case "leave":
+      return true;
+    case "choice":
+      return isFlexible(expr.then) && isFlexible(expr.other);
     default:
       return false;
   }
@@ -575,7 +579,7 @@ export abstract class Calls extends Cx {
     if (!arg && !param.default) return this.zero(type, param.limit, `the field \`${param.name}\``, site.span);
     if (!arg) {
       if (!param.default) throw new Error("pass: no argument and no default");
-      const what = `default ${fn.makes ? "the field" : "the parameter"} \`${param.name}\``;
+      const what = `the default of ${fn.makes ? "field" : "parameter"} \`${param.name}\``;
       const value = this.defaultOf(param.default, type, param.limit, fn.module, what);
       return passed.kind === "ref" ? this.borrow(value, param.passing === "mut", site.span) : value;
     }
@@ -608,6 +612,7 @@ export abstract class Calls extends Cx {
       const place = this.strip(hir);
       const isMove = isNamed && place.type === type && !this.solver.isCopy(type);
       if (isMove && param.isMarked && mark !== "own") {
+        if (place.kind === "deref" && place.base.kind === "if") fail("E3001", span, `${what} takes the value: write the \`:own\` marker inside the choice, \`a:own if ready else b:own\``);
         // Only a variable of one's own can be given away: not what is borrowed, nor a part of a value.
         const how = place.kind === "local" && !place.local.isTemp ? "write the `:own` marker or pass a copy" : "pass a copy";
         fail("E3001", span, `${what} takes the value: ${how} (\`${placeText(place)} clone\`)`);
@@ -685,12 +690,12 @@ export abstract class Calls extends Cx {
   // A module adds its methods for the whole program: a file without its `use` works only thanks to another file.
   private expectUse(fn: Fn, type: Type, name: string, span: Span): void {
     const { module } = this;
-    if (module.isStd || module.writtenFor || !fn.module.isStd) return;
+    if (module.isStd || module.writtenFor || !fn.module.isStd || isFromRegistry(module)) return;
     const added = moduleOf(type.kind === "adt" ? (type.def.lang ?? "") : type.kind, name);
     if (added !== fn.module.path) return;
     if ([...module.scope.values()].some((def) => def.kind === "module" && def.module === fn.module)) return;
     const message = `\`${name}\` comes from the module ${added}, and only another file has \`use ${added}\`: add this line here too, with \`as …\` if its name is taken`;
-    this.program.warnings.push({ code: "W2002", span, message });
+    this.program.diags.push({ code: "E2002", span, message });
   }
 
   private methodOf(contract: Trait, type: Type, name: string): Fn[] | undefined {
@@ -758,6 +763,10 @@ export abstract class Calls extends Cx {
     const added = moduleOf(type.kind === "adt" ? (type.def.lang ?? "") : type.kind, name);
     if (added) fail("E2001", span, `type \`${showType(type)}\` gets \`${name}\` from the module ${added}: add \`use ${added}\``);
     const names = [...this.solver.methodNames(type), ...fields.map((field) => field.name)];
+    // The library has it for numbers alone, and `T` may be anything.
+    if (type.kind === "param" && names.includes(name)) {
+      fail("E2001", span, `type \`${showType(type)}\` has no \`${name}\`: it may be any type, and only some of them have \`${name}\`: name the type itself in the parameter`);
+    }
     if (isNumber(type) && isOfMath(name)) fail("E2001", span, `type \`${showType(type)}\` has no \`${name}\`: it is a function of std/math, \`math.${name} x\``);
     // `fn show deck(int)` in a file with `use deck`.
     const hidden = receiver.kind === "local" ? this.module.scope.get(receiver.local.name) : undefined;

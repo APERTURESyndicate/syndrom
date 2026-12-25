@@ -1,8 +1,9 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { basename, dirname, join, parse, resolve } from "node:path";
 import type { Family } from "../../../std/index.ts";
 import type { Host, Output } from "../llvm/module.ts";
+import { split } from "../llvm/split.ts";
 import type { ProfilePlace } from "../sema/collect.ts";
 import { hostSystem, type System } from "../system.ts";
 import { awaited } from "./child.ts";
@@ -27,13 +28,13 @@ async function runTool(exe: string, args: string[]): Promise<void> {
 }
 
 const linuxRuntimeCalls =
-  "__libc_start_main _exit write isatty fcntl open poll malloc realloc free sigaltstack sigaction signal kill raise fflush getauxval " +
+  "__libc_start_main _exit write isatty fcntl open poll malloc realloc free sigaltstack sigaction signal kill raise fflush getauxval getrlimit setrlimit access " +
   "__errno_location mmap munmap memcpy memmove memset memcmp bcmp strlen";
 
 const macosRuntimeCalls =
-  "_exit write isatty fcntl open poll malloc realloc free sigaltstack sigaction signal kill raise fflush getentropy dlopen dlsym strlen " +
+  "_exit write isatty fcntl open poll malloc realloc free sigaltstack sigaction signal kill raise fflush getentropy access dlopen dlsym strlen " +
   "__error _tlv_bootstrap clock_gettime_nsec_np pthread_create pthread_attr_init pthread_attr_setdetachstate pthread_attr_setstacksize " +
-  "memcpy memmove memset memcmp bcmp bzero memset_pattern4 memset_pattern8 memset_pattern16";
+  "os_unfair_lock_trylock memcpy memmove memset memcmp bcmp bzero memset_pattern4 memset_pattern8 memset_pattern16";
 
 // What the runtime itself and the code that LLVM makes call.
 const runtimeImports: Record<Family, Record<string, string[]>> = {
@@ -52,6 +53,8 @@ const runtimeImports: Record<Family, Record<string, string[]>> = {
       "HeapAlloc",
       "HeapReAlloc",
       "HeapFree",
+      "TryAcquireSRWLockExclusive",
+      "Sleep",
     ],
     "ntdll.dll": ["memcpy", "memmove", "memset", "memcmp", "strlen", "wcslen"],
   },
@@ -93,21 +96,47 @@ const stubs: Record<Family, { ending: string; make: (library: string, names: Set
 };
 
 // `borrowed`: what a module of functions `:hot` takes from the program that it is for, and the file name of that.
-export type LinkOptions = { release: boolean; workDir?: string; system?: System; plugin?: PluginInfo; borrowed?: { from: string; names: string[] } };
+// `partBytes`: how much text goes into a part of the program that a clang of its own compiles.
+export type LinkOptions = {
+  release: boolean;
+  workDir?: string;
+  system?: System;
+  plugin?: PluginInfo;
+  borrowed?: { from: string; names: string[] };
+  partBytes?: number;
+};
+
+// Runs the work of all items, no more than one for each processor at a time.
+async function sideBySide<T>(items: T[], work: (item: T) => Promise<void>): Promise<void> {
+  const left = [...items];
+  const worker = async (): Promise<void> => {
+    for (let item = left.shift(); item !== undefined; item = left.shift()) await work(item);
+  };
+  const ends = await Promise.allSettled(items.slice(0, availableParallelism()).map(worker));
+  for (const end of ends) if (end.status === "rejected") throw end.reason;
+}
 
 export async function link(output: Output, outExe: string, options: LinkOptions): Promise<void> {
   const system = options.system ?? hostSystem;
   const { clang, linker } = findToolchain(system.family);
   const dir = options.workDir ?? (await mkdtemp(join(tmpdir(), "syndrom-")));
 
-  const compile = async (): Promise<string> => {
-    const [ll, obj] = [join(dir, "program.ll"), join(dir, "program.obj")];
-    await writeFile(ll, output.ll);
-    const level = options.release ? "-O2" : "-O0";
-    // A program for Linux is loaded at an address that nobody can guess, and what it does not use is left out.
-    const more = system.family === "linux" ? [output.hot?.role === "module" ? "-fPIC" : "-fPIE", "-ffunction-sections", "-fdata-sections"] : [];
-    await runTool(clang, ["-c", "-Wno-override-module", `--target=${system.triple}`, level, ...more, ll, "-o", obj]);
-    return obj;
+  const level = options.release ? "-O2" : "-O0";
+  // A program for Linux is loaded at an address that nobody can guess.
+  const place = system.family === "linux" ? [output.hot?.role === "module" ? "-fPIC" : "-fPIE"] : [];
+  // The linker leaves out what is not used, function by function.
+  const sections = system.family === "linux" || (system.family === "windows" && options.release) ? ["-ffunction-sections", "-fdata-sections"] : [];
+
+  const compile = async (): Promise<string[]> => {
+    // Programs for WebAssembly are small.
+    const parts = system.family === "wasm" ? [output.ll] : split(output.ll, options.release, options.partBytes);
+    const jobs = parts.map((text, at) => ({ text, name: join(dir, parts.length === 1 ? "program" : `part${at}`) }));
+    // The largest go first: nobody waits for the last one that way.
+    await sideBySide(jobs.toSorted((a, b) => b.text.length - a.text.length), async ({ text, name }) => {
+      await writeFile(`${name}.ll`, text);
+      await runTool(clang, ["-c", "-Wno-override-module", `--target=${system.triple}`, level, ...place, ...sections, `${name}.ll`, "-o", `${name}.obj`]);
+    });
+    return jobs.map(({ name }) => `${name}.obj`);
   };
 
   const writeImports = async (library: string, names: Set<string>): Promise<string> => {
@@ -120,10 +149,10 @@ export async function link(output: Output, outExe: string, options: LinkOptions)
   try {
     const libraries = importsOf(output, system);
     if (options.borrowed && system.family === "windows") libraries.set(options.borrowed.from, new Set(options.borrowed.names));
-    const inputs = [compile(), ...[...libraries].map(([library, names]) => writeImports(library, names))];
+    const inputs = [compile(), ...[...libraries].map(async ([library, names]) => [await writeImports(library, names)])];
     // Every step has to finish even if one fails: a running clang would keep the folder from being removed.
     await Promise.allSettled(inputs);
-    const files = await Promise.all(inputs);
+    const files = (await Promise.all(inputs)).flat();
     const isPlugin = system.name === "wasm-plugin";
     const linked = isPlugin ? join(dir, "plugin.wasm") : resolve(outExe);
     await runTool(linker, linkerArgs[system.family](linked, files, output));
@@ -144,9 +173,11 @@ async function writeHost(wasm: string, host: Host): Promise<void> {
 
 type LinkerArgs = (out: string, inputs: string[], output: Output) => string[];
 
-// As much stack as Linux gives: what is not deep enough for one system is not for the other.
+// The same stack on every system, see widen_stack in runtime/linux/rt.ll. Only addresses are set aside for it.
+const stackSize = 67108864;
+
 const windowsArgs: LinkerArgs = (out, inputs, output) => [
-  ...(output.hot?.role === "module" ? ["/dll", "/noentry"] : ["/entry:syn_start", "/subsystem:console", "/stack:8388608"]),
+  ...(output.hot?.role === "module" ? ["/dll", "/noentry"] : ["/entry:syn_start", "/subsystem:console", `/stack:${stackSize}`]),
   ...(output.hot ? ["/noimplib"] : []),
   "/nodefaultlib",
   "/opt:ref,icf",
@@ -181,6 +212,8 @@ const macosArgs: LinkerArgs = (out, inputs) => [
   "13.0",
   "13.0",
   "-dead_strip",
+  "-stack_size",
+  stackSize.toString(16),
   "--icf=all",
   "-adhoc_codesign",
   "-o",
@@ -195,7 +228,7 @@ const wasmArgs: LinkerArgs = (out, inputs) => ["--no-entry", "--stack-first", "-
 const linkerArgs: Record<Family, LinkerArgs> = { windows: windowsArgs, linux: linuxArgs, macos: macosArgs, wasm: wasmArgs };
 
 // `onChecked` runs before any tool is started and may stop the build.
-export type BuildOptions = Site & { release: boolean; warn?: Warn; onChecked?: () => void; plugin?: PluginInfo };
+export type BuildOptions = Site & Pick<LinkOptions, "release" | "plugin" | "partBytes"> & { warn?: Warn; onChecked?: () => void };
 
 export async function buildExe(srcPath: string, outExe: string, options: BuildOptions): Promise<void> {
   await finish(compileProgram(srcPath, options.warn, options), outExe, options);

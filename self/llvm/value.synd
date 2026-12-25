@@ -2,6 +2,7 @@
 use diag
 use table
 use wide
+use llvm/cuts
 use llvm/layout as lay
 use llvm/module as m
 use parse/ast
@@ -308,20 +309,27 @@ fn:pub release e(m.Emitter):mut s(p.Program):mut address(Address) type(t.Type)
 		ret unit
 	match type
 		t.Type.Fn _ _
+			release_step e:mut
 			from pointer e:mut address
 			line e:mut "call void @syn_drop_fn(ptr {from})"
 		t.Type.Dyn _ _
+			release_step e:mut
 			data load e:mut "ptr" address
 			operations load e:mut "ptr" (further address 8)
 			code load e:mut "ptr" (at_base operations:own 8)
 			line e:mut "call void {code}(ptr {data})"
 		_
 			to m.glue e:mut s:mut g.Glue.Drop type
+			cuts.add_step e.cuts:mut e.code.to.node to.node
 			from pointer e:mut address
 			last ""
 			if e.code.isApart
 				last = " noinline"
 			line e:mut "call void {to.symbol}(ptr {from}){last}"
+
+fn release_step e(m.Emitter):mut
+	to cuts.release_node e.cuts:mut
+	cuts.add_step e.cuts:mut e.code.to.node to
 
 // Arithmetic.
 
@@ -554,8 +562,28 @@ fn:pub location e(m.Emitter):mut s(p.Program) span(diag.Span) -> str
 fn:pub trap e(m.Emitter):mut s(p.Program) reason(str) span(diag.Span)
 	text m.text_of e:mut reason
 	place location e:mut s span
-	line e:mut "call void @syn_trap_at(ptr {text}, i64 {reason.bytes}, ptr {place})"
-	line e:mut "unreachable"
+	trap_at e:mut text "{reason.bytes}" place
+	match e.code.unwind
+		some to
+			if e.code.hasTrapped
+				line e:mut "br label %b{to}"
+			else
+				line e:mut "unreachable"
+		none -> line e:mut "unreachable"
+	e.code.hasTrapped = false
+
+// Whether a trap at this moment may cut the function short.
+fn:pub can_leave e(m.Emitter) -> bool
+	ret e.code.isClean and e.code.unwind.is_some
+
+// The end of the program or, if a trap may leave the function here, a mark that sends it on its way out.
+fn:pub trap_at e(m.Emitter):mut text(str) length(str) place(str)
+	name "syn_trap_at"
+	e.code.hasTrapped = can_leave e
+	if e.code.hasTrapped
+		name = "syn_trap_soft"
+		cuts.add_trap e.cuts:mut e.code.to.node
+	line e:mut "call void @{name}(ptr {text}, i64 {length}, ptr {place})"
 
 fn:pub trap_if e(m.Emitter):mut s(p.Program) condition(str) reason(str) span(diag.Span)
 	bad label e:mut

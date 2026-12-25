@@ -255,3 +255,37 @@ test "chatter without an answer is cut off at the deadline, and the connection c
 	match conn one<int>:safe "SELECT 1"
 		ok _ -> assert false
 		err wrong -> assert "{wrong}" has "the connection is lost"
+
+fn done command(str) state(str) -> buf<u8>
+	ret joined [begun, words "n" "", words "C" "{command}\u{0}", words "Z" state]
+
+// Answers a query only after a while: whoever cannot wait for its turn speaks in the middle of that.
+fn:safe ponders inbox(net.Listener):own
+	conn inbox.accept:pass
+	conn.set_timeout 5_s
+	news words "N" "S{"7" repeat 60000}\u{0}\u{0}"
+	for step in [let_in, done "BEGIN" "T", joined [begun, column "a", row 1 1 "7", words "C" "SELECT 1\u{0}", words "Z" "T"], done "COMMIT" "I"]
+		heard conn.read:pass 65536
+		if (heard.to_text:safe or "") has "SELECT"
+			sleep 50
+			for _ in 1..20
+				conn.write:pass news
+		conn.write:pass step
+
+fn asks conn(db.Sql):own -> str
+	match conn one<int>:safe "SELECT 1"
+		ok found -> ret "{found or -1}"
+		err wrong -> ret "{wrong}"
+
+test "a connection and its transaction in two tasks take turns"
+	inbox net.listen:pass 0
+	port inbox.port
+	task
+		ponders:pass inbox:own
+	conn db.open_sql:pass "postgres://me@127.0.0.1:{port}/base"
+	conn.set_timeout 3_s
+	deal conn.begin:pass
+	other task asks conn:own
+	sleep 10
+	assert (deal.commit:safe).is_ok
+	assert (await other or "") == "7"

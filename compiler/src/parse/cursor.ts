@@ -1,5 +1,5 @@
 import { DiagError, type Span } from "../diag.ts";
-import type { Token } from "../lex/token.ts";
+import { mostDeep, type Token } from "../lex/token.ts";
 import type { Ident, Marker, TypeArg, TypeExpr } from "./ast.ts";
 
 export function fail(code: string, span: Span, message: string): never {
@@ -18,7 +18,7 @@ export function isKw(token: Token | undefined, ...words: string[]): token is Tok
 export const notValue = (word: string): string =>
   word === "match"
     ? "`match` gives a value only on the right side of a line, as in `word match n` with the branches below: put it into a variable first"
-    : `\`${word}\` is an action, not a value: declare the variable first and assign to it in the branches`;
+    : `\`${word}\` does not start a value: a choice of two is written \`a ${word} ready else b\``;
 
 export function source(tokens: Token[]): string {
   return tokens.map((token, i) => (i > 0 && token.spaceBefore ? ` ${token.text}` : token.text)).join("");
@@ -41,6 +41,9 @@ export class Cursor {
   protected pos = 0;
   // Where the value begins, after the name that it is given to.
   private valueAt = 0;
+  // How deep the place being read lies, and how many levels there are in what has been read around it.
+  protected deep = 0;
+  protected tall = 0;
 
   constructor(
     protected readonly tokens: Token[],
@@ -50,6 +53,28 @@ export class Cursor {
 
   peek(offset = 0): Token | undefined {
     return this.tokens[this.pos + offset];
+  }
+
+  // Reads what stands one level deeper.
+  protected inside<T>(read: () => T): T {
+    if (this.deep >= mostDeep) this.failDeep();
+    const outer = this.tall;
+    this.tall = 0;
+    this.deep++;
+    const got = read();
+    this.deep--;
+    this.grow();
+    this.tall = Math.max(this.tall, outer);
+    return got;
+  }
+
+  // What has been read becomes a part of the next thing: `a + b` of `a + b + c`.
+  protected grow(): void {
+    if (++this.tall > mostDeep) this.failDeep();
+  }
+
+  private failDeep(): never {
+    fail("E1101", this.peek()?.span ?? this.lastSpan(), `an expression goes no more than ${mostDeep} levels deep, and every operator in a row is a level: put a part of it into a variable`);
   }
 
   startValue(): void {
@@ -182,6 +207,10 @@ export class Cursor {
   }
 
   readType(): TypeExpr {
+    return this.inside(() => this.readTypeInside());
+  }
+
+  private readTypeInside(): TypeExpr {
     const token = this.peek();
     if (token?.kind === "id" && (token.text === "ref" || token.text === "mut") && !isOp(this.peek(1), ",", ")", ">")) {
       this.pos++;

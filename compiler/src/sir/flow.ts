@@ -47,6 +47,40 @@ export function previousOf(sir: SirFn): number[][] {
   return previous;
 }
 
+export type Loop = { head: number; body: Set<number> };
+
+// Loops that have no other loop inside, by their first blocks.
+export function innermostLoops(sir: SirFn): Loop[] {
+  // A way back leads to a block whose own ways are still being followed; -(at + 1) stands for the end of `at`.
+  const back = new Map<number, number[]>();
+  const open = sir.blocks.map(() => false);
+  const seen = sir.blocks.map(() => false);
+  const queue = [0];
+  for (let at = queue.pop(); at !== undefined; at = queue.pop()) {
+    const block = sir.blocks[at];
+    if (at < 0) open[-at - 1] = false;
+    if (!block || seen[at]) continue;
+    seen[at] = true;
+    open[at] = true;
+    const next = nextOf(block.term);
+    for (const to of next) if (open[to]) back.set(to, [...(back.get(to) ?? []), at]);
+    queue.push(-at - 1, ...next);
+  }
+  const previous = previousOf(sir);
+  const loops = [...back].map(([head, ends]) => {
+    const body = new Set([head]);
+    const more = [...ends];
+    for (let at = more.pop(); at !== undefined; at = more.pop()) {
+      if (body.has(at)) continue;
+      body.add(at);
+      more.push(...(previous[at] ?? []));
+    }
+    return { head, body };
+  });
+  const isInnermost = ({ head, body }: Loop): boolean => !loops.some((other) => other.head !== head && body.has(other.head));
+  return loops.filter(isInnermost).sort((a, b) => a.head - b.head);
+}
+
 // Runs `pass` over the blocks until nothing changes: `links` tells which blocks to look at again after a change.
 export function settle(count: number, links: (at: number) => number[], isForward: boolean, pass: (at: number) => boolean): void {
   const waiting = new Set<number>();

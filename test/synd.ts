@@ -53,12 +53,12 @@ function answerOf(code: number | null, stdout: string, stderr: string): Answer {
 }
 
 function askNow(file: string, order: Order): Answer {
-  const child = Bun.spawnSync(orderOf(file, order), { cwd: process.cwd() });
+  const child = Bun.spawnSync(orderOf(file, order), { cwd: process.cwd(), env: process.env });
   return answerOf(child.exitCode, child.stdout.toString(), child.stderr.toString());
 }
 
 async function ask(file: string, order: Order): Promise<Answer> {
-  const child = Bun.spawn(orderOf(file, order), { cwd: process.cwd(), stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawn(orderOf(file, order), { cwd: process.cwd(), env: process.env, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   return answerOf(code, stdout, stderr);
 }
@@ -115,7 +115,7 @@ export async function testFile(file: string, release: boolean): Promise<{ count:
     });
     return { count: results.length, failed };
   }
-  const child = Bun.spawn([...command, "test", file, ...(release ? ["--release"] : [])], { cwd: process.cwd(), stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawn([...command, "test", file, ...(release ? ["--release"] : [])], { cwd: process.cwd(), env: process.env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   const total = /^passed: (\d+), failed: (\d+)$/m.exec(stdout);
   if (!total) throw new Error(`exit ${child.exitCode}\n${stdout}${stderr}`);

@@ -1,0 +1,138 @@
+// The objects that builds have made stay for the next one, which compiles only what is different. The name says all that
+// there is to know about an object, so one look at the folder is enough:
+//   <hash of the text and of how it was compiled>-<hash of the object>-<its length>-<when it was made, in seconds>.obj
+use std/crypto
+use std/fs
+use std/io
+use std/text
+use std/time
+use packages/home
+use table
+
+// Any of them can be made anew, so there is no need for many: what is too old goes, and the oldest of what is too much.
+MOST_DAYS:const 7
+MOST_BYTES:const 536870912
+MOST_FILES:const 4096
+DAY_S:const 86400
+// With another number nothing that is there is taken any more.
+KIND:const "objects of Syndrom 1"
+ENDING:const ".obj"
+HASH_BYTES:const 40
+
+struct Object
+	path(str)
+	// Of what it was made.
+	key(str)
+	sum(str)
+	size(int)
+	time(int)
+	// False for what a build has left on its way in.
+	isWhole(bool)
+
+struct:pub Store
+	folder(str)
+	// What an object depends on besides the text.
+	how(str)
+	objects(list<Object>)
+	// The numbers of the objects.
+	byKey(map<str, int>)
+
+fn short hash(str) -> str
+	ret hash cut 0 HASH_BYTES or ""
+
+fn read_name path(str) -> option<Object>
+	parts (fs.file_name path) split "-"
+	if parts.len != 4 or (table.at parts 0).bytes != HASH_BYTES or (table.at parts 1).bytes != HASH_BYTES
+		ret none
+	size (table.at parts 2).to_int or -1
+	seconds (((table.at parts 3) split ".").0 or "").to_int or -1
+	if size < 0 or seconds < 0
+		ret none
+	ret some (Object (path clone) ((table.at parts 0) clone) ((table.at parts 1) clone) size seconds (path ends ENDING))
+
+// `clang` is the program that makes the objects, `args` say how.
+fn:pub:safe open clang(str) args(list<str>) -> Store
+	folder fs.join [home.folder:pass, "objects"]
+	fs.mkdir:pass:safe folder
+	// Another version may have come to the same place.
+	file fs.real:pass:safe clang
+	since fs.modified:pass:safe file
+	how "{KIND}\n{file}\n{fs.size:pass:safe file} {since.unix}.{since.nanosecond}\n{args join "\n"}\n\n"
+	byKey(map<str, int>)
+	store Store folder:own how:own [] byKey:own
+	for path:ref in fs.list:pass:safe store.folder
+		match (read_name path):own
+			some one:own
+				if one.isWhole
+					store.byKey set (one.key clone) store.objects.len
+				store.objects add one:own
+			none -> pass
+	ret store
+
+fn:pub:safe key_of store(Store) text(str) -> str
+	hash crypto.hasher:pass:safe
+	hash add store.how
+	hash add text
+	ret short hash:own.finish
+
+fn:safe is_same one(Object) -> bool
+	file io.open:pass:safe one.path
+	data file.read:pass:safe (one.size + 1)
+	ret data.len == one.size and (short (crypto.sha256 data)) == one.sum
+
+// The object that such a text has given before. One that has changed since is thrown away.
+fn:pub find store(Store) key(str) -> option<str>
+	match store.byKey.(key)
+		some number
+			one table.at store.objects number
+			if is_same:safe one or false
+				ret some (one.path clone)
+			fs.remove:safe one.path or unit
+		none -> pass
+	ret none
+
+// How the object that has just been made will be called.
+fn:pub:safe name_of key(str) made(str) -> str
+	file io.open:pass:safe made
+	data file.read_all:pass:safe
+	ret "{key}-{short (crypto.sha256 data)}-{data.len}-{time.unix}{ENDING}"
+
+// Takes the file in. It gets its name in one step: nobody ever sees half of an object, which a move from another disk or
+// a build that is cut off would leave.
+fn:pub:safe add store(Store):mut made(str) name(str)
+	path fs.join [store.folder clone, name clone]
+	near "{path}.{crypto.random_hex:pass:safe 4}"
+	match move_in:safe made near path
+		ok _ -> pass
+		err why
+			fs.remove:safe near or unit
+			fail why
+	match (read_name path):own
+		some one:own -> store.objects add one:own
+		none -> pass
+
+fn:safe move_in made(str) near(str) path(str)
+	fs.move:pass:safe made near
+	fs.move:pass:safe near path
+
+fn is_much bytes(int) count(int) -> bool
+	ret bytes > MOST_BYTES or count > MOST_FILES
+
+// Removes what is too much. Another build may be doing the same, so a file may be gone already.
+fn:pub tidy store(Store):own
+	now time.unix
+	bytes 0
+	count store.objects.len
+	for one:ref in store.objects
+		bytes += one.size
+	if is_much bytes count
+		store.objects sort_by .time
+	for one:ref in store.objects
+		days MOST_DAYS
+		if !one.isWhole
+			days = 1
+		// The clock may have been wrong for a while: what comes from the future goes too.
+		if (now - one.time).abs > days * DAY_S or (is_much bytes count)
+			fs.remove:safe one.path or unit
+			bytes -= one.size
+			count -= 1

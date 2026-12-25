@@ -48,12 +48,6 @@ fn _synx_secret_in value(SynxValue):ref -> option<str>
 		_ -> pass
 	ret none
 
-fn _synx_put_pad out(str):mut indent(int)
-	left indent
-	while left > 0
-		out._put_byte 32
-		left -= 1
-
 // How a key would be read back: only as itself.
 fn _synx_is_key key(str):ref -> bool
 	size key.len
@@ -62,20 +56,21 @@ fn _synx_is_key key(str):ref -> bool
 	first key._byte 0
 	if first == 45 or first == 35 or first == 47
 		ret false
-	// At the beginning of a file this is the mark of the byte order, which is no part of the text.
-	if key starts "\u{FEFF}"
-		ret false
 	if first == 33 and (key == "!active" or key == "!lock" or key == "!tool" or key == "!schema" or key == "!llm" or key == "!include" or key == "!use")
 		ret false
-	if (_synx_trim_start key.data 0 size) > 0 or (_synx_trim_end key.data 0 size) < size
-		ret false
+	isAscii true
 	at 0
 	while at < size
 		byte key._byte at
 		if byte <= 32 or byte == 127 or byte == 91 or byte == 58 or byte == 40
 			ret false
+		isAscii = isAscii and byte < 0x80
 		at += 1
-	ret true
+	if isAscii
+		ret true
+	// White space can also be longer than a byte. And at the beginning of a file U+FEFF is the mark of the byte order, which
+	// is no part of the text.
+	ret (_synx_trim_start key.data 0 size) == 0 and (_synx_trim_end key.data 0 size) == size and !(key starts "\u{FEFF}")
 
 fn _synx_is_empty value(SynxValue):ref -> bool
 	match value
@@ -107,6 +102,25 @@ fn _synx_put_scalar out(str):mut value(SynxValue):ref isSecret(bool) -> bool
 		_ -> ret false
 	ret true
 
+// The first byte from `from` on that can keep a text from being written as it is: a line break, a quote of either kind or
+// what a comment begins with; `size` when there is none.
+fn:inline _synx_plain data(ptr<u8>) from(int) size(int) -> int
+	at from
+	while size - at >= 8
+		word _load64 (_at data at)
+		quotes _or (_mark word 0x2222222222222222) (_mark word 0x2727272727272727)
+		notes _or (_mark word 0x2323232323232323) (_mark word 0x2F2F2F2F2F2F2F2F)
+		hits _and (_or (_or quotes notes) (_mark word 0x0A0A0A0A0A0A0A0A)) _TOPS
+		if hits != 0
+			ret at + (_shr (_trailing_zeros hits) 3)
+		at += 8
+	while at < size
+		byte _load (_at data at)
+		if byte == 10 or byte == 34 or byte == 35 or byte == 39 or byte == 47
+			ret at
+		at += 1
+	ret size
+
 fn _synx_put_line out(str):mut text(str):ref -> bool
 	size text.len
 	if size == 0
@@ -115,17 +129,21 @@ fn _synx_put_line out(str):mut text(str):ref -> bool
 	quotes false
 	ticks false
 	at 0
-	while at < size
+	loop
+		at = _synx_plain text.data at size
+		if at == size
+			break
 		byte text._byte at
-		if byte == 10
-			ret false
 		if byte == 34
 			quotes = true
 		elif byte == 39
 			ticks = true
+		elif byte == 10
+			ret false
+		elif at > 0 and (text._byte (at - 1)) == 32 and (byte == 35 or (at + 1 < size and (text._byte (at + 1)) == 47))
+			// A comment.
+			ret false
 		at += 1
-	if (_synx_value_end text.data 0 size) < (_synx_trim_end text.data 0 size)
-		ret false
 	isPlain (_synx_space text.data 0) == 0 and (_synx_trim_end text.data 0 size) == size and text != "|" and text != "|+" and !(_synx_starts text.data 0 size "#") and !(_synx_starts text.data 0 size "//")
 	if isPlain
 		// Only a quote, a digit, a minus and three words can be read as something else.
@@ -157,7 +175,7 @@ impl _SynxWriter
 			shown _str_new 16
 			_json_put_text shown:mut key
 			fail Error.Encode "SYNX: the key {shown} cannot be written"
-		_synx_put_pad self.out:mut indent
+		self.out._put_spaces indent
 		self.out add key
 		self.empty clear
 
@@ -203,7 +221,7 @@ impl _SynxWriter
 			start _synx_trim_start text.data from to
 			if start == to or (_synx_trim_end text.data from to) < to or (from == 0 and start > 0)
 				fail Error.Encode "SYNX: the text `{key}` has an empty line or spaces at the edges, which SYNX would lose: JSON keeps them"
-			_synx_put_pad self.out:mut (indent + 2)
+			self.out._put_spaces (indent + 2)
 			self.out._put (_at text.data from) (to - from)
 			self.out._put_byte 10
 			if to == text.len
@@ -223,7 +241,7 @@ impl _SynxWriter
 				self._item_record:pass all indent (depth + 1)
 				ret
 			_ -> pass
-		_synx_put_pad self.out:mut indent
+		self.out._put_spaces indent
 		self.out add "- "
 		if !(_synx_put_scalar self.out:mut item false)
 			fail Error.Encode "SYNX: the list `{list}` has a text with a line break, ` #` or ` //`, which cannot be written there: put it into a field of a struct"
@@ -232,7 +250,7 @@ impl _SynxWriter
 	// The first key shares the line with the dash. Empty records go first: before the next dash one would be
 	// read as a list.
 	fn:safe _item_record self:mut all(fields<SynxValue>):ref indent(int) depth(int)
-		_synx_put_pad self.out:mut indent
+		self.out._put_spaces indent
 		self.out add "- "
 		order(list<int>) []
 		for number, entry in all

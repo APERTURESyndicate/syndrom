@@ -28,6 +28,7 @@ import {
   errorType,
   hasPart,
   intType,
+  neverType,
   isAdt,
   isGeneric,
   isNumber,
@@ -48,7 +49,7 @@ import {
 
 const fnMarkers = new Set("pub safe async comptime hot profile export repr_c fastmath shader compute".split(" "));
 // `:cut` — cancelling a task may end the function in the middle of a call.
-const stdFnMarkers = new Set(["track", "inline", "cold", "cut", "slot", "unsafe"]);
+const stdFnMarkers = new Set(["track", "inline", "cold", "cut", "slot", "lasting", "unsafe"]);
 const typeMarkers = new Set("pub synx json copy debug repr_c packed align allow_extra".split(" "));
 // `:racy`: others may change such a value while somebody looks at it.
 const stdTypeMarkers = new Set([...typeMarkers, "racy"]);
@@ -79,6 +80,8 @@ export class Program {
   readonly diags: Diag[] = [];
   // How many times something was given up, also silently: its cause has been told before.
   failures = 0;
+  // The first statement that was given up without a message; there has to be another mistake that explains it.
+  silent?: DiagError;
   readonly warnings: Diag[] = [];
   // Those in the standard library: they are for its authors only.
   readonly stdWarnings: Diag[] = [];
@@ -96,6 +99,8 @@ export class Program {
   // Whether `exit` lets the functions in progress release what they have. The versions of a function `:hot` come from
   // outside and cannot take part in that.
   readonly canQuit: boolean;
+  // Whether a trap under `_guarded` ends only what runs there: in a program with a server.
+  readonly hasGuard: boolean;
   // Some implementation lacks a function, which is reported already: nothing of the program can be computed while building.
   hasGaps = false;
 
@@ -125,6 +130,7 @@ export class Program {
   ) {
     this.hasTasks = isHot || modules.some((module) => module.usesTasks);
     this.canQuit = !isHot && modules.some((module) => module.usesExit);
+    this.hasGuard = !isHot && this.hasTasks && modules.some((module) => module.path === "std/net") && modules.some((module) => module.usesServer);
     const each = (step: (module: Module) => void): void => modules.forEach(step);
     each((module) => this.declare(module));
     this.shareNames();
@@ -208,6 +214,7 @@ export class Program {
     } catch (error) {
       if (!(error instanceof DiagError)) throw error;
       this.failures++;
+      if (error.diags.length === 0) this.silent ??= error;
       this.diags.push(...error.diags);
       return undefined;
     }
@@ -649,6 +656,11 @@ export class Program {
   ): { type: Type; limit?: Limit; origins?: number[] } {
     if (!head.ret) return { type: unitType };
     const { ret } = head;
+    if (isNever(ret.type)) {
+      if (head.markers.some((marker) => marker.name === "safe")) fail("E1101", ret.type.span, "a `fn:safe` comes back with its error, so it cannot be `-> never`");
+      if (ret.constraint || ret.markers[0]) fail("E1101", ret.type.span, "nothing comes back from a function `-> never`, so there is nothing to limit");
+      return { type: neverType };
+    }
     const base = this.names.type(ret.type, scope);
     const limit = this.readLimit(ret.constraint, new Set(), base, scope.module, ret.type.span);
     const marker = ret.markers[0];
@@ -911,6 +923,9 @@ function readAlign(markers: ast.Marker[]): number | undefined {
   if (markers.some((marker) => marker.name === "packed")) fail("E1101", align.span, "the `:packed` and `:align` markers conflict");
   return value;
 }
+
+// `fn die why(str) -> never`: only what a function gives back can be this.
+const isNever = (type: ast.TypeExpr): boolean => type.kind === "name" && type.path.length === 1 && type.path[0]?.name === "never" && type.args.length === 0;
 
 // `fn:slot<8> name self(ptr<u8>) …`.
 function slotOf(head: ast.FnHead): number {

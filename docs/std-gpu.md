@@ -116,7 +116,7 @@ gpu.draw_to picture fn
 
 ## Video card errors
 
-Drawing returns nothing. A failure is learned by the `on gpu.error err` of its loop; if there is none, by the function from `gpu.on_error`; if there is none of that either, the program stops.
+Drawing returns nothing. A failure is learned by the `on gpu.error err` of its loop; if there is none, by the function from `gpu.on_error`; if there is none of that either, the program stops. The function of `gpu.on_error` stays until the program ends, so it owns what it uses: `gpu.on_error (fn capture [log:own] err(Error) => …)`.
 
 The video card can disappear: the driver was updated, it hung. The window and the device are created again by themselves, and an error with the code `DeviceLost` arrives. Textures and buffers have to be loaded again: the old ones have `is_lost` and are not drawn. `gpu.lose_device` checks this in a test.
 

@@ -45,7 +45,8 @@ try {
   const work = join(place, "work");
   mkdirSync(work);
   writeFileSync(join(work, "hello.synd"), 'main\n\tprint "hello"\n');
-  const { SYNDROM_LLVM: _, ...env } = process.env;
+  const { SYNDROM_LLVM: _, ...usual } = process.env;
+  const env = { ...usual, SYND_HOME: join(place, "home") };
   const ran = Bun.spawnSync([join(folder, "synd.exe"), "run", "hello.synd"], { cwd: work, env });
   expect("synd run works", ran.stdout.toString().trim() === "hello", `${ran.stdout}${ran.stderr}`);
   for (const target of ["linux-x64", "wasm"]) {

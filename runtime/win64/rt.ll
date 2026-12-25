@@ -61,6 +61,21 @@ exit:
   unreachable
 }
 
+; The linker sorts what .text consists of by the letters after the dollar: the functions of runtime/deep.ll are in
+; .text$synr, between these two.
+;deepdefine internal void @syn_deep_first() nounwind section ".text$synq" {
+;deep  ret void
+;deep}
+;deepdefine internal void @syn_deep_last() nounwind section ".text$syns" {
+;deep  ret void
+;deep}
+;deepdefine internal i64 @syn_deep_from() nounwind alwaysinline {
+;deep  ret i64 ptrtoint (ptr @syn_deep_first to i64)
+;deep}
+;deepdefine internal i64 @syn_deep_to() nounwind alwaysinline {
+;deep  ret i64 ptrtoint (ptr @syn_deep_last to i64)
+;deep}
+
 define internal i32 @syn_seh(ptr %info) nounwind {
   %record = load ptr, ptr %info
   %code = load i32, ptr %record
@@ -68,6 +83,13 @@ define internal i32 @syn_seh(ptr %info) nounwind {
   br i1 %overflow, label %trap, label %search
 
 trap:
+;deep  %context_at = getelementptr inbounds i8, ptr %info, i64 8
+;deep  %context = load ptr, ptr %context_at
+;deep  %top_at = getelementptr inbounds i8, ptr %context, i64 152
+;deep  %top = load i64, ptr %top_at
+;deep  %where_at = getelementptr inbounds i8, ptr %context, i64 248
+;deep  %where = load i64, ptr %where_at
+;deep  call void @syn_trap_deep(i64 %where, i64 %top)
   call void @syn_trap_at(ptr @stack_overflow, i64 14, ptr null)
   unreachable
 

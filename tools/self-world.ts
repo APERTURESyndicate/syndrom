@@ -195,6 +195,7 @@ export class World {
         allowsUnsafe: module.allowsUnsafe,
         usesTasks: module.usesTasks,
         usesExit: module.usesExit,
+        usesServer: module.usesServer ?? false,
         writtenFor: module.writtenFor && this.modules.of(module.writtenFor),
         data: module.data && { ...module.data, state: { waiting: "Waiting", read: "Read", broken: "Broken" }[module.data.state], locales: module.data.locales },
         rows: [...(module.rows ?? [])],
@@ -240,6 +241,7 @@ export class World {
       langTraits: byLang(this.traits.all, (trait) => this.traits.of(trait)),
       hasTasks: program.hasTasks,
       canQuit: program.canQuit,
+      hasGuard: program.hasGuard,
       hasGaps: program.hasGaps,
       isProfiled: program.isProfiled,
     };
@@ -587,6 +589,7 @@ export class World {
       span: this.span(sir.span),
       decl: sir.fn && this.fns.of(sir.fn),
       isClosure: sir.isClosure,
+      isCut: sir.isCut ?? false,
     };
   }
 
@@ -655,7 +658,7 @@ export class World {
       case "assign":
         return make("Assign", { dest: this.place(stmt.dest), value: this.rvalue(stmt.value) });
       case "call":
-        return make("Call", { dest: this.place(stmt.dest), callee: this.fns.of(stmt.fn), typeArgs: this.types(stmt.typeArgs), args: args(stmt.args), isWhole: stmt.isWhole ?? false });
+        return make("Call", { dest: this.place(stmt.dest), callee: this.fns.of(stmt.fn), typeArgs: this.types(stmt.typeArgs), args: args(stmt.args), isWhole: stmt.isWhole ?? false, isTail: stmt.isTail ?? false });
       case "invoke":
         return make("Invoke", { dest: this.place(stmt.dest), callee: this.operand(stmt.callee), args: args(stmt.args), isWhole: stmt.isWhole ?? false });
       case "drop":
@@ -677,9 +680,9 @@ export class World {
       case "switch":
         return make("Switch", { value: this.operand(term.value), cases: term.cases.map(({ value, to }) => ({ value: wide(value), to })), otherwise: term.else });
       case "check":
-        return make("Check", { to: term.to, unwind: term.unwind });
+        return make("Check", { to: term.to, unwind: term.unwind, isTrap: term.isTrap ?? false });
       case "trap":
-        return make("Trap", { reason: term.reason });
+        return make("Trap", { reason: term.reason, unwind: term.unwind });
       default:
         return upper(term.kind);
     }
@@ -699,9 +702,9 @@ function watched<T>(work: () => T): { made: T; parts: Parts } {
     parts.layouts.set(type, layout);
     return layout;
   };
-  ModuleEmitter.prototype.calleeOf = function (fn, typeArgs) {
+  ModuleEmitter.prototype.calleeOf = function (fn, typeArgs, ...rest) {
     if (isNew(`${fn.id}<${typeArgs.map(({ key }) => key).join(",")}>`)) parts.calls.push({ fn, typeArgs });
-    return calleeOf.call(this, fn, typeArgs);
+    return calleeOf.call(this, fn, typeArgs, ...rest);
   };
   ModuleEmitter.prototype.glue = function (what, type) {
     if (isNew(`${what}:${type.key}`)) parts.glues.push({ what, type });

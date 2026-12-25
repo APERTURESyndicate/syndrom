@@ -5,6 +5,8 @@ import { closestName, nearHint } from "../sema/closest-name.ts";
 import { type Adt, seesInside } from "../sema/defs.ts";
 import { boundIn, takesParts, type Arm, type Hir, type Local, type Pattern } from "../sema/hir.ts";
 import {
+  hasPart,
+  isAdt,
   boolType,
   derefType,
   neverType,
@@ -38,6 +40,15 @@ type Subject = { place: Hir; whole: Hir; isOwn: boolean; isMut: boolean };
 // What a pattern covers, in the form the exhaustiveness check works with.
 type Shape = { kind: "any" } | { kind: "variant"; variant: number; fields: Shape[] } | { kind: "value"; key: string };
 
+// A number or `none` takes the type of the other values, so those come first.
+function turns(values: (ast.Expr | undefined)[]): number[] {
+  const rank = (value: ast.Expr | undefined): number => {
+    if (!value || !isFlexible(value)) return 0;
+    return hasFloat(value) ? 1 : 2;
+  };
+  return values.map((value, at) => ({ at, rank: rank(value) })).sort((a, b) => a.rank - b.rank || a.at - b.at).map(({ at }) => at);
+}
+
 export abstract class Matches extends Shaders {
   matchStmt(stmt: ast.StmtOf<"match">): Hir {
     const { arms, span } = stmt;
@@ -50,25 +61,58 @@ export abstract class Matches extends Shaders {
   // `word match n`: every branch gives a value of one type or leaves.
   matchValue(expr: ast.ExprOf<"match">, want: Type | undefined): Hir {
     const { arms, span } = expr;
-    // A number or `none` takes the type of the other branches, so those come first.
-    const rank = ({ body: [value] }: ast.MatchArm): number => {
-      if (value?.kind !== "expr" || !isFlexible(value.expr)) return 0;
-      return hasFloat(value.expr) ? 1 : 2;
-    };
-    const order = arms.map((arm, at) => ({ at, rank: rank(arm) })).sort((a, b) => a.rank - b.rank || a.at - b.at);
+    const order = turns(arms.map(({ body: [value] }) => (value?.kind === "expr" ? value.expr : undefined)));
+    const what = "a branch of `match`";
     let type = want;
-    const made = this.matchOf(expr, order.map(({ at }) => at), (arm) => {
+    const made = this.matchOf(expr, order, (arm) => {
       const [value] = arm.body;
       if (value?.kind !== "expr") return this.armBody(arm.body);
-      if (type) return this.value(value.expr, type, "a branch of `match`");
-      const first = this.expectValue(this.settle(this.expr(value.expr)), "a branch of `match`");
-      if (isResult(first.type)) this.rejectWrapped(first, "a branch of `match` needs the value itself");
+      if (type) return this.value(value.expr, type, what);
+      const first = this.expectValue(this.settle(this.expr(value.expr)), what);
+      if (isResult(first.type)) this.rejectWrapped(first, `${what} needs the value itself`);
       if (first.type.kind !== "never") type = first.type;
       return first;
     });
     if (made.kind !== "match") failQuietly();
     const isEndless = made.arms.every((arm) => arm.body.type.kind === "never");
     return { ...made, type: isEndless ? neverType : (type ?? neverType), span };
+  }
+
+  // `cream if isOwned else dim`: only the chosen value is worked out.
+  choice({ cond, then, other, span }: ast.ExprOf<"choice">, want: Type | undefined, isHint = false): Hir {
+    const what = "a value of `if`";
+    const test = this.program.attempt(() => this.condition(cond));
+    const both = [then, other];
+    const sides: Hir[] = [];
+    // A type that is not known to the end yet, as in a call of a generic function, asks for nothing.
+    let type = isHint || (want && hasPart(want, (part) => part.kind === "error")) ? undefined : want;
+    for (const at of turns(both)) {
+      const value = both[at];
+      if (!value) continue;
+      sides[at] = this.scoped(() => {
+        const hir = type ? this.expr(value, type) : this.hinted(value, want);
+        type ??= this.ownType(hir, what);
+        return hir;
+      });
+    }
+    const [yes, no] = sides;
+    if (!test || !yes || !no) failQuietly();
+    if (yes.type.kind === "never" && no.type.kind === "never") return { kind: "if", cond: test, then: yes, else: no, type: neverType, span };
+    const whole = type ?? neverType;
+    const choose = (as: Type): Hir => ({ kind: "if", cond: test, then: this.fit(yes, as, what), else: this.fit(no, as, what), type: as, span });
+    // Whoever only looks at the value gets a reference to the chosen one, and both stay where they are; see `take`.
+    const isNamed = [yes, no].some((side) => side.type.kind === "ref" || (isPlace(side) && side.kind !== "temp"));
+    if (!isNamed || whole.kind === "ref" || this.solver.isCopy(whole)) return choose(whole);
+    return { kind: "deref", base: choose(refOf(whole, false)), type: whole, span };
+  }
+
+  // The type that the first of several values gives to the rest.
+  private ownType(hir: Hir, what: string): Type | undefined {
+    const place = this.strip(hir);
+    const type = isAdt(place.type, "atomic") && isPlace(place) ? this.unbox(place).type : place.type;
+    this.expectValue(hir, what);
+    if (isResult(type)) this.rejectWrapped(hir, `${what} needs the value itself`);
+    return type.kind === "never" ? undefined : type;
   }
 
   // `if :hero team.0` and `while :job jobs.pop`: `body` runs with the value under its name, `other` when there is none.
@@ -278,6 +322,7 @@ export abstract class Matches extends Shaders {
     if (mark && !["ref", "mut", "own"].includes(mark.name)) fail("E1101", mark.span, `patterns have no \`:${mark.name}\` marker`);
     if (mark?.name === "own" && !mode.isOwn) fail("E3001", name.span, "a field can only be taken out of `match value:own`");
     if (mark?.name === "mut" && !mode.isMut) fail("E3002", name.span, "a field can only be changed in `match value:mut`");
+    if (mark?.name === "mut" && outer.kind === "ref" && !outer.isMut) fail("E3002", name.span, `\`${name.name}\` is read-only: changing it needs \`:mut\``);
     const { span } = name;
     if (name.name === "_") return { kind: "any", type, span };
     const isCopied = this.solver.isCopy(outer) && mark?.name !== "ref" && mark?.name !== "mut" && !(mode.isMut && outer.kind !== "ref");

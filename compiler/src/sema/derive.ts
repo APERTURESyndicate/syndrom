@@ -254,7 +254,8 @@ class Writer {
   }
 }
 
-// The test for a value that the limit does not let in; `:clamp` and `:wrap` are left to the constructor.
+// The test for a value that the limit does not let in; `:clamp` and `:wrap` are left to the constructor. NaN is neither
+// above nor below anything, so what is asked is whether the value lies inside.
 function outside(limit: Limit, isFloat: boolean): string | undefined {
   if (limit.values) return `!(${limit.values.map((value) => `found == ${quote(value)}`).join(" or ")})`;
   if (limit.mode !== "strict") return undefined;
@@ -263,8 +264,8 @@ function outside(limit: Limit, isFloat: boolean): string | undefined {
     return text.startsWith("-") ? `(${text})` : text;
   };
   const tests = [
-    ...(limit.min === undefined ? [] : [`found < ${number(limit.min)}`]),
-    ...(limit.max === undefined ? [] : [`found > ${number(limit.max)}`]),
+    ...(limit.min === undefined ? [] : [`!(found >= ${number(limit.min)})`]),
+    ...(limit.max === undefined ? [] : [`!(found <= ${number(limit.max)})`]),
   ];
   return tests.length > 0 ? tests.join(" or ") : undefined;
 }

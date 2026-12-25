@@ -21,6 +21,7 @@ use check/flow
 use check/frames
 use check/limits
 use check/loops
+use check/lost_tasks
 use check/match as patterns
 use check/names
 use check/results
@@ -88,6 +89,9 @@ fn whole_body s(p.Program):mut stmts(list<ast.Stmt>) span(diag.Span) -> result<h
 
 // The statements of a function or a lambda, which has to give a value of the type on every way.
 fn:pub body s(p.Program):mut stmts(list<ast.Stmt>) gives(t.Type) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	if !(cx.module_of s).isStd
+		for one in lost_tasks.lost_tasks stmts
+			p.warn s:mut false one.code one.span (one.message clone)
 	before s.failures
 	cx.open_scope s:mut
 	got(result<hir.Hir, diag.Wrong>) whole_body s:mut stmts span
@@ -98,6 +102,8 @@ fn:pub body s(p.Program):mut stmts(list<ast.Stmt>) gives(t.Type) span(diag.Span)
 	if s.cx.owner.isSafe and (t.is_unit s.cx.owner.okType)
 		end flow.finish s (cx.unit_at span) span
 		ret ok (cx.block_of [made:own, end:own] none span)
+	if (t.is_never gives)
+		ret err (wrong "E2101" span "`{s.cx.owner.name}` is declared `-> never`, but it can come to its end: every path has to stop the program or call what does")
 	ret err (wrong "E2101" span "`{s.cx.owner.name}` returns `{cx.show s s.cx.owner.okType}`, but not every path has a `ret`{flow.misspelled_end stmts}")
 
 fn:pub statement s(p.Program):mut stmt(ast.Stmt) -> result<list<hir.Hir>, diag.Wrong>
@@ -129,9 +135,14 @@ fn:pub statement s(p.Program):mut stmt(ast.Stmt) -> result<list<hir.Hir>, diag.W
 		ast.StmtKind.Ret given_ -> ret ok [(ret_stmt:pass s:mut given_ span)]
 		ast.StmtKind.Fail value -> ret ok [(fail_stmt:pass s:mut value span)]
 		ast.StmtKind.Recover value -> ret ok [(recover_stmt:pass s:mut value span)]
-		ast.StmtKind.Assert value
+		ast.StmtKind.Assert value message
 			cond values.condition:pass s:mut value "assert"
 			trap_ hir.make (hir.HirKind.Trap "assertion failed") t.Type.Never span
+			match message
+				some wish
+					text calls.value_for:pass s:mut wish (cx.str_type s) "the message of `assert`" none
+					trap_ = values.call_hook s "_assert_failed" [] [text:own] span
+				none -> pass
 			ret ok [(cx.if_of cond:own (flow.empty span) (some trap_:own) t.Type.Unit span)]
 		ast.StmtKind.Defer inside
 			outerLoops mem.take s.cx.loops:mut
@@ -188,6 +199,27 @@ fn jump s(p.Program):mut word(str) span(diag.Span) -> result<hir.Hir, diag.Wrong
 		label = labels.end
 	ret ok (cx.leave s:mut label none span)
 
+// What stands after `or` instead of a value.
+fn:pub leaving s(p.Program):mut it(ast.Expr) -> result<hir.Hir, diag.Wrong>
+	match it.kind
+		ast.ExprKind.Leave word value
+			if word == "break" or word == "next"
+				ret jump s:mut word it.span
+			if s.cx.owner.isValue
+				who s.cx.owner.name clone
+				if who == "lambda"
+					who = "the lambda"
+				ret err (wrong "E1101" it.span "`{word}` has nothing to leave here: {who} is one value; give a value after `or`")
+			given_(list<shared<ast.Expr>>) []
+			match value
+				some one
+					if word == "fail"
+						ret fail_stmt s:mut one it.span
+					given_ add (one clone)
+				none -> pass
+			ret ret_stmt s:mut given_ it.span
+		_ -> ret err (diag.quiet it.span)
+
 // A card that is busy for seconds is taken away from the program, so a loop has to have an end that is known.
 fn expect_end s(p.Program) what(str) span(diag.Span) -> result<unit, diag.Wrong>
 	if (cx.is_shader s)
@@ -210,9 +242,9 @@ fn while_stmt s(p.Program):mut name(option<ast.Ident>) cond(shared<ast.Expr>) in
 				_ -> pass
 			ret ok (flow.end_loop s:mut labels turns:own span)
 		none -> pass
+	labels flow.start_loop s:mut
 	got(result<hir.Hir, diag.Wrong>) values.condition s:mut cond "the condition of `while`"
 	test_ p.keep s:mut got:own
-	labels flow.start_loop s:mut
 	made block s:mut inside span
 	stop flow.leave_loop s:mut labels span
 	turn made:own
@@ -429,7 +461,7 @@ fn line s(p.Program):mut head(ast.Ident) init(option<ast.Reading>) call(ast.Read
 	match init
 		none
 			if !tail.block.is_empty and known.is_none and def.is_none
-				ret habitual head (decls.declaration s:mut (decls.Head (head clone) none none [] none span false) tail) ""
+				ret habitual head (decls.declaration s:mut (decls.Head (head clone) none none [] none span false) tail) "" 0
 			ret ok [(expr_stmt:pass s:mut (read_as:pass call) tail span)]
 		some written
 			// `math match n` can only be meant as a variable, so the name is what is wrong with it.
@@ -455,9 +487,10 @@ fn line s(p.Program):mut head(ast.Ident) init(option<ast.Reading>) call(ast.Read
 			match (read_as written)
 				ok it
 					method method_ahead s:mut name it
+					firstArg args_from s it
 					value(shared<ast.Expr>) it
 					got(result<list<hir.Hir>, diag.Wrong>) decls.declaration s:mut (decls.Head (head clone) none none [] (some (value clone)) span false) tail
-					made(result<list<hir.Hir>, diag.Wrong>) habitual head (slip_in s head value got:own) method
+					made(result<list<hir.Hir>, diag.Wrong>) habitual head (slip_in s head value got:own) method firstArg
 					if method != ""
 						match cx.lookup s name
 							some id
@@ -467,7 +500,7 @@ fn line s(p.Program):mut head(ast.Ident) init(option<ast.Reading>) call(ast.Read
 					ret made:own
 				err why
 					cx.declare_broken s:mut head
-					ret habitual head (err why:own) ""
+					ret habitual head (err why:own) "" 0
 
 fn is_match written(ast.Reading) -> bool
 	match written
@@ -512,8 +545,30 @@ fn method_ahead s(p.Program):mut name(str) it(ast.Expr) -> str
 		ret ""
 	ret "`{name}` is a method and goes after the value: `{value} {own}{more}`"
 
-// `throw "x"` reads as a declaration too. When nothing comes of it, the word itself was meant.
-fn habitual head(ast.Ident) made(result<list<hir.Hir>, diag.Wrong>):own method(str) -> result<list<hir.Hir>, diag.Wrong>
+// `net` in `net.listen:pass`; empty when it begins with something else.
+fn first_name value(ast.Expr) -> str
+	match value.kind
+		ast.ExprKind.Name name -> ret name clone
+		ast.ExprKind.Field base _ -> ret first_name base
+		ast.ExprKind.Marked base _ -> ret first_name base
+		_ -> ret ""
+
+// The column where the arguments begin in `net.listen:pass "127.0.0.1" 0`, or zero. In `del xs 0` it is a variable that
+// comes first, and there are none.
+fn args_from s(p.Program):ref value(shared<ast.Expr>) -> int
+	match value.kind
+		ast.ExprKind.Seq head args
+			name first_name head
+			if name == "" or (cx.lookup s name).is_some
+				ret 0
+			match args.0
+				some arg -> ret arg.value.span.col
+				none -> ret 0
+		_ -> ret 0
+
+// `throw "x"` reads as a declaration too. When nothing comes of it, the word itself was meant; but not when the value
+// calls a function that is there, and only its arguments are wrong: they begin at `args`.
+fn habitual head(ast.Ident) made(result<list<hir.Hir>, diag.Wrong>):own method(str) args(int) -> result<list<hir.Hir>, diag.Wrong>
 	word habits.native_word head.name
 	if word != ""
 		ret err (wrong "E1101" head.span "`{head.name}` is written `{word}` in Syndrom")
@@ -522,6 +577,8 @@ fn habitual head(ast.Ident) made(result<list<hir.Hir>, diag.Wrong>):own method(s
 		err why
 			// Nothing else in the line made sense; what is wrong with a value or in the lines below is said as it is.
 			if why.diag.code == "" or why.diag.span.line != head.span.line or why.diag.code == "E2301"
+				ret err why:own
+			if args > 0 and why.diag.span.col >= args
 				ret err why:own
 			advice method clone
 			if advice == "" and !(habits.is_outer head.name)
@@ -697,6 +754,8 @@ fn is_answer it(ast.Expr) -> bool
 fn ret_stmt s(p.Program):mut given_(list<shared<ast.Expr>>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	if s.cx.deferDepth > 0
 		ret err (wrong "E1101" span "`ret` is not allowed in `defer`")
+	if (t.is_never s.cx.owner.gives)
+		ret err (wrong "E2101" span "`{s.cx.owner.name}` is declared `-> never`, so it has no `ret`: it stops the program or calls what does")
 	if s.cx.owner.answers != p.Answers.None
 		ret server.answer s:mut given_ span
 	name s.cx.owner.name clone

@@ -124,6 +124,8 @@ test("projects and packages: the module table and the errors", () => {
     ["empty", ["# nothing"], {}],
     ["key", ["project", '  nam "x"'], {}],
     ["section", [...manifest("x"), "other", "  a 1"], {}],
+    ["described", [...manifest("x"), "  description |", "    The one", "    The other", "###", "project", "project", "###"], {}],
+    ["described-twice", [...manifest("x"), "  description |", "    The one", '  name "y"'], {}],
     ["flat", ["project x"], {}],
     ["nameless", ["project", '  entry "src/main.synd"'], {}],
     ["numbered", ["project", "  name 5", "  version 0.7"], {}],
@@ -213,7 +215,7 @@ test("a build for Linux: the stubs and the program are the same byte for byte", 
   await linkBoth("linux", { system: "linux-x64", isRelease: true, output: outputOf(floats, "linux-x64") });
   if (hasLinux) {
     const path = linuxPath(join(root, "out/self-driver/link-linux/made/prog"));
-    const child = Bun.spawnSync([...linuxShell, "-c", `cp '${path}' /tmp/synd-self-driver && chmod +x /tmp/synd-self-driver && /tmp/synd-self-driver; code=$?; rm -f /tmp/synd-self-driver; exit $code`]);
+    const child = Bun.spawnSync([...linuxShell, "-c", `trap 'rm -f /tmp/synd-self-driver' EXIT; cp '${path}' /tmp/synd-self-driver && chmod +x /tmp/synd-self-driver && /tmp/synd-self-driver`]);
     expect([child.exitCode, child.stdout.toString()]).toEqual([0, expectedOf(floats)]);
   }
   const { output } = compileTests("conformance/std/net.synd", { system: findSystem("linux-x64") });
@@ -282,6 +284,16 @@ test("a plugin package: the same contents, the same errors", async () => {
   }
 }, caseTimeoutMs);
 
+test("a large program: the same parts, objects and programs byte for byte", async () => {
+  for (const system of ["windows-x64", "linux-x64", "macos-arm64"]) {
+    const output = outputOf("conformance/run/task-parallel.synd", system);
+    for (const isRelease of [false, true]) {
+      const files = await linkBoth(`parts-${system}`, { system, isRelease, output, partBytes: 20_000 });
+      expect([...files.keys()].filter((name) => /^self\/part\d+\.ll$/.test(name)).length).toBeGreaterThan(4);
+    }
+  }
+}, caseTimeoutMs);
+
 test("a build in parts: a program with `:hot` replacements and the replacement itself", async () => {
   const file = "out/self-driver/hot.synd";
   writeFileSync(file, "struct P\n\tx(int)\nfn:hot step p(P) -> int\n\tret p.x % 7\nfn:hot name -> str\n\tret \"a\"\nmain\n\tprint (step (P 5))\n\tprint (name)\n");
@@ -325,7 +337,7 @@ test("code for the driver, types for .d.ts and data about variables", () => {
 test("a chain of 600 branches is as deep as it is long, and the compiler gets through it", () => {
   const branches = Array.from({ length: 600 }, (_, at) => `\telif asked == ${at}\n\t\tprint ${at * 2}`);
   put("long-elif.synd", "main", "\tasked args.len + 450", "\tif asked == -1", "\t\tprint 0", ...branches, "\telse", "\t\tprint -1");
-  const { exitCode, stdout, stderr } = Bun.spawnSync([exe, "run", `${folder}/long-elif.synd`], { cwd: root });
+  const { exitCode, stdout, stderr } = Bun.spawnSync([exe, "run", `${folder}/long-elif.synd`], { cwd: root, env: process.env });
   expect([exitCode, `${stdout}`.trim(), `${stderr}`]).toEqual([0, "900", ""]);
 }, caseTimeoutMs);
 
@@ -365,7 +377,7 @@ test("the whole command line: the same output, errors and exit codes", async () 
     ["there is no such"],
   ];
   const start = async (program: string[], words: string[]): Promise<object> => {
-    const child = Bun.spawn([...program, ...words], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+    const child = Bun.spawn([...program, ...words], { cwd: dir, env: process.env, stdout: "pipe", stderr: "pipe" });
     const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     return { words, code, out: out.replace(/\(\d+ ms\)/g, "(ms)"), err };
   };

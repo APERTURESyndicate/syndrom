@@ -69,6 +69,8 @@ module asm "  add sp, sp, #176"
 module asm "  ret"
 
 ; A new fiber comes here from its first change: x19 is the address of the function value it runs.
+module asm ".private_extern _syn_fiber"
+module asm ".globl _syn_fiber"
 module asm ".p2align 2"
 module asm "_syn_fiber:"
 module asm "  mov x0, x19"
@@ -77,6 +79,19 @@ module asm "  brk #1"
 
 declare hidden void @syn_switch(ptr, ptr)
 declare void @syn_fiber()
+declare zeroext i1 @os_unfair_lock_trylock(ptr)
+
+; Takes a lock of the library when it is free: see std/os/macos_port.synd.
+define internal i1 @syn_out_try(ptr %lock) nounwind {
+  %is_free = call zeroext i1 @os_unfair_lock_trylock(ptr %lock)
+  ret i1 %is_free
+}
+
+; Waits for a millisecond.
+define internal void @syn_nap() nounwind {
+  %nothing = call i32 @poll(ptr null, i32 0, i32 1)
+  ret void
+}
 
 define hidden void @syn_begin_fiber(ptr %value) nounwind {
   %code = call i32 @syn_begin(ptr %value)

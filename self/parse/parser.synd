@@ -25,6 +25,8 @@ struct Parser
 	hasUi(bool)
 	// The lines stand under `ui`, where `row gap 8` is an element.
 	isTree(bool)
+	// How deep the lines being read stand.
+	deep(int)
 
 fn wrong span(diag.Span) message(str):own -> diag.Wrong
 	ret diag.wrong "E1101" span message:own
@@ -112,7 +114,7 @@ fn find_outer code(tok.Code) from(int) to(int) wanted(list<tok.Sign>) -> int
 			_ -> pass
 	ret -1
 
-// `assert n < 5 "too big"`: many languages have a message there.
+// `assert n < 5 "too big"`: the message needs a comma, or it would be an argument.
 fn has_message s(Parser) from(int) to(int) -> bool
 	if to - from < 2
 		ret false
@@ -157,10 +159,22 @@ fn reject_fields s(Parser):mut children(list<ast.Line>)
 // Reads the lines of a block whose kind only the checker knows.
 fn read_block s(Parser):mut children(list<ast.Line>) -> list<ast.Stmt>
 	body(list<ast.Stmt>) []
+	if !(go_deeper s:mut children 1)
+		ret body
 	at 0
 	while at < children.len
 		at = read_statement s:mut children at body:mut
+	s.deep -= 1
 	ret body
+
+fn go_deeper s(Parser):mut children(list<ast.Line>) levels(int) -> bool
+	if s.deep + levels > tok.MOST_DEEP
+		match children.0
+			some first -> report s:mut first.span "blocks go no more than {tok.MOST_DEEP} levels deep: move a part of them into a function"
+			none -> pass
+		ret false
+	s.deep += levels
+	ret true
 
 fn read_as s(Parser):mut isTree(bool) children(list<ast.Line>) -> list<ast.Stmt>
 	before s.isTree
@@ -249,11 +263,21 @@ fn read_if s(Parser):mut children(list<ast.Line>) start(int) into(list<ast.Stmt>
 	arms(list<ast.IfArm>) []
 	otherwise(option<list<ast.Stmt>>) none
 	at start
+	// Each `elif` stands inside of the one before it.
+	outer s.deep
 	loop
 		line table.at children at
 		word nth s line 0
 		if word.kind == tok.TokenKind.End
 			break
+		if at > start
+			s.deep += 1
+			if s.deep >= tok.MOST_DEEP
+				report s:mut word.span "there are no more than {tok.MOST_DEEP} branches of `elif` in a row: `match` takes any number of them"
+				while at < children.len and (sign s (table.at children at) 0) == tok.Sign.Elif
+					at += 1
+				s.deep = outer
+				break
 		if is_else_if s line
 			report s:mut word.span "`else if` is written as one word: `elif`"
 			drop (read_body s:mut line false)
@@ -277,6 +301,7 @@ fn read_if s(Parser):mut children(list<ast.Line>) start(int) into(list<ast.Stmt>
 			isFine (keep s:mut (cur.expect_end (reader s last 1))).is_some
 			otherwise = some (read_body s:mut last isFine)
 			at += 1
+	s.deep = outer
 	into add (ast.Stmt (table.at children start).span (ast.StmtKind.If arms:own otherwise:own))
 	ret at
 
@@ -560,7 +585,7 @@ fn stages_of p(cur.Cursor):mut -> result<list<shared<ast.Expr>>, diag.Wrong>
 fn fill_open s(Parser):mut p(cur.Cursor) line(ast.Line) -> bool
 	match p.openLambda
 		some number
-			fill_lambda s:mut number line
+			fill_lambda s:mut number p.openDeep line
 			ret true
 		none -> pass
 	match p.openMatch
@@ -569,12 +594,15 @@ fn fill_open s(Parser):mut p(cur.Cursor) line(ast.Line) -> bool
 			ret true
 		none -> ret false
 
-fn fill_lambda s(Parser):mut number(int) line(ast.Line)
+fn fill_lambda s(Parser):mut number(int) deep(int) line(ast.Line)
 	if line.children.is_empty
 		word cur.token_at s.code number
 		last cur.token_at s.code (line.to - 1)
 		report s:mut (cur.join word.span last.span) "the lambda has no body: `=> expression` or a block on the line below"
+	if !(go_deeper s:mut line.children deep)
+		ret
 	body read_code s:mut line.children
+	s.deep -= deep
 	s.bodies set number (shared body:own)
 
 fn read_word_stmt s(Parser):mut line(ast.Line) first(tok.Token) -> option<ast.Stmt>
@@ -634,13 +662,13 @@ fn read_word_stmt s(Parser):mut line(ast.Line) first(tok.Token) -> option<ast.St
 				none -> ret none
 		tok.Sign.Assert
 			if has_message s from line.to
-				report s:mut (cur.token_at s.code (line.to - 1)).span "`assert` takes a condition only, with no message after it; a call inside the condition goes in parentheses"
+				report s:mut (cur.token_at s.code (line.to - 1)).span "the message of `assert` goes after a comma: `assert n < 5, \"too big\"`"
 				reject_children s:mut line.children
 				ret none
-			value keep s:mut (read_value s from line.to first)
+			parts keep s:mut (assert_parts s from line.to first)
 			reject_children s:mut line.children
-			match value:own
-				some known -> ret stmt span (ast.StmtKind.Assert (shared known:own))
+			match parts:own
+				some known:own -> ret stmt span known:own
 				none -> ret none
 		tok.Sign.Break -> ret read_bare s:mut line ast.StmtKind.Break
 		tok.Sign.Next -> ret read_bare s:mut line ast.StmtKind.Next
@@ -696,6 +724,17 @@ fn read_bare s(Parser):mut line(ast.Line) kind(ast.StmtKind):own -> option<ast.S
 	if isFine
 		ret stmt line.span kind:own
 	ret none
+
+fn assert_parts s(Parser) from(int) to(int) after(tok.Token) -> result<ast.StmtKind, diag.Wrong>
+	if from >= to
+		read_value:pass s from to after
+	p cur.begin s.code from to after.span
+	value shared (expr.read_whole:pass p:mut)
+	message(option<shared<ast.Expr>>) none
+	if cur.take p:mut tok.Sign.Comma
+		message = some (shared (expr.read_whole:pass p:mut))
+	cur.expect_end:pass p
+	ret ok (ast.StmtKind.Assert value:own message:own)
 
 fn ret_values p(cur.Cursor):mut -> result<list<shared<ast.Expr>>, diag.Wrong>
 	values(list<shared<ast.Expr>>) [(shared (expr.read_result:pass p:mut))]
@@ -762,11 +801,14 @@ fn read_match s(Parser):mut line(ast.Line) word(tok.Token) -> option<ast.Stmt>
 
 fn read_arms s(Parser):mut line(ast.Line) isValue(bool) -> list<ast.MatchArm>
 	arms(list<ast.MatchArm>) []
+	if !(go_deeper s:mut line.children 1)
+		ret arms
 	for child:ref in (members s:mut line "`match` has no branches")
 		read(result<ast.MatchArm, diag.Wrong>) read_arm s:mut child isValue
 		match keep s:mut read:own
 			some arm -> arms add arm:own
 			none -> pass
+	s.deep -= 1
 	ret arms
 
 // The branches of a `match` that gives a value.
@@ -896,7 +938,7 @@ fn read_event s(Parser) line(ast.Line) shape(str) -> result<tuple<shared<ast.Exp
 fn read_name_stmt s(Parser):mut line(ast.Line) first(tok.Token) -> option<ast.Stmt>
 	if first.sign == tok.Sign.Colon
 		ret read_temp s:mut line first
-	assignAt find_outer s.code line.from line.to [tok.Sign.Assign, tok.Sign.SetPlus, tok.Sign.SetMinus, tok.Sign.SetTimes, tok.Sign.SetOver]
+	assignAt find_outer s.code line.from line.to [tok.Sign.Assign, tok.Sign.SetPlus, tok.Sign.SetMinus, tok.Sign.SetTimes, tok.Sign.SetOver, tok.Sign.SetRest]
 	if assignAt >= 0
 		ret read_assign s:mut line assignAt
 	if first.kind != tok.TokenKind.Id
@@ -953,6 +995,7 @@ fn assign_op word(tok.Sign) -> ast.AssignOp
 		tok.Sign.SetMinus -> ret ast.AssignOp.Sub
 		tok.Sign.SetTimes -> ret ast.AssignOp.Mul
 		tok.Sign.SetOver -> ret ast.AssignOp.Div
+		tok.Sign.SetRest -> ret ast.AssignOp.Rem
 		_ -> ret ast.AssignOp.Set
 
 fn read_assign s(Parser):mut line(ast.Line) at(int) -> option<ast.Stmt>
@@ -1123,6 +1166,9 @@ fn read_decl_or_call s(Parser):mut line(ast.Line) first(tok.Token) -> option<ast
 	// `a.b`, `f<int>`, `f:safe`: only a call begins like this.
 	if second.kind == tok.TokenKind.Op and !second.hasSpace
 		ret read_expr_stmt s:mut line
+	// `word if ready` with the values below: said at once, before the lines below are taken for something else.
+	if second.kind == tok.TokenKind.Kw and (text s second) == "if"
+		note s:mut (wrong second.span (cur.not_value "if"))
 	ret read_ambiguous s:mut line name:own
 
 // `add(1, 2)` is a call from another language, and that is the mistake to report.
@@ -1178,7 +1224,7 @@ fn read_expr_stmt s(Parser):mut line(ast.Line) -> option<ast.Stmt>
 	if read.is_some
 		match p.openLambda
 			some number
-				fill_lambda s:mut number line
+				fill_lambda s:mut number p.openDeep line
 				match read:own
 					some value -> ret stmt line.span (ast.StmtKind.Expr (shared value:own) (no_tail))
 					none -> ret none
@@ -1213,7 +1259,7 @@ fn read_ambiguous s(Parser):mut line(ast.Line) name(ast.Ident):own -> option<ast
 		some number -> fill_match s:mut number line
 		none
 			match lambda
-				some number -> fill_lambda s:mut number line
+				some number -> fill_lambda s:mut number (asInit.openDeep max asCall.openDeep) line
 				none -> below = read_tail s:mut line.children
 	first(option<ast.Reading>) none
 	match init:own
@@ -1809,7 +1855,7 @@ fn uses_ui code(tok.Code) all(list<ast.Line>) -> bool
 fn begin file(int) code(shared<tok.Code>) hasUi(bool) -> Parser
 	known(map<int, shared<list<ast.Stmt>>>)
 	arms(map<int, shared<list<ast.MatchArm>>>)
-	ret Parser file (code clone) [] [] known:own arms:own hasUi false
+	ret Parser file (code clone) [] [] known:own arms:own hasUi false 0
 
 fn:pub parse_program file(int) code(shared<tok.Code>) -> result<ast.Program, list<diag.Diag>>
 	all lines.build_lines code

@@ -23,7 +23,7 @@ type Report = { program: string; exitCode: number; isWhole: boolean; whole: Shar
 type Run = { exit: number; stdout: string; stderr: string };
 
 async function synd(cwd: string, ...args: string[]): Promise<Run> {
-  const child = Bun.spawn([...command, ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawn([...command, ...args], { cwd, env: process.env, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   return { stdout, stderr, exit };
 }

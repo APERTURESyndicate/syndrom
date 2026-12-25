@@ -70,6 +70,15 @@ fn keep<T> c(Collect):mut got(result<T, diag.Wrong>):own -> option<T>
 				c.diags add found:own
 			ret none
 
+// Whether the program is one of those that answer requests.
+fn has_server defs(d.Defs) -> bool
+	hasNet false
+	hasServer false
+	for module:ref in defs.modules
+		hasNet = hasNet or module.path == "std/net"
+		hasServer = hasServer or module.usesServer
+	ret hasNet and hasServer
+
 // `isHot`: the next version of a function may want tasks even if this one does not.
 fn:pub collect given(loaded.Loaded):own isProfiled(bool) isHot(bool) -> Collect
 	defs d.no_defs
@@ -83,6 +92,7 @@ fn:pub collect given(loaded.Loaded):own isProfiled(bool) isHot(bool) -> Collect
 			defs.hasTasks = true
 		if module.usesExit and !isHot
 			defs.canQuit = true
+	defs.hasGuard = defs.hasTasks and !isHot and (has_server defs)
 	c Collect defs:own (solve.no_facts) (diag.Files (given.files.names clone)) (given.trees clone) [] (Early (given.used clone) (notes.Notes given.isNoted [])) []
 	last c.defs.loaded - 1
 	for module in 0..last
@@ -136,7 +146,7 @@ fn is_allowed place(Place) name(str) isStd(bool) -> bool
 				"shader" -> ret true
 				"compute" -> ret true
 				// `:cut` — cancelling a task may end the function in the middle of a call.
-				_ -> ret isStd and (name == "track" or name == "inline" or name == "cold" or name == "cut" or name == "slot" or name == "unsafe")
+				_ -> ret isStd and (name == "track" or name == "inline" or name == "cold" or name == "cut" or name == "slot" or name == "lasting" or name == "unsafe")
 		Place.Type
 			match name
 				"pub" -> ret true
@@ -845,10 +855,22 @@ struct Ret
 	limit(option<shared<t.Limit>>)
 	origins(option<list<int>>)
 
+// `fn die why(str) -> never`: only what a function gives back can be this.
+fn is_never type(ast.TypeExpr) -> bool
+	match type.kind
+		ast.TypeKind.Name path args -> ret path.len == 1 and args.is_empty and (table.at path 0).name == "never"
+		_ -> ret false
+
 fn read_ret c(Collect):mut head(ast.FnDecl) scope(p.TypeScope) params(list<d.ParamDef>) -> result<Ret, diag.Wrong>
 	match head.gives
 		none -> ret ok (Ret t.Type.Unit none none)
 		some gives
+			if (is_never gives.type)
+				if (has_marker head.markers "safe")
+					ret err (wrong "E1101" gives.type.span "a `fn:safe` comes back with its error, so it cannot be `-> never`")
+				if gives.constraint.is_some or !gives.markers.is_empty
+					ret err (wrong "E1101" gives.type.span "nothing comes back from a function `-> never`, so there is nothing to limit")
+				ret ok (Ret t.Type.Never none none)
 			base names.type_of:pass c.early:mut c.defs gives.type scope
 			limit limits.read_limit:pass c.early:mut c.defs gives.constraint [] base scope.module gives.type.span
 			match gives.markers.0
@@ -1360,7 +1382,7 @@ fn add_derived c(Collect):mut module(int)
 			for one:ref in made.names
 				scope set (one.name clone) c.defs.defs.len
 				c.defs.defs add (one.def clone)
-			c.defs.modules add (d.Module own path:own file true scope:own true false false (some module) none [] false none)
+			c.defs.modules add (d.Module own path:own file true scope:own true false false false (some module) none [] false none)
 			c.trees add (shared tree:own)
 			declare c:mut own
 			read_impls c:mut own

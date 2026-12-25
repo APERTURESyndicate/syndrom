@@ -3,6 +3,7 @@ use std/text as letters
 use diag
 use table
 use llvm/fn as writer
+use llvm/hash
 use llvm/hot as reload
 use llvm/module as m
 use llvm/value as v
@@ -46,14 +47,24 @@ enum:copy Role
 
 PROFILE:const ";profile"
 QUIT:const ";quit"
+TASKS:const ";tasks"
+GUARD:const ";guard"
 
-// The lines `;profile …` are for `synd profile` alone, the lines `;quit…` for programs with `exit`.
-fn plain_lines runtime(str) isProfiled(bool) canQuit(bool) -> list<str>
+// The lines `;profile …` are for `synd profile` alone, the lines `;quit…` for programs with `exit`, the lines `;tasks…` for
+// programs with tasks, the lines `;guard…` for those with a server. The lines `;deep…` wait until the whole program is
+// written down.
+fn plain_lines runtime(str) isProfiled(bool) canQuit(bool) hasTasks(bool) hasGuard(bool) -> list<str>
 	lines(list<str>) []
 	for line:own in runtime split "\n"
 		if (line starts QUIT)
 			if canQuit
 				lines add (line cut QUIT.bytes line.bytes or "")
+		elif (line starts TASKS)
+			if hasTasks
+				lines add (line cut TASKS.bytes line.bytes or "")
+		elif (line starts GUARD)
+			if hasGuard
+				lines add (line cut GUARD.bytes line.bytes or "")
 		elif !(line starts PROFILE)
 			lines add line:own
 		elif isProfiled
@@ -77,7 +88,12 @@ fn:pub runtime_of defs(d.Defs) system(sys.System) -> result<str, Failure>
 	if (has_module defs "std/gpu")
 		whole add "\n"
 		whole add (system.runtime.windows clone or "")
-	lines plain_lines whole defs.isProfiled defs.canQuit
+	lines plain_lines whole defs.isProfiled defs.canQuit defs.hasTasks defs.hasGuard
+	match system.runtime.deep
+		some deep
+			for line:own in plain_lines deep defs.isProfiled defs.canQuit defs.hasTasks defs.hasGuard
+				lines add "{m.DEEP}{line}"
+		none -> pass
 	if defs.isProfiled
 		match system.runtime.profile
 			some counters -> lines add (counters clone)
@@ -95,11 +111,13 @@ fn drain e(m.Emitter):mut s(p.Program):mut
 	while e.next_ < e.queue.len and e.wrong.is_none
 		it (table.at e.queue e.next_) clone
 		e.next_ += 1
+		e.home = it.home clone
 		writer.emit_fn e:mut s:mut it
+	e.home = ""
 
 fn emit_entry e(m.Emitter):mut s(p.Program):mut sir(shared<mid.SirFn>) symbol(str)
 	to m.named_target e:mut symbol (m.signature_of s.defs sir [])
-	m.ask e:mut (sir clone) [] to
+	m.ask e:mut s.defs (sir clone) [] to
 	drain e:mut s:mut
 
 // A function under one more name. `after` stands between its call and the way back.
@@ -125,6 +143,11 @@ fn emit_hook e(m.Emitter):mut s(p.Program):mut symbol(str) name(str)
 	to m.instance e:mut s:mut (d.lang_fn s.defs name) []
 	forward e:mut s "internal" symbol to "" "" ""
 	drain e:mut s:mut
+
+// What keeps the words of a trap that is no end of the program.
+fn emit_guard e(m.Emitter):mut s(p.Program):mut
+	if s.defs.hasGuard
+		emit_hook e:mut s:mut "@syn_guard_note" "_guard_note"
 
 // What a function has printed is seen when it is over, not when the next line ends.
 fn open_to_host e(m.Emitter):mut s(p.Program) name(str) to(m.Target)
@@ -154,17 +177,17 @@ fn emit_host e(m.Emitter):mut s(p.Program):mut fns(list<int>) hasMain(bool) -> H
 		sir export.make_export s:mut id
 		name (d.fn_at s.defs id).name clone
 		to m.new_target e:mut s.defs "{name}.export" [] (m.signature_of s.defs sir [])
-		m.ask e:mut (shared sir:own) [] to
+		m.ask e:mut s.defs (shared sir:own) [] to
 		open_to_host e:mut s name to
 		functions add (export.describe_export s:mut id)
 	drain e:mut s:mut
 	ret Host functions hasMain
 
-fn finished e(m.Emitter):mut runtime(str) host(option<Host>):own rest(str):own -> result<Output, Failure>
+fn finished e(m.Emitter):mut runtime(str) host(option<Host>):own rest(str):own isHot(bool) false -> result<Output, Failure>
 	match e.wrong.take
 		some why:own -> ret err (Failure.Wrong why:own)
 		none -> pass
-	text m.finish e:mut runtime
+	text m.finish e:mut runtime isHot
 	ret ok (Output text (e.imports clone) host:own rest:own)
 
 // Whole programs.
@@ -189,6 +212,7 @@ fn:pub emit_program s(p.Program):mut start(option<shared<mid.SirFn>>) system(sys
 	host(option<Host>) none
 	if isWasm
 		host = some (emit_host e:mut s:mut exported start.is_some)
+	emit_guard e:mut s:mut
 	if s.defs.isProfiled
 		emit_hook e:mut s:mut "@syn_profile_start" "_profile_start"
 		emit_hook e:mut s:mut "@syn_profile_end" "_profile_end"
@@ -199,6 +223,7 @@ fn:pub emit_program s(p.Program):mut start(option<shared<mid.SirFn>>) system(sys
 fn:pub emit_tests s(p.Program):mut tests(list<shared<mid.SirFn>>) tried(list<bool>) system(sys.System) -> result<Output, Failure>
 	runtime runtime_of:pass s.defs system
 	e m.new_emitter s (system clone) runtime
+	emit_guard e:mut s:mut
 	start m.instance e:mut s:mut (d.std_fn s.defs "std/core/sys" "_test_start") []
 	more ""
 	if tried has true
@@ -207,7 +232,7 @@ fn:pub emit_tests s(p.Program):mut tests(list<shared<mid.SirFn>>) tried(list<boo
 	arms(list<str>) []
 	for at, one:ref in tests
 		to m.named_target e:mut "@test.{at}" (m.signature_of s.defs one [])
-		m.ask e:mut (one clone) [] to
+		m.ask e:mut s.defs (one clone) [] to
 		if tried.(at) or false
 			cases add "t{at}:\n  call void @test.{at}()\n  %more{at} = call i1 {more}()\n  br i1 %more{at}, label %t{at}, label %none\n"
 		else
@@ -251,7 +276,7 @@ fn:pub hot_runtime system(sys.System) -> str
 	whole add (system.runtime.tasks clone or "")
 	whole add "\n"
 	whole add (system.runtime.windows clone or "")
-	ret (plain_lines whole false false) join "\n"
+	ret (plain_lines whole false false true false) join "\n"
 
 fn emit_role s(p.Program):mut start(shared<mid.SirFn>) system(sys.System) runtime(str) build(int) role(Role) -> result<Output, Failure>
 	e m.new_emitter s (system clone) runtime
@@ -262,7 +287,7 @@ fn emit_role s(p.Program):mut start(shared<mid.SirFn>) system(sys.System) runtim
 		emit_entry e:mut s:mut start "@syn_main"
 	rest rest_of e
 	emit_table e:mut s:mut build role
-	ret finished e:mut runtime none rest:own
+	ret finished e:mut runtime none rest:own true
 
 // The places in the source move with every line.
 fn rest_of e(m.Emitter) -> str
@@ -271,9 +296,15 @@ fn rest_of e(m.Emitter) -> str
 		lines add (part.text clone)
 	if !e.constants.is_empty
 		for line:own in e.constants split "\n"
-			if !(line starts "@at")
+			if !(line starts "@\"at ")
 				lines add line:own
-	ret lines join "\n"
+	pieces (lines join "\n") split "@\"at "
+	rest pieces get_clone 0 or ""
+	for at, piece:ref in pieces
+		if at > 0
+			rest add "@at"
+			rest add (piece cut ((piece index_of "\"" or 0) + 1) piece.bytes or "")
+	ret rest
 
 // The functions `:hot` with all that they call, and the table of them. Inside they call each other directly: whoever has
 // come in from outside stays in one version to the end.
@@ -285,8 +316,8 @@ fn emit_table e(m.Emitter):mut s(p.Program):mut build(int) role(Role)
 	for id in fns
 		to m.instance e:mut s:mut id []
 		it d.fn_at s.defs id
-		values add "i64 {reload.hash64 (reload.hot_name s.defs it)}"
-		values add "i64 {reload.hash64 (reload.hot_shape s.defs it)}"
+		values add "i64 {hash.hash64 (reload.hot_name s.defs it)}"
+		values add "i64 {hash.hash64 (reload.hot_shape s.defs it)}"
 		values add "ptr {to.symbol}"
 		types add ["i64", "i64", "ptr"]
 	drain e:mut s:mut

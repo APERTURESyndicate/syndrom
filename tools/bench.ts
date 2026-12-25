@@ -143,8 +143,6 @@ Where the gap is noticeable:
 - \`trees\` and \`words\` ask for memory in many small pieces. Syndrom cuts them from big blocks itself, Rust by default asks
   Windows for each. With another allocator in Rust the gap would be smaller.
 - \`search\`: a long text is looked through at sixteen places at a time.
-- \`matrix\`: in Rust an out-of-bounds access ends the loop, so LLVM moves the check outside and computes two numbers at
-  a time. Here \`set_at … or unit\` means skipping such an element and going on, so the check stays on every step.
 
 - **Hardware:** ${cpus()[0]?.model.trim()}, ${cpus().length} threads, ${Math.round(totalmem() / 2 ** 30)} GB; ${version()}.
 - **Syndrom:** \`synd build --release\`, that is \`clang -O2\` for \`x86-64-v2\`, ${versionOf(clang, "--version")}. Overflow, division and bounds are

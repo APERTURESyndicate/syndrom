@@ -3,7 +3,9 @@
 
 ; 0 - the task is being cut short: every function that sees it releases what it has and returns;
 ; 1 - how many calls in progress have to end before that may begin; 2 - the task that runs; 3 - its worker;
-; 4 - the fiber that runs, where the system does not know that itself.
+; 4 - the fiber that runs, where the system does not know that itself; 5 - whether this thread is the one that writes out
+; what has been printed; 6 - what a trap leaves its words in when it ends only what runs under `_guarded`; 7 - how many calls
+; in progress cannot be left in the middle by a trap.
 @syn_tls = internal thread_local(localexec) global [8 x i64] zeroinitializer, align 8
 
 declare nonnull ptr @llvm.threadlocal.address.p0(ptr nonnull)
@@ -31,11 +33,80 @@ define internal void @syn_shield(i64 %by) nounwind alwaysinline {
   ret void
 }
 
+; Under `_guarded` a trap ends only what runs there: its words are kept, and every function in progress releases what it has
+; and returns. Where somebody in between cannot be left in the middle, the program ends as usual.
+;guarddefine internal void @syn_trap_soft(ptr %reason, i64 %len, ptr %place) nounwind cold noinline {
+;guard  %words = call ptr @syn_words()
+;guard  %guard_at = getelementptr inbounds i8, ptr %words, i64 48
+;guard  %guard = load i64, ptr %guard_at
+;guard  %firm_at = getelementptr inbounds i8, ptr %words, i64 56
+;guard  %firm = load i64, ptr %firm_at
+;guard  %is_guarded = icmp ne i64 %guard, 0
+;guard  %is_free = icmp eq i64 %firm, 0
+;guard  %is_soft = and i1 %is_guarded, %is_free
+;guard  br i1 %is_soft, label %soft, label %hard
+;guard
+;guardsoft:
+;guard  %is_noted = call i1 @syn_guard_note(ptr %reason, i64 %len, ptr %place)
+;guard  br i1 %is_noted, label %leave, label %hard
+;guard
+;guardleave:
+;guard  store i64 1, ptr %words
+;guard  ret void
+;guard
+;guardhard:
+;guard  call void @syn_trap_at(ptr %reason, i64 %len, ptr %place)
+;guard  unreachable
+;guard}
+;guard
+;guarddefine internal void @syn_firm(i64 %by) nounwind alwaysinline {
+;guard  %words = call ptr @llvm.threadlocal.address.p0(ptr @syn_tls)
+;guard  %at = getelementptr inbounds i8, ptr %words, i64 56
+;guard  %depth = load i64, ptr %at
+;guard  %next = add i64 %depth, %by
+;guard  store i64 %next, ptr %at
+;guard  ret void
+;guard}
+
 ; While the frame is being released, its task may wait again and cannot be cut short a second time.
 define internal void @syn_unwinding(i64 %flag, i64 %by) nounwind alwaysinline {
   %words = call ptr @llvm.threadlocal.address.p0(ptr @syn_tls)
   store i64 %flag, ptr %words
   call void @syn_shield(i64 %by)
+  ret void
+}
+
+; Before the last words of the program: nobody else prints any more, and what another thread has begun to write is written.
+; The lock stays taken. A program may trap while it prints, and the output may have nobody who reads it: there is no waiting
+; for ever.
+define internal void @syn_out_hold() nounwind cold noinline {
+entry:
+  %words = call ptr @syn_words()
+  %mine_at = getelementptr inbounds i8, ptr %words, i64 40
+  %mine = load i64, ptr %mine_at
+  %is_mine = icmp ne i64 %mine, 0
+  br i1 %is_mine, label %exit, label %look
+
+look:
+  store i64 1, ptr %mine_at
+  %threads_at = getelementptr inbounds [64 x i64], ptr @syn_globals, i64 0, i64 11
+  %threads = load atomic i64, ptr %threads_at seq_cst, align 8
+  %is_alone = icmp eq i64 %threads, 0
+  br i1 %is_alone, label %exit, label %try
+
+try:
+  %tries = phi i64 [ 0, %look ], [ %tries.next, %wait ]
+  %is_free = call i1 @syn_out_try(ptr getelementptr inbounds ([64 x i64], ptr @syn_globals, i64 0, i64 15))
+  %is_enough = icmp eq i64 %tries, 500
+  %is_over = or i1 %is_free, %is_enough
+  br i1 %is_over, label %exit, label %wait
+
+wait:
+  call void @syn_nap()
+  %tries.next = add i64 %tries, 1
+  br label %try
+
+exit:
   ret void
 }
 

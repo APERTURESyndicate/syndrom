@@ -73,6 +73,8 @@ export class ExprParser extends Cursor {
   openLambda: ExprOf<"lambda"> | undefined;
   // A `match` that gives a value: its branches are the lines below.
   openMatch: ExprOf<"match"> | undefined;
+  // How deep in the line the lambda stands.
+  openDeep = 0;
   // Calls that stand in brackets of their own.
   private readonly grouped = new WeakSet<Expr>();
   // Inside `filter <…>` a glued `>` closes the filter.
@@ -80,11 +82,33 @@ export class ExprParser extends Cursor {
 
   // The whole right side, condition, brackets or `{…}`: the only place where a call needs no grouping.
   readWhole(): Expr {
-    const first = this.readBinary(levels.or, true);
-    if (!isOp(this.peek(), "|")) return first;
+    const first = this.readChoice(true);
+    const sign = this.peek();
+    if (!sign || !isOp(sign, "|")) return first;
+    if (first.kind === "choice" && !this.grouped.has(first)) fail("E1101", sign.span, "`|` after a choice: put the choice in parentheses, `(a if ready else b) | …`");
     const stages: Expr[] = [];
     while (this.takeOp("|")) stages.push(this.readStage());
     return { kind: "pipe", source: first, stages, span: joinSpans(first.span, this.lastSpan()) };
+  }
+
+  // `cream if isOwned else dim`, `"-" if n < 0 else "+" if n > 0 else ""`.
+  private readChoice(isWhole: boolean, from?: number): Expr {
+    const start = this.pos;
+    const then = this.readBinary(levels.or, isWhole, from);
+    const word = this.peek();
+    if (!word || !isKw(word, "if")) return then;
+    if (!this.groupRest().some((token) => isKw(token, "else"))) {
+      fail("E1101", word.span, "a choice of two has both values: `a if ready else b`; what is done only sometimes goes under a line with `if`");
+    }
+    if (then.kind === "seq" && !this.grouped.has(then)) this.failBeforeIf(start, word);
+    this.pos++;
+    const cond = this.readBinary(levels.or, true);
+    const next = this.peek();
+    if (!next || !isKw(next, "else")) fail("E1101", next?.span ?? word.span, "`else` is expected after the condition: `a if ready else b`");
+    this.pos++;
+    if (this.atEnd()) fail("E1101", next.span, "a value is expected after `else`");
+    const other = this.inside(() => this.readChoice(false, start));
+    return { kind: "choice", cond, then, other, span: joinSpans(then.span, other.span) };
   }
 
   // The right side of a line that may have more lines below.
@@ -102,7 +126,7 @@ export class ExprParser extends Cursor {
   // After `ret`: `200 "pong"` is an answer of a server, its status goes first.
   readResult(): Expr {
     const [status, body] = [this.peek(), this.peek(1)];
-    const isPair = status?.kind === "int" && body && (body.kind !== "op" ? !isKw(body, "or", "and") : isOp(body, "(", "["));
+    const isPair = status?.kind === "int" && body && (body.kind !== "op" ? !isKw(body, "or", "and", "if") : isOp(body, "(", "["));
     if (!isPair) return this.readRight();
     const head = this.readAtomSlot();
     const value = this.readAtomSlot();
@@ -251,6 +275,14 @@ export class ExprParser extends Cursor {
 
   // `from` is where the left side of the operator before this expression begins.
   private readBinary(minLevel: number, isWhole: boolean, from?: number): Expr {
+    const outer = this.tall;
+    this.tall = 0;
+    const made = this.readChain(minLevel, isWhole, from);
+    this.tall = Math.max(this.tall, outer);
+    return made;
+  }
+
+  private readChain(minLevel: number, isWhole: boolean, from?: number): Expr {
     const start = this.pos;
     let left = this.readPrefixed(() => this.readOperand());
     if (left.kind === "seq" && !this.grouped.has(left)) {
@@ -278,6 +310,7 @@ export class ExprParser extends Cursor {
         const sign = this.peek();
         if (sign && isOp(sign, "<", "=")) fail("E1101", sign.span, "both ends are part of a range: 0..9; up to the length of a list it is 0..(xs.len - 1)");
         const to = this.readBinary(levels.sum, false);
+        this.grow();
         left = { kind: "range", from: left, to, span: joinSpans(left.span, to.span) };
         const again = this.peek();
         if (isOp(again, "..")) fail("E1101", again.span, "a range is two numbers: a..b");
@@ -293,13 +326,34 @@ export class ExprParser extends Cursor {
         if (isTwice && isOp(op, "*")) fail("E1101", op.span, "a power is `math.pow` from std/math");
         fail("E1101", op.span, `the binary \`${op.text}\` is separated by spaces on both sides: \`a ${op.text} b\``);
       }
-      const right = this.readBinary(level + 1, false, start);
+      const isLeaving = op.text === "or" && isKw(next, "break", "next", "ret", "fail");
+      const right = isLeaving ? this.readLeave() : this.readBinary(level + 1, false, start);
+      this.grow();
       left = { kind: "binary", op: op.text as BinaryOp, left, right, span: joinSpans(left.span, right.span) };
       const chained = this.peek();
       if (level === levels.compare && chained && this.binaryLevel(chained) === levels.compare) {
         fail("E1101", chained.span, "comparisons do not chain: write `a < b and b < c`");
       }
     }
+  }
+
+  // `xs.0 or next`, `find id or ret 404 "no such"`: what stands after `ret` and `fail` goes on to the end of the group.
+  private readLeave(): Expr {
+    const { text, span } = this.take();
+    const word = text as ExprOf<"leave">["word"];
+    const next = this.peek();
+    const isBare = !next || isOp(next, ")", "]", ",", "|") || isKw(next, "if", "else");
+    if (word === "break" || word === "next") {
+      if (next && !isBare) fail("E1101", next.span, `nothing goes after \`${word}\`: it only leaves the ${word === "break" ? "loop" : "step of the loop"}`);
+      return { kind: "leave", word, span };
+    }
+    if (isBare) {
+      if (word === "fail") fail("E1101", span, "a value is expected after `fail`");
+      return { kind: "leave", word, span };
+    }
+    if (isKw(next, "match")) fail("E1101", next.span, notValue("match"));
+    const value = word === "ret" ? this.readResult() : this.readWhole();
+    return { kind: "leave", word, value, span: joinSpans(span, value.span) };
   }
 
   private readPrefixed(readPrimary: () => Expr): Expr {
@@ -324,7 +378,7 @@ export class ExprParser extends Cursor {
       }
     }
     if (!next) this.take();
-    const arg = this.readPrefixed(() => this.readAtom());
+    const arg = this.inside(() => this.readPrefixed(() => this.readAtom()));
     return { kind: "unary", op: sign.text as "-" | "!", arg, span: joinSpans(sign.span, arg.span) };
   }
 
@@ -373,6 +427,10 @@ export class ExprParser extends Cursor {
   private isAwaiting = false;
 
   private readAtom(): Expr {
+    return this.inside(() => this.readAtomInside());
+  }
+
+  private readAtomInside(): Expr {
     const token = this.take();
     const { span } = token;
     switch (token.kind) {
@@ -387,9 +445,11 @@ export class ExprParser extends Cursor {
         const parts = (token.parts ?? []).map((part) => {
           if (part.kind === "text") return { text: part.text, source: part.source, span: part.span };
           const inner = new ExprParser(part.tokens, span);
+          inner.deep = this.deep;
           const value = inner.readWhole();
           const expr = inner.readDigits(value);
           inner.expectEnd();
+          this.tall = Math.max(this.tall, inner.tall);
           return { expr, span: part.span };
         });
         return { kind: "str", parts, isRaw: token.isRaw ?? false, span };
@@ -464,7 +524,7 @@ export class ExprParser extends Cursor {
       case "fail":
       case "next":
       case "break":
-        fail("E1101", span, `\`${token.text}\` is an action, not a value: you can leave from here in a \`match\` branch (none -> ${token.text} …) or in \`on_fail\``);
+        fail("E1101", span, `\`${token.text}\` is an action, not a value: you can leave from here after \`or\` (\`x xs.0 or ${token.text}\`), in a \`match\` branch and in \`on_fail\``);
       case "if":
       case "match":
         fail("E1101", span, notValue(token.text));
@@ -481,6 +541,7 @@ export class ExprParser extends Cursor {
       if (isOp(sign, ".") && this.isGlued(1)) {
         this.pos++;
         base = this.readStep(base, to);
+        this.grow();
       } else if (isOp(sign, "<") && next && this.isGlued(1) && (base.kind === "name" || base.kind === "field")) {
         base = { kind: "generic", base, args: this.readTypeArgs("; a comparison is written with spaces: a < b"), span: to() };
       } else if (this.isMarker()) {
@@ -610,6 +671,7 @@ export class ExprParser extends Cursor {
     } else {
       this.expectEnd("the lambda has no body: `=> expression` or a block on the line below");
       this.openLambda = node;
+      this.openDeep = this.deep;
     }
     node.span = joinSpans(word.span, this.lastSpan());
     return node;
@@ -669,6 +731,15 @@ export class ExprParser extends Cursor {
     if (isPrint) fail("E1101", op.span, `an expression in an argument goes in parentheses: \`${other}\``);
     const ways = `\`${whole}\` or \`${other}\``;
     fail("E1101", op.span, `a call before \`${op.text}\` goes in parentheses: ${ways}`);
+  }
+
+  // `say "yes" if ready else "no"`: the choice is an argument, or the call is one of the two values.
+  private failBeforeIf(start: number, word: Token): never {
+    const last = this.lastArgStart(start);
+    const rest = source(this.groupRest());
+    const asArgument = `\`${source(this.tokens.slice(start, last))} (${source(this.tokens.slice(last, this.pos))} ${rest})\``;
+    const both = this.tokens[start]?.text === "print" ? asArgument : `${asArgument} or \`(${this.sourceFrom(start)}) ${rest}\``;
+    fail("E1101", word.span, `a choice of two and a call go in parentheses: ${both}`);
   }
 
   // Tokens from here to the bracket that closes the current group.

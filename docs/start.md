@@ -98,6 +98,27 @@ true
 false
 ```
 
+### One value or another
+
+A value can be chosen on the spot: the first one when the condition holds, otherwise the one after `else`. Only the chosen value is worked out.
+
+```synd
+main
+	hp 30
+	print ("alive" if hp > 0 else "out")
+	mood "fine" if hp > 60 else "hurt" if hp > 0 else "out"
+	print "Lyra is {mood}"
+	print (5 * (2 if hp < 50 else 1))
+```
+
+```text
+alive
+Lyra is hurt
+10
+```
+
+Inside a call the choice goes in parentheses. What is done only sometimes, with no second value, goes under a line with `if`.
+
 ### A variable for one block
 
 A name with a colon in front lives until the end of its block, then the value is freed and the name is gone. It may repeat a name from outside without touching it.
@@ -196,6 +217,29 @@ true
 ```
 
 There may be no element at a given index or key, so `xs.0` and `ages.("Ada")` give you an `option`. You unwrap it with `or fallback`, with `if :age ages.("Ada")` or with `match`.
+
+When there is nothing to fall back on, leave right after `or`: `break` and `next` leave the loop or its step, `ret` leaves the function.
+
+```synd
+fn first_long names(list<str>) -> str
+	name (names | find <x.len > 3>) or ret "nobody"
+	ret name clone
+
+main
+	jobs ["sweep", "cook"]
+	loop
+		job jobs.pop or break
+		print job
+	print (first_long ["Bo", "Lyra"])
+	print (first_long ["Bo"])
+```
+
+```text
+cook
+sweep
+Lyra
+nobody
+```
 
 ## Your own types
 
@@ -465,6 +509,8 @@ Lyra
 
 A place in a tuple works the same way: `pairs sort_by .0`.
 
+`filter` gives a new list. `retain` keeps a part of the one that is there, and maps and sets have it too: `scores retain (fn x(int):ref => x > 10)`, `ages retain (fn _name(str):ref age(int):ref => age >= 18)`.
+
 To change a variable from outside, a lambda has to name it:
 
 ```synd
@@ -580,7 +626,7 @@ main
 
 A task is lighter than a thread: you can have a hundred thousand of them.
 
-- **A task ends together with the function that started it.** A function that starts a `task` block and returns at once cancels it. Start it in the function that goes on, or return the job (`job task f x`, a `task<T>`) and keep it.
+- **A task ends together with the function that started it.** A function that starts a `task` block and returns at once cancels it, and the compiler warns about that (W8009). Start it in the function that goes on, or return the job (`job task f x`, a `task<T>`) and keep it.
 - In `task slow_square n` the arguments are computed before the task starts, and the function itself runs inside it.
 - `task` runs on the same thread and switches when it waits. `task:parallel` runs on another one, for work that keeps the processor busy.
 - `every 5_s` with a block under it repeats the block until the function ends.
@@ -650,7 +696,7 @@ main
 
 JSON that cannot be parsed is an error inside the route, and `:pass` turns it into a 400 response. Any other error becomes a 500. Each request is served by its own task.
 
-Overflow, division by zero, and other traps are errors of the program, not of a request: they stop the whole server, not just one response. Put bounds on numbers that come from strangers (`count(int):<min:1, max:100>`) or do the arithmetic with `checked_add:safe`. Also run the server under a service manager that restarts it.
+Overflow, division by zero, and other traps end the request in which they happened: the client gets a 500, the log gets the message with its place, and everything the request held is released. The other requests go on. A 500 says that the fault is yours, so still put bounds on numbers that come from strangers (`count(int)<1..100>`): a wrong one then gets a 400. A server that has run out of memory or of stack does stop, so run it under a service manager that restarts it.
 
 ## A program for the command line
 
@@ -689,6 +735,8 @@ test "even numbers"
 	assert (is_even 4)
 	assert !(is_even 7)
 ```
+
+What stands after a comma is the message of a failed `assert`, and it is only made then: `assert left <= hp, "{left} of {hp}"`.
 
 A test with parameters is run 200 times with different values. The ends of the bounds go first, then random numbers, the same ones every time. When it fails, the message has the values.
 
@@ -745,6 +793,7 @@ A C string ends with a zero byte: `mem.c_text` prepares one, and `mem.from_c` re
 | `null`, `None`, `undefined` | `option<T>`: `none` or `some x` |
 | `try`/`catch`, `throw` | `:safe`, `on_fail`, `fail` |
 | `class` with methods | `struct`, `trait`, and `impl` |
+| `a ? b : c` | `b if a else c` |
 | `x => x * 2` | `fn x(int) => x * 2` |
 | `x => x.name` | `.name` |
 | `if let Some(x) = y`, `if (x := y)` | `if :x y` |

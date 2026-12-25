@@ -4,6 +4,9 @@
 _MY_SHIELD:const 1
 _MY_TASK:const 2
 _MY_WORKER:const 3
+_MY_OUTPUT:const 5
+_MY_GUARD:const 6
+_MY_FIRM:const 7
 
 // Kinds of messages between threads.
 _WAKE:const 1
@@ -23,8 +26,10 @@ struct:racy _Task
 	// 0 - it runs, 1 - it has ended, otherwise the task that waits for its end.
 	link(int)
 	cancelled(int)
-	// Its word of the thread while other tasks run.
+	// Its words of the thread while other tasks run.
 	shield(int)
+	guard(ptr<_Guard>)
+	firm(int)
 	// Where in the source it waits.
 	place(ptr<u8>)
 	// The error it has ended with, while nobody has seen it.
@@ -128,7 +133,7 @@ fn:cold _enter pool(ptr<_Pool>) port(ptr<u8>) -> ptr<_Task>
 		thread = _os_thread_me
 	worker _new (_Worker port thread nobody nobody (_null<_Fiber>) 0 [] 0 0 0 pool false (_null<_Worker>) _nothing)
 	fiber _new (_Fiber _os_fiber_here nobody (_null<_Fiber>) _nothing)
-	job _new (_Task fiber worker nobody _nothing 1 0 0 0 0 (_null<u8>) none (_null<_Profile>))
+	job _new (_Task fiber worker nobody _nothing 1 0 0 0 0 (_null<_Guard>) 0 (_null<u8>) none (_null<_Profile>))
 	_store (_at _words _MY_TASK) (_bit_cast<int, ptr<_Task>> job)
 	_store (_at _words _MY_WORKER) (_bit_cast<int, ptr<_Worker>> worker)
 	if _is_null pool
@@ -146,9 +151,18 @@ impl _Task
 	fn:inline _cancelled self:ref -> ptr<int>
 		ret _addr self.cancelled
 
+	// The task runs again: the thread knows about it what it knew before.
+	fn:inline _come_back self:ref
+		_store (_at _words _MY_SHIELD) self.shield
+		if _has_guard
+			_set_guard self.guard self.firm
+
 	// Keeps what the thread knows about the task while others run on it.
 	fn:inline _give_way self:mut
 		self.shield = _load (_at _words _MY_SHIELD)
+		if _has_guard
+			self.guard = _my_guard
+			self.firm = _load (_at _words _MY_FIRM)
 		if _is_profiled
 			if !(_is_null self.profile)
 				(_ref_mut self.profile)._pause
@@ -399,10 +413,16 @@ fn _live fiber(ptr<_Fiber>)
 fn _carry_out job(ptr<_Task>)
 	_store (_at _words _MY_SHIELD) 0
 	one _ref_mut job
+	guard one.guard
+	if _has_guard
+		_set_guard guard 0
 	if (_atomic_load one._cancelled) == 0
 		drop (_run one.run)
 	// What the task has captured is released here, where a release may still wait.
 	one.run = _nothing
+	if _has_guard
+		_set_guard (_null<_Guard>) 0
+		_guard_leave guard
 	if _is_profiled
 		_profile_free one.profile
 	waiting _atomic_put one._link 1
@@ -411,6 +431,92 @@ fn _carry_out job(ptr<_Task>)
 		_wake other
 		_let_go other
 	_let_go job
+
+// What a trap under `_guarded` leaves its words in. The task that waits for the end of what runs there has it, and so has
+// every task that was begun there.
+struct:racy _Guard
+	refs(int)
+	lock(int)
+	// Null when nobody waits any more: a task that has lived longer ends the program with its trap, as any other.
+	owner(ptr<_Task>)
+	lost(option<str>)
+
+fn:inline _my_guard -> ptr<_Guard>
+	ret _bit_cast<ptr<_Guard>, int> (_load (_at _words _MY_GUARD))
+
+fn:inline _set_guard guard(ptr<_Guard>) firm(int)
+	_store (_at _words _MY_GUARD) (_bit_cast<int, ptr<_Guard>> guard)
+	_store (_at _words _MY_FIRM) firm
+
+// For a task that begins.
+fn _guard_share -> ptr<_Guard>
+	if _has_guard
+		guard _my_guard
+		if !(_is_null guard)
+			drop (_atomic_add (_addr (_ref guard).refs) 1)
+		ret guard
+	ret _null<_Guard>
+
+fn _guard_leave guard(ptr<_Guard>)
+	if _is_null guard
+		ret
+	if (_atomic_add (_addr (_ref guard).refs) -1) == 1
+		_drop_at guard
+		_free guard 1
+
+// A trap: the first one counts. Whoever waits for the end is cut short too, in whatever task he is. False when nobody waits.
+fn:cold _guard_note data(ptr<u8>) size(int) place(ptr<u8>) -> bool
+	one _ref_mut _my_guard
+	text _str_new (size + 80)
+	text._put data size
+	if !(_is_null place)
+		at " at "
+		text._put at.data at.len
+		text._put (_at place 8) (_load (_ptr_cast<int, u8> place))
+	_lock (_addr one.lock)
+	owner one.owner
+	if !(_is_null owner)
+		if one.lost.is_none
+			one.lost = some text:own
+		if !(_is_same owner _here) and (_atomic_swap (_ref owner)._cancelled 0 2)
+			_wake owner
+	_unlock (_addr one.lock)
+	ret !(_is_null owner)
+
+fn:cut _fill_from<T> slot(ptr<option<T>>) what(ptr<func<T>>)
+	body _ref<func<T>> what
+	_fill slot body
+
+// Runs the function so that a trap in it, or in a task begun there, ends nothing else: gives the words of the trap then.
+fn:cut _guarded<T> body(func<T>):ref -> result<T, str>
+	if !_has_guard
+		ret ok body
+	made(option<T>) none
+	slot _addr_mut made:mut
+	what _addr<func<T>> body
+	run(func<unit>) (fn => _fill_from slot what)
+	before _my_guard
+	firm _load (_at _words _MY_FIRM)
+	guard _new (_Guard 1 0 _here none)
+	_set_guard guard 0
+	isCut _run run
+	_set_guard before firm
+	one _ref_mut guard
+	_lock (_addr one.lock)
+	one.owner = _null<_Task>
+	lost one.lost.take
+	_unlock (_addr one.lock)
+	_guard_leave guard
+	// Only the trap of another task has asked this one to leave.
+	drop (_atomic_swap (_ref _here)._cancelled 2 0)
+	match lost:own
+		some wrong -> ret err wrong:own
+		none -> pass
+	if isCut
+		_raise
+	match made:own
+		some value -> ret ok value:own
+		none -> _trap "a call without a result"
 
 // Lets the task go on, or keeps it from its next wait. It may look for nothing: whoever waits checks what for.
 fn _wake job(ptr<_Task>)
@@ -446,7 +552,7 @@ fn _park place(ptr<u8>)
 	one.place = place
 	one._give_way
 	_switch one.worker one.fiber
-	_store (_at _words _MY_SHIELD) one.shield
+	one._come_back
 
 // Lets others run and goes on after them.
 fn _step_aside
@@ -455,7 +561,7 @@ fn _step_aside
 	one._give_way
 	(_ref_mut one.worker)._put_last me
 	_switch one.worker one.fiber
-	_store (_at _words _MY_SHIELD) one.shield
+	one._come_back
 
 // After `exit` the program releases what it has, but a task that never waits must not keep it for ever.
 fn _quit_later code(int)
@@ -490,7 +596,7 @@ fn _leave_word -> ptr<int>
 
 fn _new_task run(func<unit>):take worker(ptr<_Worker>) -> ptr<_Task>
 	// One owner is the handle, the other is the task itself while it runs.
-	ret _new (_Task (_null<_Fiber>) worker (_null<_Task>) run 2 0 0 0 0 (_null<u8>) none (_null<_Profile>))
+	ret _new (_Task (_null<_Fiber>) worker (_null<_Task>) run 2 0 0 0 0 _guard_share 0 (_null<u8>) none (_null<_Profile>))
 
 // Begins the task at once; whoever has started it goes on at its first wait.
 fn _start run(func<unit>):take -> ptr<_Task>
@@ -500,7 +606,7 @@ fn _start run(func<unit>):take -> ptr<_Task>
 	one._give_way
 	(_ref_mut one.worker)._put_first me
 	_resume job one.fiber
-	_store (_at _words _MY_SHIELD) one.shield
+	one._come_back
 	ret job
 
 // One pool is for `task:parallel`, the other for calls that block their thread.

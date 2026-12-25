@@ -1,6 +1,8 @@
 // SYNX in the active mode: what is declared beside the keys is carried out once the text has been read. A broken
 // rule and a marker that is not known here are errors; the value never becomes a text about the error.
 _SYNX_PATTERN:const 256
+// Steps of all the patterns of a document: twenty bytes of it can ask for two thousand of them.
+_SYNX_STEPS:const 4194304
 _SYNX_FILLED:const 4194304
 _SYNX_GROWN:const 67108864
 // How much of a text an error quotes.
@@ -15,8 +17,12 @@ struct _SynxRules
 	isRequired(bool)
 	kind(str)
 	options(option<list<str>>)
+	// The same values, to find one among many.
+	known(map<str, int>)
 	// The number of the compiled pattern, or -1.
 	pattern(int)
+	// Put together from several declarations.
+	isMerged(bool)
 
 struct _SynxResolver
 	root(ptr<fields<SynxValue>>)
@@ -26,6 +32,10 @@ struct _SynxResolver
 	// By the number of the declaration: its rules, or -1.
 	own(list<int>)
 	patterns(list<_Pattern>)
+	// By the text of a pattern: its number.
+	compiled(map<str, int>)
+	// How many steps the patterns may still take.
+	steps(int)
 	// What is declared for a name holds for every key of this name in the document.
 	byName(map<str, int>)
 	hints(map<str, str>)
@@ -39,7 +49,7 @@ struct:copy _SynxFound
 fn:safe _synx_resolve all(fields<SynxValue>):mut decls(list<_SynxDecl>):own isStatic(bool)
 	root _addr_mut all:mut
 	own _list_new<int> decls.len
-	resolver _SynxResolver root decls [] own [] (_map_new<str, int> 0) (_map_new<str, str> 0) 0 isStatic
+	resolver _SynxResolver root decls [] own [] (_map_new<str, int> 0) _SYNX_STEPS (_map_new<str, int> 0) (_map_new<str, str> 0) 0 isStatic
 	at 0
 	while at < resolver.decls.len
 		resolver.own._push (-1)
@@ -113,14 +123,18 @@ impl _SynxResolver
 				_store (_at self.own.data number) mine
 				match self.byName get key
 					some other
-						merged _synx_merge (_ref (_at self.rules.data other)) (_ref (_at self.rules.data mine))
-						self.byName set (_str_of key.data key.len) self.rules.len
-						self.rules._push merged
+						at other
+						if !(_ref (_at self.rules.data other)).isMerged
+							// The first declaration goes on holding for its own key alone.
+							at = self.rules.len
+							self.rules._push (_synx_rules_copy (_ref (_at self.rules.data other)))
+							self.byName set (_str_of key.data key.len) at
+						_synx_merge (_ref_mut (_at self.rules.data at)):mut (_ref (_at self.rules.data mine))
 					none -> self.byName set (_str_of key.data key.len) mine
 			none -> pass
 
 	fn _read_rules self:mut text(str):ref -> _SynxRules
-		made _SynxRules none none false "" none (-1)
+		made _SynxRules none none false "" none (_map_new<str, int> 0) (-1) false
 		from 0
 		while from < text.len
 			to from
@@ -148,16 +162,33 @@ impl _SynxResolver
 			elif name == "type"
 				made.kind = _str_of value.data value.len
 			elif name == "enum"
-				made.options = some (value split "|")
+				options value split "|"
+				if options.len > _FEW
+					for option_ in options
+						made.known set (option_ clone) 0
+				made.options = some options
 			elif name == "pattern" and value.len > 0
-				made.pattern = self.patterns.len
-				if value.len > _SYNX_PATTERN
-					long _pattern ""
-					long.wrong = "it is longer than 256 bytes"
-					self.patterns._push long
-				else
-					self.patterns._push (_pattern value)
+				made.pattern = self._pattern_of value
 		ret made
+
+	// The number of the compiled pattern.
+	fn _pattern_of self:mut text(str):ref -> int
+		match self.compiled get text
+			some number -> ret number
+			none -> pass
+		made _pattern ""
+		if text.len > _SYNX_PATTERN
+			made.wrong = "it is longer than 256 bytes"
+		else
+			made = _pattern text
+			if made.steps.len > self.steps
+				made = _pattern ""
+				made.wrong = "the patterns of the document are too large together"
+		self.steps -= made.steps.len
+		number self.patterns.len
+		self.patterns._push made
+		self.compiled set (_str_of text.data text.len) number
+		ret number
 
 	fn _segment_name self:ref number(int) from(int) to(int) -> str
 		match (_ref (_at self.decls.data number)).markers
@@ -319,7 +350,7 @@ impl _SynxResolver
 		if value is_null
 			match rules.options
 				some options
-					if options !has ""
+					if !(_synx_is_option rules "")
 						fail _synx_error line "`{key}` is one of: {options join ", "}, but there is no value"
 				none -> pass
 			ret
@@ -329,7 +360,7 @@ impl _SynxResolver
 			some options
 				shown _str_new 16
 				_synx_put_plain shown:mut value
-				if options !has shown
+				if !(_synx_is_option rules shown)
 					fail _synx_error line "`{key}` is one of: {options join ", "}{_synx_but value isSecret}"
 			none -> pass
 		size(option<float>) none
@@ -505,21 +536,33 @@ fn _synx_bound text(str):ref -> option<float>
 			ret none
 		none -> ret none
 
-fn _synx_merge a(_SynxRules):ref b(_SynxRules):ref -> _SynxRules
-	made _SynxRules a.low a.high (a.isRequired or b.isRequired) (a.kind clone) (a.options clone) a.pattern
+fn _synx_rules_copy a(_SynxRules):ref -> _SynxRules
+	ret _SynxRules a.low a.high a.isRequired (a.kind clone) (a.options clone) (a.known clone) a.pattern true
+
+// Adds to the rules of a name what one more declaration says. Nothing is copied that is there already: a name may be
+// declared a million times, and its list of values may be as long.
+fn _synx_merge into(_SynxRules):mut b(_SynxRules):ref
 	match b.low
-		some low -> made.low = some ((a.low or low) max low)
+		some low -> into.low = some ((into.low or low) max low)
 		none -> pass
 	match b.high
-		some high -> made.high = some ((a.high or high) min high)
+		some high -> into.high = some ((into.high or high) min high)
 		none -> pass
-	if made.kind.len == 0
-		made.kind = b.kind clone
-	if made.options.is_none
-		made.options = b.options clone
-	if made.pattern < 0
-		made.pattern = b.pattern
-	ret made
+	into.isRequired = into.isRequired or b.isRequired
+	if into.kind.len == 0 and b.kind.len > 0
+		into.kind = b.kind clone
+	if into.options.is_none and b.options.is_some
+		into.options = b.options clone
+		into.known = b.known clone
+	if into.pattern < 0
+		into.pattern = b.pattern
+
+fn _synx_is_option rules(_SynxRules):ref text(str):ref -> bool
+	if rules.known.len > 0
+		ret rules.known has text
+	match rules.options
+		some options -> ret options has text
+		none -> ret true
 
 fn _synx_is_missing value(SynxValue):ref -> bool
 	match value

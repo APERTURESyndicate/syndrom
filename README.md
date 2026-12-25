@@ -1,6 +1,6 @@
 <img src="editors/vscode/icon.svg" width="96" height="96" alt="The Syndrom mark">
 
-# Syndrom 1.0
+# Syndrom 1.1
 
 **Rust protects memory. Syndrom protects data too.** A language for programs that take in other people's data and other people's code: games with mods, servers, applications with plugins.
 
@@ -31,13 +31,7 @@ print "saves: {names.len}"
 
 ## Installing
 
-On Windows take the installer from the [versions page](https://syndrom.aperturesyndicate.com/versions/), or:
-
-```sh
-winget install APERTURESyndicate.Syndrom
-```
-
-LLVM is inside, and no administrator rights are needed. winget gets a new version a few days after the page, when Microsoft has checked it. For Linux x64 the same page has an archive; it needs clang 18 or newer. The [guide](https://syndrom.aperturesyndicate.com/guide/) starts from there.
+On Windows take the installer from the [versions page](https://syndrom.aperturesyndicate.com/versions/). LLVM is inside, and no administrator rights are needed. Syndrom is not in winget yet: the page will show the command on the day it starts to work. For Linux x64 the same page has an archive; it needs clang 18 or newer. The [guide](https://syndrom.aperturesyndicate.com/guide/) starts from there.
 
 Start with the [half-hour introduction](docs/start.md) ([in Russian](docs/start.ru.md)). Examples are in `conformance/run`.
 
@@ -84,6 +78,8 @@ The folder in `out/release` can be moved anywhere: it needs neither Bun nor the 
 | `synd publish [--dry-run]`, `synd login`, `synd logout` | publish a package of your own; sign in to the registry and out |
 | `synd lock` | write down which packages the project is built from |
 | `synd lsp` | a [server for the editor](docs/lsp.md): errors, hints, navigation, renaming |
+
+The machine code that a build has made stays in `~/.synd/objects` for a week, so after a small change only the parts of the program that are different are compiled again. The folder takes no more than 512 MB, and it can be removed at any time. `SYND_HOME` names another folder instead of `~/.synd`.
 
 ## Packages
 

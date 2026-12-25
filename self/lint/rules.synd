@@ -7,12 +7,15 @@ use lex/token as tok
 use parse/ast
 use sema/defs as d
 use sema/program as p
+use check/lost_tasks
 use lint/shapes
 
 struct Look
 	file(int)
 	code(shared<tok.Code>)
 	bodies(ast.Bodies)
+	// It belongs to a program that has been checked whole.
+	isChecked(bool)
 	found(list<diag.Diag>)
 	// What is said about statements; it comes after everything about expressions.
 	later(list<diag.Diag>)
@@ -299,6 +302,11 @@ fn in_expr s(Look):mut it(ast.Expr)
 			match known
 				some arms -> in_arms s:mut arms
 				none -> pass
+		ast.ExprKind.Leave _ value -> in_option s:mut value
+		ast.ExprKind.Choice cond then other
+			in_expr s:mut cond
+			in_expr s:mut then
+			in_expr s:mut other
 		ast.ExprKind.Pipe source stages
 			in_expr s:mut source
 			in_exprs s:mut stages
@@ -316,7 +324,7 @@ fn in_lambda s(Look):mut it(ast.Lambda)
 			known(option<shared<list<ast.Stmt>>>) s.bodies.known get_clone token
 			match known
 				some body
-					lost_tasks s:mut body
+					cut_off s:mut body
 					in_body s:mut body
 				none -> pass
 
@@ -358,68 +366,11 @@ fn is_leaving it(ast.StmtKind) -> bool
 		ast.StmtKind.Next -> ret true
 		_ -> ret false
 
-// Whether the value is there at once: no call that could wait stands in it.
-fn is_ready it(ast.Expr) -> bool
-	match it.kind
-		ast.ExprKind.Name _ -> ret true
-		ast.ExprKind.Int _ -> ret true
-		ast.ExprKind.Float _ _ -> ret true
-		ast.ExprKind.Measure _ _ -> ret true
-		ast.ExprKind.Bool _ -> ret true
-		ast.ExprKind.None -> ret true
-		ast.ExprKind.Unit -> ret true
-		ast.ExprKind.Str parts _
-			for part:ref in parts
-				match part
-					ast.StrPart.Code _ _ -> ret false
-					_ -> pass
-			ret true
-		ast.ExprKind.Field base _ -> ret is_ready base
-		ast.ExprKind.List items -> ret are_ready items
-		ast.ExprKind.Tuple items -> ret are_ready items
-		ast.ExprKind.Seq head args
-			if args.len == 1
-				match (table.at args 0).value.kind
-					ast.ExprKind.Name word
-						if word == "clone"
-							ret is_ready head
-					_ -> pass
-			if !(is_making head)
-				ret false
-			for arg:ref in args
-				if !(is_ready arg.value)
-					ret false
-			ret true
-		_ -> ret false
-
-fn are_ready items(list<shared<ast.Expr>>) -> bool
-	for item:ref in items
-		if !(is_ready item)
-			ret false
-	ret true
-
-// `Player …`, `shop.Item<int> …`, `some …`: a value is put together, nothing is called.
-fn is_making head(ast.Expr) -> bool
-	match head.kind
-		ast.ExprKind.Generic base _ -> ret is_making base
-		ast.ExprKind.Field _ word -> ret is_capital word.name
-		ast.ExprKind.Name word -> ret (is_capital word) or word == "some" or word == "ok"
-		_ -> ret false
-
-// A task belongs to the function it is written in: at the end of the body nobody is left to wait for it.
-fn lost_tasks s(Look):mut body(list<ast.Stmt>)
-	for back in 1..body.len
-		stmt(ref ast.Stmt) table.at body (body.len - back)
-		word ""
-		match stmt.kind
-			ast.StmtKind.Ret values
-				if back > 1 or !(are_ready values)
-					ret
-			ast.StmtKind.Task _ _ -> word = "task"
-			ast.StmtKind.Every _ _ -> word = "every"
-			_ -> ret
-		if word != ""
-			report_later s:mut "W8009" stmt.span "`{word}` stops when the function ends, and nothing after it waits: start it in the function that goes on, or keep the job (`job task f x`)"
+// Whoever has checked the program has said it already.
+fn cut_off s(Look):mut body(list<ast.Stmt>)
+	if !s.isChecked
+		for one in lost_tasks.lost_tasks body
+			report_later s:mut one.code one.span (one.message clone)
 
 fn is_pass body(list<ast.Stmt>) -> bool
 	for stmt:ref in body
@@ -527,7 +478,9 @@ fn in_stmt s(Look):mut stmt(ast.Stmt)
 		ast.StmtKind.Ret values -> in_exprs s:mut values
 		ast.StmtKind.Fail value -> in_expr s:mut value
 		ast.StmtKind.Recover value -> in_expr s:mut value
-		ast.StmtKind.Assert value -> in_expr s:mut value
+		ast.StmtKind.Assert value message
+			in_expr s:mut value
+			in_option s:mut message
 		ast.StmtKind.Defer body -> in_body s:mut body
 		ast.StmtKind.Unsafe body -> in_body s:mut body
 		ast.StmtKind.Task _ body -> in_body s:mut body
@@ -611,7 +564,7 @@ fn in_fn s(Look):mut it(ast.FnDecl)
 	match it.gives
 		some gives -> in_limit s:mut gives.constraint
 		none -> pass
-	lost_tasks s:mut it.body
+	cut_off s:mut it.body
 	in_body s:mut it.body
 
 fn in_fns s(Look):mut all(list<shared<ast.FnDecl>>)
@@ -633,7 +586,7 @@ fn in_item s(Look):mut item(ast.Item)
 		ast.Item.Extern it -> in_fns s:mut it.fns
 		ast.Item.Test it
 			in_params s:mut it.params
-			lost_tasks s:mut it.body
+			cut_off s:mut it.body
 			in_body s:mut it.body
 		_ -> pass
 
@@ -697,14 +650,14 @@ fn is_allowed it(diag.Diag) lines(list<str>) -> bool
 	ret ((above trim_start) starts "//") and (allows above it.code)
 
 fn look_of program(ast.Program) file(int) -> Look
-	ret Look file (program.code clone) (program.bodies clone) [] []
+	ret Look file (program.code clone) (program.bodies clone) false [] []
 
 // Both readings of one line say the same.
 fn finish s(Look):own lines(list<str>) -> list<diag.Diag>
 	seen(set<str>)
 	all(list<diag.Diag>) []
 	match s:own
-		Look _ _ _ found later
+		Look _ _ _ _ found later
 			for one:own in found:own
 				all add one:own
 			for one:own in later:own
@@ -719,7 +672,7 @@ fn look_through s(Look):mut program(ast.Program)
 	names s:mut program
 	for item:ref in program.items
 		in_item s:mut item
-	lost_tasks s:mut program.start
+	cut_off s:mut program.start
 	in_body s:mut program.start
 	for stmt:ref in program.consts
 		in_stmt s:mut stmt
@@ -736,6 +689,7 @@ fn:pub lint_file program(ast.Program) file(int) source(str) -> list<diag.Diag>
 fn:pub lint_module state(p.Program) module(int) file(int) source(str) -> list<diag.Diag>
 	program(ref ast.Program) table.at state.trees module
 	s look_of program file
+	s.isChecked = true
 	lines source split "\n"
 	known mentions program.code program
 	unused_names s:mut program known lines

@@ -3,7 +3,7 @@ import type { Fn } from "../sema/defs.ts";
 import type { Solver } from "../sema/solve.ts";
 import { derefType, isGeneric, showType, type Type } from "../sema/types.ts";
 import { Bits, previousOf, settle } from "./flow.ts";
-import { nextOf, operandsOf, type Operand, type Place, type Proj, type SirFn, type SirStmt } from "./sir.ts";
+import { nextOf, operandsOf, type Operand, type Place, type Proj, type SirFn, type SirStmt, type Term } from "./sir.ts";
 
 // The check of borrows, in the way of Rust: a reference holds what it points to until its last use, not until the
 // end of a block. For every variable it is known which loans its value may come from; a loan is live while a variable
@@ -26,6 +26,12 @@ type Access = "read" | "write" | "move" | "drop" | "dead";
 type State = Map<number, Loans>;
 
 const none: Loans = new Set();
+
+// The variable that the end of a block looks at to choose the way.
+function readBy(term: Term): number | undefined {
+  const read = term.kind === "if" ? term.cond : term.kind === "switch" ? term.value : undefined;
+  return read && "place" in read ? read.place.local : undefined;
+}
 
 export function checkBorrows(sir: SirFn, solver: Solver): Diag[] {
   return new BorrowChecker(sir, solver).run();
@@ -347,7 +353,7 @@ class BorrowChecker {
   // What can get out of a value of the type with such loans, for a function that reaches it: alone, or only together with
   // a function. A captured reference that allows changes stays where it is, only what lies behind it can get out.
   private sort(loans: Loans, type: Type | undefined, isBehind: boolean, free: Set<number>, bound: Set<number>): void {
-    const isShown = type !== undefined && this.solver.showsRefs(type);
+    const isShown = type !== undefined && (this.solver.showsRefs(type) || this.solver.handsMut(type));
     for (const id of loans) {
       if (this.isEnv(id)) continue;
       if (isShown || !this.loans[id]?.isMut || this.isAmong(this.loose, id)) free.add(id);
@@ -358,11 +364,13 @@ class BorrowChecker {
   // What a function captures: the parts of a value can be taken out of it, unlike a reference that allows changes.
   private capture(state: State, parts: Operand[]): void {
     for (const part of parts) {
-      if (part.type.kind === "fn" || (part.type.kind === "ref" && part.type.isMut)) continue;
+      // A function that has come from elsewhere may give away what it holds: this one gets it by a call.
+      const isGiven = this.solver.handsMut(part.type);
+      if ((part.type.kind === "fn" && !isGiven) || (part.type.kind === "ref" && part.type.isMut)) continue;
       const loans = [...this.ofOperand(state, part)];
       // Those that a plain reference goes through follow it anyway.
       const passed = new Set(loans.flatMap((id) => (this.loans[id]?.isMut ? [] : [...(this.passed.get(this.opened(id)) ?? none)])));
-      const out = this.solver.showsRefs(part.type) ? this.loose : this.carried;
+      const out = isGiven || this.solver.showsRefs(part.type) ? this.loose : this.carried;
       for (const id of loans) if (this.loans[id]?.isMut && !this.isAmong(passed, id)) out.add(id);
     }
   }
@@ -583,8 +591,10 @@ class BorrowChecker {
   private atEnd(at: number, out: Bits): Bits {
     const live = out.copy();
     const term = this.sir.blocks[at]?.term;
-    if (term?.kind === "ret") live.add(0);
-    if (term?.kind === "if" && "place" in term.cond) live.add(term.cond.place.local);
+    if (!term) return live;
+    if (term.kind === "ret") live.add(0);
+    const read = readBy(term);
+    if (read !== undefined) live.add(read);
     return live;
   }
 
@@ -627,6 +637,8 @@ class BorrowChecker {
       }
       if (stmt.kind === "dead") this.check({ local: stmt.local, proj: [], type: this.typeOf(stmt.local) }, "dead", state, after, stmt.span, where);
       this.checkHidden(state, stmt, stmts[index - 1]);
+      this.checkHiddenBehind(state, stmt);
+      this.checkLasting(state, stmt);
       this.step(state, stmt);
       if ("dest" in stmt) this.check(stmt.dest, "dead", state, after, stmt.span, where, true);
     });
@@ -693,6 +705,20 @@ class BorrowChecker {
     if (!parts.some((part) => this.solver.looksOnDrop(part.type) && this.ofOperand(state, part).size > 0)) return;
     const what = stmt.value.kind === "dyn" ? "dyn" : "a function";
     this.add(`hidden ${stmt.span.line}`, stmt.span, `a value whose Drop looks through references cannot be put away in ${what}: let it own everything itself, with \`:own\` parameters and copies (\`… clone\`)`);
+  }
+
+  // The same behind a type parameter: the function that puts a `T` away does not know what it is.
+  private checkHiddenBehind(state: State, stmt: SirStmt): void {
+    if (stmt.kind !== "call" || !stmt.typeArgs.some((type) => this.solver.looksOnDrop(type)) || !this.solver.leavesFns(stmt.fn)) return;
+    if (!stmt.args.some((arg) => this.solver.looksOnDrop(arg.type) && this.ofOperand(state, arg).size > 0)) return;
+    this.add(`hidden ${stmt.span.line}`, stmt.span, `\`${stmt.fn.name}\` may put away in a function what it is given, and here that is a value whose Drop looks through references: let it own everything itself, with \`:own\` parameters and copies (\`… clone\`)`);
+  }
+
+  // What such a function of the library is given stays there until the program ends, longer than any variable.
+  private checkLasting(state: State, stmt: SirStmt): void {
+    if (stmt.kind !== "call" || !stmt.fn?.markers.has("lasting")) return;
+    if (!stmt.args.some((arg) => this.ofOperand(state, arg).size > 0)) return;
+    this.add(`lasting ${stmt.span.line}`, stmt.span, `\`${stmt.fn.name}\` keeps the function until the program ends, so it cannot hold references: let it capture copies (\`… clone\`) with \`:own\``);
   }
 
   // Whoever calls a closure knows only its type, so what its parameters point to must not leave it.
@@ -817,6 +843,7 @@ class BorrowChecker {
         this.addReads(reads, stmt);
         if (reads.has(holder)) return stmt.span;
       }
+      if (readBy(block.term) === holder) return block.term.span;
       for (const to of nextOf(block.term)) {
         if (seen.has(to)) continue;
         seen.add(to);

@@ -5,6 +5,9 @@ import { join } from "node:path";
 import { dump, readSelf } from "./self-dump.ts";
 
 const root = join(import.meta.dir, "..");
+// The objects that the compiler keeps for its next build stay out of the home of the person who works here. Bun gives a
+// child these variables only when it is told to: `env: process.env`.
+process.env.SYND_HOME ??= join(root, "out", "home");
 // `bun run test` builds the compiler once for all the tests and names it in SYND_SELF.
 export const exe = process.env.SYND_SELF ?? join(root, "self", "out", process.platform === "win32" ? "synd.exe" : "synd");
 

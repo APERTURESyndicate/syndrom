@@ -223,6 +223,7 @@ class Maker {
     if (what < 86) return this.choose();
     if (what < 93) return this.call();
     if (what < 96 && this.depth > 0) return this.leave();
+    if (what < 98) return this.walk();
     this.declare();
   }
 
@@ -356,6 +357,42 @@ class Maker {
       }
     });
     this.loops--;
+  }
+
+  // A loop that asks lists for items by their numbers, and not all of them are there: the compilers write it down twice.
+  private walk(): void {
+    const { dice } = this;
+    if (this.loops >= 2) return this.assign();
+    const lists = Array.from({ length: 1 + dice.below(2) }, () => {
+      const name = this.fresh();
+      this.line(`${name}(list<int>) [${Array.from({ length: dice.below(14) }, () => dice.below(20)).join(", ")}]`);
+      this.vars.push({ name, type: "list<int>", isFixed: false, depth: this.depth, loops: this.loops, isRef: false });
+      return name;
+    });
+    const [at, sum] = [this.fresh(), this.fresh()];
+    this.line(`${sum}(int) ${dice.below(5)}`);
+    this.vars.push({ name: sum, type: "int", isFixed: false, depth: this.depth, loops: this.loops, isRef: false });
+    const place = (): string => dice.of([at, at, at, `(${at} + ${dice.below(4)})`, `(${at} - ${dice.below(4)})`, `(${sum} % 12)`]);
+    const item = (): string => `(${dice.of(lists)}.(${place()}) or ${dice.below(9)})`;
+    this.line(dice.is(70) ? `for ${at} in ${dice.of([0, 0, 0, 2, -3])}..${dice.below(16)}` : `for ${at} in 0..(${dice.of(lists)}.len - 1)`);
+    this.inner(() => {
+      const step = (): string =>
+        dice.of([
+          () => `${sum} = (${sum} wrapping_mul 31) wrapping_add ${item()}`,
+          () => `${sum} += ${item()}`,
+          () => `${dice.of(lists)} set_at:safe ${place()} (${item()} + ${item()}) or unit`,
+          () => `${dice.of(lists)} set_at:safe ${place()} (${sum} % 50) or unit`,
+          () => `${dice.of(lists)} swap:safe ${place()} ${place()} or unit`,
+          () => `drop (${dice.of(lists)} pop)`,
+        ])();
+      for (let left = 1 + dice.below(4); left > 0; left--) {
+        const isPart = dice.is(25);
+        if (isPart) this.line(`if ${item()} ${dice.of(["<", ">", "=="])} ${dice.below(12)}`);
+        if (isPart) this.depth++;
+        this.line(isPart && dice.is(30) ? dice.of(["next", "break"]) : step());
+        if (isPart) this.depth--;
+      }
+    });
   }
 
   private choose(): void {

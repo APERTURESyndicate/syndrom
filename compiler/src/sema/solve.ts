@@ -546,6 +546,30 @@ export class Solver {
     return this.contains(type, "mut", (part) => (part.kind === "ref" && (part.isMut || this.showsMut(part.to))) || part.kind === "dyn" || part.kind === "param");
   }
 
+  // Whether a function in such a value can let a reference that allows changes out of what it has captured: by its result,
+  // into what it is given, or as an argument of a function that it is given.
+  handsMut(type: Type): boolean {
+    return this.contains(type, "hands", (part) => {
+      if (part.kind === "ref") return this.handsMut(part.to);
+      if (part.kind !== "fn") return false;
+      return this.showsMut(part.ret) || this.handsMut(part.ret) || part.params.some((param) => this.takesMut(param));
+    });
+  }
+
+  private takesMut(type: Type): boolean {
+    if (type.kind === "ref" && type.isMut && this.showsMut(type.to)) return true;
+    return this.contains(derefType(type), "takes", (part) => {
+      if (part.kind === "ref") return part.isMut && this.showsMut(part.to);
+      return part.kind === "fn" && part.params.some((param) => this.showsMut(param) || this.handsMut(param));
+    });
+  }
+
+  // Whether a function may leave another one behind that it has made itself: in its result, or in what it may change.
+  leavesFns({ ret, params }: Fn): boolean {
+    const isMade = (type: Type): boolean => this.contains(derefType(type), "made", (part) => part.kind === "fn" || part.kind === "dyn" || (part.kind === "ref" && isMade(part.to)));
+    return isMade(ret) || params.some(({ passed }) => this.changesInside(passed) && isMade(passed));
+  }
+
   // Whether a function can stay in such a value. A contract of the program may hide one in its own type.
   keepsFns(type: Type): boolean {
     return this.contains(type, "fns", (part) => part.kind === "fn" || part.kind === "dyn" || isTask(part) || isForeign(part));

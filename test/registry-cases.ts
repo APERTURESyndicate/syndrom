@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { packTar } from "../compiler/src/packages/tar.ts";
 import { archiveOf, asFiles, FakeRegistry, goodToken, manifestOf, type Release } from "./fake-registry.ts";
+import { ownVersion } from "../compiler/src/packages/version.ts";
 
 export type Run = { args: string; exit: number; stdout: string; stderr: string };
 
@@ -63,12 +64,13 @@ export class Bench {
       .replaceAll("\r\n", "\n");
   }
 
-  // Every file under the folder, with its text.
+  // Every file under the folder, with its text, but for what a build has kept of the compiled parts.
   tree(folder = "."): Record<string, string> {
     const all: Record<string, string> = {};
     const visit = (dir: string): void => {
       for (const name of readdirSync(join(this.root, dir)).sort()) {
         const path = `${dir}/${name}`;
+        if (path === "./home/objects" || path === "./other/objects") continue;
         if (statSync(join(this.root, path)).isDirectory()) visit(path);
         else all[path] = this.plain(readFileSync(join(this.root, path), "latin1"));
       }
@@ -140,9 +142,16 @@ export const cases: Record<string, (bench: Bench) => Promise<void>> = {
     registry.add("@bob/test");
     registry.add("@bob/3d");
     registry.add("@bob/old", { language: "0.3" });
+    registry.add("@bob/exact", { language: "1.0.1" });
+    registry.add("@bob/later", { language: "1.0" });
+    registry.add("@bob/later", { version: "1.2.0", language: "1.999" });
     registry.add("@bob/gone").yanked = true;
     registry.add("@bob/raw", { version: "0.1.0-alpha" });
     bench.project("build\n  optimize debug\n# the end\n", ["pkg/text_width"]);
+    // What asks for a later Syndrom is passed by, what asks for this one or an older one is taken.
+    expect((await bench.synd("add @bob/exact")).stdout).toBe("+ @bob/exact 1.0.0\nadded @bob/exact ^1.0.0: use pkg/exact\n");
+    expect((await bench.synd("add @bob/later")).stdout).toBe("+ @bob/later 1.0.0\nadded @bob/later ^1.0.0: use pkg/later\n");
+    for (const name of ["exact", "later"]) expect((await bench.synd(`remove @bob/${name}`)).exit).toBe(0);
     expect((await bench.synd("add @ann/text-width@1.0.0")).stdout).toBe("+ @ann/text-width 1.0.0\nadded @ann/text-width 1.0.0: use pkg/text_width\n");
     expect((await bench.synd("run")).stdout).toBe("@ann/text-width 1.0.0\n");
     expect((await bench.synd("add @ann/text-width@^1.0.0")).stdout).toBe("added @ann/text-width ^1.0.0: use pkg/text_width\n");
@@ -593,7 +602,7 @@ export const cases: Record<string, (bench: Bench) => Promise<void>> = {
     const wrong: [string, string][] = [
       [lines.replace("@ann/colors", "colors"), 'project.name is "colors", and the registry takes names like @scope/name'],
       [lines.replace('version "1.0.0"', 'version "1.0"'), 'project.version is "1.0", and the registry takes versions like 1.0.0'],
-      [lines.replace('  language "1.0"\n', ""), 'say which Syndrom the package is for: language "1.0" in project'],
+      [lines.replace('  language "1.0"\n', ""), `say which Syndrom the package is for: language "${ownVersion.replace(/\.\d+$/, "")}" in project`],
       [`${lines}deps\n  geo "path:../geo"\n`, "deps.geo is a folder on this computer"],
       [lines.replace("lib.synd", "nothing.synd"), "there is no src/nothing.synd, and project.entry names it"],
       [lines, "there is no README.md: it is the page of the package in the registry"],

@@ -23,7 +23,7 @@ export type Constraint = { span: Span } & (
   | { kind: "enum"; values: Ident[] }
 );
 
-export type AssignOp = "=" | "+=" | "-=" | "*=" | "/=";
+export type AssignOp = "=" | "+=" | "-=" | "*=" | "/=" | "%=";
 export type ArithOp = "+" | "-" | "*" | "/" | "%";
 export type CompareOp = "==" | "!=" | "<" | ">" | "<=" | ">=";
 export type WordOp = "has" | "!has" | "in" | "!in" | "starts" | "ends" | "matches";
@@ -68,6 +68,10 @@ export type Expr = { span: Span } & (
   | { kind: "pipe"; source: Expr; stages: Expr[] }
   // `match n` on the right side of a line, with its branches below: a branch is one value or a way out.
   | { kind: "match"; subject: Expr; arms: MatchArm[] }
+  // `cream if isOwned else dim`.
+  | { kind: "choice"; cond: Expr; then: Expr; other: Expr }
+  // `jobs.pop or break`: only after `or`, where there is no value to go on with.
+  | { kind: "leave"; word: "break" | "next" | "ret" | "fail"; value?: Expr }
   | { kind: "await"; task: Expr; timeout?: Expr }
   | { kind: "task"; markers: Marker[]; call: Expr }
 );
@@ -124,7 +128,7 @@ export type Stmt = { span: Span } & (
   | { kind: "ret"; values: Expr[] }
   | { kind: "fail"; value: Expr }
   | { kind: "recover"; value: Expr }
-  | { kind: "assert"; value: Expr }
+  | { kind: "assert"; value: Expr; message?: Expr }
   | { kind: "defer"; body: Stmt[] }
   | { kind: "unsafe"; body: Stmt[] }
   | { kind: "task"; markers: Marker[]; body: Stmt[] }

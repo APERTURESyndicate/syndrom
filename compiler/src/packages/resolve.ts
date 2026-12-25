@@ -1,6 +1,6 @@
 import { RegistryError, type Release } from "./registry.ts";
 import type { Need } from "./spec.ts";
-import { isInRange } from "./version.ts";
+import { isInRange, isKnownLanguage } from "./version.ts";
 
 // Who asks for a package: `project.synx`, the manifest of a package on the disk or `@bob/table 1.2.0`.
 export type Asked = Need & { by: string };
@@ -19,7 +19,6 @@ export class Resolver {
 
   constructor(
     private readonly shelf: Shelf,
-    private readonly language: string,
     // Versions that the lock has already.
     private readonly kept: ReadonlyMap<string, string>,
   ) {}
@@ -64,7 +63,7 @@ export class Resolver {
     const kept = this.kept.get(name);
     const all = (await this.shelf(name)).filter(({ version, language, isYanked }) => {
       const isKept = version.text === kept;
-      return language === this.language && (isKept || !isYanked) && asked.every(({ range }) => isInRange(version, range));
+      return isKnownLanguage(language) && (isKept || !isYanked) && asked.every(({ range }) => isInRange(version, range));
     });
     return [...all.filter(({ version }) => version.text === kept), ...all.filter(({ version }) => version.text !== kept)];
   }
@@ -73,7 +72,7 @@ export class Resolver {
     const releases = await this.shelf(name);
     const lines = asked.map(({ by, range }) => `  ${by} asks for ${range.text}`);
     const has = releases.slice(0, 10).map(({ version, language, isYanked }) => {
-      const why = isYanked ? " (yanked)" : language !== this.language ? ` (for Syndrom ${language || "?"})` : "";
+      const why = isYanked ? " (yanked)" : !isKnownLanguage(language) ? ` (for Syndrom ${language || "?"})` : "";
       return `${version.text}${why}`;
     });
     if (releases.length > 10) has.push("…");

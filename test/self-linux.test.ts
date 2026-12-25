@@ -23,7 +23,7 @@ beforeAll(async () => {
   buildSelf();
   rmSync(out, { recursive: true, force: true });
   mkdirSync(out, { recursive: true });
-  const child = Bun.spawnSync([exe, "build", "self/main.synd", "--release", "--target", "linux-x64", "--out", join(out, "synd")], { cwd: root });
+  const child = Bun.spawnSync([exe, "build", "self/main.synd", "--release", "--target", "linux-x64", "--out", join(out, "synd")], { cwd: root, env: process.env });
   expect(child.stderr.toString()).toBe("");
   writeFileSync(join(out, "all"), programs.map((name) => `${name}\n`).join(""));
   writeFileSync(join(out, "built"), built.map((name) => `${name}\n`).join(""));

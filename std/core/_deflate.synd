@@ -1,7 +1,6 @@
 // Deflate (RFC 1951) both ways, without a header and a check sum: SYNXB keeps its contents in it.
 _QUICK:const 1024
 _WINDOW:const 32768
-_HEADS:const 65536
 _CHAIN:const 4096
 _MARKS:const 16384
 // Three bytes from farther away cost more than they save.
@@ -14,23 +13,22 @@ _LENGTH_ORDER:const "QRSAIHJGKFLEMDNCOBP"
 
 // Codes of one alphabet for reading: the first ten bits find the symbol, longer codes are counted out.
 struct _Codes
-	// The symbol above four bits of the length; 0 for a longer code.
+	// The symbol above four bits of the length; 0 for a longer code. When the longest code has less than ten bits, only
+	// as much of it is in use as they need.
 	quick(list<u32>)
+	quickMask(u64)
 	counts(list<int>)
 	symbols(list<int>)
 
 fn _codes_new size(int) -> _Codes
-	ret _Codes (_zeros<u32> _QUICK) (_zeros<int> 16) (_zeros<int> size)
+	ret _Codes (_zeros<u32> _QUICK) (_QUICK - 1) (_zeros<int> 16) (_zeros<int> size)
 
-fn _reversed code(int) size(int) -> int
-	made 0
-	left size
-	from code
-	while left > 0
-		made = made * 2 + (_and from 1)
-		from = _shr from 1
-		left -= 1
-	ret made
+// The lowest `size` bits, of sixteen at most, in the opposite order.
+fn:inline _reversed code(int) size(int) -> int
+	ones _or (_shl (_and code 0x5555) 1) (_and (_shr code 1) 0x5555)
+	pairs _or (_shl (_and ones 0x3333) 2) (_and (_shr ones 2) 0x3333)
+	fours _or (_shl (_and pairs 0x0F0F) 4) (_and (_shr pairs 4) 0x0F0F)
+	ret _shr (_or (_shl (_and fours 0xFF) 8) (_shr fours 8)) (16 - size)
 
 impl _Codes
 	// False when no such set of codes can be.
@@ -38,7 +36,6 @@ impl _Codes
 		counts self.counts.data
 		quick self.quick.data
 		_zero_mem counts 16
-		_zero_mem quick _QUICK
 		at 0
 		longest 0
 		while at < size
@@ -61,6 +58,9 @@ impl _Codes
 			length += 1
 		if left > 0 and longest > 1
 			ret false
+		quickSize _shl 1 (longest min 10)
+		self.quickMask = _cast<u64, int> (quickSize - 1)
+		_zero_mem quick quickSize
 		at = 0
 		while at < size
 			length = _cast<int, u8> (_load (_at lengths at))
@@ -72,7 +72,7 @@ impl _Codes
 				_store (_at codes.data length) (code + 1)
 				if length <= 10
 					slot _reversed code length
-					while slot < _QUICK
+					while slot < quickSize
 						_store (_at quick slot) (_cast<u32, int> (at * 16 + length))
 						slot += _shl 1 length
 			at += 1
@@ -98,7 +98,7 @@ impl _Codes
 		ret 0
 
 	fn:inline _find self:ref word(u64) -> u32
-		found _load (_at self.quick.data (_cast<int, u64> (_and word 1023)))
+		found _load (_at self.quick.data (_cast<int, u64> (_and word self.quickMask)))
 		if found == 0
 			ret self._long word
 		ret found
@@ -283,7 +283,7 @@ fn _inflate_block from(_BitsIn):mut out(list<u8>):mut literals(_Codes):ref dista
 			_store (_at to len) (_cast<u8, int> symbol)
 			len += 1
 			// The bits left are enough for one more code.
-			found = _load (_at literals.quick.data (_cast<int, u64> (_and from.word 1023)))
+			found = _load (_at literals.quick.data (_cast<int, u64> (_and from.word literals.quickMask)))
 			if found == 0 or found >= 4096
 				next
 			from._skip (_cast<int, u32> (_and found 15))
@@ -333,9 +333,14 @@ struct _Deflate
 	out(list<u8>)
 	word(u64)
 	held(int)
-	// By the hash of three bytes the last place + 1 they stood at, and by the place the one before it.
+	// By the hash of three bytes the last place + 1 they stood at.
+	threes(list<u32>)
+	// The same for four bytes, and by the place the one before it: a chain.
 	heads(list<u32>)
 	links(list<u32>)
+	// The bits of a hash that count, and those of a place.
+	hashShift(u64)
+	placeMask(int)
 	// Literals, and matches as the distance above nine bits of the length.
 	marks(list<u32>)
 	literals(list<int>)
@@ -345,7 +350,13 @@ struct _Deflate
 
 fn _deflate data(ptr<u8>) size(int) -> list<u8>
 	out _list_new<u8> (size / 3 + 64)
-	made _Deflate data size out 0 0 (_zeros<u32> _HEADS) (_zeros<u32> _WINDOW) (_list_new<u32> _MARKS) (_zeros<int> _LITERALS) (_zeros<int> _DISTANCES) 0
+	// Little data gets small tables: to clear big ones would take longer than everything else.
+	bits 8
+	while bits < 16 and (_shl 1 bits) < size
+		bits += 1
+	window (_shl 1 bits) min _WINDOW
+	hashShift _cast<u64, int> (32 - bits)
+	made _Deflate data size out 0 0 (_zeros<u32> (_shl 1 bits)) (_zeros<u32> (_shl 1 bits)) (_zeros<u32> window) hashShift (window - 1) (_list_new<u32> (size min _MARKS)) (_zeros<int> _LITERALS) (_zeros<int> _DISTANCES) 0
 	made._run
 	packed(list<u8>) []
 	_swap packed:mut made.out:mut
@@ -378,40 +389,107 @@ fn:inline _distance_bits symbol(int) -> int
 	ret (_shr symbol 1) - 1
 
 impl _Deflate
+	// Up to 32 bits more; they leave four bytes at a time.
 	fn:inline _put self:mut value(int) count(int)
 		self.word = _or self.word (_shl (_cast<u64, int> value) (_cast<u64, int> self.held))
 		self.held += count
-		while self.held >= 8
+		if self.held >= 32
+			self.out._reserve 8
+			_copy_mem (_at self.out.data self.out.len) (_ptr_cast<u8, u64> (_addr self.word)) 8
+			self.out.len += 4
+			self.word = _shr self.word 32
+			self.held -= 32
+
+	// Fills the last byte with zeros and lets out what is held.
+	fn _align self:mut
+		while self.held > 0
 			self.out._push (_cast<u8, u64> (_and self.word 255))
 			self.word = _shr self.word 8
 			self.held -= 8
+		self.held = 0
 
-	// Remembers the place and gives the last one with the same three bytes, + 1.
-	fn:inline _insert self:mut at(int) -> int
-		three (_cast<int, u8> (_load (_at self.data at))) + (_cast<int, u8> (_load (_at self.data (at + 1)))) * 256 + (_cast<int, u8> (_load (_at self.data (at + 2)))) * 65536
-		slot _cast<int, u64> (_shr (_and (_wrap_mul (_cast<u64, int> three) 0x9E3779B1) 0xFFFFFFFF) 16)
-		head _at self.heads.data slot
+	// Four bytes; behind the end there are zeros.
+	fn:inline _four self:ref at(int) -> u64
+		if at + 8 <= self.size
+			ret _and (_load64 (_at self.data at)) 0xFFFFFFFF
+		ret self._four_end at
+
+	fn:cold _four_end self:ref at(int) -> u64
+		word(u64) 0
+		step 3
+		while step >= 0
+			word = _shl word 8
+			if at + step < self.size
+				word = _or word (_cast<u64, u8> (_load (_at self.data (at + step))))
+			step -= 1
+		ret word
+
+	fn:inline _slot self:ref word(u64) -> int
+		ret _cast<int, u64> (_shr (_and (_wrap_mul word 0x9E3779B1) 0xFFFFFFFF) self.hashShift)
+
+	// Remembers the place in the chain of its four bytes and gives the last one before it, + 1.
+	fn:inline _insert self:mut at(int) four(u64) -> int
+		head _at self.heads.data (self._slot four)
 		before _load head
-		_store (_at self.links.data (_and at (_WINDOW - 1))) before
+		_store (_at self.links.data (_and at self.placeMask)) before
+		_store head (_cast<u32, int> (at + 1))
+		ret _cast<int, u32> before
+
+	fn:inline _insert_three self:mut at(int) four(u64) -> int
+		head _at self.threes.data (self._slot (_and four 0xFFFFFF))
+		before _load head
 		_store head (_cast<u32, int> (at + 1))
 		ret _cast<int, u32> before
 
 	// The longest match for this place that is longer than `least`, as in a mark; 0 when there is none.
-	fn _match self:ref at(int) head(int) least(int) -> int
-		data self.data
+	// A longer match has all bytes of the best one so far and one more, so it stands in the chains of all their fours.
+	// The one that goes back the farthest is followed: it has the fewest places to look at, and none is lost.
+	fn _match self:ref at(int) three(int) head(int) least(int) -> int
 		left self.size - at
 		most left min 258
+		if least >= most
+			ret 0
+		data self.data
 		best least
 		found 0
+		if best < 3 and three > 0 and at - three < _FAR - 1
+			// Three bytes from farther away cost more than they save.
+			from three - 1
+			if (_and (_xor (self._four from) (self._four at)) 0xFFFFFF) == 0
+				best = 3
+				found = (at - from) * 512 + 3
+				if most == 3
+					ret found
+		best = best max 3
+		if left < 8
+			ret self._match_end at head best found
+		links self.links.data
+		mask self.placeMask
+		// Places from here on may be used, those before it are too far away.
+		low (at - _WINDOW) max 0
 		steps _CHAIN
 		if least >= 32
 			steps = _CHAIN / 4
+		// `here` is a place + 1 out of the chain of the four bytes that begin `shift` bytes behind this place.
 		here head
-		if best >= most
-			ret 0
-		while here > 0 and at - here < _WINDOW and steps > 0
-			from here - 1
-			if (_load (_at data (from + best))) == (_load (_at data (at + best))) and (_load (_at data from)) == (_load (_at data at))
+		shift 0
+		by 1
+		while by <= best - 3
+			before _cast<int, u32> (_load (_at self.heads.data (self._slot (self._four (at + by)))))
+			if before - by < here - shift
+				here = before
+				shift = by
+			by += 1
+		// What a candidate must have to be longer than the best one: up to eight bytes with the first new one at the end.
+		from8 (best - 7) max 0
+		want _load64 (_at data (at + from8))
+		ends(u64) 0xFFFFFFFFFFFFFFFF
+		if best < 7
+			ends = (_shl 1 (_cast<u64, int> (best * 8 + 8))) - 1
+		while here > low + shift and steps > 0
+			steps -= 1
+			from here - 1 - shift
+			if (_and (_xor (_load64 (_at data (from + from8))) want) ends) == 0
 				length 0
 				while length + 8 <= most
 					marks _xor (_load64 (_at data (from + length))) (_load64 (_at data (at + length)))
@@ -425,15 +503,53 @@ impl _Deflate
 				if length > best
 					best = length
 					found = (at - from) * 512 + length
-					if length >= most
+					if length >= most or from == low
 						break
-			before _cast<int, u32> (_load (_at self.links.data (_and from (_WINDOW - 1))))
+					from8 = (best - 7) max 0
+					want = _load64 (_at data (at + from8))
+					ends = 0xFFFFFFFFFFFFFFFF
+					if best < 7
+						ends = (_shl 1 (_cast<u64, int> (best * 8 + 8))) - 1
+					// The last four of the bytes wanted now, and then all fours of the match that are in the chains.
+					shift = best - 3
+					here = _cast<int, u32> (_load (_at self.heads.data (self._slot (self._four (at + shift)))))
+					by = 0
+					while by < best - 3 and from + by <= at
+						before _cast<int, u32> (_load (_at links (_and (from + by) mask)))
+						if before - by < here - shift
+							here = before
+							shift = by
+						by += 1
+					next
+			before _cast<int, u32> (_load (_at links (_and (here - 1) mask)))
+			if before >= here
+				break
+			here = before
+		ret found
+
+	// The same for the last seven places, where eight bytes cannot be read at once.
+	fn:cold _match_end self:ref at(int) head(int) least(int) three(int) -> int
+		data self.data
+		most self.size - at
+		best least
+		found three
+		steps _CHAIN
+		here head
+		while here > 0 and at - here < _WINDOW and steps > 0
+			from here - 1
+			length 0
+			while length < most and (_load (_at data (from + length))) == (_load (_at data (at + length)))
+				length += 1
+			if length > best
+				best = length
+				found = (at - from) * 512 + length
+				if length >= most
+					break
+			before _cast<int, u32> (_load (_at self.links.data (_and from self.placeMask)))
 			if before >= here
 				break
 			here = before
 			steps -= 1
-		if best == 3 and found >= _FAR * 512
-			ret 0
 		ret found
 
 	fn _run self:mut
@@ -446,16 +562,21 @@ impl _Deflate
 			found 0
 			length _and held 511
 			if size - at >= 3
-				head self._insert at
-				if head > 0 and length < 258
-					found = self._match at head (length max 2)
+				four self._four at
+				three self._insert_three at four
+				head self._insert at four
+				// Without the same three bytes before there are no four either.
+				if three > 0 and length < 258
+					found = self._match at three head length
 			if length >= 3 and found == 0
 				self._mark held at
 				end at - 1 + length
 				at += 1
 				while at < end
 					if size - at >= 3
-						drop (self._insert at)
+						four self._four at
+						drop (self._insert_three at four)
+						drop (self._insert at four)
 					at += 1
 				held = 0
 				isWaiting = false
@@ -468,8 +589,7 @@ impl _Deflate
 		if isWaiting
 			self._mark (_cast<int, u8> (_load (_at self.data (size - 1)))) size
 		self._block size true
-		if self.held > 0
-			self._put 0 (8 - self.held)
+		self._align
 
 	// `end` is the place up to which the marks go, less the match that is put in now.
 	fn _mark self:mut mark(int) end(int)
@@ -614,8 +734,7 @@ impl _Deflate
 			if isLast and isEnd
 				last = 1
 			self._put last 3
-			if self.held > 0
-				self._put 0 (8 - self.held)
+			self._align
 			self._put count 16
 			self._put (65535 - count) 16
 			self.out._reserve count
@@ -637,14 +756,14 @@ impl _Deflate
 				next
 			length _and mark 511
 			symbol _length_symbol length
-			self._put (_load (_at literalCodes.data symbol)) (_load (_at literals symbol))
+			size _load (_at literals symbol)
 			more _length_bits symbol
-			self._put (_and (length - 3) ((_shl 1 more) - 1)) more
+			self._put (_or (_load (_at literalCodes.data symbol)) (_shl (_and (length - 3) ((_shl 1 more) - 1)) size)) (size + more)
 			distance _shr mark 9
 			symbol = _distance_symbol distance
-			self._put (_load (_at distanceCodes.data symbol)) (_load (_at distances symbol))
+			size = _load (_at distances symbol)
 			more = _distance_bits symbol
-			self._put (_and (distance - 1) ((_shl 1 more) - 1)) more
+			self._put (_or (_load (_at distanceCodes.data symbol)) (_shl (_and (distance - 1) ((_shl 1 more) - 1)) size)) (size + more)
 		self._put (_load (_at literalCodes.data 256)) (_load (_at literals 256))
 
 fn _cost uses(ptr<int>) lengths(ptr<int>) size(int) -> int
@@ -658,17 +777,26 @@ fn _cost uses(ptr<int>) lengths(ptr<int>) size(int) -> int
 // The codes by their lengths, the first bit lowest.
 fn _codes_of lengths(ptr<int>) size(int) -> list<int>
 	made _zeros<int> size
-	code 0
-	length 1
-	while length < 16
-		code = code * 2
-		at 0
-		while at < size
-			if (_load (_at lengths at)) == length
-				_store (_at made.data at) (_reversed code length)
-				code += 1
-			at += 1
-		length += 1
+	// How many codes are shorter than this length and by one longer than it; then the next code of every length.
+	nexts _zeros<int> 17
+	at 0
+	while at < size
+		place _at nexts.data ((_load (_at lengths at)) + 1)
+		_store place ((_load place) + 1)
+		at += 1
+	_store (_at nexts.data 1) 0
+	at = 1
+	while at < 16
+		_store (_at nexts.data (at + 1)) ((_load (_at nexts.data at)) * 2 + (_load (_at nexts.data (at + 1))) * 2)
+		at += 1
+	at = 0
+	while at < size
+		length _load (_at lengths at)
+		if length > 0
+			place _at nexts.data length
+			_store (_at made.data at) (_reversed (_load place) length)
+			_store place ((_load place) + 1)
+		at += 1
 	ret made
 
 // How long the code of every symbol is to be, by how often it is used; never longer than `most`.

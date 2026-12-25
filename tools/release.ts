@@ -2,7 +2,8 @@
 // Syndrom, that one builds itself, and the library, the documentation and the extension for VS Code go beside it.
 //   bun run build [--llvm]
 // With --llvm the programs of LLVM that it starts are copied too (about 180 MB); otherwise LLVM has to be installed.
-import { cpSync, linkSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { cpSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { findToolchain } from "../compiler/src/driver/toolchain.ts";
 import { hostSystem } from "../compiler/src/system.ts";
@@ -13,8 +14,11 @@ const suffix = process.platform === "win32" ? ".exe" : "";
 const folder = join(root, "out", "release", `syndrom-${version}-${hostSystem.name}`);
 const own = join(folder, `synd${suffix}`);
 
+// Nothing comes from what an earlier build has kept, and nothing of this one stays.
+const home = mkdtempSync(join(tmpdir(), "synd-home-"));
+
 function run(what: string, command: string[], cwd = root): string {
-  const child = Bun.spawnSync(command, { cwd });
+  const child = Bun.spawnSync(command, { cwd, env: { ...process.env, SYND_HOME: home } });
   if (child.exitCode === 0) return child.stdout.toString();
   console.error(`${what}: exit ${child.exitCode}\n${child.stdout}${child.stderr}`);
   process.exit(1);
@@ -56,6 +60,7 @@ const moved = join(elsewhere, "synd");
 cpSync(folder, moved, { recursive: true });
 const said = run("check", [join(moved, `synd${suffix}`), "run", "hello.synd"], elsewhere);
 rmSync(elsewhere, { recursive: true, force: true });
+rmSync(home, { recursive: true, force: true });
 if (said.trim() !== "hello") {
   console.error(`check: ${said}`);
   process.exit(1);

@@ -1,5 +1,5 @@
 import { DiagError, type Diag, type Span } from "../diag.ts";
-import type { Inspect, Token } from "../lex/token.ts";
+import { mostDeep, type Inspect, type Token } from "../lex/token.ts";
 import type {
   AssignOp,
   Binding,
@@ -29,14 +29,14 @@ import type {
   UseDecl,
 } from "./ast.ts";
 import { isCli, readCli } from "./cli.ts";
-import { fail, isKw, isOp, source } from "./cursor.ts";
+import { fail, isKw, isOp, notValue, source } from "./cursor.ts";
 import { statementAdvice } from "../habits.ts";
 import { ExprParser, failTaskName, parseExpr } from "./expr.ts";
 import { buildLines, type Line } from "./lines.ts";
 import { stepAt, strangeOpener } from "./openers.ts";
 import { expectElement, isTreeLine, isUi, readDrawUi, readTreeLine } from "./ui.ts";
 
-const assignOps = new Set<string>(["=", "+=", "-=", "*=", "/="] satisfies AssignOp[]);
+const assignOps = new Set<string>(["=", "+=", "-=", "*=", "/=", "%="] satisfies AssignOp[]);
 // Markers that only a declaration has; `name:const 5` cannot be a call.
 export const declMarkers: ReadonlySet<string> = new Set(
   "pub const var shadow input words map set atomic strict clamp wrap regex sql secret comptime".split(" "),
@@ -69,7 +69,7 @@ export function isOnFail(line: Line | undefined): line is Line {
   return isKw(line?.tokens[0], "on_fail");
 }
 
-// `assert n < 5 "too big"`: many languages have a message there.
+// `assert n < 5 "too big"`: the message needs a comma, or it would be an argument.
 function rejectMessage(tokens: Token[]): void {
   const [first] = tokens;
   const [before, last] = tokens.slice(-2);
@@ -79,7 +79,7 @@ function rejectMessage(tokens: Token[]): void {
   const isCompared = findOuter(inner, (token) => isOp(token, "==", "!=", "<", ">", "<=", ">=")) >= 0;
   const isGroup = isOp(first, "(") && findOuter(inner.slice(1), (token) => isOp(token, ")")) === inner.length - 2;
   if (!isCompared && !isGroup && !isOp(first, "!")) return;
-  fail("E1101", last.span, "`assert` takes a condition only, with no message after it; a call inside the condition goes in parentheses");
+  fail("E1101", last.span, "the message of `assert` goes after a comma: `assert n < 5, \"too big\"`");
 }
 
 // `frame dt`, but not a collection or a structure with this name: `frame words`, `frame Rect`.
@@ -99,6 +99,8 @@ class Parser {
   private hasUi = false;
   // The lines stand under `ui`, where `row gap 8` is an element.
   private isTree = false;
+  // How deep the lines being read stand.
+  private deep = 0;
 
   constructor(private readonly file: string) {}
 
@@ -128,8 +130,19 @@ class Parser {
   // Reads the lines of a block whose kind only the checker knows.
   readBlock(lines: Line[]): Stmt[] {
     const body: Stmt[] = [];
+    if (!this.goDeeper(lines, 1)) return body;
     for (let at = 0; at < lines.length; ) at = this.readStatement(lines, at, body);
+    this.deep--;
     return body;
+  }
+
+  private goDeeper([first]: Line[], levels: number): boolean {
+    if (this.deep + levels > mostDeep) {
+      if (first) this.attempt(() => fail("E1101", first.span, `blocks go no more than ${mostDeep} levels deep: move a part of them into a function`));
+      return false;
+    }
+    this.deep += levels;
+    return true;
   }
 
   readTree(lines: Line[]): Stmt[] {
@@ -536,10 +549,18 @@ class Parser {
     let elseBody: Stmt[] | undefined;
     let next = at;
     let line = lines[next];
+    // Each `elif` stands inside of the one before it.
+    const outer = this.deep;
     while (line) {
       const current = line;
       const [first] = current.tokens;
       if (!first) break;
+      if (next > at && ++this.deep >= mostDeep) {
+        this.attempt(() => fail("E1101", first.span, `there are no more than ${mostDeep} branches of \`elif\` in a row: \`match\` takes any number of them`));
+        while (isKw(lines[next]?.tokens[0], "elif")) next++;
+        this.deep = outer;
+        break;
+      }
       const read = this.readOpener(current, () => {
         if (isElseIf(current)) fail("E1101", first.span, "`else if` is written as one word: `elif`");
         return this.readCond(current.tokens.slice(1), first);
@@ -557,6 +578,7 @@ class Parser {
       elseBody = read.body;
       next++;
     }
+    this.deep = outer;
     const span = lines[at]?.span;
     if (span) into.push({ kind: "if", arms, ...(elseBody && { else: elseBody }), span });
     return next;
@@ -763,7 +785,12 @@ class Parser {
       case "assert":
         return plain(() => {
           rejectMessage(rest);
-          return { kind: word, value: this.readValue(rest, first), span };
+          if (rest.length === 0) return { kind: word, value: this.readValue(rest, first), span };
+          const parser = new ExprParser(rest, first.span);
+          const value = parser.readWhole();
+          const message = parser.takeOp(",") ? parser.readWhole() : undefined;
+          parser.expectEnd();
+          return { kind: word, value, ...(message && { message }), span };
         });
       case "break":
       case "next":
@@ -840,13 +867,20 @@ class Parser {
 
   private readMatch(line: Line, word: Token): Stmt | undefined {
     const subject = this.attempt(() => this.readValue(line.tokens.slice(1), word));
-    const arms = this.readMembers(line, "`match` has no branches", (child) => this.readArm(child));
+    const arms = this.readArms(line, false);
     return subject && { kind: "match", subject, arms, span: line.span };
   }
 
   // The branches of a `match` that gives a value.
   private fillMatch(match: ExprOf<"match">, line: Line): void {
-    match.arms = this.readMembers(line, "`match` has no branches", (child) => this.readArm(child, true));
+    match.arms = this.readArms(line, true);
+  }
+
+  private readArms(line: Line, isValue: boolean): MatchArm[] {
+    if (!this.goDeeper(line.children, 1)) return [];
+    const arms = this.readMembers(line, "`match` has no branches", (child) => this.readArm(child, isValue));
+    this.deep--;
+    return arms;
   }
 
   // `1, 2 -> …` has two patterns.
@@ -949,17 +983,19 @@ class Parser {
   }
 
   // Gives the lines below to what the line has left open; false when they belong to nothing yet.
-  private fillOpen({ openLambda, openMatch }: ExprParser, line: Line): boolean {
-    if (openLambda) this.fillLambda(openLambda, line);
+  private fillOpen({ openLambda, openMatch, openDeep }: ExprParser, line: Line): boolean {
+    if (openLambda) this.fillLambda(openLambda, openDeep, line);
     else if (openMatch) this.fillMatch(openMatch, line);
     return openLambda !== undefined || openMatch !== undefined;
   }
 
-  private fillLambda(lambda: ExprOf<"lambda">, line: Line): void {
+  private fillLambda(lambda: ExprOf<"lambda">, deep: number, line: Line): void {
     if (line.children.length === 0) {
       this.attempt(() => fail("E1101", lambda.span, "the lambda has no body: `=> expression` or a block on the line below"));
     }
+    if (!this.goDeeper(line.children, deep)) return;
     lambda.body = this.readCode(line.children);
+    this.deep -= deep;
   }
 
   // A line that starts with a name or a value.
@@ -1135,6 +1171,8 @@ class Parser {
     // `a.b`, `f<int>`, `f:safe`: only a call begins like this.
     const second = tokens[1];
     if (second?.kind === "op" && !second.spaceBefore) return this.readExprStmt(line);
+    // `word if ready` with the values below: said at once, before the lines below are taken for something else.
+    if (second && isKw(second, "if")) this.attempt(() => fail("E1101", second.span, notValue("if")));
     return this.readAmbiguous(line, name);
   }
 
@@ -1172,7 +1210,7 @@ class Parser {
       return whole;
     });
     if (expr && parser.openLambda) {
-      this.fillLambda(parser.openLambda, line);
+      this.fillLambda(parser.openLambda, parser.openDeep, line);
       return { kind: "expr", expr, block: [], span: line.span };
     }
     const { stages, block, onFail } = this.readTail(line.children);
@@ -1182,12 +1220,12 @@ class Parser {
 
   private readAmbiguous(line: Line, name: Ident): Stmt | undefined {
     const { tokens, span } = line;
-    const read = (part: Token[]): { reading: Reading<Expr>; lambda?: ExprOf<"lambda">; match?: ExprOf<"match"> } => {
+    const read = (part: Token[]): { reading: Reading<Expr>; lambda?: ExprOf<"lambda">; match?: ExprOf<"match">; deep?: number } => {
       try {
         const parser = new ExprParser(part, name.span);
         const ok = part === tokens ? parser.readWhole() : parser.readRight();
         parser.expectEnd();
-        return { reading: { ok }, ...(parser.openLambda && { lambda: parser.openLambda }), ...(parser.openMatch && { match: parser.openMatch }) };
+        return { reading: { ok }, ...(parser.openLambda && { lambda: parser.openLambda }), ...(parser.openMatch && { match: parser.openMatch }), deep: parser.openDeep };
       } catch (error) {
         if (!(error instanceof DiagError)) throw error;
         return { reading: { error } };
@@ -1201,7 +1239,7 @@ class Parser {
     }
     const lambda = init?.lambda ?? call.lambda;
     if (lambda) {
-      this.fillLambda(lambda, line);
+      this.fillLambda(lambda, Math.max(init?.deep ?? 0, call.deep ?? 0), line);
       if (call.lambda) call.lambda.body = lambda.body;
       return { kind: "line", head: name, ...(init && { init: init.reading }), call: call.reading, block: [], span };
     }

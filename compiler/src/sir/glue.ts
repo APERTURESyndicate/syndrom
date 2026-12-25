@@ -28,7 +28,7 @@ export function makeShim(program: Program, fn: Fn, typeArgs: Type[], params: Typ
   const builder = new Builder(program, `${fn.name}.shim`, [refOf(unitType, true), ...params], ret, span);
   builder.sir.isClosure = true;
   const args = params.map((type, at): Operand => ({ kind: "move", place: localPlace(at + 2, type), type }));
-  builder.push({ kind: "call", dest: localPlace(0, ret), fn, typeArgs, args });
+  builder.push({ kind: "call", dest: localPlace(0, ret), fn, typeArgs, args, isTail: true });
   return builder.done();
 }
 

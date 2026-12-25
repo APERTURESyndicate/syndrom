@@ -78,9 +78,13 @@ export function inspectModules(modules: Module[], { isTest = false, isProfiled =
   const main = hasMain ? checkMain(program, entry) : undefined;
   for (const fn of program.fns) if (fn.shader && !fn.module.isStd) shaders.inspect(fn, program.diags);
   const foreign = new Set(modules.filter(isFromRegistry).map((module) => module.file));
-  const warnings = oncePerFile(inOrder(program.warnings.filter(({ span }) => !foreign.has(span.file)), modules));
+  const warnings = inOrder(program.warnings.filter(({ span }) => !foreign.has(span.file)), modules);
   // Computing at build time looks for mistakes of ownership too: some may be known already here.
   const diags = program.diags.length > 0 ? program.diags : store.diags;
+  // Without this the program would be built with the statement left out.
+  if (diags.length === 0 && program.silent) {
+    throw new Error("the compiler gave up a line and cannot say why; this is a mistake of the compiler, not of the program", { cause: program.silent });
+  }
   return { program, store, entry, ...(main && { main }), tests, warnings, diags };
 }
 
@@ -105,14 +109,14 @@ function makeProgram(modules: Module[], isProfiled: boolean, isHot: boolean): Pr
 export function inOrder(diags: Diag[], modules: Module[]): Diag[] {
   const files = new Map(modules.map((module, at) => [module.file, at]));
   const fileOf = (diag: Diag): number => files.get(diag.span.file) ?? -1;
-  return distinct(diags).sort((a, b) => fileOf(a) - fileOf(b) || a.span.line - b.span.line || a.span.col - b.span.col);
+  return oncePerFile(distinct(diags).sort((a, b) => fileOf(a) - fileOf(b) || a.span.line - b.span.line || a.span.col - b.span.col));
 }
 
 // One line `use` at the top answers for the whole file: only the first place that needs it is shown.
-function oncePerFile(warnings: Diag[]): Diag[] {
+function oncePerFile(diags: Diag[]): Diag[] {
   const seen = new Set<string>();
-  return warnings.filter(({ code, span, message }) => {
-    if (code !== "W2002") return true;
+  return diags.filter(({ code, span, message }) => {
+    if (code !== "E2002") return true;
     const key = `${span.file} ${message.split("` comes ")[1]}`;
     const isFirst = !seen.has(key);
     seen.add(key);

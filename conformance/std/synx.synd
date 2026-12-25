@@ -1,5 +1,7 @@
 use std/synx
 use std/fs
+use std/io
+use std/zip
 
 // The canonical JSON of the text or the mistake in it.
 fn read text(str):ref -> str
@@ -114,6 +116,32 @@ test "active: constraints"
 	// Nothing taken ten thousand times … ten thousand times.
 	assert (read "!active\ns[pattern:^a(?:(?:(?:(?:){{9999}}){{9999}}){{9999}}){{9999}}$] a") == "{{\"s\":\"a\"}}"
 
+test "active: a name declared more than once"
+	start "!active\na\n  n[min:1] 5\nb\n  n[max:9] 5\nc\n  n[type:int] 5\nd"
+	assert (read "{start}\n  n 9") == "{{\"a\":{{\"n\":5}},\"b\":{{\"n\":5}},\"c\":{{\"n\":5}},\"d\":{{\"n\":9}}}}"
+	assert ((read "{start}\n  n 0") has "is less than 1")
+	assert ((read "{start}\n  n 10") has "is greater than 9")
+	assert ((read "{start}\n  n 2.5") has "is not int")
+	assert ((read "{start}\n  n[enum:5|6] 7") has "one of: 5, 6")
+	// The list of values is there once, however many declarations follow it, and is not gone through for each of them.
+	many "!active\nx[enum:a"
+	for i in 1..20000
+		many add "|{i}"
+	many add "] a\nlist\n"
+	for i in 1..20000
+		many add "  - x[min:0] 20000\n    y 1\n"
+	assert (synx.parse:safe many).is_ok
+
+test "active: many patterns"
+	same "!active\n"
+	other "!active\n"
+	for i in 0..3000
+		same add "k{i}[pattern:x|a{{2000}}] x\n"
+		other add "k{i}[pattern:x{i}|a{{2000}}] x{i}\n"
+	assert (synx.parse:safe same).is_ok
+	assert ((read other) has "the patterns of the document are too large together")
+	assert ((read "!active\na[pattern:^x] x\nb[pattern:^x] y") has "line 3: `b` does not match the pattern ^x")
+
 test "active: what is missing is an error, not a skip"
 	assert ((read "!active\na:random 1") has "the marker `:random` on the key `a` is not supported")
 	assert ((read "!active\na:calc 1 + 2") has "is not supported")
@@ -140,6 +168,41 @@ test "SYNXB"
 	assert (synx.decode:safe bytes).is_err
 	assert (synx.decode:safe ("" to_buf)).is_err
 
+fn varint out(list<u8>):mut value(int)
+	left value
+	while left > 127
+		out add (to_u8 (left % 128 + 128) or 0)
+		left = left / 128
+	out add (to_u8 left or 0)
+
+// A list of empty records under one key as long as `size`, marked as a document that declares something.
+fn:safe wide_synxb size(int) count(int) -> buf<u8>
+	data(list<u8>) [1]
+	varint data:mut size
+	for i in 1..size
+		data add 97
+	data add [7, 1, 0, 6]
+	varint data:mut count
+	for i in 1..count
+		data add [7, 0]
+	data add [0, 0]
+	made(list<u8>) [83, 89, 78, 88, 66, 1, 4]
+	left data.len
+	for i in 1..4
+		made add (to_u8 (left % 256) or 0)
+		left = left / 256
+	packed zip.gzip:pass (data:own to_buf)
+	// What gzip puts around the data: ten bytes before it and eight after.
+	made add ((packed slice 10 (packed.len - 18) or ("" to_buf)) to_list)
+	ret made:own to_buf
+
+test "SYNXB: a small file does not ask for endless work"
+	few synx.decode:pass (wide_synxb:pass 100 1000)
+	assert few.len == 1
+	match synx.decode:safe (wide_synxb:pass 1000000 1000)
+		ok _ -> assert false
+		err wrong -> assert wrong.code == "Truncated" and wrong.message has "the paths of its records"
+
 test "SYNXL"
 	assert (records "!synxl 1\n!fields id(int); name; note[block]\n1; Аня\n2; \"a;b\"\n  note |\n    раз\n    два\n;\n") == "{{\"id\":1,\"name\":\"Аня\",\"note\":null}}\n{{\"id\":2,\"name\":\"a;b\",\"note\":\"раз\\nдва\"}}\n{{\"id\":null,\"name\":null,\"note\":null}}"
 	assert (records "a; b") == "Decode: SYNXL, line 1: the first line must be `!synxl 1`"
@@ -162,6 +225,18 @@ test "SYNXL: remarks"
 	for note in reader notes
 		seen add "{note.kind} {note.record} {note.line} {note.field}"
 	assert (seen join "|") == "CastFailed 0 3 n|ExtraFields 1 4 |UnknownBlockKey 1 5 k|ConstraintViolation 1 4 n"
+
+test "SYNXL: a wrong list of fields leaves nothing of the one before"
+	reader synx.read_lines "!synxl 1\n!fields first; second[enum:a|b]; third[pattern:^c$]\n1; a; c\n!fields x[enum:x|y]; (\n2; b; c\n!fields y; z\n3; 4\n"
+	said(list<str>) []
+	for i in 1..5
+		match reader.read:safe
+			ok found
+				match found
+					some record -> said add "{record}"
+					none -> said add "end"
+			err wrong -> said add (wrong.message clone)
+	assert said == ["{{\"first\":1,\"second\":\"a\",\"third\":\"c\"}}", "SYNXL, line 4: a field has no name", "SYNXL, line 5: a record comes before the `!fields` line", "{{\"y\":3,\"z\":4}}", "end"]
 
 test "SYNXL: writing"
 	all(list<SynxValue>) []
@@ -208,6 +283,11 @@ test:isolated "files"
 			print wrong
 			assert false
 
+fn:safe save_bytes path(str):ref bytes(buf<u8>):ref
+	file io.create:pass:safe path
+	file.write:pass:safe (bytes clone)
+	file.close:pass:safe
+
 test:isolated "errors name the file"
 	write_file:safe "bad.synx" "!active\nn[type:int] x"
 		on_fail _
@@ -219,6 +299,16 @@ test:isolated "errors name the file"
 		ok _ -> assert false
 		err wrong -> assert ("{wrong}" has "nope.synx")
 	assert (load_synxb:safe "bad.synx").is_err
+	// Bytes that are no UTF-8 never become a text: on the line of a record, under it, and among the fields.
+	for part in ["1; ab\u{1}", "1; ab\n  b |\n    c\u{1}", "!fields a\u{1}; b\n1; 2"]
+		bytes "!synxl 1\n!fields a; b[block]; c\n{part}\n2; 3\n" to_buf
+		for at in 0..bytes.len - 1
+			if (bytes.(at) or 0) == 1
+				drop (bytes set_at:safe at 0xF0)
+		assert (save_bytes:safe "bad.synxl" bytes).is_ok
+		match load_synxl:safe "bad.synxl"
+			ok _ -> assert false
+			err wrong -> assert ("{wrong}" has "bad.synxl: SYNXL, line 3: the text is not UTF-8")
 	match append_synxl:safe "bad.synx" (synx.parse:safe "a 1" or SynxValue.Null)
 		ok _ -> assert false
 		err wrong -> assert ("{wrong}" has "bad.synx: this is not SYNXL 1")
@@ -241,3 +331,34 @@ test "parse_static asks the computer nothing"
 	assert (synx.parse_static:safe "a:env HOME").is_ok
 	assert (synx.parse_static:safe "!active\na 1").is_ok
 	assert !(synx.parse_static:safe "!active\na[min:1] 1").is_ok
+
+struct:synx Share
+	part(float)<0.0..1.0>
+
+struct:synx Loose
+	part(float)<0.0..1.0>:clamp
+
+test "a number that is none does not fit into any limit"
+	zero 0.0
+	all(fields<SynxValue>) fields.new
+	all set "part" (SynxValue.Float (zero / zero))
+	value SynxValue.Record all
+	match Share:from:safe value
+		ok _ -> assert false
+		err wrong -> assert (wrong.message has "outside <0..1>")
+	assert (Loose:from:pass:safe value).part == 0.0
+
+// The text of a key lies in its record, and the record does not live on in what comes out.
+fn:safe tool_of text(str) -> SynxValue
+	made synx.parse_tool:pass:safe text
+	others(list<str>) []
+	for i in 1..300
+		others add "{i} another text"
+	assert others.len == 300
+	ret made
+
+test "the name of a tool outlives the text it was read from"
+	made tool_of:pass:safe "!tool\nsearch_the_web_for_words\n  query hello"
+	assert (synx.to_json made) == "{{\"params\":{{\"query\":\"hello\"}},\"tool\":\"search_the_web_for_words\"}}"
+	many tool_of:pass:safe "!tool\n!schema\nfirst\n  a 1\nsecond\n  b 2"
+	assert (synx.to_json many) == "{{\"tools\":[{{\"name\":\"first\",\"params\":{{\"a\":1}}}},{{\"name\":\"second\",\"params\":{{\"b\":2}}}}]}}"

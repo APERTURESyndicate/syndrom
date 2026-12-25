@@ -13,10 +13,12 @@ use sema/defs as d
 use sema/program as p
 use sema/solve
 use sema/types as t
+use sir/clean
 use sir/flow
 use sir/glue as g
 use sir/sir as mid
 use sir/stops
+use sir/twice
 
 // A parameter that comes in registers is put into its variable first of all.
 struct Entry
@@ -30,17 +32,38 @@ fn:pub emit_fn e(m.Emitter):mut s(p.Program):mut it(m.Instance)
 	module d.module_at s.defs sir.module
 	isChecked it.to.signature.isTracked or !(module.path starts "std/core/")
 	values(map<str, str>)
-	e.code = m.Code (it.to clone) (it.typeArgs clone) subst "" "" [] [] [] 0 isChecked none false (stops.find_passing sir) values
+	e.code = m.Code (it.to clone) (it.typeArgs clone) subst "" "" [] [] [] 0 isChecked none false none false false false (is_meeting e:mut s it sir) (stops.find_passing sir) values
 	isMain it.to.symbol == "@syn_main"
 	takes open_frame e:mut s:mut sir
 	once flow.calls_once sir
-	for at, block:ref in sir.blocks
+	known(shared<list<bool>>) shared []
+	if it.isSoft
+		known = m.clean_of e:mut s:mut sir
+	copies twice.write_twice s:mut sir e.code.subst
+	count copies.origin.len
+	if count == 0
+		count = sir.blocks.len
+	for number in 0..(count - 1)
+		at copies.origin.(number) or number
+		block table.at sir.blocks at
+		term copies.terms get number or block.term
 		e.code.isApart = once.(at) or false
-		e.code.lines add "b{at}:\n"
+		e.code.lines add "b{number}:\n"
 		e.code.lastCall = none
+		e.code.isLastSoft = false
+		e.code.hasTrapped = false
+		e.code.unwind = none
+		if it.isSoft
+			e.code.unwind = m.way_out term
+		e.code.isClean = it.isSoft and (known.(at) or true)
 		for stmt:ref in block.stmts
 			statement e:mut s:mut stmt
-		terminator e:mut s:mut block.term isMain
+			if e.code.isClean and !known.is_empty and (clean.changes s:mut sir stmt)
+				e.code.isClean = false
+		terminator e:mut s:mut term isMain
+	if e.code.isMeeting
+		v.start_block e:mut "end"
+		give_back e:mut s sir.span isMain
 	kind 0
 	if sir.isClosure
 		kind = 1
@@ -56,7 +79,9 @@ fn:pub emit_fn e(m.Emitter):mut s(p.Program):mut it(m.Instance)
 	if isMain
 		linkage = ""
 	gives m.return_type (v.layout_of e:mut s it.to.signature.gives)
-	head "define {linkage}{gives} {it.to.symbol}({takes}) #{kind} {{\nentry:\n"
+	head ";home {m.escape it.home}\ndefine {linkage}{gives} {it.to.symbol}({takes}) #{kind}"
+	opened head.bytes
+	head add " {{\nentry:\n"
 	head add e.code.allocas
 	before head.bytes
 	marks(list<m.Mark>) []
@@ -64,7 +89,23 @@ fn:pub emit_fn e(m.Emitter):mut s(p.Program):mut it(m.Instance)
 		marks add (m.Mark (mark.from + before) (mark.to + before) mark.site mark.kind)
 	head add e.code.lines
 	head add "}}"
-	e.parts add (m.Part head marks)
+	title it.to.title clone
+	if sir.span.line > 0
+		title add " at {m.show_place s.files sir.span}"
+	e.parts add (m.Part head marks it.to.node title opened)
+
+fn is_meeting e(m.Emitter):mut s(p.Program) it(m.Instance) sir(mid.SirFn) -> bool
+	ends 0
+	for block:ref in sir.blocks
+		match block.term.kind
+			mid.TermKind.Ret -> ends += 1
+			mid.TermKind.Unwound -> ends += 1
+			_ -> pass
+	if ends < 2
+		ret false
+	match (v.layout_of e:mut s it.to.signature.gives).pieces
+		some pieces -> ret pieces.len == 2
+		none -> ret false
 
 // Gives every variable its place; what comes back is how the parameters are declared.
 fn open_frame e(m.Emitter):mut s(p.Program):mut sir(mid.SirFn) -> str
@@ -140,20 +181,21 @@ fn statement e(m.Emitter):mut s(p.Program):mut stmt(mid.SirStmt)
 				ret unit
 			to v.place_address e:mut s:mut dest
 			assign e:mut s:mut to (v.mono e dest.type) value stmt.span
-		mid.StmtKind.Call dest callee typeArgs args_ isWhole
-			found m.callee_of e:mut s:mut callee (v.mono_all e typeArgs)
-			site open_call e:mut (node_of found) isWhole
+		mid.StmtKind.Call dest callee typeArgs args_ isWhole isTail
+			isSoft (v.can_leave e) or (e.code.isClean and isTail)
+			found m.callee_of e:mut s:mut callee (v.mono_all e typeArgs) isSoft
+			isFirm s.defs.hasGuard and !isSoft and (is_open found)
+			sites open_call e:mut (node_of found) isWhole isSoft isFirm
 			match (operation_of found)
 				some name -> intrinsics.emit e:mut s:mut name (types_of found) stmt
 				none -> calls.call e:mut s:mut found args_ dest stmt.span
-			close_call e:mut site
+			close_call e:mut sites
 		mid.StmtKind.Invoke dest callee args_ isWhole
-			node -1
-			if e.hasCuts
-				node = cuts.value_node e.cuts:mut (t.deref_type (v.type_of e callee))
-			site open_call e:mut node isWhole
+			node cuts.value_node e.cuts:mut (t.deref_type (v.type_of e callee))
+			isSoft v.can_leave e
+			sites open_call e:mut node isWhole isSoft (s.defs.hasGuard and !isSoft)
 			calls.invoke e:mut s:mut callee args_ dest
-			close_call e:mut site
+			close_call e:mut sites
 		mid.StmtKind.Drop place flag -> drop_place e:mut s:mut place flag
 		mid.StmtKind.Unwinding isOver
 			if isOver
@@ -173,6 +215,12 @@ fn types_of callee(m.Callee) -> list<t.Type>
 		m.Callee.Intrinsic _ types -> ret types clone
 		_ -> ret []
 
+// Whether nobody knows here what is called: it may be something that a trap cuts short.
+fn is_open callee(m.Callee) -> bool
+	match callee
+		m.Callee.Virtual _ _ _ -> ret true
+		_ -> ret false
+
 // What the search for cuts knows the callee by.
 fn node_of callee(m.Callee) -> int
 	match callee
@@ -180,30 +228,56 @@ fn node_of callee(m.Callee) -> int
 		m.Callee.Virtual _ node _ -> ret node
 		_ -> ret -1
 
-// A mark in front of a call that has to end before the task can be cancelled; its number, if there is one.
-fn open_call e(m.Emitter):mut node(int) isWhole(bool) -> option<int>
-	e.code.lastCall = none
-	if node < 0
-		ret none
-	e.code.lastCall = some node
-	if !isWhole
-		cuts.add_call e.cuts:mut e.code.to.node node
-		ret none
-	site cuts.add_site e.cuts:mut node
-	mark_line e:mut site (m.MarkKind.Whole 1)
-	ret some site
+// The marks around a call by their numbers, if there are any.
+struct:copy Sites
+	whole(option<int>)
+	firm(option<int>)
 
-fn close_call e(m.Emitter):mut site(option<int>)
-	match site
+// Marks in front of a call that has to end before the task can be cancelled, and of one in which a trap has to end the
+// program.
+fn open_call e(m.Emitter):mut node(int) isWhole(bool) isSoft(bool) isFirm(bool) -> Sites
+	sites Sites none none
+	e.code.lastCall = none
+	e.code.isLastSoft = isSoft
+	if node >= 0
+		cuts.add_step e.cuts:mut e.code.to.node node
+	if node < 0 or !e.hasCuts
+		ret sites
+	e.code.lastCall = some node
+	if isSoft
+		cuts.add_risk e.cuts:mut e.code.to.node node
+	if isWhole
+		site cuts.add_site e.cuts:mut node
+		mark_line e:mut site (m.MarkKind.Whole 1)
+		sites.whole = some site
+	else
+		cuts.add_call e.cuts:mut e.code.to.node node
+	if isFirm
+		site cuts.add_site e.cuts:mut node
+		mark_line e:mut site (m.MarkKind.Firm 1)
+		sites.firm = some site
+	ret sites
+
+fn close_call e(m.Emitter):mut sites(Sites)
+	match sites.firm
+		some at -> mark_line e:mut at (m.MarkKind.Firm -1)
+		none -> pass
+	match sites.whole
 		some at -> mark_line e:mut at (m.MarkKind.Whole -1)
 		none -> pass
+
+fn digit isSet(bool) -> int
+	if isSet
+		ret 1
+	ret 0
 
 // A line whose text is known at the end.
 fn mark_line e(m.Emitter):mut site(int) kind(m.MarkKind)
 	at e.code.lines.bytes
 	match kind
 		m.MarkKind.Whole by -> e.code.lines add "  ;whole {by} {site}"
-		m.MarkKind.Check to unwind -> e.code.lines add "  br label %b{to} ;check {site} b{unwind}"
+		m.MarkKind.Firm by -> e.code.lines add "  ;firm {by} {site}"
+		m.MarkKind.Check to unwind isWait isTrap -> e.code.lines add "  br label %b{to} ;check {site} b{unwind} {digit isWait}{digit isTrap}"
 	e.code.marks add (m.Mark at e.code.lines.bytes site kind)
 	e.code.lines add "\n"
 
@@ -250,7 +324,7 @@ fn assign e(m.Emitter):mut s(p.Program):mut dest(v.Address) type(t.Type):own val
 				put_closure e:mut dest code.symbol "null" "null"
 			else
 				data box_up e:mut s:mut env
-				put_closure e:mut dest code.symbol data (m.glue e:mut s:mut g.Glue.Release envType).symbol
+				put_closure e:mut dest code.symbol data (m.release_of e:mut s:mut envType)
 		mid.Rvalue.Dyn arg
 			data box_up e:mut s:mut arg
 			v.store e:mut "ptr" data dest
@@ -265,7 +339,11 @@ fn assign e(m.Emitter):mut s(p.Program):mut dest(v.Address) type(t.Type):own val
 // Whoever calls a value of this type may come to this code.
 fn can_be e(m.Emitter):mut type(t.Type) node(int)
 	if node >= 0
-		cuts.add_call e.cuts:mut (cuts.value_node e.cuts:mut type) node
+		from cuts.value_node e.cuts:mut type
+		cuts.add_step e.cuts:mut from node
+		if e.hasCuts
+			cuts.add_call e.cuts:mut from node
+			cuts.add_risk e.cuts:mut from node
 
 fn put_closure e(m.Emitter):mut dest(v.Address) code(str) env(str) release(str)
 	v.store e:mut "ptr" code dest
@@ -288,7 +366,16 @@ fn make e(m.Emitter):mut s(p.Program):mut dest(v.Address) type(t.Type) variant(i
 		lay.Tag.Niche offset empty
 			if variant == empty
 				v.store e:mut "ptr" "null" (v.further dest offset)
+			elif (t.is_adt type t.Lang.Result)
+				assume_full e:mut (v.further dest offset)
 		lay.Tag.None -> pass
+
+// Whoever has got an error asks first whether it is one: LLVM is told that it is, or it reckons with both answers.
+fn assume_full e(m.Emitter):mut address(v.Address)
+	m.declare e:mut "llvm.assume" "declare void @llvm.assume(i1)"
+	place v.load e:mut "ptr" address
+	isFull v.temp e:mut "icmp ne ptr {place}, null"
+	v.line e:mut "call void @llvm.assume(i1 {isFull})"
 
 fn compute e(m.Emitter):mut s(p.Program):mut value(mid.Rvalue) type(t.Type) span(diag.Span) -> str
 	match value
@@ -335,21 +422,34 @@ fn terminator e(m.Emitter):mut s(p.Program):mut term(mid.Term) isMain(bool)
 				arms add "{ll} {wide.show one.value}, label %b{one.to}"
 			found v.value_of e:mut s:mut value
 			v.line e:mut "switch {ll} {found}, label %b{otherwise} [{arms join " "}]"
-		mid.TermKind.Check to unwind
-			match e.code.lastCall
-				some node
-					site cuts.add_site e.cuts:mut node
-					mark_line e:mut site (m.MarkKind.Check to unwind)
-				none -> v.line e:mut "br label %b{to}"
+		mid.TermKind.Check to unwind isTrap
+			if e.code.hasTrapped
+				v.line e:mut "br label %b{unwind}"
+				ret unit
+			if !isTrap or e.code.isLastSoft
+				match e.code.lastCall
+					some node
+						site cuts.add_site e.cuts:mut node
+						mark_line e:mut site (m.MarkKind.Check to unwind !isTrap e.code.isLastSoft)
+						ret unit
+					none -> pass
+			v.line e:mut "br label %b{to}"
 		mid.TermKind.Unwound
+			if e.code.isMeeting
+				v.line e:mut "br label %end"
+				ret unit
 			type m.return_type (v.layout_of e:mut s (e.code.to.signature.gives clone))
 			if type == "void"
 				v.line e:mut "ret void"
 			else
 				v.line e:mut "ret {type} poison"
-		mid.TermKind.Trap reason -> v.trap e:mut s reason term.span
+		mid.TermKind.Trap reason _ -> v.trap e:mut s reason term.span
 		mid.TermKind.Unreachable -> v.line e:mut "unreachable"
-		mid.TermKind.Ret -> give_back e:mut s term.span isMain
+		mid.TermKind.Ret
+			if e.code.isMeeting
+				v.line e:mut "br label %end"
+				ret unit
+			give_back e:mut s term.span isMain
 
 fn give_back e(m.Emitter):mut s(p.Program) span(diag.Span) isMain(bool)
 	layout v.layout_of e:mut s (e.code.to.signature.gives clone)

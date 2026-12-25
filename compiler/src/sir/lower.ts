@@ -14,6 +14,7 @@ import {
   type Type,
   type TypeParam,
 } from "../sema/types.ts";
+import { movesNothing } from "./clean.ts";
 import { localPlace, pruneBlocks, tagType, type Block, type Operand, type Place, type Proj, type Rvalue, type SirFn, type SirStmt, type Term } from "./sir.ts";
 
 export type Source = {
@@ -33,10 +34,21 @@ export type Source = {
 export type Cancel = "leave" | "finish" | "never";
 
 // The library is written with raw memory, so only the functions that are marked for it are left in the middle.
-function cancelOf({ module, fn, cancel }: Source): Cancel {
+function cancelOf(source: Source): Cancel {
+  const { module, fn, cancel } = source;
   if (cancel) return cancel;
   if (module.isStd) return fn?.markers.has("cut") ? "leave" : "finish";
-  return fn?.owner?.kind === "impl" && fn.owner.impl.trait?.trait.lang === "drop" ? "finish" : "leave";
+  return isRelease(source) ? "finish" : "leave";
+}
+
+const isRelease = ({ fn }: Source): boolean => fn?.owner?.kind === "impl" && fn.owner.impl.trait?.trait.lang === "drop";
+
+// A number that does not fit, or a division by zero.
+function mayTrap(stmt: SirStmt): boolean {
+  if (stmt.kind !== "assign") return false;
+  const { value, dest } = stmt;
+  if (value.kind === "limit") return true;
+  return (value.kind === "negate" || (value.kind === "math" && !value.isProved)) && dest.type.kind !== "float";
 }
 
 // Translates the body of a function, of `main` or of a test.
@@ -81,6 +93,10 @@ class Lowerer {
   private lent: { place: Place; kept: Place; limit: Limit; span: Span }[] = [];
   // What a cancellation does here; while the frame is being released, nothing.
   private cancel: Cancel;
+  // Whether a trap may end less than the program here.
+  private canTrap: boolean;
+  // A statement of this block may trap, and what is to be released then has not changed since.
+  private isRisky = false;
 
   constructor(
     private readonly program: Program,
@@ -90,6 +106,9 @@ class Lowerer {
     const { name, module, typeParams, ret, span, fn } = source;
     this.sir = { name, module, typeParams, locals: [], paramCount: 0, blocks: [], span, ...(fn && { fn }), isClosure };
     this.cancel = program.hasTasks || program.canQuit ? cancelOf(source) : "never";
+    // The first function of the program has nobody above it, and a release is never left half-done.
+    this.canTrap = program.hasGuard && (isClosure || (source.cancel === undefined && !isRelease(source)));
+    if (this.canTrap && this.cancel === "leave") this.sir.isCut = true;
     this.newLocal(ret, span);
     this.current = this.newBlock();
     this.scopes.push({ entries: [], isStatement: true });
@@ -141,11 +160,31 @@ class Lowerer {
   }
 
   private push(stmt: SirStmt): void {
+    if (this.isRisky && !movesNothing(this.program, stmt)) this.splitRisky(stmt.span);
     this.block.stmts.push(stmt);
+    if (this.canTrap && mayTrap(stmt)) this.isRisky = true;
+  }
+
+  // From here on something else is to be released, so the traps so far need a way out of their own.
+  private splitRisky(span: Span): void {
+    const next = this.newBlock();
+    this.isRisky = false;
+    this.block.term = { kind: "check", to: next, unwind: this.unwinding(undefined, span), isTrap: true, span };
+    this.current = next;
+  }
+
+  // A `defer` begins to count here, or counts no longer: a trap before this place does not see that.
+  private splitHere(span: Span): void {
+    if (this.isRisky) this.splitRisky(span);
+  }
+
+  private trap(reason: string, span: Span, next?: number): void {
+    this.end({ kind: "trap", reason, span, ...(this.canTrap && { unwind: this.unwinding(undefined, span) }) }, next);
   }
 
   // Closes the block; what is lowered after a jump lands in a block that nothing leads to.
   private end(term: Term, next?: number): void {
+    this.splitHere(term.span);
     this.block.term = term;
     this.current = next ?? this.newBlock();
   }
@@ -183,8 +222,10 @@ class Lowerer {
           this.push({ kind: "dead", local: entry.id, span });
         } else if (entry) {
           // The cleanup sees what was there when it was registered.
+          this.splitHere(span);
           this.scopes = [...scopes.slice(0, at), { ...scope, entries: entries.slice(0, last) }];
           this.scoped(true, span, () => this.effect(entry.body));
+          this.splitHere(span);
         }
       }
     }
@@ -193,9 +234,10 @@ class Lowerer {
 
   // After a call: when the task has been cancelled during it, the function releases all it has and leaves too.
   private mayUnwind(dest: Place, span: Span): void {
-    if (this.cancel !== "leave") return;
+    const isCut = this.cancel === "leave";
+    if (!isCut && !this.canTrap) return;
     const next = this.newBlock();
-    this.end({ kind: "check", to: next, unwind: this.unwinding(dest, span), span }, next);
+    this.end({ kind: "check", to: next, unwind: this.unwinding(dest, span), span, ...(!isCut && { isTrap: true }) }, next);
   }
 
   // The call has not filled `dest`.
@@ -244,12 +286,12 @@ class Lowerer {
       return this.sideBlock([...stmts, { kind: "dead", local: entry.id, span }], to, span);
     }
     // The call that is being cut short has not given back yet what it was lent.
-    const { current, scopes, cancel, lent } = this;
+    const { current, scopes, cancel, canTrap, isRisky, lent } = this;
     const start = this.newBlock();
-    Object.assign(this, { current: start, scopes: below, cancel: "never", lent: [] });
+    Object.assign(this, { current: start, scopes: below, cancel: "never", canTrap: false, isRisky: false, lent: [] });
     this.scoped(true, span, () => this.effect(entry.body));
     this.goto(to, span);
-    Object.assign(this, { current, scopes, cancel, lent });
+    Object.assign(this, { current, scopes, cancel, canTrap, isRisky, lent });
     return start;
   }
 
@@ -418,10 +460,11 @@ class Lowerer {
         this.end({ kind: "ret", span });
         return;
       case "defer":
+        this.splitHere(span);
         this.scopes.findLast((scope) => !scope.isStatement)?.entries.push({ kind: "defer", body: hir.body });
         return;
       case "trap":
-        this.end({ kind: "trap", reason: hir.reason, span });
+        this.trap(hir.reason, span);
         return;
     }
   }
@@ -433,7 +476,10 @@ class Lowerer {
     else {
       this.push({ kind: "call", dest, fn, typeArgs, args, span, ...(this.cancel === "finish" && { isWhole: true }) });
       if ((fn.intrinsic === "_raise" || fn.intrinsic === "_quit") && this.cancel === "leave") this.goto(this.unwinding(undefined, span), span);
-      else if (!fn.extern && !fn.intrinsic) this.mayUnwind(dest, span);
+      else if (this.canTrap && (fn.intrinsic === "_trap" || fn.intrinsic === "_trap_at")) {
+        const nowhere = this.newBlock();
+        this.end({ kind: "check", to: nowhere, unwind: this.unwinding(undefined, span), isTrap: true, span }, nowhere);
+      } else if (!fn.extern && !fn.intrinsic) this.mayUnwind(dest, span);
     }
     this.takeBack();
     if (hir.type.kind === "never") this.end({ kind: "unreachable", span });
@@ -603,6 +649,7 @@ class Lowerer {
   // What is decided while the program is built: the other way is not even in it.
   private builtWith(intrinsic: string | undefined): boolean | undefined {
     if (intrinsic === "_has_tasks") return this.program.hasTasks;
+    if (intrinsic === "_has_guard") return this.program.hasGuard;
     return intrinsic === "_is_profiled" ? this.program.isProfiled : undefined;
   }
 
@@ -633,13 +680,15 @@ class Lowerer {
 
   private limit(hir: HirOf<"limit">, dest: Place): void {
     const { arg, limit, type, span } = hir;
-    if (!limit.values) {
+    if (!limit.values && type.kind !== "ref") {
       this.assign(dest, { kind: "limit", arg: this.operand(arg), limit }, span);
       return;
     }
     const value = this.newTemp(type, span);
     this.into(arg, value);
-    this.oneOf(type.kind === "ref" ? derefPlace(value, type.to) : value, limit, span);
+    const place = type.kind === "ref" ? derefPlace(value, type.to) : value;
+    if (limit.values) this.oneOf(place, limit, span);
+    else this.assign(this.newTemp(place.type, span), { kind: "limit", arg: { kind: "copy", place, type: place.type }, limit }, span);
     this.assign(dest, { kind: "use", arg: { kind: "move", place: value, type } }, span);
   }
 
@@ -647,7 +696,7 @@ class Lowerer {
   private oneOf(place: Place, limit: Limit, span: Span): void {
     const done = this.newBlock();
     for (const text of limit.values ?? []) this.testStr(place, text, done, span);
-    this.end({ kind: "trap", reason: `value out of ${showLimit(limit)}`, span }, done);
+    this.trap(`value out of ${showLimit(limit)}`, span, done);
   }
 
   // Goes to `yes` when the string at the place has this text, otherwise goes on.
@@ -727,7 +776,7 @@ class Lowerer {
   private enterOnce(flag: Place, span: Span): void {
     const [busy, free] = [this.newBlock(), this.newBlock()];
     this.end({ kind: "if", cond: { kind: "copy", place: flag, type: boolType }, then: busy, else: free, span }, busy);
-    this.end({ kind: "trap", reason: "a function that changes what it has captured is called again before it is done", span }, free);
+    this.trap("a function that changes what it has captured is called again before it is done", span, free);
     this.assign(flag, { kind: "use", arg: { kind: "const", value: true, type: boolType } }, span);
     this.scopes[0]?.entries.push({ kind: "unset", place: flag });
   }
@@ -789,7 +838,11 @@ class Lowerer {
       const made = this.sir.locals[whole.local];
       if (made && subject.kind === "move" && subject.place.kind === "local" && !subject.place.local.isHidden) made.stands = subject.place.local.name;
       this.into(subject, whole);
-    } else whole = this.place(subject);
+    } else {
+      whole = this.place(subject);
+      // A condition may change the index: every arm still looks at the element that was chosen first.
+      if (arms.some(({ guard }) => guard && hasEffects(guard))) whole = this.settled(whole, span);
+    }
     const join = this.newBlock();
     const jumps = this.jumpTable(arms, whole, join, dest);
     for (const arm of arms.slice(jumps)) {

@@ -8,6 +8,7 @@ use driver/elf_stub
 use driver/import_lib
 use driver/js_glue
 use driver/library as lib
+use driver/objects
 use driver/package
 use driver/paths
 use driver/tbd
@@ -15,6 +16,7 @@ use driver/temp
 use driver/toolchain
 use driver/trouble
 use llvm/output as made
+use llvm/split
 use system as sys
 
 // What a module of functions `:hot` takes from the program that it is for, and the file name of that.
@@ -27,9 +29,13 @@ struct:pub Options
 	isRelease(bool):pub
 	plugin(option<package.PluginInfo>):pub
 	borrowed(option<Borrowed>):pub
+	// How much text goes into a part of the program that a clang of its own compiles.
+	partBytes(int):pub
+	// Whether objects of earlier builds are taken, and new ones stay for the next.
+	isKept(bool):pub
 
 fn:pub plain_options system(sys.System) isRelease(bool) -> Options
-	ret Options (system clone) isRelease none none
+	ret Options (system clone) isRelease none none split.PART_BYTES true
 
 // ---- What a program takes from the system ----
 
@@ -38,20 +44,22 @@ fn runtime_imports family(sys.Family) -> list<tuple<str, str>>
 	match family
 		sys.Family.Windows
 			kernel "GetStdHandle GetConsoleMode WriteFile ExitProcess SetConsoleOutputCP GetConsoleOutputCP "
-			kernel add "AddVectoredExceptionHandler SetThreadStackGuarantee GetProcessHeap EncodePointer HeapAlloc HeapReAlloc HeapFree"
+			kernel add "AddVectoredExceptionHandler SetThreadStackGuarantee GetProcessHeap EncodePointer HeapAlloc HeapReAlloc HeapFree "
+			kernel add "TryAcquireSRWLockExclusive Sleep"
 			ret [("kernel32.dll", kernel), ("ntdll.dll", "memcpy memmove memset memcmp strlen wcslen")]
 		sys.Family.Linux
 			libc "__libc_start_main _exit write isatty fcntl open poll malloc realloc free sigaltstack sigaction signal kill raise fflush "
-			libc add "getauxval __errno_location mmap munmap memcpy memmove memset memcmp bcmp strlen"
+			libc add "getauxval getrlimit setrlimit access __errno_location mmap munmap memcpy memmove memset memcmp bcmp strlen"
 			ret [
 				("libc.so.6", libc),
 				("libpthread.so.0", "pthread_create pthread_detach pthread_attr_init pthread_attr_setdetachstate"),
 				("libdl.so.2", "dlopen dlsym"),
 			]
 		sys.Family.Macos
-			all "_exit write isatty fcntl open poll malloc realloc free sigaltstack sigaction signal kill raise fflush getentropy dlopen dlsym "
+			all "_exit write isatty fcntl open poll malloc realloc free sigaltstack sigaction signal kill raise fflush getentropy access dlopen dlsym "
 			all add "strlen __error _tlv_bootstrap clock_gettime_nsec_np pthread_create pthread_attr_init pthread_attr_setdetachstate "
-			all add "pthread_attr_setstacksize memcpy memmove memset memcmp bcmp bzero memset_pattern4 memset_pattern8 memset_pattern16"
+			all add "pthread_attr_setstacksize os_unfair_lock_trylock "
+			all add "memcpy memmove memset memcmp bcmp bzero memset_pattern4 memset_pattern8 memset_pattern16"
 			ret [("/usr/lib/libSystem.B.dylib", all)]
 		// A module names its imports itself.
 		sys.Family.Wasm -> ret []
@@ -116,48 +124,23 @@ fn:safe write_stub dir(str) library(str) names(set<str>) family(sys.Family) -> s
 			write_file:pass:safe path (tbd.make library sorted)
 	ret path
 
-fn clang_args output(made.Output) options(Options) source(str) object(str) -> list<str>
+// What clang is told besides the names of the files.
+fn clang_args output(made.Output) options(Options) -> list<str>
 	level "-O0"
 	if options.isRelease
 		level = "-O2"
 	line(list<str>) ["-c", "-Wno-override-module", "--target={options.system.triple}", level]
-	if options.system.family == sys.Family.Linux
-		// A program for Linux is loaded at an address that nobody can guess, and what it does not use is left out.
+	isLinux options.system.family == sys.Family.Linux
+	if isLinux
+		// A program for Linux is loaded at an address that nobody can guess.
 		if output.role == made.Role.Module
 			line add "-fPIC"
 		else
 			line add "-fPIE"
+	// The linker leaves out what is not used, function by function.
+	if isLinux or (options.system.family == sys.Family.Windows and options.isRelease)
 		line add ["-ffunction-sections", "-fdata-sections"]
-	line add [source clone, "-o", object clone]
 	ret line
-
-// The first clang that reads the text as it is written.
-WHOLE_CLANG:const 21
-
-// Two words that only help to optimize, for a clang that does not know them.
-fn older_text text(str) -> str
-	lines(list<str>) []
-	for one:own in text split "\n"
-		if one starts "  %"
-			lines add (one replace " = trunc nuw " " = trunc ")
-		elif one starts "declare " or one starts "define "
-			lines add (one replace "captures(none)" "nocapture")
-		else
-			lines add one:own
-	ret lines join "\n"
-
-fn compiled clang(str) child(proc.Child):mut line(list<str>) output(made.Output) source(str) -> result<unit, trouble.Trouble>
-	match toolchain.finish clang child:mut
-		ok _ -> ret ok unit
-		err why
-			match why
-				trouble.Trouble.Refused _ _ -> pass
-				_ -> ret err why:own
-			version toolchain.version_of:pass clang
-			if version == 0 or version >= WHOLE_CLANG
-				ret err why:own
-	trouble.kept:pass (write_file:safe source (older_text output.text))
-	ret toolchain.run clang line
 
 fn linker_args output(made.Output) family(sys.Family) isGnu(bool) out(str) -> list<str>
 	line(list<str>) []
@@ -168,7 +151,7 @@ fn linker_args output(made.Output) family(sys.Family) isGnu(bool) out(str) -> li
 				line add ["/dll", "/noentry"]
 			else
 				// As much stack as Linux gives: what is not deep enough for one system is not for the other.
-				line add ["/entry:syn_start", "/subsystem:console", "/stack:8388608"]
+				line add ["/entry:syn_start", "/subsystem:console", "/stack:67108864"]
 			if output.role != made.Role.Whole
 				line add "/noimplib"
 			// The same source gives the same file: no time in its header.
@@ -188,7 +171,7 @@ fn linker_args output(made.Output) family(sys.Family) isGnu(bool) out(str) -> li
 			line add ["--gc-sections", "--as-needed", "--hash-style=gnu", "-znow", "-zrelro", "-znoexecstack", "-o", out clone]
 		// The system starts only what is signed; a signature without a name is enough for that.
 		sys.Family.Macos
-			line add ["-arch", "arm64", "-platform_version", "macos", "13.0", "13.0", "-dead_strip", "--icf=all", "-adhoc_codesign", "-o", out clone]
+			line add ["-arch", "arm64", "-platform_version", "macos", "13.0", "13.0", "-dead_strip", "-stack_size", "4000000", "--icf=all", "-adhoc_codesign", "-o", out clone]
 		// The stack comes first in memory, so that its end is the end of memory and meets a trap there. The host puts the
 		// pointer back after an exception.
 		sys.Family.Wasm
@@ -202,16 +185,23 @@ fn:pub link library(lib.Library) output(made.Output) out(str) options(Options) -
 		ok folder -> ret link_in library output out options folder.path
 		err why -> ret err (trouble.failed why)
 
-// The same with a folder for the files on the way: they stay there.
+// Whether the linker has only failed to write the program, which may be running: then it names the file.
+fn is_closed why(trouble.Trouble) out(str) -> bool
+	match why
+		trouble.Trouble.Refused message _ -> ret message has out
+		_ -> ret true
+
+// The same with a folder for the files on the way: they stay there, all but the objects that are kept for the next build.
 fn:pub link_in library(lib.Library) output(made.Output) out(str) options(Options) dir(str) -> result<unit, trouble.Trouble>
 	system options.system clone
 	tools toolchain.find:pass system.family
-	source fs.join [dir clone, "program.ll"]
-	object fs.join [dir clone, "program.obj"]
-	trouble.kept:pass (write_file:safe source output.text)
-	line clang_args output options source object
-	clang toolchain.start:pass tools.clang line
-	inputs [object]
+	plan(option<split.Plan>) none
+	// Programs for WebAssembly are small.
+	if system.family != sys.Family.Wasm
+		plan = split.make_plan output.text options.isRelease options.partBytes
+	line clang_args output options
+	work objects.start:pass tools.clang line:own output.text plan:own dir options.isKept
+	stubs(list<str>) []
 	imports imports_of output system
 	match options.borrowed
 		some borrowed
@@ -219,15 +209,28 @@ fn:pub link_in library(lib.Library) output(made.Output) out(str) options(Options
 				imports set (borrowed.from clone) (set_of borrowed.names)
 		none -> pass
 	for name, names:ref in imports
-		inputs add (trouble.kept:pass (write_stub:safe dir name names system.family))
-	compiled:pass tools.clang clang:mut line output source
+		stubs add (trouble.kept:pass (write_stub:safe dir name names system.family))
+	inputs objects.finish:pass work:mut output.text
 	isPlugin system.name == "wasm-plugin"
 	linked trouble.kept:pass (fs.absolute:safe out)
 	if isPlugin
 		linked = fs.join [dir clone, "plugin.wasm"]
 	parts linker_args output system.family tools.isGnu linked
 	parts add inputs:own
-	toolchain.run:pass tools.linker parts
+	parts add stubs:own
+	linker toolchain.start:pass tools.linker parts
+	objects.weigh work:mut
+	match toolchain.finish tools.linker linker:mut
+		ok _ -> objects.keep work:mut
+		err why
+			if !(objects.has_taken work) or (is_closed why linked)
+				ret err why:own
+			// Another build may have removed an object just now, or something is wrong with one: it goes without them.
+			anew options clone
+			anew.isKept = false
+			link_in:pass library output out anew dir
+			objects.forget work
+			ret ok unit
 	match output.host
 		some host
 			if isPlugin

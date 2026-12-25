@@ -70,9 +70,11 @@ class Shapes {
     this.parts[at] = `${name} = ${make().join("; ")}`;
   }
 
-  fn({ name, params, ret, retLimit }: Fn): string {
+  fn({ name, params, ret, retLimit, origins }: Fn): string {
     const shown = params.map((param) => showParam(this.of(param.passed), param.limit));
-    return `${name}(${shown.join(", ")}) ${showParam(this.of(ret), retLimit)}`;
+    // The callers have been checked against what the result looks at.
+    const from = origins ? ` from ${origins.join(", ")}` : "";
+    return `${name}(${shown.join(", ")}) ${showParam(this.of(ret), retLimit)}${from}`;
   }
 }
 

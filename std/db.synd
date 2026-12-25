@@ -533,6 +533,8 @@ struct _DbSql
 	// be told to forget the settings and temporary tables of a connection.
 	pool(ptr<_DbPool>)
 	isStained(bool)
+	// An `Sql` and its transaction may be in two tasks: the second one waits until the first has read its answer to the end.
+	gate(mutex<unit>)
 
 struct:pub Sql
 	state(ptr<_DbSql>)
@@ -1076,6 +1078,7 @@ impl _DbSql
 			fail Error.IO "SQL: the database is already closed"
 
 	fn _shut self:mut
+		_held self.gate.lock
 		if !self.isOpen
 			ret
 		link _DbLink self.lite self.pg
@@ -1141,6 +1144,7 @@ impl _DbSql
 		if !(_is_null self.pool) and !(_db_is_plain query.text)
 			self.isStained = true
 
+	// Whoever calls this holds the gate.
 	fn:safe:cut _do self:mut query(SQLQuery):ref ns(int) -> int
 		self._alive:pass:safe
 		if !self._is_pg
@@ -1221,6 +1225,7 @@ fn _db_release_sql state(ptr<_DbSql>)
 	con.refs -= 1
 	if con.refs == 0
 		con._shut
+		_drop_at state
 		_free state 1
 
 // `path` is a file of SQLite, or `:memory:`, or an address `postgres://user:password@host:port/base`.
@@ -1229,7 +1234,7 @@ fn:pub:safe:cut open_sql path(str):ref -> Sql
 	ret _db_lent link (_null<_DbPool>)
 
 fn _db_lent link(_DbLink) pool(ptr<_DbPool>) -> Sql
-	ret Sql (_new (_DbSql link.lite link.pg true 0 1 0 pool false))
+	ret Sql (_new (_DbSql link.lite link.pg true 0 1 0 pool false (mutex.new unit)))
 
 // `until` is a moment, zero for as long as it takes.
 fn:safe:cut _db_open path(str):ref until(int) -> _DbLink
@@ -1367,6 +1372,7 @@ fn:safe _db_take<T:_Data, R:_DbRow> row(R):ref casts(list<_DbCast>):mut -> T
 // The query comes by its address: a `T` could hold references for all that the compiler knows, but it never does.
 fn:safe:cut _db_rows<T:_Data> state(ptr<_DbSql>) query(ptr<SQLQuery>) isOne(bool) -> list<T>
 	con _ref_mut state
+	_held con.gate.lock
 	con._alive:pass:safe
 	if con._is_pg
 		until net._net_until con.limitNs
@@ -1419,6 +1425,7 @@ impl Sql
 	// How many rows the statement has changed.
 	fn:pub:safe:cut exec self:mut query(SQLQuery):ref -> int
 		con _ref_mut self.state
+		_held con.gate.lock
 		ret con._do:pass query con.limitNs
 
 	fn:pub:safe:cut query<T:_Data> self:mut query(SQLQuery):ref -> list<T>
@@ -1441,6 +1448,7 @@ impl Sql
 
 	fn:pub:safe:cut begin self:mut -> Transaction
 		con _ref_mut self.state
+		_held con.gate.lock
 		con._alive:pass:safe
 		if con._in_transaction
 			fail Error.IO "SQL: a transaction is already under way"
@@ -1467,6 +1475,7 @@ impl Transaction
 	// the transaction back, and after an error in it there is nothing to commit any more.
 	fn:pub:safe:cut commit self:mut
 		con _ref_mut self.state
+		_held con.gate.lock
 		if con.isOpen and !self.isDone and con._is_pg
 			if (_ref con.pg)._is_lost
 				fail Error.IO "SQL: the connection is lost, and the transaction with it"
@@ -1479,8 +1488,11 @@ impl Transaction
 		self.isDone = true
 
 	fn:pub:safe:cut rollback self:mut
+		if self.isDone
+			ret
+		con _ref_mut self.state
+		_held con.gate.lock
 		if self._is_current
-			con _ref_mut self.state
 			con._run:pass "ROLLBACK" 10000000000
 		self.isDone = true
 

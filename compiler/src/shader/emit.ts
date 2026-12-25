@@ -178,6 +178,8 @@ export class FnWriter {
       case "both":
       case "either":
         return this.logic(hir);
+      case "if":
+        return this.choice(hir);
       case "convert":
         return this.convert(hir);
       case "limit":
@@ -216,6 +218,17 @@ export class FnWriter {
     if (lines.length === 0) return `(${first} ${isBoth ? "&&" : "||"} ${second})`;
     const name = this.fresh("is");
     this.lines.push(`bool ${name} = ${first};`, `if (${isBoth ? "" : "!"}${name})`, "{", ...lines, `${name} = ${second};`, "}");
+    return name;
+  }
+
+  // `?:` of HLSL works out both values when they are vectors, and one of them may do something.
+  private choice(hir: HirOf<"if">): string {
+    const { cond, then, else: other, type, span } = hir;
+    if (!other || type === unitType) return refuse(hir);
+    const test = this.value(cond);
+    const name = this.fresh("chosen");
+    const put = (value: Hir): string[] => this.inner(() => this.lines.push(`${name} = ${this.value(value)};`));
+    this.lines.push(`${this.types.nameOf(type, "the value", span)} ${name};`, `if (${test})`, "{", ...put(then), "}", "else", "{", ...put(other), "}");
     return name;
   }
 

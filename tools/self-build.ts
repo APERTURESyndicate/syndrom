@@ -1,6 +1,7 @@
 // The compiler in TypeScript builds the one in Syndrom, that one builds itself, and the result builds itself again.
 // All three have to be the same file, byte by byte:  bun tools/self-build.ts [--debug]
-import { mkdirSync, readFileSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { exe } from "./self-check.ts";
 
@@ -10,7 +11,10 @@ const mode = process.argv.includes("--debug") ? [] : ["--release"];
 
 function build(name: string, compiler: string[], out: string): string {
   const start = performance.now();
-  const child = Bun.spawnSync([...compiler, "build", "main.synd", ...mode, "--out", out], { cwd: join(root, "self") });
+  // Every one is compiled from the beginning: nothing comes from what an earlier build has kept.
+  const home = mkdtempSync(join(tmpdir(), "synd-home-"));
+  const child = Bun.spawnSync([...compiler, "build", "main.synd", ...mode, "--out", out], { cwd: join(root, "self"), env: { ...process.env, SYND_HOME: home } });
+  rmSync(home, { recursive: true, force: true });
   if (child.exitCode !== 0) {
     console.error(`${name}: exit ${child.exitCode}\n${child.stdout}${child.stderr}`);
     process.exit(1);

@@ -1,6 +1,7 @@
 import { dlopen } from "bun:ffi";
 import { afterAll, expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInHiddenConsole } from "./hidden-console.ts";
@@ -8,6 +9,7 @@ import { isWindows } from "./host.ts";
 import { removeFolder } from "./remove.ts";
 import { hasSpec, programs } from "./spec-examples.ts";
 import { command } from "./synd.ts";
+import { Tls13 } from "./tls13.ts";
 
 const folder = mkdtempSync(join(tmpdir(), "syndrom-server-"));
 const caseTimeoutMs = 60_000;
@@ -18,12 +20,12 @@ async function build(name: string, source: string): Promise<string> {
   const file = join(folder, `${name}.synd`);
   const exe = join(folder, `${name}.exe`);
   writeFileSync(file, source);
-  const run = Bun.spawn([...command, "build", file, "--out", exe], { stdout: "pipe", stderr: "pipe" });
+  const run = Bun.spawn([...command, "build", file, "--out", exe], { env: process.env, stdout: "pipe", stderr: "pipe" });
   expect([await new Response(run.stdout).text(), await new Response(run.stderr).text(), await run.exited]).toEqual(["", "", 0]);
   return exe;
 }
 
-async function reach(url: string, init?: RequestInit): Promise<Response> {
+async function reach(url: string, init?: BunFetchRequestInit): Promise<Response> {
   for (let left = 100; ; left--) {
     try {
       return await fetch(url, init);
@@ -104,6 +106,39 @@ test.skipIf(!isWindows)(
     await call(port, "I am here\n");
     await call(gate, "");
     expect([await next(), await new Response(run.stderr).text(), await run.exited]).toEqual(["I am here\n", "", 0]);
+  },
+  caseTimeoutMs,
+);
+
+test(
+  "messages of TLS with nothing in them neither hold the server up nor go on for ever",
+  async () => {
+    const certificates = readFileSync(join(import.meta.dir, "../conformance/std/https.synd"), "utf8").split("\n").filter((line) => /^(CHAIN|KEY):const /.test(line));
+    const lines = ["use std/net", "", ...certificates, "", "main", "\twho net.Identity.new:safe CHAIN KEY or (exit 1)", "\tserver port: 27826 identity: who timeout: 3_s", '\t\troute get "/"', '\t\t\tret "here"', ""];
+    const exe = await build("empty", lines.join("\n"));
+    const run = Bun.spawn([exe], { stdout: "pipe", stderr: "pipe" });
+    const ask = async (): Promise<string> => (await reach("https://localhost:27826/", { tls: { rejectUnauthorized: false }, keepalive: false })).text();
+    try {
+      expect(await ask()).toBe("here");
+      for (const make of [(peer: Tls13) => peer.update(), (peer: Tls13) => peer.nothing()]) {
+        const peer = await new Tls13(connect(27826, "127.0.0.1")).agree("localhost");
+        const from = performance.now();
+        const flood = async (): Promise<void> => {
+          while (!peer.isOver && performance.now() - from < 10_000) {
+            peer.socket.write(Buffer.concat(Array.from({ length: 2000 }, () => make(peer))));
+            await Bun.sleep(20);
+          }
+        };
+        const over = flood();
+        expect(await ask()).toBe("here");
+        await over;
+        expect(peer.isOver).toBe(true);
+      }
+      expect(await ask()).toBe("here");
+    } finally {
+      run.kill();
+      await run.exited;
+    }
   },
   caseTimeoutMs,
 );

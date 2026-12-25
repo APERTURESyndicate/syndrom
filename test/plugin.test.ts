@@ -9,7 +9,8 @@ import { moreParts } from "../compiler/src/driver/load.ts";
 import { zip } from "../compiler/src/driver/package.ts";
 import { hostSystem, systems } from "../compiler/src/system.ts";
 import { stdFiles } from "../std/index.ts";
-import { parseExpect } from "./expect.ts";
+import { parseExpect, saidByHost } from "./expect.ts";
+import { missingRun } from "./wasm-missing.ts";
 import { assemble, constant, f64, i32, i64, type ModuleParts, unsigned } from "./wasm-asm.ts";
 import { hasLinux, isLinux, linuxPath, readLines, runScript } from "./wsl.ts";
 import { buildExe, buildTests, command, testFile } from "./synd.ts";
@@ -25,7 +26,7 @@ const only = process.env.SYNDROM_TEST_ONLY;
 const explain = (error: unknown): string => (error instanceof DiagError ? error.diags.map(renderDiag).join("\n") : String(error));
 
 async function run(cmd: string[], cwd: string): Promise<{ exit: number; stdout: string; stderr: string }> {
-  const child = Bun.spawn(cmd, { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 60_000 });
+  const child = Bun.spawn(cmd, { cwd, env: process.env, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 60_000 });
   const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   return { exit, stdout, stderr };
 }
@@ -151,7 +152,8 @@ test(
         }
         const wanted = parseExpect(readLines(join(folder, `${name}.expect`)));
         const said = await run([probes.release, made], root);
-        const isSaid = wanted.stderr === undefined ? said.stderr === "" : said.stderr.replaceAll("\r\n", "\n").startsWith(wanted.stderr);
+        const reason = saidByHost(wanted.stderr);
+        const isSaid = reason === undefined ? said.stderr === "" : said.stderr.replaceAll("\r\n", "\n").startsWith(reason);
         if (said.exit === wanted.exit && said.stdout === wanted.stdout && isSaid) continue;
         wrong.push(`${name}: exit ${said.exit}\n${said.stdout.slice(-1000)}\n${said.stderr.slice(0, 1000)}`);
       }
@@ -160,9 +162,7 @@ test(
     process.chdir(work);
     expect(wrong).toEqual([]);
     if (only === undefined) {
-      expect(missing.sort()).toEqual(
-        "any-format atomic atomic-assign audio-limit blocks-between-threads chan-send-recv closure-again-task every every-task exit-tasks fs-watch-gone guard-cut json-after-zip limit-cut limit-text-cut mutex select-fair sql-marker task-arguments task-await task-cancel-defer task-deadlock task-failed task-give task-parallel tasks-in-task temporary-task ui-covered ui-same-key ui-spec".split(" "),
-      );
+      expect(missing.sort()).toEqual(missingRun);
     }
   },
   600_000,

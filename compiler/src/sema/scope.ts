@@ -136,8 +136,11 @@ export class Names {
     const def = this.typeDef(expr.path, scope.module);
     if (def?.kind === "adt") {
       const { adt } = def;
-      this.expectArgs(expr, adt.params.length);
+      // `result<int>`: the error is almost always the one of the library.
+      const own = adt.lang === "result" && expr.args.length === 1 ? this.prelude.get("Error") : undefined;
+      if (!own) this.expectArgs(expr, adt.params.length);
       const args = expr.args.map((arg) => this.typeArg(arg, scope));
+      if (own?.kind === "adt") args.push(adtOf(own.adt, []));
       return adtOf(adt, args);
     }
     if (def?.kind === "alias") {
@@ -229,9 +232,9 @@ export class Names {
   private expectArgs(expr: ast.TypeExpr & { kind: "name" }, count: number, what = "a type"): void {
     if (expr.args.length === count) return;
     const name = expr.path.at(-1)?.name ?? "";
-    const samples: Record<string, string> = { array: "array<int, 3>", map: "map<str, int>", result: "result<int, Error>" };
+    const samples: Record<string, string> = { array: "array<int, 3>", map: "map<str, int>", result: "result<int>" };
     const sample = samples[name] ?? (count === 1 ? `${name}<int>` : "");
-    const wants = count === 0 ? "takes no parameters" : `the number of parameters expected is ${count}, not ${expr.args.length}${sample && `, for example ${sample}`}`;
+    const wants = count === 0 ? "takes no parameters" : `the number of parameters expected is ${name === "result" ? "1 or 2" : count}, not ${expr.args.length}${sample && `, for example ${sample}`}`;
     fail("E2101", expr.span, `${what} \`${name}\` ${wants}`);
   }
 }

@@ -539,6 +539,12 @@ describe("the whole file", () => {
     await client.stop();
   }, caseTimeoutMs);
 
+  test("formatting: a settings file with Windows line ends and comments keeps them", async () => {
+    const { client, uri } = await opened("project\r\n  # the name\r\n  name  two\r\n", "extra.synx");
+    expect(await client.ask<unknown[]>("textDocument/formatting", { textDocument: { uri }, options: { tabSize: 2, insertSpaces: true } })).toEqual([]);
+    await client.stop();
+  }, caseTimeoutMs);
+
   test("semanticTokens: every name by its kind", async () => {
     const { client, uri } = await opened(SAMPLE);
     const { data } = await client.ask<{ data: number[] }>("textDocument/semanticTokens/full", { textDocument: { uri } });

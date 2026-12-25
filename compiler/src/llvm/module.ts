@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Span } from "../diag.ts";
 import type { StaticData } from "../interp/static.ts";
 import { fail } from "../parse/cursor.ts";
@@ -10,6 +11,7 @@ import {
   type Type,
   type TypeOf,
 } from "../sema/types.ts";
+import { findClean } from "../sir/clean.ts";
 import { describeExport, makeExport, type Exported } from "../sir/export.ts";
 import { makeGlue, makeShim, type Glue } from "../sir/glue.ts";
 import { resolveCall } from "../sir/resolve.ts";
@@ -17,6 +19,7 @@ import type { SirStore } from "../sir/store.ts";
 import type { SirFn } from "../sir/sir.ts";
 import type { System } from "../system.ts";
 import { Cuts } from "./cuts.ts";
+import { Deep } from "./deep.ts";
 import { emitFn, returnType } from "./fn.ts";
 import { hash64, hotFns, hotName, hotShape } from "./hot.ts";
 import { Layouts } from "./layout.ts";
@@ -39,7 +42,8 @@ export type Callee =
   | { kind: "com"; slot: number; signature: Signature }
   | { kind: "intrinsic"; name: string; typeArgs: Type[]; signature: Signature };
 
-type Instance = { sir: SirFn; typeArgs: Type[]; symbol: string; signature: Signature };
+// `home` is the module that the code belongs to: its own, or that of whoever has asked for this version of it first.
+type Instance = { sir: SirFn; typeArgs: Type[]; symbol: string; signature: Signature; isSoft: boolean; home: string };
 
 // What JavaScript sees of a WebAssembly program.
 export type Host = { functions: Exported[]; hasMain: boolean };
@@ -54,32 +58,38 @@ export class ModuleEmitter {
   readonly layouts = new Layouts();
   // Nothing in a program without tasks.
   readonly cuts: Cuts | undefined;
+  readonly deep = new Deep();
   // Names of foreign functions by library.
   readonly imports = new Map<string, Set<string>>();
   private readonly symbols = new Map<string, string>();
   private readonly queue: Instance[] = [];
   private readonly constants: string[] = [];
+  private readonly constantNames = new Set<string>();
   private readonly texts = new Map<string, string>();
-  private readonly places = new Map<string, string>();
+  private readonly strs = new Map<string, string>();
   private readonly tables = new Map<string, string>();
   private readonly statics = new Map<StaticData, string>();
   private readonly declarations = new Map<string, string>();
   private readonly closureIds = new Map<SirFn, number>();
   private readonly parts: string[] = [];
+  // Whose code a part is, and what the end of the program calls it when the stack is over.
+  private readonly owners = new Map<number, { symbol: string; title: string }>();
+  private readonly titles = new Map<string, string>();
   // Libraries that need not be there, by the functions that are taken from them.
   private readonly late = new Map<string, string>();
   private readonly known: Set<string>;
   private host: Host | undefined;
   // The functions `:hot` by their number in the table, as long as calls go through it.
   private readonly slots = new Map<Fn, number>();
-  private symbolCount = 0;
-  // Goes on when `tables` starts anew.
-  private tableCount = 0;
+  // How many functions have each name. The number of a function does not depend on what the rest of the program is.
+  private readonly given = new Map<string, number>();
+  // Of the function that is being written.
+  private home = "";
   private hot: Hot | undefined;
 
   constructor(
     readonly program: Program,
-    private readonly store: SirStore,
+    readonly store: SirStore,
     readonly system: System,
     // The functions that the runtime already defines or declares.
     private readonly runtime: string,
@@ -90,8 +100,13 @@ export class ModuleEmitter {
   }
 
   emitEntry(sir: SirFn, symbol: string): void {
-    this.queue.push({ sir, typeArgs: [], symbol, signature: this.signatureOf(sir, []) });
+    this.ask(sir, [], symbol, this.signatureOf(sir, []));
     this.drain();
+  }
+
+  private ask(sir: SirFn, typeArgs: Type[], symbol: string, signature: Signature, isSoft = false): void {
+    const isOwn = this.home === "" || (sir.fn !== undefined && typeArgs.length === 0);
+    this.queue.push({ sir, typeArgs, symbol, signature, isSoft, home: isOwn ? sir.module.path : this.home });
   }
 
   // A function of the library that the runtime calls by a name of its own.
@@ -127,7 +142,7 @@ export class ModuleEmitter {
     for (const fn of fns) {
       const sir = makeExport(this.program, fn);
       const target = { kind: "symbol" as const, symbol: this.newSymbol(`export ${fn.name}`, `${fn.name}.export`, []), signature: this.signatureOf(sir, []) };
-      this.queue.push({ sir, typeArgs: [], symbol: target.symbol, signature: target.signature });
+      this.ask(sir, [], target.symbol, target.signature);
       open(fn.name, target);
     }
     this.drain();
@@ -142,7 +157,8 @@ export class ModuleEmitter {
   // The functions `:hot` with all that they call, and the table of them. Inside they call each other directly: whoever
   // has come in from outside stays in one version to the end.
   emitHot(role: HotRole, build: bigint): void {
-    const rest = [...this.parts, ...this.constants.filter((line) => !line.startsWith("@at"))].join("\n");
+    // The places in the source move with every line.
+    const rest = [...this.parts, ...this.constants.filter((line) => !line.startsWith('@"at '))].join("\n").replace(/@"at [^"]*"/g, "@at");
     this.hot = { role, rest };
     this.slots.clear();
     this.symbols.clear();
@@ -197,7 +213,7 @@ export class ModuleEmitter {
     const isTried = tests.some((test) => test.isTried);
     const more = isTried ? this.instance(this.program.stdFn("std/core/_tries", "_try_more"), []).symbol : "";
     const cases = tests.map(({ sir, isTried }, at) => {
-      this.queue.push({ sir, typeArgs: [], symbol: `@test.${at}`, signature: this.signatureOf(sir, []) });
+      this.ask(sir, [], `@test.${at}`, this.signatureOf(sir, []));
       if (!isTried) return `t${at}:\n  call void @test.${at}()\n  ret i64 0`;
       return `t${at}:\n  call void @test.${at}()\n  %more${at} = call i1 ${more}()\n  br i1 %more${at}, label %t${at}, label %none`;
     });
@@ -210,25 +226,51 @@ export class ModuleEmitter {
 
   private drain(): void {
     for (let next = this.queue.shift(); next; next = this.queue.shift()) {
-      this.parts.push(emitFn(this, next.sir, next.typeArgs, next.symbol, next.signature));
+      const { sir, symbol } = next;
+      const place = sir.span.line > 0 ? ` at ${showPlace(sir.span)}` : "";
+      this.owners.set(this.parts.length, { symbol, title: `${this.titles.get(symbol) ?? sir.name}${place}` });
+      this.home = next.home;
+      this.parts.push(`;home ${escapeText(next.home)}\n${emitFn(this, sir, next.typeArgs, symbol, next.signature, next.isSoft)}`);
     }
+    this.home = "";
   }
 
   finish(): Output {
-    const head = `target triple = "${this.system.triple}"`;
+    // Otherwise the object would hold the name of the file with the text, and a part that has got another number would differ.
+    const head = `target triple = "${this.system.triple}"\nsource_filename = "program"`;
     const kinds = ["nounwind", "nounwind inlinehint", "nounwind cold noinline"];
     // Endless recursion ends in a trap with --release as well, not in an endless loop.
     const common = `"disable-tail-calls"="true" ${this.system.attributes}`;
     const attributes = kinds.map((kind, at) => `attributes #${at} = { ${kind} ${common} }`).join("\n");
+    const { runtime, parts } = this.markDeep(this.cuts?.apply(this.parts) ?? this.parts);
     const all = [
       head,
-      this.runtime,
+      runtime,
       [...this.declarations.values()].join("\n"),
       this.constants.join("\n"),
-      ...(this.cuts?.apply(this.parts) ?? this.parts),
+      ...parts,
       attributes,
     ];
     return { ll: `${all.join("\n\n")}\n`, imports: this.imports, ...(this.host && { host: this.host }), ...(this.hot && { hot: this.hot }) };
+  }
+
+  // Functions that can use up the stack lie together, each behind a mark and the hash of its name in the table: see
+  // runtime/deep.ll. A program without them has nothing of that, nor has one that is replaced while it runs.
+  private markDeep(parts: string[]): { runtime: string; parts: string[] } {
+    const { deepSection } = this.system;
+    const isDeep = this.deep.settle();
+    const rows = new Map<string, string>();
+    const marked = parts.map((part, at) => {
+      const owner = this.owners.get(at);
+      if (!deepSection || this.hot || !owner || !isDeep(owner.symbol)) return part;
+      const { title } = owner;
+      const number = hash64(title);
+      rows.set(title, `{ i64, ptr } { i64 ${number}, ptr ${this.namedConstant(`@"deep ${escapeText(title)}"`, sizedText(title))} }`);
+      return part.replace(" {\n", ` section "${deepSection}" prefix <{ i64, i64 }> <{ i64 ${deepMark}, i64 ${number} }> {\n`);
+    });
+    if (rows.size === 0) return { runtime: this.runtime.split("\n").filter((line) => !line.startsWith(";deep")).join("\n"), parts };
+    this.constants.push(`@syn_deep_names = private constant [${rows.size + 1} x { i64, ptr }] [${[...rows.values(), "{ i64, ptr } zeroinitializer"].join(", ")}]`);
+    return { runtime: this.runtime.replace(/^;deep/gm, ""), parts: marked };
   }
 
   signatureOf(sir: SirFn, typeArgs: Type[]): Signature {
@@ -249,8 +291,8 @@ export class ModuleEmitter {
     };
   }
 
-  // Finds what a call means once the types are known.
-  calleeOf(fn: Fn, typeArgs: Type[]): Callee {
+  // Finds what a call means once the types are known. `isSoft`: the caller may be cut short by a trap in it.
+  calleeOf(fn: Fn, typeArgs: Type[], isSoft = false): Callee {
     const found = resolveCall(this.program, fn, typeArgs);
     switch (found.kind) {
       case "intrinsic":
@@ -260,7 +302,7 @@ export class ModuleEmitter {
         this.importFn(fn);
         return { kind: "symbol", symbol: this.foreignSymbol(fn), signature: this.signatureOfFn(fn, typeArgs) };
       case "fn":
-        return this.instance(found.fn, found.typeArgs);
+        return this.instance(found.fn, found.typeArgs, isSoft);
       case "virtual":
         return { kind: "virtual", index: found.index, key: tableKey(fn), signature: this.signatureOfFn(fn, typeArgs) };
       case "glue":
@@ -277,23 +319,41 @@ export class ModuleEmitter {
     return this.system.family === "wasm" && library !== "runtime" ? `@"${escapeText(`${library}.${name}`)}"` : `@${name}`;
   }
 
-  private instance(fn: Fn, typeArgs: Type[]): Callee & { kind: "symbol" } {
+  // By blocks, whether a trap may leave the function where they begin; nothing when it may do that anywhere.
+  cleanOf(sir: SirFn): boolean[] | undefined {
+    if (!this.clean.has(sir)) this.clean.set(sir, findClean(this.program, sir));
+    return this.clean.get(sir);
+  }
+
+  private readonly clean = new Map<SirFn, boolean[] | undefined>();
+
+  // Whether there is a place in the function that a trap may leave.
+  private canBeSoft(sir: SirFn): boolean {
+    const clean = this.cleanOf(sir);
+    return sir.blocks.some(({ term }, at) => (term.kind === "check" || (term.kind === "trap" && term.unwind !== undefined)) && (clean?.[at] ?? true));
+  }
+
+  private instance(fn: Fn, typeArgs: Type[], wantsSoft = false): Callee & { kind: "symbol" } {
     const signature = this.signatureOfFn(fn, typeArgs);
     const slot = this.slots.get(fn);
     if (slot !== undefined) return { kind: "symbol", symbol: this.slotOf(fn, slot), signature };
-    const key = `${fn.id}<${typeArgs.map((type) => type.key).join(",")}>`;
+    const isSoft = wantsSoft && this.canBeSoft(this.store.of(fn));
+    const key = `${isSoft ? "soft " : ""}${fn.id}<${typeArgs.map((type) => type.key).join(",")}>`;
     const known = this.symbols.get(key);
     if (known) return { kind: "symbol", symbol: known, signature };
     const owner = fn.owner?.kind === "impl" ? `${showType(fn.owner.impl.self)}.` : "";
     const symbol = this.newSymbol(key, `${owner}${fn.name}`, typeArgs);
-    this.queue.push({ sir: this.store.of(fn), typeArgs, symbol, signature });
+    this.ask(this.store.of(fn), typeArgs, symbol, signature, isSoft);
     return { kind: "symbol", symbol, signature };
   }
 
   private newSymbol(key: string, name: string, typeArgs: Type[]): string {
-    const args = typeArgs.length > 0 ? `<${typeArgs.map(showType).join(", ")}>` : "";
-    const symbol = `@"${escapeText(`${name}${args}#${this.symbolCount++}`)}"`;
+    const whole = `${name}${typeArgs.length > 0 ? `<${typeArgs.map(showType).join(", ")}>` : ""}`;
+    const count = this.given.get(whole) ?? 0;
+    this.given.set(whole, count + 1);
+    const symbol = `@"${escapeText(`${whole}#${count}`)}"`;
     this.symbols.set(key, symbol);
+    this.titles.set(symbol, whole);
     return symbol;
   }
 
@@ -305,11 +365,18 @@ export class ModuleEmitter {
     const signature = sir ? this.signatureOf(sir, []) : this.glueSignatures.get(key);
     if (!signature) throw new Error("emit: a lost signature");
     this.glueSignatures.set(key, signature);
-    if (sir) this.queue.push({ sir, typeArgs: [], symbol, signature });
+    if (sir) this.ask(sir, [], symbol, signature);
     return { kind: "symbol", symbol, signature };
   }
 
   private readonly glueSignatures = new Map<string, Signature>();
+
+  // For a value that forgets its type: whoever releases it finds the code by its address.
+  releaseOf(type: Type): string {
+    const { symbol } = this.glue("release", type);
+    this.deep.link(releaseKey, symbol);
+    return symbol;
+  }
 
   closure(sir: SirFn, typeArgs: Type[]): string {
     const id = this.closureIds.get(sir) ?? this.closureIds.size;
@@ -318,7 +385,7 @@ export class ModuleEmitter {
     const known = this.symbols.get(key);
     if (known) return known;
     const symbol = this.newSymbol(key, sir.name, typeArgs);
-    this.queue.push({ sir, typeArgs, symbol, signature: this.signatureOf(sir, typeArgs) });
+    this.ask(sir, typeArgs, symbol, this.signatureOf(sir, typeArgs), this.program.hasGuard);
     return symbol;
   }
 
@@ -330,8 +397,20 @@ export class ModuleEmitter {
     if (known) return known;
     const symbol = this.newSymbol(key, `${fn.name}.value`, typeArgs);
     const sir = makeShim(this.program, fn, typeArgs, type.params, type.ret, span);
-    this.queue.push({ sir, typeArgs: [], symbol, signature: this.signatureOf(sir, []) });
+    this.ask(sir, [], symbol, this.signatureOf(sir, []), this.program.hasGuard);
     return symbol;
+  }
+
+  // A constant is named by what it holds: a function is written the same way whatever else is in the program.
+  private constant(kind: string, value: string): string {
+    const name = `@${kind}.${createHash("sha256").update(value).digest("hex").slice(0, 32)}`;
+    return this.namedConstant(name, value);
+  }
+
+  private namedConstant(name: string, value: string): string {
+    if (!this.constantNames.has(name)) this.constants.push(`${name} = private unnamed_addr constant ${value}`);
+    this.constantNames.add(name);
+    return name;
   }
 
   // The operations of a type behind `dyn<Trait>`: its release first, then those of the contract.
@@ -339,18 +418,20 @@ export class ModuleEmitter {
     const key = `${type.key}:${wanted.key}`;
     const known = this.tables.get(key);
     if (known) return known;
-    const name = `@table${this.tableCount++}`;
-    this.tables.set(key, name);
-    const entries = [this.glue("release", type).symbol];
+    const entries = [this.releaseOf(type)];
     for (const method of wanted.trait.methods.values()) {
-      const callee = this.calleeOf(method, [type, ...wanted.args]);
+      const callee = this.calleeOf(method, [type, ...wanted.args], this.program.hasGuard);
       entries.push(callee.kind === "symbol" ? callee.symbol : "null");
-      if (callee.kind === "symbol") this.cuts?.addCall(tableKey(method), callee.symbol);
+      if (callee.kind !== "symbol") continue;
+      this.deep.link(tableKey(method), callee.symbol);
+      this.cuts?.addCall(tableKey(method), callee.symbol);
+      this.cuts?.addRisk(tableKey(method), callee.symbol);
     }
     const slots = entries.map((entry) => this.slot(entry));
     const types = slots.map((slot) => slot.type).join(", ");
     const items = slots.map((slot) => `${slot.type} ${slot.value}`).join(", ");
-    this.constants.push(`${name} = private unnamed_addr constant <{ ${types} }> <{ ${items} }>, align 8`);
+    const name = this.constant("table", `<{ ${types} }> <{ ${items} }>, align 8`);
+    this.tables.set(key, name);
     return name;
   }
 
@@ -368,23 +449,19 @@ export class ModuleEmitter {
   text(text: string): string {
     const known = this.texts.get(text);
     if (known) return known;
-    const name = `@text${this.texts.size}`;
+    const name = this.constant("text", bytesIn(text.length > 0 ? text : "\0"));
     this.texts.set(text, name);
-    this.constants.push(`${name} = private unnamed_addr constant ${bytesIn(text.length > 0 ? text : "\0")}`);
     return name;
   }
 
   // A whole `str` that lies in the program.
   str(text: string): string {
-    const bytes = this.text(text);
-    const key = `str:${text}`;
-    const known = this.places.get(key);
+    const known = this.strs.get(text);
     if (known) return known;
-    const name = `@str${this.places.size}`;
-    this.places.set(key, name);
     const { size } = this.layouts.of(this.program.langType("str"));
     if (size !== 24) throw new Error("emit: str is not a pointer and two numbers");
-    this.constants.push(`${name} = private unnamed_addr constant { ptr, i64, i64 } { ptr ${bytes}, i64 ${byteLength(text)}, i64 0 }`);
+    const name = this.constant("str", `{ ptr, i64, i64 } { ptr ${this.text(text)}, i64 ${byteLength(text)}, i64 0 }`);
+    this.strs.set(text, name);
     return name;
   }
 
@@ -392,8 +469,6 @@ export class ModuleEmitter {
   static(data: StaticData): string {
     const known = this.statics.get(data);
     if (known) return known;
-    const name = `@static${this.statics.size}`;
-    this.statics.set(data, name);
     const parts: { type: string; value: string }[] = [];
     let from = 0;
     const plain = (to: number): void => {
@@ -410,19 +485,15 @@ export class ModuleEmitter {
     plain(data.bytes.length);
     const type = `<{ ${parts.map((part) => part.type).join(", ")} }>`;
     const value = `<{ ${parts.map((part) => `${part.type} ${part.value}`).join(", ")} }>`;
-    this.constants.push(`${name} = private unnamed_addr constant ${type} ${value}, align ${data.align}`);
+    const name = this.constant("static", `${type} ${value}, align ${data.align}`);
+    this.statics.set(data, name);
     return name;
   }
 
   // `file:line:col` with its length in front, for the messages of traps.
   location(span: Span): string {
-    const text = `${span.file}:${span.line}:${span.col}`;
-    const known = this.places.get(text);
-    if (known) return known;
-    const name = `@at${this.places.size}`;
-    this.places.set(text, name);
-    this.constants.push(`${name} = private unnamed_addr constant { i64, ${arrayType(text)} } { i64 ${byteLength(text)}, ${bytesIn(text)} }`);
-    return name;
+    const text = showPlace(span);
+    return this.namedConstant(`@"at ${escapeText(text)}"`, sizedText(text));
   }
 
   declare(name: string, line: string): void {
@@ -489,6 +560,13 @@ export class ModuleEmitter {
 }
 
 const tableKey = (method: Fn): string => `dyn ${method.id}`;
+export const releaseKey = "release";
+
+// In front of every function that can use up the stack; no code has these bytes by chance. The same in runtime/deep.ll.
+const deepMark = "7381234906521773099";
+
+const showPlace = ({ file, line, col }: Span): string => `${file}:${line}:${col}`;
+const sizedText = (text: string): string => `{ i64, ${arrayType(text)} } { i64 ${byteLength(text)}, ${bytesIn(text)} }`;
 
 export function byteLength(text: string): number {
   return Buffer.byteLength(text, "utf8");

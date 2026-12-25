@@ -11,3 +11,6 @@ export function parseExpect(text: string): Expectation {
   const stderr = rest[0]?.startsWith("stderr: ") ? rest.shift()?.slice("stderr: ".length) : undefined;
   return { exit: Number(exit), ...(stderr === undefined ? {} : { stderr }), stdout: rest.join("\n") };
 }
+
+// In WebAssembly the host ends the program at the end of the stack, and it does not tell in which function.
+export const saidByHost = (stderr: string | undefined): string | undefined => stderr?.replace(/^(trap: stack overflow) in .*/, "$1");

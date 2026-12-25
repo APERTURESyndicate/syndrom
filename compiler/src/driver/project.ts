@@ -5,7 +5,7 @@ import type { SynxObject, SynxValue } from "@aperturesyndicate/synx-format";
 import { packageFolder } from "../packages/home.ts";
 import { isIntegrity, isPackageName, parseNeed, showNeed, whyNoAlias, type Fixed, type Need } from "../packages/spec.ts";
 import { isHere } from "../packages/store.ts";
-import { isInRange, parseVersion } from "../packages/version.ts";
+import { isInRange, isKnownLanguage, ownVersion, parseVersion } from "../packages/version.ts";
 import { rights } from "../rights.ts";
 import { findSystem, type System } from "../system.ts";
 import { clean, PlainError } from "../voice.ts";
@@ -43,7 +43,6 @@ export type Project = Omit<Manifest, "deps"> & {
 
 export const manifestName = "project.synx";
 export const lockName = "synd.lock.synx";
-export const languageVersion = "1.0";
 
 export class ProjectError extends PlainError {}
 
@@ -90,7 +89,7 @@ class Reader {
     const said = this.text(project.language, "project.language") ?? "";
     // `language 1.0` without quotes is the number 1 for SYNX.
     const language = said === "1" ? "1.0" : said;
-    if (language !== "" && language !== languageVersion) this.refuse(`the project is written in Syndrom ${language}, but this compiler knows ${languageVersion}`);
+    if (language !== "" && !isKnownLanguage(language)) this.refuse(`the project is written in Syndrom ${language}, but this compiler is ${ownVersion}`);
     const isHot = project.hot_reload ?? false;
     if (typeof isHot !== "boolean") this.refuse("project.hot_reload is true or false");
     // For the registry; here only their form is looked at.
@@ -194,10 +193,18 @@ class Reader {
 // SYNX keeps the last of two equal keys, so the first line of a manifest would be lost without a word.
 function repeatedKey(text: string): string | undefined {
   const open: { indent: number; keys: Set<string> }[] = [];
+  // The lines under `key |` are a text, and `###` stands on both sides of a comment.
+  let textUnder: number | undefined;
+  let isComment = false;
   for (const line of text.split("\n")) {
     const body = line.trim();
-    if (body === "" || body.startsWith("#") || body.startsWith("//") || body.startsWith("!")) continue;
+    if (body === "") continue;
     const indent = line.length - line.trimStart().length;
+    if (textUnder !== undefined && indent > textUnder) continue;
+    textUnder = undefined;
+    if (body === "###") isComment = !isComment;
+    if (isComment || body.startsWith("#") || body.startsWith("//") || body.startsWith("!")) continue;
+    if (/^\S+\s+\|\+?$/.test(body)) textUnder = indent;
     while ((open.at(-1)?.indent ?? -1) > indent) open.pop();
     if (body.startsWith("-")) continue;
     if (open.at(-1)?.indent !== indent) open.push({ indent, keys: new Set() });

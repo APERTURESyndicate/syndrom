@@ -1,4 +1,5 @@
 // `match`: what its patterns mean and which names they give; `coverage` says whether they are all there.
+use std/mem
 use diag
 use table
 use wide
@@ -34,6 +35,8 @@ struct Subject
 	mode(Mode)
 
 // What the branches have to give. The first one that gives a value decides for the others.
+CHOICE:const "a value of `if`"
+
 struct Wanted
 	isValue(bool)
 	type(option<t.Type>)
@@ -106,13 +109,78 @@ fn:pub match_value s(p.Program):mut it(shared<ast.Expr>) token(int) want(option<
 
 fn rank_of s(p.Program) arm(ast.MatchArm) -> int
 	match (calls.value_of arm)
-		some it
-			if !(calls.is_flexible s it)
-				ret 0
-			if (values.has_float it)
-				ret 1
-			ret 2
+		some it -> ret rank_of_value s it
 		none -> ret 0
+
+fn rank_of_value s(p.Program) it(ast.Expr) -> int
+	if !(calls.is_flexible s it)
+		ret 0
+	ret 1 if values.has_float it else 2
+
+// `cream if isOwned else dim`: only the chosen value is worked out.
+fn:pub choice s(p.Program):mut cond(shared<ast.Expr>) then(shared<ast.Expr>) other(shared<ast.Expr>) want(option<t.Type>) isHint(bool) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	tried(result<hir.Hir, diag.Wrong>) values.condition s:mut cond "a condition"
+	asked p.keep s:mut tried:own
+	// A type that is not known to the end yet, as in a call of a generic function, asks for nothing.
+	type none if isHint or (is_vague want) else (want clone)
+	// What has a type of its own is read first, as in `match`.
+	isTurned (rank_of_value s then) > (rank_of_value s other)
+	first side_of:pass s:mut (other if isTurned else then) want type:mut
+	second side_of:pass s:mut (then if isTurned else other) want type:mut
+	if isTurned
+		mem.swap first:mut second:mut
+	match asked:own
+		none -> ret err (diag.quiet span)
+		some sure
+			if (t.is_never first.type) and (t.is_never second.type)
+				ret ok (cx.if_of sure:own first:own (some second:own) t.Type.Never span)
+			whole type clone or t.Type.Never
+			// Whoever only looks at the value gets a reference to the chosen one, and both stay where they are; see `take`.
+			isNamed (is_kept first) or (is_kept second)
+			if !isNamed or (t.is_ref whole) or (cx.is_copy s:mut whole)
+				ret choose s:mut sure:own first:own second:own whole span
+			seen choose:pass s:mut sure:own first:own second:own (t.ref_of (whole clone) false) span
+			ret ok (cx.deref_of seen:own whole:own)
+
+// One side of an operator: the type of the other one is a hint for literals, not a demand, `tint * (0.5 if isDim else 1.0)`.
+fn:pub hinted s(p.Program):mut it(ast.Expr) want(option<t.Type>) -> result<hir.Hir, diag.Wrong>
+	match it.kind
+		ast.ExprKind.Choice cond then other -> ret choice s:mut cond then other want true it.span
+		_ -> ret p.expr s:mut it want
+
+fn choose s(p.Program):mut asked(hir.Hir):own yes(hir.Hir):own no(hir.Hir):own type(t.Type) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	then cx.fit:pass s:mut yes:own type CHOICE
+	other cx.fit:pass s:mut no:own type CHOICE
+	ret ok (cx.if_of asked:own then:own (some other:own) (type clone) span)
+
+fn is_kept it(hir.Hir) -> bool
+	ret (t.is_ref it.type) or ((cx.is_place it) and !(cx.is_temp it))
+
+// One of the two values; the first with a type of its own gives it to the other.
+fn side_of s(p.Program):mut it(shared<ast.Expr>) want(option<t.Type>) type(option<t.Type>):mut -> result<hir.Hir, diag.Wrong>
+	cx.open_scope s:mut
+	got(result<hir.Hir, diag.Wrong>) (hinted s:mut it want) if type.is_none else (p.expr s:mut it (type clone))
+	cx.close_scope s:mut
+	side got:pass
+	if type.is_none
+		type = own_type:pass s:mut side
+	ret ok side:own
+
+fn is_vague want(option<t.Type>) -> bool
+	match want
+		some type -> ret t.has_part type (fn part(ref t.Type) => t.is_error part)
+		none -> ret false
+
+fn own_type s(p.Program):mut it(hir.Hir) -> result<option<t.Type>, diag.Wrong>
+	place cx.strip (hir.copy it)
+	if (t.is_adt place.type t.Lang.Atomic) and (cx.is_place place)
+		place = cx.unbox s:mut place:own
+	values.expect_value:pass it CHOICE
+	if (t.is_result place.type)
+		cx.reject_wrapped:pass s it "{CHOICE} needs the value itself"
+	if (t.is_never place.type)
+		ret ok none
+	ret ok (some (place.type clone))
 
 fn is_endless made(hir.Hir) -> bool
 	match made.kind
@@ -431,6 +499,8 @@ fn binding s(p.Program):mut name(ast.Ident) outer(t.Type) mode(Mode) mark(option
 		ret err (wrong "E3001" name.span "a field can only be taken out of `match value:own`")
 	if asked == "mut" and !mode.isMut
 		ret err (wrong "E3002" name.span "a field can only be changed in `match value:mut`")
+	if asked == "mut" and (t.is_ref outer) and !(t.is_mut_ref outer)
+		ret err (wrong "E3002" name.span "`{name.name}` is read-only: changing it needs `:mut`")
 	if name.name == "_"
 		ret ok (any_of type name.span)
 	more cx.plain

@@ -34,6 +34,7 @@ import { blockOf, failQuietly, isGuarded, isHandle, isPlace, leave, readLocal, u
 import type { GameLoop } from "./frames.ts";
 import type { Children } from "./tasks.ts";
 import { intervalOf, limited, limitOf } from "./limits.ts";
+import { lostTasks } from "./lost-tasks.ts";
 import { Interfaces, type Rows } from "./ui.ts";
 
 const typeMakers = ["words", "map", "set"];
@@ -128,6 +129,7 @@ export class Checker extends Interfaces {
   }
 
   body(stmts: ast.Stmt[], ret: Type, span: Span): Hir {
+    if (!this.module.isStd) this.program.warnings.push(...lostTasks(stmts));
     const before = this.program.failures;
     const body = this.scoped(() => {
       const waited: Local[] = [];
@@ -138,6 +140,7 @@ export class Checker extends Interfaces {
     });
     if (ret === unitType || body.type.kind === "never" || this.program.failures > before) return body;
     if (this.owner.isSafe && this.owner.ok === unitType) return blockOf([body, this.finish(unitAt(span), span)], undefined, span);
+    if (ret.kind === "never") fail("E2101", span, `\`${this.owner.name}\` is declared \`-> never\`, but it can come to its end: every path has to stop the program or call what does`);
     fail("E2101", span, `\`${this.owner.name}\` returns \`${showType(this.owner.ok)}\`, but not every path has a \`ret\`${misspelledEnd(stmts)}`);
   }
 
@@ -176,9 +179,9 @@ export class Checker extends Interfaces {
             }),
           ];
         }
-        const cond = this.program.attempt(() => this.condition(stmt.cond, "the condition of `while`"));
         return [
           this.loop(span, (loop) => {
+            const cond = this.program.attempt(() => this.condition(stmt.cond, "the condition of `while`"));
             const body = this.block(stmt.body, span);
             const exit = leave(loop.end, undefined, span);
             if (!cond) return [body];
@@ -206,7 +209,10 @@ export class Checker extends Interfaces {
       }
       case "assert": {
         const cond = this.condition(stmt.value, "assert");
-        const trap: Hir = { kind: "trap", reason: "assertion failed", type: neverType, span };
+        const { message } = stmt;
+        const trap: Hir = message
+          ? this.callHook("_assert_failed", [], [this.value(message, this.program.langType("str"), "the message of `assert`")], span)
+          : { kind: "trap", reason: "assertion failed", type: neverType, span };
         return [{ kind: "if", cond, then: blockOf([], undefined, span), else: trap, type: unitType, span }];
       }
       case "defer": {
@@ -232,11 +238,8 @@ export class Checker extends Interfaces {
         }
       }
       case "break":
-      case "next": {
-        const loop = this.loops.at(-1);
-        if (!loop) fail("E1101", span, `\`${stmt.kind}\` outside of a loop${this.deferDepth > 0 ? ": `defer` cannot be left to the loop" : ""}`);
-        return [leave(stmt.kind === "break" ? loop.end : loop.next, undefined, span)];
-      }
+      case "next":
+        return [this.leaving({ kind: "leave", word: stmt.kind, span })];
       case "pass":
         return [];
       case "task":
@@ -555,7 +558,7 @@ export class Checker extends Interfaces {
         throw this.slipIn(head, value, error);
       }
     };
-    const made = this.habitual(head, declare, method);
+    const made = this.habitual(head, declare, method, "ok" in init ? this.argsFrom(init.ok) : undefined);
     const declared = method && this.lookup(head.name);
     if (declared && declared !== "broken") this.meant.set(declared, method);
     return made;
@@ -572,8 +575,18 @@ export class Checker extends Interfaces {
     return own && `\`${name}\` is a method and goes after the value: \`${local.name} ${own}${init.ok.kind === "seq" ? " …" : ""}\``;
   }
 
-  // `throw "x"` reads as a declaration too. When nothing comes of it, the word itself was meant.
-  private habitual(head: ast.Ident, declare: () => Hir[], method?: string): Hir[] {
+  // The column where the arguments begin in `net.listen:pass "127.0.0.1" 0`. In `del xs 0` it is a variable that comes
+  // first, and there are none.
+  private argsFrom(value: ast.Expr): number | undefined {
+    if (value.kind !== "seq") return undefined;
+    let head = value.head.kind === "marked" ? value.head.base : value.head;
+    while (head.kind === "field") head = head.base;
+    return head.kind === "name" && !this.lookup(head.name) ? value.args[0]?.value.span.col : undefined;
+  }
+
+  // `throw "x"` reads as a declaration too. When nothing comes of it, the word itself was meant; but not when the
+  // value calls a function that is there, and only its arguments are wrong: they begin at `args`.
+  private habitual(head: ast.Ident, declare: () => Hir[], method?: string, args?: number): Hir[] {
     const word = nativeWord(head.name);
     if (word) fail("E1101", head.span, `\`${head.name}\` is written \`${word}\` in Syndrom`);
     const advice = method ?? (isOuter(head.name) ? undefined : statementAdvice(head.name));
@@ -587,7 +600,7 @@ export class Checker extends Interfaces {
       // Nothing else in the line made sense; what is wrong with a value or in the lines below is said as it is.
       const [diag, more] = error.diags;
       const isSame = diag && !more && diag.span.line === head.span.line && diag.code !== "E2301";
-      if (isSame) fail("E1101", head.span, wrong);
+      if (isSame && diag.span.col < (args ?? Infinity)) fail("E1101", head.span, wrong);
       throw error;
     }
   }
@@ -964,7 +977,7 @@ export class Checker extends Interfaces {
     const { target, op, span, onFail } = stmt;
     const place = this.targetOf(target);
     const what = `\`${pathText(target)}\``;
-    const isRebound = place.kind === "local" && place.type.kind === "ref" && !place.type.isMut && op === "=" && !this.isCaptured(place.local);
+    const isRebound = place.kind === "local" && place.type.kind === "ref" && !place.type.isMut && op === "=" && !this.isCaptured(place.local) && !isAdt(place.type.to, "atomic");
     let real = isRebound ? place : this.strip(place);
     while (isAdt(real.type, "locked") || (isBoxed(real.type) && (op !== "=" || isGuarded(real.type.args[0])) && !isAdt(real.type, "atomic"))) {
       real = this.unbox(real);
@@ -989,7 +1002,7 @@ export class Checker extends Interfaces {
     } else {
       if (onFail) fail("E1101", onFail.span, `\`on_fail\` cannot go under \`${op}\`: first get the value on its own line`);
       const isMath = this.isNumeric(type) || type.kind === "adt";
-      const right = this.strip(this.expr(stmt.value, isMath ? type : undefined));
+      const right = this.strip(this.hinted(stmt.value, isMath ? type : undefined));
       if (!this.isNumeric(type) && !(type.kind === "adt" && type.def.module.isStd && type.def.lang !== "str")) {
         const add = isAdt(type, "str") || isAdt(type, "list") ? `; to append, use \`${pathText(target)} add …\`` : "";
         fail("E2101", span, `\`${op}\` works with numbers, but ${what} is \`${showType(type)}\`${add}`);
@@ -1015,7 +1028,7 @@ export class Checker extends Interfaces {
     const limit = limitOf(cell);
     if (limit && op === "=") return [this.callHook("_atomic_write", [type], [this.borrow(cell, false), limited(value, limit, what)], span)];
     if (limit) return this.limitedChange(op, cell, type, value, limit, what, span);
-    const change = { "=": "_atomic_write", "+=": "_atomic_plus", "-=": "_atomic_minus", "*=": "_atomic_times", "/=": "_atomic_over" }[op];
+    const change = { "=": "_atomic_write", "+=": "_atomic_plus", "-=": "_atomic_minus", "*=": "_atomic_times", "/=": "_atomic_over", "%=": "_atomic_rest" }[op];
     return [this.callHook(change, [type], [this.borrow(cell, false), value], span)];
   }
 
@@ -1057,8 +1070,9 @@ export class Checker extends Interfaces {
       const wasRead = known && known !== "broken" ? known.isRead : false;
       const place = this.use(name, span);
       if (place) {
-        // Writing to a variable is not a use of its value, unless it stands for another one.
-        if (place.type.kind !== "ref" && known && known !== "broken") known.isRead = wasRead;
+        // Writing to a variable is not a use of its value, unless it stands for another one, as what a lock gives does.
+        const isOther = place.type.kind === "ref" || isAdt(place.type, "locked");
+        if (!isOther && known && known !== "broken") known.isRead = wasRead;
         return place;
       }
       const def = this.program.names.find(this.module, name);
@@ -1263,9 +1277,10 @@ export class Checker extends Interfaces {
       let isDone = stop(when("==", read(counter), read(last)));
       if (by) {
         isDone = stop(when("<", left, read(by)));
-        // One step towards zero always fits.
+        // One step towards zero always fits, and so does one step back from zero: the lowest number is further from it than
+        // the greatest, so there the distance would not fit.
         if (!isNear) {
-          const isFar: Hir = when(isBack ? ">" : "<", read(counter), { kind: "int", value: 0n, type, span });
+          const isFar: Hir = when(isBack ? ">=" : "<", read(counter), { kind: "int", value: 0n, type, span });
           isDone = { kind: "if", cond: isFar, then: stop(when(isBack ? "<" : ">", moved, read(last))), else: isDone, type: unitType, span };
         }
       }
@@ -1471,10 +1486,23 @@ export class Checker extends Interfaces {
     return { kind: "ret", value: whole, type: neverType, span };
   }
 
+  // A line with `break`, `next`, `ret` or `fail`, also after `or`.
+  leaving({ word, value, span }: ast.ExprOf<"leave">): Hir {
+    if (word === "break" || word === "next") {
+      const loop = this.loops.at(-1);
+      if (!loop) fail("E1101", span, `\`${word}\` outside of a loop${this.deferDepth > 0 ? ": `defer` cannot be left to the loop" : ""}`);
+      return leave(word === "break" ? loop.end : loop.next, undefined, span);
+    }
+    if (this.owner.isValue) fail("E1101", span, `\`${word}\` has nothing to leave here: ${this.owner.name === "lambda" ? "the lambda" : this.owner.name} is one value; give a value after \`or\``);
+    if (word === "fail" && value) return this.failStmt({ kind: "fail", value, span });
+    return this.ret({ kind: "ret", values: value ? [value] : [], span });
+  }
+
   private ret(stmt: ast.StmtOf<"ret">): Hir {
     const { values, span } = stmt;
     const { owner } = this;
     if (this.deferDepth > 0) fail("E1101", span, "`ret` is not allowed in `defer`");
+    if (owner.ret.kind === "never") fail("E2101", span, `\`${owner.name}\` is declared \`-> never\`, so it has no \`ret\`: it stops the program or calls what does`);
     if (owner.answers) return this.answer(stmt);
     if (owner.end) {
       if (values[0]) fail("E2101", values[0].span, `\`ret\` in \`${owner.name}\` only ends that and takes no value`);
@@ -1652,7 +1680,7 @@ export class Checker extends Interfaces {
 }
 
 export function checkerOf(program: Program, module: Module, name: string): Checker {
-  const owner: Owner = { name, ok: unitType, ret: unitType, isSafe: false, isMain: false };
+  const owner: Owner = { name, ok: unitType, ret: unitType, isSafe: false, isMain: false, isValue: true };
   return new Checker(program, module, { module, params: new Map<string, TypeParam>() }, owner);
 }
 
@@ -1717,7 +1745,7 @@ export function checkMain(program: Program, module: Module): Body | undefined {
 
 export function checkTest(program: Program, module: Module, test: ast.TestDecl): Body | undefined {
   const checker = checkerOf(program, module, `test \`${test.title}\``);
-  checker.owner.isTest = true;
+  Object.assign(checker.owner, { isTest: true, isValue: false });
   return program.attempt(() => checker.checkTries(test));
 }
 

@@ -4,7 +4,7 @@ The [introduction](start.md) describes `task`, `sleep`, `every`, channels, `sele
 
 ## The scheduler
 
-- A task is a fiber with its own stack (1 MB reserved, memory is committed as it grows). Any function may wait, so `fn:async` is only a mark of an effect, not another way of compiling.
+- A task is a fiber with its own stack (8 MB reserved, memory is committed as it grows). Any function may wait, so `fn:async` is only a mark of an effect, not another way of compiling.
 - Each thread has its own scheduler: a queue of ready tasks, timers and a completion port (IOCP). A task lives all its life on the thread where it began. `task` begins on the current thread, `task:parallel` on a thread from the pool.
 - `task` runs at once up to the first wait, then control returns to the parent.
 - To wake a task of another thread is to post a message to its port. The message holds a reference to the task's block.

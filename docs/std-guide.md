@@ -72,7 +72,7 @@ The library is written in Syndrom itself and is built into the compiler (`std/in
 
 - A local variable cannot be named like a function of its own module (`E2001`); the name of an unused one begins with `_`.
 - A marker stands at the name of the function, before the arguments: `parse:pass text`, `parse<int>:safe text`. A dot with a method cannot follow a string or a `[…]` in quotes: put it in a variable first.
-- A value of type `result` in a variable needs a type: `made(result<int, Error>) f:safe x`.
+- A value of type `result` in a variable needs a type: `made(result<int>) f:safe x`.
 - `match x:own` is the only way to take a structure apart into pieces that stay with you.
 - A loop over your own type: `_iter_len` and `_iter_at` (by number), or `_iter` and `_next`, or `_drain` for `:own`.
 

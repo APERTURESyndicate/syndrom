@@ -1,0 +1,421 @@
+// Cuts the text of a large program into parts that are compiled side by side and linked together. Which function goes
+// where is found out from names and sizes alone, never from the machine, so the same source gives the same parts; and a
+// small change of the source changes only a few of them. compiler/src/llvm/split.ts does the same, byte by byte.
+use std/text
+use table
+use llvm/module as m
+
+// About so much text goes into a part. A program that is not larger by a half stays whole.
+PART_BYTES:const:pub 1048576
+// So long a function may be to be copied into the parts that call it: LLVM can put it in the place of the call there.
+COPIED_LINES:const 100
+// So long a constant may be to be copied where it is needed.
+COPIED_BYTES:const 4096
+
+enum:copy Kind
+	// A name that has been met, but not what it stands for.
+	Unknown
+	Function
+	Data
+	Declaration
+
+// The text from one byte of the program up to another, without the end of its last line.
+struct Item
+	kind(Kind)
+	name(str)
+	home(str)
+	from(int)
+	to(int)
+	// Where the first line ends.
+	head(int)
+	part(int)
+	isCopied(bool)
+	// Whether another part uses it.
+	isShared(bool)
+	// The numbers of what it uses.
+	uses(list<int>)
+
+// What a part has besides its own functions: copies of small ones, data, and the names of what lies in other parts.
+struct Part
+	own(list<int>)
+	copies(list<int>)
+	data(list<int>)
+	foreign(list<int>)
+
+struct:pub Plan
+	isRelease(bool)
+	items(list<Item>)
+	// The numbers of the items by their names.
+	numbers(map<str, int>)
+	// Lines that every part has, and pieces of assembler, which the first one gets.
+	common(str)
+	assembler(str)
+	parts(list<Part>)
+
+// ---- Reading ----
+
+fn is_at text(str) at(int) part(str) -> bool
+	for step in 0..(part.bytes - 1)
+		if (text byte (at + step)) != (part byte step)
+			ret false
+	ret true
+
+fn line_end text(str) from(int) -> int
+	at from
+	while at < text.bytes and (text byte at) != (some 10)
+		at += 1
+	ret at
+
+// The end of a text in quotes that begins here, or -1 when it does not end in this line.
+fn quote_end text(str) from(int) -> int
+	at from + 1
+	while at < text.bytes
+		byte text byte at or 10
+		if byte == 34
+			ret at + 1
+		if byte == 10
+			ret -1
+		at += 1
+	ret -1
+
+// The end of a name whose `@` is here; the same place when there is none.
+fn name_end text(str) from(int) -> int
+	at from + 1
+	if (text byte at) == (some 34)
+		end quote_end text at
+		if end < 0
+			ret from
+		ret end
+	while (m.is_name_byte (text byte at or 0)) or (text byte at) == (some 36)
+		at += 1
+	if at == from + 1
+		ret from
+	ret at
+
+fn number_of plan(Plan):mut name(str):own -> int
+	match plan.numbers.(name)
+		some known -> ret known
+		none -> pass
+	number plan.items.len
+	plan.items add (Item Kind.Unknown (name clone) "" 0 0 0 0 false false [])
+	plan.numbers set name:own number
+	ret number
+
+// The name at the beginning of a line that defines or declares something.
+fn first_name text(str) from(int) -> str
+	at from
+	while at < text.bytes
+		if (text byte at) == (some 64)
+			end name_end text at
+			if end > at
+				ret text cut at end or ""
+		at += 1
+	ret ""
+
+// Goes from here to the end of a function or of a line and finds the names in it.
+fn read_item plan(Plan):mut text(str) kind(Kind) home(str) from(int) -> int
+	number number_of plan:mut (first_name text from)
+	uses(list<int>) []
+	head 0
+	lines 1
+	at from
+	while at < text.bytes
+		byte text byte at or 0
+		if byte == 64
+			end name_end text at
+			if end > at
+				used number_of plan:mut (text cut at end or "")
+				// Most functions use a few names many times over.
+				if !(uses has used)
+					uses add used
+				at = end
+				next
+		// A text between quotes may have an `@` in it.
+		elif byte == 99 and (text byte (at + 1)) == (some 34)
+			end quote_end text (at + 1)
+			if end > 0
+				at = end
+				next
+		elif byte == 10
+			if head == 0
+				head = at
+			if kind != Kind.Function
+				break
+			if is_at text at "\n}}\n"
+				at += 2
+				break
+			lines += 1
+		at += 1
+	// The line with the bracket at the end.
+	if kind == Kind.Function
+		lines += 1
+	item table.edit plan.items:mut number
+	item.kind = kind
+	item.home = home clone
+	item.from = from
+	item.to = at
+	item.head = head
+	item.isCopied = is_copied text item lines plan.isRelease
+	item.uses = uses:own
+	ret at
+
+fn is_copied text(str) item(Item) lines(int) isRelease(bool) -> bool
+	match item.kind
+		Kind.Function
+			head text cut item.from item.head or ""
+			if head has " alwaysinline"
+				ret true
+			// Those with the attributes #2 are cold and stay out of line.
+			if !isRelease or head has " noinline" or head has " #2 " or item.name == "@syn_main"
+				ret false
+			ret lines <= COPIED_LINES
+		Kind.Data
+			if item.to - item.from > COPIED_BYTES
+				ret false
+			line text cut item.from item.to or ""
+			ret line starts "{item.name} = private " and line has " constant "
+		_ -> ret false
+
+fn read_all plan(Plan):mut text(str)
+	// The runtime has no home and comes first.
+	home ""
+	at 0
+	while at < text.bytes
+		if is_at text at "define "
+			at = read_item plan:mut text Kind.Function home at
+			home = ""
+		elif is_at text at "declare "
+			at = read_item plan:mut text Kind.Declaration "" at
+		elif (text byte at) == (some 64)
+			kind Kind.Data
+			after name_end text at
+			// The linker gives the second kind an address, or none.
+			if (is_at text after " = external ") or (is_at text after " = extern_weak ")
+				kind = Kind.Declaration
+			at = read_item plan:mut text kind "" at
+		else
+			end line_end text at
+			line text cut at end or ""
+			if line starts ";home "
+				home = line cut 6 line.bytes or ""
+			elif line starts "module asm "
+				plan.assembler add line
+				plan.assembler add "\n"
+			elif !line.is_empty and !(line starts ";")
+				plan.common add line
+				plan.common add "\n"
+			at = end
+		at += 1
+
+// ---- Sharing out ----
+
+fn is_cut_after name(str) -> bool
+	sum 0
+	for at in 0..(name.bytes - 1)
+		sum += (name byte at or 0).to_int or 0
+	ret sum % 8 == 0
+
+// The functions of one module stay together; a large module is cut where the name of a function says so, and not by the
+// size alone: what is cut behind the place of a change is cut there again.
+fn share plan(Plan):mut size(int)
+	fns(list<tuple<str, str, int>>) []
+	for number, item:ref in plan.items
+		if item.kind == Kind.Function
+			fns add (item.home clone, item.name clone, number)
+	fns sort
+	own(list<int>) []
+	filled 0
+	for at, fn_:ref in fns
+		number fn_.2
+		own add number
+		item table.edit plan.items:mut number
+		item.part = plan.parts.len
+		filled += item.to - item.from
+		isEnough at + 1 == fns.len
+		match fns get (at + 1)
+			some next_
+				if next_.0 == fn_.0
+					isEnough = filled * 4 >= size * 5 and (is_cut_after fn_.1)
+				else
+					isEnough = filled * 4 >= size * 3
+			none -> pass
+		if isEnough
+			plan.parts add (Part own:own [] [] [])
+			own = []
+			filled = 0
+
+// The numbers of all items in the order of their names.
+fn places_of items(list<Item>) -> list<int>
+	names(list<tuple<str, int>>) []
+	for number, item:ref in items
+		names add (item.name clone, number)
+	names sort
+	places [0] repeat items.len
+	for place, one:ref in names
+		table.put places:mut one.1 place
+	ret places
+
+// Finds everything that a part needs besides its own functions.
+fn gather plan(Plan):mut number(int) places(list<int>) seen(list<int>):mut
+	part table.at plan.parts number
+	open part.own clone
+	data(list<int>) []
+	copies(list<int>) []
+	foreign(list<int>) []
+	if number == 0
+		// Variables and large constants are in the first part.
+		for at, item:ref in plan.items
+			if item.kind == Kind.Data and !item.isCopied
+				data add at
+	open add (data clone)
+	for at in open
+		table.put seen:mut at number
+	next_ 0
+	while next_ < open.len
+		uses (table.at plan.items (table.at open next_)).uses clone
+		next_ += 1
+		for used in uses
+			if (table.at seen used) == number
+				next
+			table.put seen:mut used number
+			item table.edit plan.items:mut used
+			if item.kind == Kind.Unknown
+				next
+			if item.isCopied
+				open add used
+				if item.kind == Kind.Data
+					data add used
+					next
+			item.isShared = true
+			if item.isCopied
+				copies add used
+			else
+				foreign add used
+	copies sort_by fn at(int) => table.at places at
+	data sort_by fn at(int) => table.at places at
+	foreign sort_by fn at(int) => table.at places at
+	made table.edit plan.parts:mut number
+	made.copies = copies:own
+	made.data = data:own
+	made.foreign = foreign:own
+
+// None when the program is small and stays whole.
+fn:pub make_plan text(str) isRelease(bool) size(int) -> option<Plan>
+	if text.bytes * 2 < size * 3
+		ret none
+	numbers(map<str, int>)
+	made Plan isRelease [] numbers "" "" []
+	read_all made:mut text
+	share made:mut size
+	places places_of made.items
+	seen [-1] repeat made.items.len
+	for number in 0..(made.parts.len - 1)
+		gather made:mut number places seen:mut
+	ret some made
+
+fn:pub count plan(Plan) -> int
+	ret plan.parts.len
+
+// ---- Writing ----
+
+LINKAGES:const ["internal ", "private ", "hidden ", "dllexport "]
+
+// Where the word about who sees a function or a variable stands, and that word: it may be empty.
+fn linkage_of text(str) item(Item) -> tuple<int, str>
+	at item.from + 7
+	if item.kind == Kind.Data
+		at = item.from + item.name.bytes + 3
+	for word:ref in LINKAGES
+		if is_at text at word
+			ret (at, word clone)
+	ret (at, "")
+
+fn put out(str):mut text(str) from(int) to(int)
+	out add (text cut from to or "")
+
+// Without optimizations every name is open: a function does not change because somebody else begins to call it.
+fn put_kept out(str):mut plan(Plan) text(str) item(Item)
+	if item.kind == Kind.Data and item.isCopied
+		put out:mut text item.from item.to
+		ret unit
+	found linkage_of text item
+	put out:mut text item.from found.0
+	if found.1 == "internal " or found.1 == "private "
+		if item.isShared or !plan.isRelease
+			out add "hidden "
+		else
+			out add "internal "
+	else
+		out add found.1
+	put out:mut text (found.0 + found.1.bytes) item.to
+
+// Where the head of a function ends, without the bracket. Only the function itself lies in a section and has something in
+// front of it.
+fn plain_end text(str) item(Item) -> int
+	end item.head - 2
+	head text cut item.from end or ""
+	match head index_of " section \""
+		some at -> ret item.from + at
+		none -> ret end
+
+fn put_declared out(str):mut text(str) item(Item)
+	if item.kind == Kind.Declaration
+		put out:mut text item.from item.to
+		ret unit
+	found linkage_of text item
+	seen "hidden "
+	if found.1.is_empty or found.1 == "dllexport "
+		seen = ""
+	from found.0 + found.1.bytes
+	if item.kind == Kind.Function
+		out add "declare {seen}"
+		put out:mut text from (plain_end text item)
+		ret unit
+	// How long it is only its own part has to know.
+	at from
+	while at < item.to
+		if is_at text at "global "
+			at += 7
+			break
+		if is_at text at "constant "
+			at += 9
+			break
+		at += 1
+	out add "{item.name} = external {seen}"
+	put out:mut text from at
+	out add "[0 x i8]"
+
+fn put_copy out(str):mut text(str) item(Item)
+	found linkage_of text item
+	out add "define available_externally hidden "
+	put out:mut text (found.0 + found.1.bytes) (plain_end text item)
+	put out:mut text (item.head - 2) item.to
+
+// About how long the text of a part is.
+fn:pub bytes_of plan(Plan) number(int) -> int
+	part table.at plan.parts number
+	size 0
+	for group:ref in [part.own clone, part.copies clone, part.data clone]
+		for at in group
+			item table.at plan.items at
+			size += item.to - item.from
+	ret size
+
+fn:pub text_of plan(Plan) text(str) number(int) -> str
+	part table.at plan.parts number
+	out plan.common clone
+	if number == 0
+		out add plan.assembler
+	for at in part.foreign
+		put_declared out:mut text (table.at plan.items at)
+		out add "\n"
+	for at in part.data
+		put_kept out:mut plan text (table.at plan.items at)
+		out add "\n"
+	for at in part.own
+		put_kept out:mut plan text (table.at plan.items at)
+		out add "\n"
+	for at in part.copies
+		put_copy out:mut text (table.at plan.items at)
+		out add "\n"
+	ret out

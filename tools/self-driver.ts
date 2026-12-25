@@ -86,7 +86,7 @@ export function modulesOf(line: string): string {
 
 // ---- Linking ----
 
-export type Job = { system: string; isRelease: boolean; out: string; dir: string; output: Output; plugin?: PluginInfo; borrowed?: { from: string; names: string[] } };
+export type Job = { system: string; isRelease: boolean; out: string; dir: string; output: Output; plugin?: PluginInfo; borrowed?: { from: string; names: string[] }; partBytes?: number };
 
 function hostOf({ functions, hasMain }: Host): object {
   const shape = (kind: string, type: Type): string => (kind === "json" ? shapeOf(type) : "");
@@ -118,7 +118,7 @@ export const writeJson = (value: object): string => JSON.stringify(value).replac
 export function linkBySelf(job: Job, id: string): string {
   mkdirSync(job.dir, { recursive: true });
   const path = join(root, "out", "self-driver", `${id}.job.json`);
-  writeFileSync(path, writeJson({ ...job, plugin: job.plugin ?? null, borrowed: job.borrowed ?? null, output: shapeOfOutput(job.output) }));
+  writeFileSync(path, writeJson({ ...job, plugin: job.plugin ?? null, borrowed: job.borrowed ?? null, partBytes: job.partBytes ?? null, output: shapeOfOutput(job.output) }));
   const out = join(root, "out", "self-driver", `${id}.out`);
   const child = Bun.spawnSync([exe, "debug", "link", path, out], { cwd: process.cwd(), env: process.env });
   if (child.exitCode !== 0) throw new Error(`exit ${child.exitCode}: ${child.stdout}${child.stderr}`);
@@ -127,9 +127,9 @@ export function linkBySelf(job: Job, id: string): string {
 
 export async function linkByTs(job: Job): Promise<string> {
   mkdirSync(job.dir, { recursive: true });
-  const { out, output, plugin, borrowed } = job;
+  const { out, output, plugin, borrowed, partBytes } = job;
   try {
-    await link(output, out, { release: job.isRelease, workDir: job.dir, system: findSystem(job.system), ...(plugin && { plugin }), ...(borrowed && { borrowed }) });
+    await link(output, out, { release: job.isRelease, workDir: job.dir, system: findSystem(job.system), ...(plugin && { plugin }), ...(borrowed && { borrowed }), ...(partBytes && { partBytes }) });
     return "ok\n";
   } catch (error) {
     return `synd: ${error instanceof Error ? error.message : String(error)}\n[1]\n`;

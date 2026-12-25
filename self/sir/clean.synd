@@ -1,0 +1,94 @@
+// Where a function may be left in the middle because of a trap. What the user has written may be left anywhere: its
+// variables are released, and nothing else is lost. A function of the library that works with raw memory may be left
+// only as long as it has changed nothing there: afterwards a list may have a length without values.
+use table
+use sema/defs as d
+use sema/program as p
+use sema/solve
+use sema/types as t
+use sir/sir as mid
+
+// Operations that change memory which no variable owns, or what is known about it: by their names, and by how they begin.
+CHANGING:const ["_realloc", "_free", "_store", "_drop_at", "_forget", "_copy_mem", "_zero_mem", "_atomic_add", "_atomic_store", "_atomic_swap", "_atomic_put", "_run"]
+CHANGING_LIKE:const ["_cell_store", "_cell_put", "_cell_add", "_cell_sub", "_cell_swap", "_stdout_", "_stderr_"]
+
+// By blocks, whether nothing has been changed yet where the block begins; empty for a function that may be left anywhere.
+fn:pub find_clean s(p.Program):mut sir(mid.SirFn) -> list<bool>
+	isOpen sir.isCut
+	if !sir.isStd
+		isOpen = !(d.module_at s.defs sir.module).allowsUnsafe
+	if isOpen
+		ret []
+	clean(list<bool>) []
+	seen(list<bool>) []
+	for _ in sir.blocks
+		clean add true
+		seen add false
+	queue [0]
+	while !queue.is_empty
+		at queue.pop or 0
+		table.put seen:mut at true
+		block table.at sir.blocks at
+		isClean table.at clean at
+		for stmt:ref in block.stmts
+			if isClean and (changes s:mut sir stmt)
+				isClean = false
+		for to in (mid.next_of block.term)
+			isNews !(table.at seen to) or ((table.at clean to) and !isClean)
+			if !isClean
+				table.put clean:mut to false
+			if isNews
+				queue add to
+	ret clean
+
+fn:pub changes s(p.Program):mut sir(mid.SirFn) stmt(mid.SirStmt) -> bool
+	match stmt.kind
+		mid.StmtKind.Assign dest _
+			if dest.proj.is_empty
+				ret false
+			for step:ref in dest.proj
+				match step
+					mid.Proj.Deref _ -> ret true
+					_ -> pass
+			ret solve.needs_drop s.facts:mut s.defs (table.at sir.locals dest.local).type
+		mid.StmtKind.Call _ callee typeArgs args _ _
+			it d.fn_of s.defs callee
+			if it.intrinsic.is_empty
+				// Whoever is given an address may leave something there: a lock that is taken, a list that has grown.
+				ret it.foreign.is_some or (has_address args)
+			if it.intrinsic != "_load"
+				ret is_changing it.intrinsic
+			for type:ref in typeArgs
+				if (solve.needs_drop s.facts:mut s.defs type)
+					ret true
+			ret false
+		_ -> ret false
+
+fn has_address args(list<mid.Operand>) -> bool
+	for arg:ref in args
+		if (t.is_ptr arg.type)
+			ret true
+	ret false
+
+fn is_changing name(str) -> bool
+	if CHANGING has name
+		ret true
+	for start:ref in CHANGING_LIKE
+		if name starts start
+			ret true
+	ret false
+
+// Whether nothing passes from hand to hand here, so that what is to be released afterwards stays the same.
+fn:pub moves_nothing s(p.Program):mut stmt(mid.SirStmt) -> bool
+	match stmt.kind
+		mid.StmtKind.Assign dest value
+			if (solve.needs_drop s.facts:mut s.defs dest.type)
+				ret false
+			for arg in (mid.operands_in value)
+				match arg.kind
+					mid.OperandKind.Move _
+						if (solve.needs_drop s.facts:mut s.defs arg.type)
+							ret false
+					_ -> pass
+			ret true
+		_ -> ret false

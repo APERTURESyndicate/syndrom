@@ -10,7 +10,7 @@ cp -r "$root/std" "$root/runtime" "$home/lib"
 mkdir -p "$home/conformance" && cp -r "$root/conformance/run" "$home/conformance"
 # Started by its name through a link, it still finds the library beside itself.
 ln -s "$home/synd" "$home/bin/synd"
-export PATH="$home/bin:$PATH" TMPDIR="$home/tmp"
+export PATH="$home/bin:$PATH" TMPDIR="$home/tmp" SYND_HOME="$home/own"
 unset SYNDROM_HOME SYNDROM_LLVM
 
 # ---- Programs: the code for two systems, and what they do when they are built here ----

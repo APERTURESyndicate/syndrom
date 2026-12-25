@@ -83,6 +83,8 @@ project
     - colour
 ```
 
+`language` is the oldest Syndrom that the package works with: `"1.0"`, or `"1.0.1"` when it needs something of that version. Every later 1.x builds it too.
+
 What the entry marks with `:pub` is what others see. The first part of the name is your name on the site, the second is up to you: small letters, digits and `-`. `README.md` becomes the page of the package.
 
 ```sh

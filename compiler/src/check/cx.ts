@@ -50,6 +50,8 @@ export type Owner = {
   isMain: boolean;
   // A test: an error that goes up from it makes it fail.
   isTest?: boolean;
+  // One value and no lines, `<.age or 0>`, a default, a constant: there is nothing to leave.
+  isValue?: boolean;
   // A handler of `server`: what stands after `ret` becomes an answer.
   answers?: "route" | "before";
   // A handler in `ui`: `ret` leaves this and not the function around it.
@@ -266,10 +268,12 @@ export class Cx {
     if (outer.isLooked && mode === "own" && !this.solver.isCopy(type)) this.failLooked(outer, span);
     if (outer.isLooked && mode === "mut") this.failLooked(outer, span);
     if (outer.isTemp && mode === "own" && !this.solver.isCopy(type)) this.failTemp(outer, span);
+    // The closure around it may be called again, and then there would be nothing left to give.
+    if (mode === "own" && !this.solver.isCopy(type) && this.isCaptured(outer)) this.failCaptured(outer, asked?.span ?? span);
+    if (mode === "mut") this.expectMutable(this.reached({ kind: "local", local: outer, type: outer.type, span }), asked?.span ?? span);
     // A number given with `:own` is copied, and the one outside stays.
     const given = mode === "own" && this.solver.isCopy(type) ? "copy" : mode;
     const capture: Capture = { outer, inner, mode: isReborrow ? (mode === "mut" ? "mut" : "ref") : given, span };
-    if (mode === "mut") outer.isWritten = true;
     frame.captures.push(capture);
     this.locals.push(inner);
     return inner;
@@ -398,6 +402,15 @@ export class Cx {
     fail("E3002", span, `\`${local.name}\` can only be read in a branch condition: the branch is not chosen yet, so move this into the branch body`);
   }
 
+  private failCaptured({ name }: Local, span: Span): never {
+    fail("E3001", span, `\`${name}\` is captured by a closure and cannot be moved: use \`${name} clone\``);
+  }
+
+  // The place itself, or the one that a reference in it leads to.
+  private reached(place: Hir): Hir {
+    return place.type.kind === "ref" ? { kind: "deref", base: place, type: place.type.to, span: place.span } : place;
+  }
+
   private failTemp({ name, type }: Local, span: Span): never {
     const how = this.solver.has(type, "clone") ? `give a copy, \`${name} clone\`, or declare it without the colon` : "declare it without the colon";
     fail("E3001", span, `\`${name}\` is temporary and ends with its block, so nobody else can keep it: ${how}`);
@@ -415,6 +428,7 @@ export class Cx {
   private expectShown(base: Hir, span: Span): void {
     if (isAdt(base.type, "shared")) fail("E3002", span, "a value in `shared` is shared and read-only: keep what changes in a `mutex`");
     if (base.kind === "static") fail("E3002", span, "the value of a constant cannot be changed: copy it into a variable with `… clone`");
+    if (base.kind === "if") fail("E3002", span, "a choice of two only looks at what it chooses: to change one of them, use the branches of an `if` line");
     if (base.type.kind !== "ref" || base.type.isMut) return;
     const why = base.kind === "local" ? this.whyCaptured(base.local) : undefined;
     if (why && base.kind === "local") fail("E3002", span, `\`${base.local.name}\` cannot be changed: ${why}`);
@@ -555,6 +569,7 @@ export class Cx {
     if (!isPlace(hir) || type.kind === "error" || type.kind === "never") return hir;
     if (this.solver.isCopy(type)) return { kind: "copy", place: hir, type, span };
     if (hir.kind === "temp") return hir.value;
+    if (hir.kind === "deref" && hir.base.kind === "if") return this.takeChosen(hir.base, type);
     if (type.kind === "ref") {
       const place: Hir = { kind: "deref", base: hir, type: type.to, span };
       this.expectMutable(place, span);
@@ -564,9 +579,7 @@ export class Cx {
     if (hir.kind === "local") {
       if (hir.local.isLooked) this.failLooked(hir.local, span);
       if (hir.local.isTemp && !isSpent) this.failTemp(hir.local, span);
-      if (hir.local.isHidden && hir.local.frame.parent && this.isCaptured(hir.local)) {
-        fail("E3001", span, `\`${hir.local.name}\` is captured by a closure and cannot be moved: use \`${hir.local.name} clone\``);
-      }
+      if (hir.local.isHidden && hir.local.frame.parent && this.isCaptured(hir.local)) this.failCaptured(hir.local, span);
       return { kind: "move", place: hir, type, span };
     }
     if (hir.kind === "deref" && hir.base.kind === "static") {
@@ -585,6 +598,17 @@ export class Cx {
     const name = placeText(hir);
     if (name === "…") fail("E3001", span, "this is a reference to a value owned elsewhere: copy it with `… clone`, or get the element as a copy with `xs get_clone 0`");
     fail("E3001", span, `a part of a value cannot be moved on its own: copy it with \`${name} clone\` or take a \`${name}:ref\` reference`);
+  }
+
+  // A choice of two values gives a reference to one of them. Whoever wants the value itself takes it where it lies.
+  private takeChosen(choice: HirOf<"if">, type: Type): Hir {
+    const own = (side: Hir): Hir => {
+      if (side.type.kind === "never") return side;
+      if (side.kind === "if") return this.takeChosen(side, type);
+      if (side.kind === "ref") return this.take(side.place);
+      return this.take({ kind: "deref", base: side.kind === "copy" ? side.place : side, type, span: side.span });
+    };
+    return { ...choice, then: own(choice.then), ...(choice.else && { else: own(choice.else) }), type };
   }
 
   isCaptured(local: Local): boolean {

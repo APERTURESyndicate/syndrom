@@ -127,7 +127,9 @@ fn:pub type_args s(p.Program):mut args(list<ast.TypeArg>) -> result<list<t.Type>
 // A check of its own, in the given module and with no variable of the outside in sight. Whoever asks for it puts what
 // it gets back into `s.cx` when it is done, whether it has succeeded or not.
 fn:pub step_aside s(p.Program):mut module(int) name(str) -> p.Cx
-	ret mem.replace s.cx:mut (p.new_cx (p.no_scope module) (p.plain_owner name) none)
+	owner p.plain_owner name
+	owner.isValue = true
+	ret mem.replace s.cx:mut (p.new_cx (p.no_scope module) owner:own none)
 
 // Scopes, labels and frames.
 
@@ -401,8 +403,20 @@ fn captured s(p.Program):mut frame(int) parent(int) id(int) outer(int) span(diag
 		ret err (only_looked s outer span)
 	if inner.isTemp and mode == hir.CaptureMode.Own and !(is_copy s:mut inner.type)
 		ret err (temporary s:mut outer span)
+	from span
+	match asked
+		some one -> from = one.span
+		none -> pass
+	// The closure around it may be called again, and then there would be nothing left to give.
+	if mode == hir.CaptureMode.Own and !(is_copy s:mut inner.type) and (is_captured s outer)
+		ret err (captured_there s outer from)
 	if mode == hir.CaptureMode.Mut
-		mark_written s:mut outer
+		place local_node s outer span
+		// The place itself, or the one that a reference in it leads to.
+		if (t.is_ref type)
+			to t.target type or t.Type.Error
+			place = hir.make (hir.HirKind.Deref (shared place:own)) to:own span
+		expect_mutable:pass s:mut place from
 	// A number given with `:own` is copied, and the one outside stays.
 	if mode == hir.CaptureMode.Own and (is_copy s:mut inner.type)
 		mode = hir.CaptureMode.Copy
@@ -458,6 +472,10 @@ fn move_for s(p.Program):mut frame(int) parent(int) source(int) span(diag.Span) 
 	add_handle s:mut frame (p.Handle source local inner (shared value:own) (some real))
 	add_capture s:mut frame (hir.Capture local inner hir.CaptureMode.Own span)
 	ret ok real
+
+fn captured_there s(p.Program) id(int) span(diag.Span) -> diag.Wrong
+	name (local_at s id).name clone
+	ret wrong "E3001" span "`{name}` is captured by a closure and cannot be moved: use `{name} clone`"
 
 fn:pub is_captured s(p.Program) id(int) -> bool
 	frame (local_at s id).frame
@@ -581,9 +599,18 @@ fn:pub in_place it(hir.Hir):own -> hir.Hir
 		ret it:own
 	ret temp it:own
 
-fn deref_of base(hir.Hir):own to(t.Type):own -> hir.Hir
+fn:pub deref_of base(hir.Hir):own to(t.Type):own -> hir.Hir
 	span base.span
 	ret hir.make (hir.HirKind.Deref (shared base:own)) to:own span
+
+// A choice of two values that is only looked at so far.
+fn:pub is_choice it(hir.Hir) -> bool
+	match it.kind
+		hir.HirKind.Deref base
+			match base.kind
+				hir.HirKind.If _ _ _ -> ret true
+				_ -> ret false
+		_ -> ret false
 
 // Follows references down to the value itself.
 fn:pub strip it(hir.Hir):own -> hir.Hir
@@ -661,6 +688,7 @@ fn expect_open s(p.Program) base(hir.Hir) span(diag.Span) -> result<unit, diag.W
 		ret err (wrong "E3002" span "a value in `shared` is shared and read-only: keep what changes in a `mutex`")
 	match base.kind
 		hir.HirKind.Static _ -> ret err (wrong "E3002" span "the value of a constant cannot be changed: copy it into a variable with `… clone`")
+		hir.HirKind.If _ _ _ -> ret err (wrong "E3002" span "a choice of two only looks at what it chooses: to change one of them, use the branches of an `if` line")
 		_ -> pass
 	if !(t.is_ref base.type) or (t.is_mut_ref base.type)
 		ret ok
@@ -974,10 +1002,11 @@ fn:pub take s(p.Program):mut it(hir.Hir):own isSpent(bool) false -> result<hir.H
 			if local.isTemp and !isSpent
 				ret err (temporary s:mut id span)
 			if local.isHidden and (table.at s.cx.frames local.frame).parent.is_some and (is_captured s id)
-				ret err (wrong "E3001" span "`{local.name}` is captured by a closure and cannot be moved: use `{local.name} clone`")
+				ret err (captured_there s id span)
 			ret ok (hir.make (hir.HirKind.Move (shared it:own)) type:own span)
 		hir.HirKind.Deref base
 			match base.kind
+				hir.HirKind.If _ _ _ -> ret take_chosen s:mut base type
 				hir.HirKind.Static _ -> ret err (wrong "E3001" span "the value of a constant cannot be taken: make a copy with `… clone` or a `…:ref` reference")
 				_ -> pass
 			if (t.is_boxed base.type)
@@ -994,6 +1023,24 @@ fn:pub take s(p.Program):mut it(hir.Hir):own isSpent(bool) false -> result<hir.H
 	if name == "…"
 		ret err (wrong "E3001" span "this is a reference to a value owned elsewhere: copy it with `… clone`, or get the element as a copy with `xs get_clone 0`")
 	ret err (wrong "E3001" span "a part of a value cannot be moved on its own: copy it with `{name} clone` or take a `{name}:ref` reference")
+
+// A choice of two values gives a reference to one of them. Whoever wants the value itself takes it where it lies.
+fn take_chosen s(p.Program):mut it(hir.Hir) type(t.Type) -> result<hir.Hir, diag.Wrong>
+	match it.kind
+		hir.HirKind.If cond then (some other)
+			yes take_side:pass s:mut then type
+			no take_side:pass s:mut other type
+			ret ok (if_of (hir.copy cond) yes:own (some no:own) (type clone) it.span)
+		_ -> ret ok (hir.copy it)
+
+fn take_side s(p.Program):mut side(hir.Hir) type(t.Type) -> result<hir.Hir, diag.Wrong>
+	if (t.is_never side.type)
+		ret ok (hir.copy side)
+	match side.kind
+		hir.HirKind.If _ _ _ -> ret take_chosen s:mut side type
+		hir.HirKind.Ref place _ _ -> ret take s:mut (hir.copy place)
+		hir.HirKind.Copy place -> ret take s:mut (hir.make (hir.HirKind.Deref (place clone)) (type clone) side.span)
+		_ -> ret take s:mut (hir.make (hir.HirKind.Deref (shared (hir.copy side))) (type clone) side.span)
 
 // Fitting.
 

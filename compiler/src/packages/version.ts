@@ -3,6 +3,12 @@ export type Version = { numbers: [number, number, number]; tag: string[]; text: 
 
 export type Range = { isCaret: boolean; from: Version; text: string };
 
+// The version of Syndrom itself.
+export const ownVersion = "1.1.0";
+
+// What a new project writes as its `language`.
+export const languageVersion = ownVersion.replace(/\.\d+$/, "");
+
 const pattern = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})(?:-([0-9A-Za-z.-]{1,64}))?$/;
 
 export function parseVersion(text: string): Version | undefined {
@@ -35,6 +41,13 @@ export function compareVersions(a: Version, b: Version): number {
     if (order !== 0) return order;
   }
   return a.tag.length === b.tag.length ? 0 : -1;
+}
+
+// `language "1.0"` and `language "1.0.1"` name the oldest Syndrom that will do. The next major version may break it.
+export function isKnownLanguage(language: string): boolean {
+  const own = parseVersion(ownVersion);
+  const asked = parseVersion(language) ?? parseVersion(`${language}.0`) ?? parseVersion(`${language}.0.0`);
+  return !!own && !!asked && asked.numbers[0] === own.numbers[0] && compareVersions(asked, own) <= 0;
 }
 
 export function parseRange(text: string): Range | undefined {

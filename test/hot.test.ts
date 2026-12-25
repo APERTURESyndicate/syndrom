@@ -105,7 +105,7 @@ describe("hot reloading", () => {
     ];
     writeFileSync(file, lines.join("\n"));
     const [first, second] = [compileHot(file), compileHot(file)];
-    const names = first.ll.match(/^@table\d+(?= = )/gm) ?? [];
+    const names = first.ll.match(/^@table\.\w+(?= = )/gm) ?? [];
     expect(names.length).toBe(2);
     expect(new Set(names).size).toBe(2);
     expect(second.shapes).toEqual(first.shapes);

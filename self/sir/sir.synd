@@ -60,7 +60,8 @@ struct:pub:json SirStmt
 enum:pub:json StmtKind
 	Assign dest(Place) value(Rvalue)
 	// `isWhole`: cancelling the task waits until the call is over.
-	Call dest(Place) callee(int) typeArgs(list<t.Type>) args(list<Operand>) isWhole(bool)
+	// `isTail`: the function has nothing left to do or to release after it.
+	Call dest(Place) callee(int) typeArgs(list<t.Type>) args(list<Operand>) isWhole(bool) isTail(bool)
 	// Calls a value of a function type; `callee` is a reference to it.
 	Invoke dest(Place) callee(Operand) args(list<Operand>) isWhole(bool)
 	// Releases the value; when the variable may be empty, `flag` tells whether it is not.
@@ -85,11 +86,12 @@ enum:pub:json TermKind
 	If cond(Operand) then(int) otherwise(int)
 	Switch value(Operand) cases(list<Case>) otherwise(int)
 	Ret
-	// After a call that may wait: `unwind` is where the function goes when its task has been cancelled meanwhile.
-	Check to(int) unwind(int)
+	// After a call that may wait: `unwind` is where the function goes when its task has been cancelled meanwhile, and where
+	// a trap of this block leads under `_guarded`. With `isTrap` only the latter.
+	Check to(int) unwind(int) isTrap(bool)
 	// The function gives up without a result, because its task has been cancelled.
 	Unwound
-	Trap reason(str)
+	Trap reason(str) unwind(option<int>)
 	Unreachable
 
 struct:pub:json Block
@@ -122,6 +124,8 @@ struct:pub:json SirFn
 	decl(option<int>):pub
 	// For a closure its first parameter is a reference to what it has captured.
 	isClosure(bool):pub
+	// Its callers may be left in the middle of a call of it.
+	isCut(bool):pub
 
 // Wide enough for the number of any variant.
 fn:pub tag_type -> t.Type
@@ -168,7 +172,7 @@ fn:pub place_of arg(Operand) -> option<ref Place>:ref<arg>
 fn:pub operands_of stmt(SirStmt) -> list<ref Operand>:ref<stmt>
 	match stmt.kind
 		StmtKind.Assign _ value -> ret operands_in value
-		StmtKind.Call _ _ _ args _ -> ret each_of args
+		StmtKind.Call _ _ _ args _ _ -> ret each_of args
 		StmtKind.Invoke _ callee args _
 			all(list<ref Operand>) [callee]
 			for arg:ref in args
@@ -199,7 +203,11 @@ fn:pub operands_in value(Rvalue) -> list<ref Operand>:ref<value>
 fn:pub next_of term(Term) -> list<int>
 	match term.kind
 		TermKind.Goto to -> ret [to]
-		TermKind.Check to unwind -> ret [to, unwind]
+		TermKind.Check to unwind _ -> ret [to, unwind]
+		TermKind.Trap _ unwind
+			match unwind
+				some to -> ret [to]
+				none -> ret []
 		TermKind.Switch _ cases otherwise
 			all(list<int>) []
 			for one in cases
@@ -225,16 +233,14 @@ fn:pub prune_blocks sir(SirFn):mut
 				after reverse
 				stack add after:own
 			none -> break
-	left(list<option<Block>>) []
-	for block:own in (mem.take sir.blocks:mut)
-		left add (some block:own)
+	left mem.take sir.blocks:mut
+	sir.blocks reserve order.len
 	for at in order
-		match (mem.take (table.edit left:mut at):mut)
-			some block
-				made block
-				renumber made.term:mut numbers
-				sir.blocks add made:own
-			none -> pass
+		// Nobody needs what is left in its place.
+		nothing Block [] (Term sir.span TermKind.Unreachable)
+		block mem.replace (table.edit left:mut at):mut nothing:own
+		renumber block.term:mut numbers
+		sir.blocks add block:own
 
 fn list_of value(int) count(int) -> list<int>
 	made(list<int>) []
@@ -243,12 +249,17 @@ fn list_of value(int) count(int) -> list<int>
 		made add value
 	ret made
 
-fn renumber term(Term):mut numbers(list<int>)
+// `numbers`: for each block the one that takes its place.
+fn:pub renumber term(Term):mut numbers(list<int>)
 	match term.kind:mut
 		TermKind.Goto to -> to = table.at numbers to
-		TermKind.Check to unwind
+		TermKind.Check to unwind _
 			to = table.at numbers to
 			unwind = table.at numbers unwind
+		TermKind.Trap _ unwind
+			match unwind:mut
+				some to -> to = table.at numbers to
+				none -> pass
 		TermKind.Switch _ cases otherwise
 			for one:mut in cases
 				one.to = table.at numbers one.to

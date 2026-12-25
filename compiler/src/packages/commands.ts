@@ -5,7 +5,6 @@ import {
   expectSame,
   folderOf,
   foldersOf,
-  languageVersion,
   linkProject,
   lockName,
   lockText,
@@ -25,7 +24,7 @@ import { Registry, type Release } from "./registry.ts";
 import { Resolver, type Asked, type Choice } from "./resolve.ts";
 import { aliasOf, isPackageName, showNeed, whyNoAlias, type Fixed } from "./spec.ts";
 import { download, isHere } from "./store.ts";
-import { isInRange, parseVersion } from "./version.ts";
+import { isInRange, isKnownLanguage, ownVersion, parseVersion } from "./version.ts";
 
 const refuse = (message: string): never => {
   throw new ProjectError(message);
@@ -94,7 +93,7 @@ async function choose(asked: Asked[], lock: Lock, registry: Registry, releases: 
     return known;
   };
   const kept = new Map([...lock.fixed].map(([name, { version }]) => [name, version]));
-  const choice = await new Resolver(shelf, languageVersion, kept).choose(asked);
+  const choice = await new Resolver(shelf, kept).choose(asked);
   return bringChosen(choice, lock, registry);
 }
 
@@ -199,9 +198,9 @@ export async function add(root: string, { name, range, alias }: Addition): Promi
 
 // Unfinished versions are taken only when there is nothing else.
 function newestOf(name: string, releases: Release[]): string {
-  const good = releases.filter(({ language, isYanked }) => language === languageVersion && !isYanked);
+  const good = releases.filter(({ language, isYanked }) => isKnownLanguage(language) && !isYanked);
   const newest = good.find(({ version }) => version.tag.length === 0) ?? good[0];
-  return newest ? `^${newest.version.text}` : refuse(`${name} has no version that could be used: all of them are yanked or not for Syndrom ${languageVersion}`);
+  return newest ? `^${newest.version.text}` : refuse(`${name} has no version that could be used: all of them are yanked or not for Syndrom ${ownVersion}`);
 }
 
 export async function remove(root: string, name: string): Promise<void> {

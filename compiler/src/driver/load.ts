@@ -129,7 +129,7 @@ class Loader {
       if (!isStd && isWasm && /:export\b/.test(source)) this.std(`${corePrefix}_os_export`);
       const usesTasks = !isWasm && (isStd ? ["std/net", "std/audio", "std/db"].includes(path) : taskWords.test(source));
       const rows = new Set(isStd ? [] : Array.from(source.matchAll(rowTypes), ([, name = ""]) => name));
-      return { path, file, isStd, ast, scope: new Map(), allowsUnsafe: ast.directives.has("unsafe"), usesTasks, usesExit: !isStd && /\bexit\b/.test(source), rows };
+      return { path, file, isStd, ast, scope: new Map(), allowsUnsafe: ast.directives.has("unsafe"), usesTasks, usesExit: !isStd && /\bexit\b/.test(source), usesServer: !isStd && serverWord.test(source) && partWord.test(source), rows };
     });
   }
 
@@ -329,6 +329,9 @@ const dataWords = /json|synx|:debug|:export\b/i;
 const rowTypes = /\b(?:query|one)<(?:\w+\.)*(\w+)>/g;
 // `num_re:regex raw "…"`, `q:sql "…"` `format_float ms 3` and `{ms:.3}` work without `use`.
 const markerModules: [RegExp, string][] = [[/:regex\b/, "std/regex"], [/:sql\b/, "std/db"], [/\bformat_float\b|:\.\d/, "std/text"], [/^test\b.*\(/m, `${corePrefix}_tries`]];
+// A line that begins like `server 8080`, and one that begins like a part of it.
+const serverWord = /(?:^|->)[ \t]*server\b/m;
+const partWord = /(?:^|->)[ \t]*(?:route|before)\b/m;
 const taskWords = /\b(task|await|select|every|chan|mutex)\b|\.watch\b/;
 
 const plannedModules = new Set(

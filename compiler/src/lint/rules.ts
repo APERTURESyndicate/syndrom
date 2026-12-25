@@ -1,3 +1,4 @@
+import { lostTasks } from "../check/lost-tasks.ts";
 import type { Diag, Span } from "../diag.ts";
 import type { Token } from "../lex/token.ts";
 import type * as ast from "../parse/ast.ts";
@@ -140,53 +141,6 @@ function block(body: ast.Stmt[], report: Report): void {
   if (after) report("W8007", after.span, "this line is never reached: the line above ends the block");
 }
 
-// Whether the value is there at once: no call that could wait stands in it.
-function isReady(expr: ast.Expr): boolean {
-  switch (expr.kind) {
-    case "name":
-    case "int":
-    case "float":
-    case "measure":
-    case "bool":
-    case "none":
-    case "unit":
-      return true;
-    case "str":
-      return expr.parts.every((part) => !("expr" in part));
-    case "field":
-      return isReady(expr.base);
-    case "list":
-    case "tuple":
-      return expr.items.every(isReady);
-    case "seq": {
-      const { head, args } = expr;
-      const only = args[0]?.value;
-      if (args.length === 1 && only?.kind === "name" && only.name === "clone") return isReady(head);
-      return makes(head) && args.every(({ value }) => isReady(value));
-    }
-    default:
-      return false;
-  }
-}
-
-// `Player …`, `shop.Item<int> …`, `some …`: a value is put together, nothing is called.
-function makes(head: ast.Expr): boolean {
-  if (head.kind === "generic") return makes(head.base);
-  if (head.kind === "field") return isUpper(head.name.name);
-  return head.kind === "name" && (isUpper(head.name) || head.name === "some" || head.name === "ok");
-}
-
-// A task belongs to the function it is written in: at the end of the body nobody is left to wait for it.
-function lostTasks(body: ast.Stmt[], report: Report): void {
-  const last = body.at(-1);
-  let at = body.length - (last?.kind === "ret" && last.values.every(isReady) ? 2 : 1);
-  for (; at >= 0; at--) {
-    const stmt = body[at];
-    if (stmt?.kind !== "task" && stmt?.kind !== "every") return;
-    report("W8009", stmt.span, `\`${stmt.kind}\` stops when the function ends, and nothing after it waits: start it in the function that goes on, or keep the job (\`job task f x\`)`);
-  }
-}
-
 const isPass = (body: ast.Stmt[]): boolean => body.every((stmt) => stmt.kind === "pass");
 
 function branches({ arms, else: other, span }: ast.StmtOf<"if">, report: Report): void {
@@ -200,7 +154,11 @@ function branches({ arms, else: other, span }: ast.StmtOf<"if">, report: Report)
   if (other && bodies.length > 1 && new Set(bodies).size === 1) report("W8006", span, "all branches do the same thing");
 }
 
-function statements({ ast: program }: LintFile, report: Report): void {
+function statements({ ast: program, module }: LintFile, report: Report): void {
+  // Whoever has checked the program has said it already.
+  const cutOff = (body: ast.Stmt[]): void => {
+    if (!module) for (const { code, span, message } of lostTasks(body)) report(code, span, message);
+  };
   walk([program.items, program.main, program.consts], (node) => {
     for (const value of Object.values(node)) if (isBody(value)) block(value, report);
     const failed = node["onFail"] as ast.OnFail | undefined;
@@ -209,7 +167,7 @@ function statements({ ast: program }: LintFile, report: Report): void {
     }
     // A function, a method, a test and a lambda with a block; the heads in a contract have no body.
     const { kind, body } = node;
-    if ((kind === "fn" || kind === "test" || kind === "lambda") && Array.isArray(body)) lostTasks(body as ast.Stmt[], report);
+    if ((kind === "fn" || kind === "test" || kind === "lambda") && Array.isArray(body)) cutOff(body as ast.Stmt[]);
     if (node["kind"] === "if") branches(node as ast.StmtOf<"if">, report);
     if (node["kind"] === "while") {
       const { cond } = node as ast.StmtOf<"while">;
@@ -221,7 +179,7 @@ function statements({ ast: program }: LintFile, report: Report): void {
     }
   });
   block(program.main, report);
-  lostTasks(program.main, report);
+  cutOff(program.main);
 }
 
 const statementKinds = new Set(

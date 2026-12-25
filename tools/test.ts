@@ -42,7 +42,7 @@ async function run(job: Job): Promise<void> {
   const from = performance.now();
   const child = Bun.spawn([process.execPath, "test", "--max-concurrency", "4", "--timeout", process.env.SYNDROM_TEST_TIMEOUT ?? "5000", `./test/${file}`], {
     cwd: root,
-    env: { ...process.env, ...more, SYNDROM_TEST_PART: part, SYNDROM_GPU: "warp" },
+    env: { ...process.env, SYND_HOME: join(root, "out", "home"), ...more, SYNDROM_TEST_PART: part, SYNDROM_GPU: "warp" },
     stdout: "pipe",
     stderr: "pipe",
   });

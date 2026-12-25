@@ -38,6 +38,9 @@ export type Token = {
 };
 
 // `//? check gold`: a question to the inspector, not code.
+// Expressions, types, blocks and strings go no deeper: whatever walks over them calls itself for every level.
+export const mostDeep = 1000;
+
 export type Inspect = { name: string; span: Span };
 
 export const unitSuffixes: ReadonlyMap<string, { kind: "time" | "size"; scale: bigint }> = new Map([

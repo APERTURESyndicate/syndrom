@@ -1,6 +1,6 @@
 import { join, parse } from "node:path";
 import { isPackageName } from "./packages/spec.ts";
-import { parseRange } from "./packages/version.ts";
+import { ownVersion, parseRange } from "./packages/version.ts";
 import { closestName } from "./sema/closest-name.ts";
 import { findSystem, type System } from "./system.ts";
 
@@ -33,7 +33,7 @@ export const usage = `usage:
 without a file, the project is used: the nearest folder with project.synx
 for all commands: --deny-warnings, --diagnostic-format text|json`;
 
-export const version = "synd 1.0.1";
+export const version = `synd ${ownVersion}`;
 
 // The lines about one command; nothing when there is no such command.
 function usageOf(command: string): string {
@@ -207,6 +207,7 @@ export function readArgs(args: string[]): Command {
       return { ...common, kind };
     case "add": {
       const [, name = "", range] = /^(@[^@]*)(?:@(.*))?$/.exec(file ?? "") ?? [];
+      if (file?.startsWith("path:")) refuse(`a folder of your own is written in deps of project.synx: name "${file}"; synd add takes packages of the registry`);
       if (!isPackageName(name) || (range !== undefined && !parseRange(range))) {
         refuse(`"${file}" is not a package of the registry: write @scope/name or @scope/name@1.0.0`);
       }

@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { isKnownLanguage, ownVersion } from "../compiler/src/packages/version.ts";
 import { removeFolder } from "./remove.ts";
 import { command } from "./synd.ts";
 
@@ -16,7 +17,7 @@ function put(path: string, ...lines: string[]): void {
 type Run = { exit: number; stdout: string; stderr: string };
 
 async function synd(cwd: string, ...args: string[]): Promise<Run> {
-  const child = Bun.spawn([...command, ...args], { cwd: join(dir, cwd), stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawn([...command, ...args], { cwd: join(dir, cwd), env: process.env, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   return { exit, stdout, stderr };
 }
@@ -49,15 +50,15 @@ describe.concurrent("project", () => {
   );
 
   test(
-    "W2002: methods of a module that only another file brings in, told once for a file",
+    "E2002: methods of a module that only another file brings in, told once for a file",
     async () => {
       put("lines/main.synd", "use words", "use std/text", "main", '\tprint (words.first "one two")', '\tprint ("ab" pad_left 4)');
       put("lines/words.synd", "fn:pub first s(str) -> int", "\tgap (s index_of \" \") or 0", "\tret gap + s.words.len");
       const { exit, stdout, stderr } = await synd("lines", "run", "main.synd");
-      expect({ exit, stdout, warnings: stderr.match(/\S+: warning\[W\d+\]: `\w+` comes from the module \S+,/g) }).toEqual({
-        exit: 0,
-        stdout: "5\n  ab\n",
-        warnings: ["words.synd:2:9: warning[W2002]: `index_of` comes from the module std/text,"],
+      expect({ exit, stdout, errors: stderr.match(/\S+: error\[E\d+\]: `\w+` comes from the module \S+,/g) }).toEqual({
+        exit: 1,
+        stdout: "",
+        errors: ["words.synd:2:9: error[E2002]: `index_of` comes from the module std/text,"],
       });
     },
     caseTimeoutMs,
@@ -149,6 +150,14 @@ describe.concurrent("project", () => {
     caseTimeoutMs,
   );
 
+  test("a language is the oldest Syndrom that will do, and the version is said once", () => {
+    const at = (path: string): string => readFileSync(join(import.meta.dir, "..", path), "utf8");
+    expect(JSON.parse(at("package.json")).version).toBe(ownVersion);
+    expect(at("self/packages/version.synd")).toContain(`OWN:const:pub "${ownVersion}"`);
+    expect(["1", "1.0", "1.0.0", "1.0.1", "1.1", ownVersion].filter((one) => !isKnownLanguage(one))).toEqual([]);
+    expect(["", "0.3", "2", "2.0", "1.999", "1.1.999", "one", "1.0.0.0", "^1.0", " 1.0"].filter(isKnownLanguage)).toEqual([]);
+  });
+
   test(
     "project.synx: the errors are named",
     async () => {
@@ -158,9 +167,15 @@ describe.concurrent("project", () => {
         [["project", '  nam "x"'], "unknown key project.nam"],
         [["project", '  name "x"', '  name "y"'], "key name is written twice"],
         [["project", '  name "x"', "build", "  optimize release", "project", '  entry "a.synd"'], "key project is written twice"],
+        // A text and a comment have no keys, but the line below them has.
+        [["project", "  description |", "    The one", "    The other", '  name "x"', "###", "name", "name", "###", "  nam 1"], "unknown key project.nam"],
+        [["project", '  name "x"', "  description |+", "    name", "", "    name", '  name "y"'], "key name is written twice"],
         [["project", '  name "x"', '  version "three"'], "project.version is numbers separated by dots"],
         [["project", '  name "x"', '  version "1.0.0-"'], "project.version is numbers separated by dots"],
-        [["project", '  name "x"', '  language "0.4"'], "written in Syndrom 0.4"],
+        [["project", '  name "x"', '  language "0.4"'], "written in Syndrom 0.4, but this compiler is"],
+        [["project", '  name "x"', '  language "1.999"'], "written in Syndrom 1.999"],
+        [["project", '  name "x"', '  language "2.0"'], "written in Syndrom 2.0"],
+        [["project", '  name "x"', '  language "one"'], "written in Syndrom one"],
         [["project", '  name "x"', "deps", '  gpu "1.4.2"'], `deps.gpu: write "@scope/name ^1.0.0" for a package of the registry or "path:../gpu" for a folder, not "1.4.2"`],
         [["project", '  name "x"', "  hot_reload often"], "project.hot_reload is true or false"],
         [["project", '  name "x"', "plugin", "  needs", "    - camera"], "there is no permission camera"],

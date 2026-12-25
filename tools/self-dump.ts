@@ -49,7 +49,7 @@ function tidyTree(value: unknown): unknown {
   return Object.fromEntries(Object.entries(rest).map(([key, one]) => [key, tidyTree(one)]));
 }
 
-const assigns: Record<string, string> = { Set: "=", Add: "+=", Sub: "-=", Mul: "*=", Div: "/=" };
+const assigns: Record<string, string> = { Set: "=", Add: "+=", Sub: "-=", Mul: "*=", Div: "/=", Rem: "%=" };
 const operators: Record<string, string> = {
   Neg: "-", Not: "!", Add: "+", Sub: "-", Mul: "*", Div: "/", Rem: "%", Eq: "==", Ne: "!=", Lt: "<", Gt: ">", Le: "<=", Ge: ">=",
   Has: "has", HasNot: "!has", In: "in", InNot: "!in", Starts: "starts", Ends: "ends", Matches: "matches", And: "and", Or: "or",

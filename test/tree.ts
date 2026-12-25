@@ -97,6 +97,10 @@ export function expr(e: Expr): string {
       return `(| ${expr(e.source)} ${list(e.stages, expr)})`;
     case "match":
       return `(${matchText(e)})`;
+    case "leave":
+      return `(${e.word}${e.value ? ` ${expr(e.value)}` : ""})`;
+    case "choice":
+      return `(${expr(e.then)} if ${expr(e.cond)} else ${expr(e.other)})`;
     case "await":
       return `(await ${expr(e.task)}${e.timeout ? ` timeout=${expr(e.timeout)}` : ""})`;
     case "task":

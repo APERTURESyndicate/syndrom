@@ -42,12 +42,12 @@ export function writeProgram(folder: string, seed: number, count: number): { pat
   return { path, cases, refused };
 }
 
-export async function runPrograms(folder: string, path: string, cases: Case[]): Promise<Tried> {
+export async function runPrograms(folder: string, path: string, cases: Case[], partBytes?: number): Promise<Tried> {
   const plain = compileProgram(path);
   // What a program takes from the heap it also gives back, once.
   const output = { ...plain, ll: watchHeap(plain.ll) };
   const exes = [join(folder, "debug.exe"), join(folder, "release.exe")];
-  await Promise.all(exes.map((exe, at) => link(output, exe, { release: at === 1 })));
+  await Promise.all(exes.map((exe, at) => link(output, exe, { release: at === 1, ...(partBytes && { partBytes }) })));
 
   const { program, entry } = checkProgram(path);
   const tried: Tried = { answers: 0, stops: 0, wrong: [] };

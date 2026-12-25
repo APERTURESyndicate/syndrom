@@ -46,7 +46,8 @@ export type Rvalue =
 export type SirStmt = { span: Span } & (
   | { kind: "assign"; dest: Place; value: Rvalue }
   // `isWhole`: cancelling the task waits until the call is over.
-  | { kind: "call"; dest: Place; fn: Fn; typeArgs: Type[]; args: Operand[]; isWhole?: boolean }
+  // `isTail`: the function has nothing left to do or to release after it.
+  | { kind: "call"; dest: Place; fn: Fn; typeArgs: Type[]; args: Operand[]; isWhole?: boolean; isTail?: boolean }
   // Calls a value of a function type; `callee` is a reference to it.
   | { kind: "invoke"; dest: Place; callee: Operand; args: Operand[]; isWhole?: boolean }
   // Releases the value; when the variable may be empty, `flag` tells whether it is not.
@@ -64,11 +65,12 @@ export type Term = { span: Span } & (
   | { kind: "if"; cond: Operand; then: number; else: number }
   | { kind: "switch"; value: Operand; cases: { value: bigint; to: number }[]; else: number }
   | { kind: "ret" }
-  // After a call that may wait: `unwind` is where the function goes when its task has been cancelled meanwhile.
-  | { kind: "check"; to: number; unwind: number }
+  // After a call that may wait: `unwind` is where the function goes when its task has been cancelled meanwhile, and where
+  // a trap of this block leads under `_guarded`. With `isTrap` only the latter.
+  | { kind: "check"; to: number; unwind: number; isTrap?: boolean }
   // The function gives up without a result, because its task has been cancelled.
   | { kind: "unwound" }
-  | { kind: "trap"; reason: string }
+  | { kind: "trap"; reason: string; unwind?: number }
   | { kind: "unreachable" }
 );
 
@@ -90,6 +92,8 @@ export type SirFn = {
   fn?: Fn;
   // For a closure its first parameter is a reference to what it has captured.
   isClosure: boolean;
+  // Its callers may be left in the middle of a call of it.
+  isCut?: boolean;
 };
 
 // Wide enough for the number of any variant.
@@ -133,6 +137,7 @@ export function operandsIn(value: Rvalue): Operand[] {
 export function nextOf(term: Term): number[] {
   if (term.kind === "goto") return [term.to];
   if (term.kind === "check") return [term.to, term.unwind];
+  if (term.kind === "trap") return term.unwind === undefined ? [] : [term.unwind];
   if (term.kind === "switch") return [...term.cases.map((one) => one.to), term.else];
   return term.kind === "if" ? [term.then, term.else] : [];
 }
@@ -160,6 +165,7 @@ export function pruneBlocks(fn: SirFn): void {
     if (term.kind === "check") {
       return [{ stmts: block.stmts, term: { ...term, to: renumber(term.to), unwind: renumber(term.unwind) } }];
     }
+    if (term.kind === "trap" && term.unwind !== undefined) return [{ stmts: block.stmts, term: { ...term, unwind: renumber(term.unwind) } }];
     if (term.kind === "switch") {
       const cases = term.cases.map(({ value, to }) => ({ value, to: renumber(to) }));
       return [{ stmts: block.stmts, term: { ...term, cases, else: renumber(term.else) } }];

@@ -11,6 +11,7 @@ declare ptr @malloc(i64)
 declare ptr @realloc(ptr, i64)
 declare void @free(ptr)
 declare i32 @sigaltstack(ptr, ptr)
+declare i32 @access(ptr, i32)
 declare i32 @sigaction(i32, ptr, ptr)
 declare ptr @signal(i32, ptr)
 declare i32 @kill(i32, i32)
@@ -132,6 +133,48 @@ exit:
   ret void
 }
 
+; The linker gives these names to the ends of a section.
+;deep@"\01section$start$__TEXT$__synr" = external global i8
+;deep@"\01section$end$__TEXT$__synr" = external global i8
+;deepdefine internal i64 @syn_deep_from() nounwind alwaysinline {
+;deep  ret i64 ptrtoint (ptr @"\01section$start$__TEXT$__synr" to i64)
+;deep}
+;deepdefine internal i64 @syn_deep_to() nounwind alwaysinline {
+;deep  ret i64 ptrtoint (ptr @"\01section$end$__TEXT$__synr" to i64)
+;deep}
+
+; A function of a C library may go down by a big frame at once and end the stack far below what there is of it, so the
+; search begins where something can be read. `access` answers EFAULT where that is not so, and no signal comes of it.
+;deepdefine internal i64 @syn_deep_top(i64 %top) nounwind {
+;deepentry:
+;deep  br label %look
+;deep
+;deeplook:
+;deep  %at = phi i64 [ %top, %entry ], [ %at.next, %next ]
+;deep  %count = phi i64 [ 0, %entry ], [ %count.next, %next ]
+;deep  %place = inttoptr i64 %at to ptr
+;deep  %known = call i32 @access(ptr %place, i32 0)
+;deep  %is_known = icmp eq i32 %known, 0
+;deep  br i1 %is_known, label %done, label %ask
+;deep
+;deepask:
+;deep  %error_at = call ptr @__error()
+;deep  %error = load i32, ptr %error_at
+;deep  %is_absent = icmp eq i32 %error, 14
+;deep  %is_more = icmp ult i64 %count, 128
+;deep  %goes_on = and i1 %is_absent, %is_more
+;deep  br i1 %goes_on, label %next, label %done
+;deep
+;deepnext:
+;deep  %page = and i64 %at, -4096
+;deep  %at.next = add i64 %page, 4096
+;deep  %count.next = add i64 %count, 1
+;deep  br label %look
+;deep
+;deepdone:
+;deep  ret i64 %at
+;deep}
+
 define internal void @watch_faults(i32 %signal) nounwind {
   ; struct sigaction: the handler, the signals it holds back, the flags.
   %action = alloca { ptr, i32, i32 }
@@ -160,6 +203,10 @@ define internal void @syn_on_fault(i32 %signal, ptr %info, ptr %context) nounwin
   br i1 %is_close, label %trap, label %other
 
 trap:
+;deep  %where_at = getelementptr inbounds i8, ptr %registers, i64 272
+;deep  %where = load i64, ptr %where_at
+;deep  %there = call i64 @syn_deep_top(i64 %top)
+;deep  call void @syn_trap_deep(i64 %where, i64 %there)
   call void @syn_trap_at(ptr @stack_overflow, i64 14, ptr null)
   unreachable
 

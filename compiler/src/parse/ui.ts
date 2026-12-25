@@ -15,7 +15,7 @@ export type TreeReader = {
   readTree(lines: Line[]): Stmt[];
 };
 
-const assignments = ["=", "+=", "-=", "*=", "/="];
+const assignments = ["=", "+=", "-=", "*=", "/=", "%="];
 const isEventWord = (token: Token | undefined): boolean => token?.kind === "id" && token.text.startsWith("on_");
 
 // `ui Name`, `ui:pub Name` with a block below. In a file without std/ui it is a component only when elements stand below,

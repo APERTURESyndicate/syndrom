@@ -13,13 +13,15 @@ import {
   type Type,
   type TypeOf,
 } from "../sema/types.ts";
+import { changes } from "../sir/clean.ts";
 import { callsOnce } from "../sir/flow.ts";
 import type { Operand, Place, Rvalue, SirFn, SirStmt, Term } from "../sir/sir.ts";
 import { findPassing, type Passing as PassingThrough } from "../sir/stops.ts";
+import { writeTwice } from "../sir/twice.ts";
 import { namedArguments, Registers, type Passing } from "./abi.ts";
 import { emitIntrinsic } from "./intrinsics.ts";
 import type { Layout } from "./layout.ts";
-import { byteLength, type Callee, type ModuleEmitter, type Signature } from "./module.ts";
+import { byteLength, releaseKey, type Callee, type ModuleEmitter, type Signature } from "./module.ts";
 
 // Where a value lies: a pointer and a known distance from it.
 export type Address = { base: string; offset: number; align: number };
@@ -31,8 +33,9 @@ const floatOps: Record<ArithOp, string> = { "+": "fadd", "-": "fsub", "*": "fmul
 const equalities: Partial<Record<CompareOp, string>> = { "==": "eq", "!=": "ne" };
 const orders: Partial<Record<CompareOp, string>> = { "<": "lt", ">": "gt", "<=": "le", ">=": "ge" };
 
-export function emitFn(module: ModuleEmitter, sir: SirFn, typeArgs: Type[], symbol: string, signature: Signature): string {
-  return new FnEmitter(module, sir, typeArgs, symbol, signature).emit();
+// `isSoft`: a trap in it may cut it short instead of ending the program.
+export function emitFn(module: ModuleEmitter, sir: SirFn, typeArgs: Type[], symbol: string, signature: Signature, isSoft: boolean): string {
+  return new FnEmitter(module, sir, typeArgs, symbol, signature, isSoft).emit();
 }
 
 export class FnEmitter {
@@ -46,8 +49,18 @@ export class FnEmitter {
   private readonly isChecked: boolean;
   // The last function called in this block, as the search for cuts knows it.
   private lastCall: string | undefined;
+  // Whether that one may be cut short by a trap.
+  private isLastSoft = false;
+  // Where a trap in this block leads, and whether it may leave the function at this moment.
+  private unwind: number | undefined;
+  private isClean = false;
+  // The block has ended in a trap that is no end of the program.
+  private hasTrapped = false;
   // Whether the calls of this block are kept out of line.
   private isApart = false;
+  // Whether all the ways out meet in one block. A result of two numbers would otherwise come together as a pair, and LLVM
+  // does not look into pairs: whoever has got `none` would be asked once more what it is.
+  private readonly isMeeting: boolean;
   private readonly passing: PassingThrough;
   // The numbers among them, by the names that their places would have.
   private readonly values = new Map<string, string>();
@@ -58,11 +71,14 @@ export class FnEmitter {
     typeArgs: Type[],
     private readonly symbol: string,
     private readonly signature: Signature,
+    private readonly isSoft: boolean,
   ) {
     this.subst = substOf(sir.typeParams, typeArgs);
     this.types = sir.locals.map((local) => this.mono(local.type));
     this.passing = findPassing(sir);
     this.isChecked = signature.isTracked || !sir.module.path.startsWith("std/core/");
+    const ends = sir.blocks.filter(({ term }) => term.kind === "ret" || term.kind === "unwound");
+    this.isMeeting = ends.length > 1 && this.layout(signature.ret).pieces?.length === 2;
   }
 
   mono(type: Type): Type {
@@ -108,13 +124,27 @@ export class FnEmitter {
     for (const step of prologue) step();
     this.line("br label %b0");
     const once = callsOnce(sir);
-    sir.blocks.forEach((block, at) => {
+    const clean = this.isSoft ? this.module.cleanOf(sir) : undefined;
+    const twice = writeTwice(this.module.store, sir, this.subst);
+    (twice?.blocks ?? sir.blocks).forEach((block, number) => {
+      const at = twice?.origin[number] ?? number;
       this.isApart = once?.[at] ?? false;
-      this.lines.push(`b${at}:`);
+      this.lines.push(`b${number}:`);
       this.lastCall = undefined;
-      for (const stmt of block.stmts) this.statement(stmt);
+      this.isLastSoft = false;
+      this.hasTrapped = false;
+      this.unwind = this.isSoft && (block.term.kind === "check" || block.term.kind === "trap") ? block.term.unwind : undefined;
+      this.isClean = this.isSoft && (clean?.[at] ?? true);
+      for (const stmt of block.stmts) {
+        this.statement(stmt);
+        if (clean && this.isClean && changes(this.module.program, sir, stmt)) this.isClean = false;
+      }
       this.terminator(block.term, isMain);
     });
+    if (this.isMeeting) {
+      this.startBlock("end");
+      this.ret(sir.span, isMain);
+    }
     const markers = sir.fn?.markers;
     const attributes = markers?.has("cold") ? "#2" : markers?.has("inline") || sir.isClosure ? "#1" : "#0";
     const linkage = isMain ? "" : "internal ";
@@ -308,13 +338,14 @@ export class FnEmitter {
         this.assign(this.placeAddress(stmt.dest), this.mono(stmt.dest.type), stmt.value, span);
         return;
       case "call": {
-        const callee = this.module.calleeOf(stmt.fn, stmt.typeArgs.map((type) => this.mono(type)));
-        this.cuttable(cutKey(callee), stmt.isWhole, () => this.call(callee, stmt.args, stmt.dest, span));
+        const isSoft = this.canLeave || (this.isClean && stmt.isTail === true);
+        const callee = this.module.calleeOf(stmt.fn, stmt.typeArgs.map((type) => this.mono(type)), isSoft);
+        this.cuttable(cutKey(callee), stmt.isWhole, isSoft, callee.kind === "virtual", () => this.call(callee, stmt.args, stmt.dest, span));
         return;
       }
       case "invoke": {
         const type = this.typeOf(stmt.callee);
-        this.cuttable(valueKey(type.kind === "ref" ? type.to : type), stmt.isWhole, () => this.invoke(stmt.callee, stmt.args, stmt.dest));
+        this.cuttable(valueKey(type.kind === "ref" ? type.to : type), stmt.isWhole, this.canLeave, true, () => this.invoke(stmt.callee, stmt.args, stmt.dest));
         return;
       }
       case "unwinding":
@@ -328,15 +359,24 @@ export class FnEmitter {
     }
   }
 
-  private cuttable(key: string | undefined, isWhole: boolean | undefined, call: () => void): void {
-    const { cuts } = this.module;
+  // Whether a trap at this moment may cut the function short.
+  get canLeave(): boolean {
+    return this.isClean && this.unwind !== undefined;
+  }
+
+  // `isOpen`: nobody knows here what is called, so it may be something that a trap cuts short.
+  private cuttable(key: string | undefined, isWhole: boolean | undefined, isSoft: boolean, isOpen: boolean, call: () => void): void {
+    const { cuts, program } = this.module;
+    if (key) this.module.deep.link(this.symbol, key);
     this.lastCall = key;
+    this.isLastSoft = isSoft;
     if (!cuts || !key) return call();
     if (!isWhole) cuts.addCall(this.symbol, key);
-    const marks = isWhole ? cuts.whole(key) : undefined;
-    if (marks) this.line(marks.open);
+    if (isSoft) cuts.addRisk(this.symbol, key);
+    const marks = [...(isWhole ? [cuts.whole(key)] : []), ...(program.hasGuard && isOpen && !isSoft ? [cuts.firm(key)] : [])];
+    for (const mark of marks) this.line(mark.open);
     call();
-    if (marks) this.line(marks.close);
+    for (const mark of marks.toReversed()) this.line(mark.close);
   }
 
   private drop(place: Place, flag: number | undefined): void {
@@ -357,6 +397,7 @@ export class FnEmitter {
 
   release(address: Address, type: Type): void {
     if (!this.module.needsDrop(type)) return;
+    if (type.kind === "fn" || type.kind === "dyn") this.module.deep.link(this.symbol, releaseKey);
     if (type.kind === "fn") {
       this.line(`call void @syn_drop_fn(ptr ${this.pointer(address)})`);
       return;
@@ -367,7 +408,9 @@ export class FnEmitter {
       this.line(`call void ${this.load("ptr", { base: table, offset: 0, align: 8 })}(ptr ${data})`);
       return;
     }
-    this.line(`call void ${this.module.glue("drop", type).symbol}(ptr ${this.pointer(address)})${this.isApart ? " noinline" : ""}`);
+    const { symbol } = this.module.glue("drop", type);
+    this.module.deep.link(this.symbol, symbol);
+    this.line(`call void ${symbol}(ptr ${this.pointer(address)})${this.isApart ? " noinline" : ""}`);
   }
 
   private assign(dest: Address, type: Type, value: Rvalue, span: Span): void {
@@ -388,14 +431,14 @@ export class FnEmitter {
       case "fnValue": {
         const typeArgs = value.typeArgs.map((arg) => this.mono(arg));
         const code = this.module.shim(value.fn, typeArgs, type, span);
-        this.module.cuts?.addCall(valueKey(type), code);
+        this.canCall(valueKey(type), code);
         this.closure(dest, code, "null", "null");
         return;
       }
       case "closure": {
         const typeArgs = [...this.subst.values()];
         const code = this.module.closure(value.body, typeArgs);
-        this.module.cuts?.addCall(valueKey(type), code);
+        this.canCall(valueKey(type), code);
         const envType = this.typeOf(value.env);
         if (envType.kind === "ref") {
           this.closure(dest, code, this.value(value.env), "null");
@@ -405,7 +448,7 @@ export class FnEmitter {
           this.closure(dest, code, "null", "null");
           return;
         }
-        this.closure(dest, code, this.box(value.env), this.module.glue("release", envType).symbol);
+        this.closure(dest, code, this.box(value.env), this.module.releaseOf(envType));
         return;
       }
       case "dyn": {
@@ -417,6 +460,12 @@ export class FnEmitter {
       default:
         if (size > 0) this.storeValue(this.compute(value, type, span), type, dest);
     }
+  }
+
+  private canCall(key: string, code: string): void {
+    this.module.deep.link(key, code);
+    this.module.cuts?.addCall(key, code);
+    this.module.cuts?.addRisk(key, code);
   }
 
   private closure(dest: Address, code: string, env: string, release: string): void {
@@ -440,6 +489,13 @@ export class FnEmitter {
     if (type.kind !== "adt" || type.def.kind !== "enum") return;
     if (tag.kind === "number") this.store(tag.ll, String(variant), this.at(dest, tag.offset));
     else if (tag.kind === "niche" && variant === tag.empty) this.store("ptr", "null", this.at(dest, tag.offset));
+    else if (tag.kind === "niche" && type.def.lang === "result") this.assumeFull(this.at(dest, tag.offset));
+  }
+
+  // Whoever has got an error asks first whether it is one: LLVM is told that it is, or it reckons with both answers.
+  private assumeFull(address: Address): void {
+    this.module.declare("llvm.assume", "declare void @llvm.assume(i1)");
+    this.line(`call void @llvm.assume(i1 ${this.temp(`icmp ne ptr ${this.load("ptr", address)}, null`)})`);
   }
 
   tag(address: Address, type: Type): string {
@@ -590,8 +646,16 @@ export class FnEmitter {
   }
 
   trap(reason: string, span: Span): void {
-    this.line(`call void @syn_trap_at(ptr ${this.module.text(reason)}, i64 ${byteLength(reason)}, ptr ${this.location(span)})`);
-    this.line("unreachable");
+    this.trapAt(this.module.text(reason), String(byteLength(reason)), this.location(span));
+    this.line(this.hasTrapped ? `br label %b${this.unwind}` : "unreachable");
+    this.hasTrapped = false;
+  }
+
+  // The end of the program or, if a trap may leave the function here, a mark that sends it on its way out.
+  trapAt(text: string, length: string, place: string): void {
+    this.hasTrapped = this.canLeave;
+    if (this.hasTrapped) this.module.cuts?.addTrap(this.symbol);
+    this.line(`call void @syn_trap_${this.hasTrapped ? "soft" : "at"}(ptr ${text}, i64 ${length}, ptr ${place})`);
   }
 
   trapIf(condition: string, reason: string, span: Span): void {
@@ -678,7 +742,7 @@ export class FnEmitter {
       list.unshift(`ptr sret([${layout.size} x i8]) align ${layout.align} ${to}`);
     }
     // `exit` does return: its caller then releases what it has and returns too.
-    const isLast = ret.kind === "never" && !this.module.program.canQuit;
+    const isLast = ret.kind === "never" && !this.module.program.canQuit && !this.isLastSoft;
     const text = `call ${type} ${code}(${list.join(", ")})${isLast ? " noreturn" : ""}${this.isApart ? " noinline" : ""}`;
     if (type === "void") this.line(text);
     else this.spread(this.temp(text), type, layout, this.placeAddress(dest));
@@ -772,11 +836,14 @@ export class FnEmitter {
       }
       case "check": {
         const { cuts } = this.module;
-        const isPlain = !cuts || !this.lastCall;
-        this.line(isPlain ? `br label %b${term.to}` : cuts.check(this.lastCall ?? "", `b${term.to}`, `b${term.unwind}`));
+        const by = { wait: !term.isTrap, trap: this.isLastSoft };
+        if (this.hasTrapped) this.line(`br label %b${term.unwind}`);
+        else if (!cuts || !this.lastCall || (!by.wait && !by.trap)) this.line(`br label %b${term.to}`);
+        else this.line(cuts.check(this.lastCall, `b${term.to}`, `b${term.unwind}`, by));
         return;
       }
       case "unwound": {
+        if (this.isMeeting) return this.line("br label %end");
         const type = returnType(this.layout(this.signature.ret));
         this.line(type === "void" ? "ret void" : `ret ${type} poison`);
         return;
@@ -788,7 +855,8 @@ export class FnEmitter {
         this.line("unreachable");
         return;
       case "ret":
-        this.ret(term.span, isMain);
+        if (this.isMeeting) this.line("br label %end");
+        else this.ret(term.span, isMain);
     }
   }
 

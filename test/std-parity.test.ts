@@ -94,6 +94,20 @@ test("zstd, gzip and zlib both ways with node:zlib", async () => {
     expect(hex(zstdDecompressSync(Buffer.from(zstd, "hex")))).toBe(hex(samples[at] as Buffer));
     expect(hex(gunzipSync(Buffer.from(gzip, "hex")))).toBe(hex(samples[at] as Buffer));
   });
+  // Sizes and distances at the ends of the window and of the longest match, and at the end of the data.
+  const edges = [3, 7, 8, 9, 255, 258, 259, 32767, 32768, 32769, 65537].flatMap((size) => {
+    const text = Buffer.from(Array.from({ length: size }, () => oneOf(words)).join("")).subarray(0, size);
+    const part = bytes(oneOf([3, 4, 8, 20, 300]));
+    const far = Buffer.concat([part, Buffer.alloc(Math.max(0, size - part.length)), part, bytes(below(5))]);
+    return [text, far, Buffer.concat([bytes(size % 1000), text, text])];
+  });
+  const edged = await run(edges.map((data) => ["pack", hex(data), "1"]));
+  edged.forEach((line, at) => {
+    const gzip = Buffer.from(line.split(" ")[1] ?? "", "hex");
+    const data = edges[at] as Buffer;
+    expect(gunzipSync(gzip).equals(data)).toBe(true);
+    expect(gzip.length).toBeLessThanOrEqual(gzipSync(data, { level: 9 }).length * 1.01 + 12);
+  });
   const theirs = samples.flatMap((data) => [zstdCompressSync(data), gzipSync(data, { level: below(10) }), deflateSync(data, { level: below(10) })]);
   const back = await run(theirs.map((data) => ["unpack", hex(data)]));
   expect(back.filter((line, at) => line !== hex(samples[Math.floor(at / 3)] as Buffer)).map(short)).toEqual([]);

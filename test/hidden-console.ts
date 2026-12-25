@@ -23,6 +23,7 @@ const startCodePage = 866;
 // The caller may have no console at all, so the job runs under a process that gets a new one without a window.
 export async function runInHiddenConsole(job: ConsoleJob): Promise<ConsoleRun> {
   const host = Bun.spawn([process.execPath, import.meta.path, JSON.stringify(job)], {
+    env: process.env,
     windowsHide: true,
     stdout: "pipe",
     stderr: "pipe",

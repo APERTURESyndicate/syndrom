@@ -37,7 +37,7 @@ describe.each(["start.md", "start.ru.md"])("the examples from docs/%s work", (fi
     (_, { how, source, output }) => {
       const cwd = mkdtempSync(join(dir, "own-"));
       writeFileSync(join(cwd, "example.synd"), source);
-      const { stdout, stderr } = Bun.spawnSync([...command, how || "run", "example.synd"], { cwd });
+      const { stdout, stderr } = Bun.spawnSync([...command, how || "run", "example.synd"], { cwd, env: process.env });
       expect(stderr.toString()).toBe("");
       if (output !== undefined) expect(stdout.toString()).toBe(output);
     },

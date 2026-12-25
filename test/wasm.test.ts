@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DiagError, renderDiag } from "../compiler/src/diag.ts";
 import { systems } from "../compiler/src/system.ts";
-import { parseExpect } from "./expect.ts";
+import { parseExpect, saidByHost } from "./expect.ts";
+import { missingRun } from "./wasm-missing.ts";
 import { buildExe, buildTests, checkProgram } from "./synd.ts";
 import type { WasmRun } from "./wasm-run.ts";
 
@@ -52,8 +53,7 @@ afterAll(() => process.chdir(previousCwd));
 // Files, tasks, the network, processes: a page has none of them. Whatever is missing here must not get lost unseen.
 const withoutTests = new Set(["core `a file is written and read`"]);
 const without = {
-  run: "any-format atomic atomic-assign audio-limit blocks-between-threads chan-send-recv closure-again-task every every-task exit-tasks fs-watch-gone guard-cut json-after-zip limit-cut limit-text-cut mutex select-fair sql-marker task-arguments task-await task-cancel-defer task-deadlock task-failed task-give task-parallel tasks-in-task temporary-task ui-covered ui-same-key ui-spec",
-  std: "audio db db-fake db-pool derive fs fs-tasks fs-watch gpu gpu-buffer gpu-errors gpu-loop gpu-shader http https i18n-locale io log net proc proc-tasks server synx ui ui-draw ui-edge ui-keys ui-look ui-text websocket zip",
+  std: "audio db db-fake db-pool derive fs fs-tasks fs-watch gpu gpu-buffer gpu-errors gpu-loop gpu-shader http https i18n-locale io log net proc proc-tasks server server-trap synx ui ui-draw ui-edge ui-keys ui-look ui-text websocket zip",
 };
 
 test(
@@ -70,7 +70,8 @@ test(
         await buildExe(source, join(out, `${id}.wasm`), { release, system });
         const wanted = parseExpect(read(`conformance/run/${name}.expect`));
         const [said] = await run(join(out, `${id}.js`));
-        const isSaid = wanted.stderr === undefined ? said?.stderr === "" : said?.stderr.startsWith(wanted.stderr);
+        const reason = saidByHost(wanted.stderr);
+        const isSaid = reason === undefined ? said?.stderr === "" : said?.stderr.startsWith(reason);
         if (said?.exit === wanted.exit && said.stdout === wanted.stdout && isSaid) return;
         wrong.push(`${id}: exit ${said?.exit}\n${said?.stdout.slice(-1000)}\n${said?.stderr.slice(0, 1000)}`);
       } catch (error) {
@@ -79,7 +80,7 @@ test(
       }
     });
     expect(wrong).toEqual([]);
-    expect([...missing].sort()).toEqual(sources("conformance/run").filter((name) => without.run.split(" ").includes(name)).sort());
+    expect([...missing].sort()).toEqual(sources("conformance/run").filter((name) => missingRun.includes(name)).sort());
   },
   600_000,
 );

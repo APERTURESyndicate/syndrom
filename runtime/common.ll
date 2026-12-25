@@ -46,6 +46,7 @@ define internal void @syn_go(i64 %seed) noreturn nounwind {
 
 ; Every exit goes through here. After a stack overflow it runs on what the system has kept for that.
 define internal void @syn_exit(i32 %status) noreturn nounwind cold {
+;tasks  call void @syn_out_hold()
   call void @syn_flush()
 ;profile  call void @syn_profile_end()
   call void @leave(i32 %status)
@@ -60,6 +61,7 @@ define internal void @syn_abort() noreturn nounwind cold {
 
 ; `place` is the length and the text of `file:line:col`, or null.
 define internal void @syn_trap_at(ptr %reason, i64 %len, ptr %place) noreturn nounwind cold noinline {
+;tasks  call void @syn_out_hold()
   call void @syn_flush()
   call void @syn_put_error(ptr @trap_head, i64 6)
   call void @syn_put_error(ptr %reason, i64 %len)
