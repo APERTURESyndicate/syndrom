@@ -10,9 +10,12 @@ use sema/defs as d
 use sema/hir
 use sema/notes
 use sema/program as p
+use sema/secret
 use sema/scope
+use sema/sizes
 use sema/solve
 use sema/types as t
+use check/assets
 use check/calls
 use check/cx
 use check/flow
@@ -83,7 +86,7 @@ fn:pub marks_of markers(list<ast.Marker>) -> result<Marks, diag.Wrong>
 		match marker.name
 			"safe" -> marks.isSafe = true
 			"pass" -> marks.isPass = true
-			"debug" -> ret err (wrong "E1101" marker.span "calls have no `:debug` marker: `print` shows a value of a `:debug` type anyway")
+			"debug" -> ret err (wrong "E1101" marker.span "calls have no `:debug` marker: `print` shows a value of any type of your own")
 			_
 				if (scope.basic_type marker.name).is_some
 					ret err (wrong "E1101" marker.span "the type goes in parentheses right after the name: `x({marker.name})`")
@@ -131,8 +134,8 @@ fn:pub marked s(p.Program):mut it(ast.Expr) want(option<t.Type>) -> result<hir.H
 		ret call_target s:mut target [] want span
 	if target.markers.len > 1
 		ret err (wrong "E1101" (table.at target.markers 1).span "only one marker goes here: `:ref`, `:mut` or `:own`")
-	inner p.expr:pass s:mut target.it want
 	mark(ref str) (table.at target.markers 0).name
+	inner calls.lendable:pass s:mut target.it mark want
 	if mark == "own"
 		ret cx.take s:mut (cx.strip inner:own)
 	if mark == "mut"
@@ -142,7 +145,7 @@ fn:pub marked s(p.Program):mut it(ast.Expr) want(option<t.Type>) -> result<hir.H
 // A call, a constructor, a field or a method — whatever the names in front of the arguments mean.
 fn:pub call_target s(p.Program):mut target(Target) args(list<ast.Arg>) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	if target.markers.len > 0 and (is_mode (table.at target.markers 0).name)
-		found p.expr:pass s:mut target.it none
+		found calls.lendable:pass s:mut target.it (table.at target.markers 0).name none
 		ret receiver_call s:mut found:own (table.at target.markers 0).name args want span
 	for at, marker:ref in target.markers
 		if marker.name == "from" or marker.name == "from_json"
@@ -220,7 +223,14 @@ fn read_type s(p.Program):mut target(Target) from(ast.Marker) span(diag.Span) ->
 	explicit (explicit_of:pass s:mut target.types) or []
 	if explicit.len != adt.params.len
 		ret err (wrong "E2101" span "wrong number of type parameters for `{adt.name}`: expected {adt.params.len}, found {explicit.len}")
+	explicit_adt:pass s:mut adt explicit span
 	ret ok (d.adt_type adt explicit:own)
+
+// `Grid<16>` in front of a function of the type or of its fields.
+fn explicit_adt s(p.Program):mut adt(d.Adt) types(list<t.Type>) span(diag.Span) -> result<unit, diag.Wrong>
+	for at, type:ref in types
+		cx.link:pass s:mut (table.at adt.params at) type adt.name span
+	ret ok
 
 fn adt_named s(p.Program) def(int) -> int
 	if def >= 0
@@ -409,6 +419,13 @@ fn named s(p.Program):mut name(str) nameSpan(diag.Span) args(list<ast.Arg>) mark
 		_ -> pass
 	if name == "some" or name == "ok" or name == "err"
 		ret wrapper s:mut name args want span
+	match s.cx.types.params.(name)
+		some param
+			notes.add s.notes:mut nameSpan (notes.What.TypeParam param)
+			size(t.Type) t.Type.Param param
+			cx.link:pass s:mut sizes.SIZE_PLACE size "" nameSpan
+			ret receiver_call s:mut (values.call_hook s "_count" [size:own] [] nameSpan) "" args want span
+		none -> pass
 	match (known_name s:mut name)
 		some def -> ret use_def s:mut def name nameSpan args marks types want span
 		none -> pass
@@ -429,7 +446,7 @@ fn named s(p.Program):mut name(str) nameSpan(diag.Span) args(list<ast.Arg>) mark
 		what = "unknown function"
 	advice key_advice s name want
 	if advice == ""
-		advice = cx.suggestion s name
+		advice = cx.suggestion s name isRead: true
 	ret err (cx.fail_unknown s:mut name nameSpan "{what} `{name}`{advice}")
 
 // `heroes sort_by hp`: a field of the item stands where a function of the item is wanted.
@@ -503,7 +520,16 @@ fn use_def s(p.Program):mut def(int) name(str) nameSpan(diag.Span) args(list<ast
 	kind (d.def_at s.defs def).kind clone
 	cx.note_def s:mut def nameSpan
 	match kind
-		d.DefKind.Fns set_ -> ret use_fns s:mut (calls.fns_of s set_) name nameSpan args marks explicit:own want span
+		d.DefKind.Fns set_
+			if name == "dbg" and types.is_none and !marks.isSafe and (is_looking s:mut def args)
+				ret looked s:mut args span
+			if (assets.is_word name) and types.is_none and !marks.isSafe and (s.defs.prelude get_clone name) == (some def)
+				ret assets.embedded s:mut name args span
+			if name == "print" and types.is_none and !marks.isSafe and (s.defs.prelude get_clone name) == (some def)
+				match (printed s:mut args span)
+					some line -> ret use_fns s:mut (calls.fns_of s set_) name nameSpan line marks explicit:own want span
+					none -> pass
+			ret use_fns s:mut (calls.fns_of s set_) name nameSpan args marks explicit:own want span
 		d.DefKind.Adt id -> ret use_adt s:mut id name args marks explicit:own want span
 		d.DefKind.Const id
 			value p.const_value:pass s:mut id
@@ -526,6 +552,107 @@ fn use_def s(p.Program):mut def(int) name(str) nameSpan(diag.Span) args(list<ast
 			if (d.module_at s.defs id).data.is_some
 				ret err (wrong "E2101" span "`{name}` is a record from a SYNX file: write `{name}.key` or read it into your own type with `Type:from {name}`")
 			ret err (wrong "E2101" span "`{name}` is a module: write `{name}.name` to use something from it, and give the variable another name")
+
+// `print a b` puts a space between the values, and `print` alone leaves an empty line.
+fn printed s(p.Program):mut args(list<ast.Arg>) span(diag.Span) -> option<list<ast.Arg>>
+	if args.len == 1
+		ret none
+	parts(list<ast.StrPart>) []
+	for at, arg:ref in args
+		if arg.tag.is_some
+			ret none
+		at_ arg.value.span
+		match arg.value.kind
+			ast.ExprKind.Name word
+				// `print max a b` and `print xs len`: a call without its parentheses.
+				if (cx.lookup s word).is_none and (is_bare_call s:mut word (at == 0))
+					ret none
+			_ -> pass
+		if at > 0
+			parts add (ast.StrPart.Text " " " " at_)
+		parts add (ast.StrPart.Code (arg.value clone) at_)
+	whole ast.Expr span (ast.ExprKind.Str parts:own false) false
+	ret some [(ast.Arg none (shared whole:own))]
+
+fn is_looking s(p.Program):mut def(int) args(list<ast.Arg>) -> bool
+	if (s.defs.prelude get_clone "dbg") != (some def)
+		ret false
+	for arg:ref in args
+		if arg.tag.is_some
+			ret false
+	if args.len < 2
+		ret true
+	for at, arg:ref in args
+		match arg.value.kind
+			ast.ExprKind.Name word
+				if (cx.lookup s word).is_none and (is_bare_call s:mut word (at == 0))
+					ret false
+			_ -> pass
+	ret true
+
+// `dbg x (f y)` writes `x = 5, f y = 7 (main.synd:3)`, and `dbg` alone only the place.
+fn looked s(p.Program):mut args(list<ast.Arg>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	place "{table.at s.files.names span.file}:{span.line}"
+	made values.call_hook s "_str_new" [] [(cx.int_at 64 span)] span
+	line cx.hidden s:mut "line" (made.type clone) span
+	work values.Building line [(cx.let_of line made:own span)]
+	for at, arg:ref in args
+		if at > 0
+			put_word s:mut work:mut ", " span
+		it cx.strip (p.expr:pass s:mut arg.value none)
+		if (t.is_error it.type)
+			ret err (diag.quiet span)
+		// A text in quotes is a note and not a value.
+		match arg.value.kind
+			ast.ExprKind.Str _ _
+				put_text s:mut work:mut it:own span
+				next
+			_ -> pass
+		values.expect_value:pass it "`dbg`"
+		put_word s:mut work:mut "{arg.text} = " span
+		if (secret.is_secret s it)
+			put_word s:mut work:mut "***" span
+			next
+		into_ values.into s:mut work span
+		work.body add (shown_in:pass s:mut it:own into_:own)
+	if args.is_empty
+		put_word s:mut work:mut place span
+	else
+		put_word s:mut work:mut " ({place})" span
+	last values.into s:mut work span
+	work.body add (values.call_hook s "_dbg_end" [] [last:own] span)
+	match work:own
+		values.Building _ body -> ret ok (hir.make (hir.HirKind.Block body:own none) t.Type.Unit span)
+
+fn put_word s(p.Program):mut work(values.Building):mut text(str) span(diag.Span)
+	put_text s:mut work:mut (cx.str_at s text span) span
+
+fn put_text s(p.Program):mut work(values.Building):mut text(hir.Hir):own span(diag.Span)
+	given [(values.into s:mut work span)]
+	given add (cx.look s:mut text:own)
+	work.body add (values.call_hook s "_str_put" [] given:own span)
+
+fn shown_in s(p.Program):mut it(hir.Hir):own into_(hir.Hir):own -> result<hir.Hir, diag.Wrong>
+	type it.type clone
+	span it.span
+	isShown cx.has s:mut type "_show"
+	if !isShown and !(cx.has s:mut type "display")
+		ret err (wrong "E2101" span "`dbg` cannot show a value of type `{cx.show s type}`{calls.bound_advice s type "Display"}")
+	given [(cx.look s:mut it:own)]
+	given add into_:own
+	if isShown
+		ret ok (values.call_hook s "_show_to" [type:own] given:own span)
+	ret ok (hir.make (hir.HirKind.Call (d.lang_method s.defs "display" "fmt") [type:own] given:own) t.Type.Unit span)
+
+fn is_bare_call s(p.Program):mut name(str) isFirst(bool) -> bool
+	def cx.find s:mut name or ret solve.is_method_name s.defs name
+	match (d.def_at s.defs def).kind
+		d.DefKind.Fns set
+			all calls.fns_of s set
+			ret isFirst and !all.is_empty and (all all (fn one(ref shared<d.Fn>) => (one.params any (fn param(ref d.ParamDef) => param.default.is_none and !param.hasZero))))
+		// `print xs map f`: `map` is a type too, but one without values of its own.
+		d.DefKind.Adt id -> ret !isFirst and (d.module_at s.defs (d.adt_at s.defs id).module).isStd and (solve.is_method_name s.defs name)
+		_ -> ret false
 
 fn is_ui one(d.Fn) -> bool
 	match one.decl
@@ -578,11 +705,12 @@ fn use_adt s(p.Program):mut id(int) name(str) args(list<ast.Arg>) marks(Marks) e
 	site.want = want clone
 	if adt.isStd and adt.module != s.cx.types.module
 		// `box x`: a closed type of the library is made by its `new`.
-		makers statics_of s:mut adt "new"
+		makers paths.statics_of s:mut adt "new"
 		match explicit
 			some types
 				if types.len != adt.params.len
 					ret err (wrong "E2101" span "wrong number of type parameters for `{name}`: expected {adt.params.len}, found {types.len}")
+				explicit_adt:pass s:mut adt types span
 				own d.adt_type adt (types clone)
 				if makers.len > 0
 					site.onType = some own:own
@@ -679,14 +807,6 @@ fn wrapped s(p.Program):mut arg(ast.Arg) wish(option<t.Type>) name(str) -> resul
 		none -> pass
 	ret cx.settle s:mut inner:own
 
-// Functions of a type that have no `self`: `Player.new`.
-fn statics_of s(p.Program):mut adt(d.Adt) name(str) -> list<shared<d.Fn>>
-	made(list<shared<d.Fn>>) []
-	for found in (solve.methods_of s.facts:mut s.defs (d.self_type adt) name)
-		if !(d.fn_at s.defs found.fn_id).hasSelf
-			made add (d.fn_of s.defs found.fn_id)
-	ret made
-
 // `T`, `Self` and `int` in front of a function of a contract: `T.default`.
 fn named_type s(p.Program):mut it(ast.Expr) -> option<t.Type>
 	match it.kind
@@ -775,6 +895,7 @@ fn part s(p.Program):mut from(hir.Hir):own name(ast.Ident) args(list<ast.Arg>) m
 		ret err (wrong "E2001" name.span "field `{name.name}` is private to its module: open it with the `:pub` marker")
 	site site_of:pass s:mut name (calls.split_marks args) marks types want span
 	site.receiver = some (calls.Receiver from:own "")
+	site.isDotted = true
 	ret plugins.call_method s:mut site:own name.span
 
 // `Display.fmt x out`: a method of a contract with the value in front.
@@ -824,9 +945,22 @@ fn type_member s(p.Program):mut id(int) base(ast.Expr) name(ast.Ident) args(list
 				ret calls.construct s:mut id at site:own
 			all add (variant.name clone)
 	site.isSafe = marks.isSafe
-	statics statics_of s:mut adt name.name
-	if statics.len > 0
-		ret calls.call_fns s:mut statics site:own
+	statics paths.statics_of s:mut adt name.name
+	match statics.0
+		some first
+			calls.expect_shared:pass s first name.span
+			wanted (values.bare_wish want) or t.Type.Unit
+			if args.len == 0 and (takes_all statics wanted)
+				ret lambdas.fn_value s:mut statics wanted full span
+			match explicit
+				some types_
+					if types_.len != adt.params.len
+						ret err (wrong "E2101" span "wrong number of type parameters for `{adt.name}`: expected {adt.params.len}, found {types_.len}")
+					explicit_adt:pass s:mut adt types_ span
+					site.onType = some (d.adt_type adt (types_ clone))
+				none -> pass
+			ret calls.call_fns s:mut statics site:own
+		none -> pass
 	// `Settings.default`: a function of a contract that the type implements.
 	if adt.params.len == 0
 		type d.adt_type adt []

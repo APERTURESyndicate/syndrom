@@ -8,5 +8,5 @@ export async function linkLl(ll: string, exe: string, options: LinkOptions): Pro
     .split("\n")
     .filter((line) => !defined.some((name) => line.startsWith("declare") && line.includes(`@${name}(`)))
     .join("\n");
-  await link({ ll: `target triple = "${hostSystem.triple}"\n${own}\n${ll}\n`, imports: new Map() }, exe, options);
+  await link({ ll: `target triple = "${hostSystem.triple}"\n${own}\n${ll}\n`, imports: new Map(), blobs: new Map() }, exe, options);
 }

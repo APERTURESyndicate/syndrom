@@ -1,5 +1,5 @@
 import type { Diag, Span } from "../diag.ts";
-import { boolType } from "../sema/types.ts";
+import { boolType, isAdt, unitType } from "../sema/types.ts";
 import { Bits, settle } from "./flow.ts";
 import { localPlace, nextOf, operandsOf, type Operand, type Place, type SirFn, type SirStmt } from "./sir.ts";
 
@@ -153,7 +153,8 @@ function describeMove(sir: SirFn, local: number, name: string, use: Span): strin
     }),
   );
   const before = moves.findLast(({ span }) => span.line < use.line || (span.line === use.line && span.col < use.col));
-  const advice = `copy it with \`${name} clone\` or pass a reference`;
+  const isGen = isAdt(sir.locals[local]?.type ?? unitType, "gen");
+  const advice = isGen ? "a `gen` gives its values once, so pass a reference or make another one" : `copy it with \`${name} clone\` or pass a reference`;
   if (before) return `\`${name}\` was already moved on line ${before.span.line}${before.taker}: ${advice}`;
   if (moves.some(({ span }) => span.line === use.line && span.col === use.col)) return `\`${name}\` was moved right here, by one of the values before this one: ${advice}`;
   const [after] = moves;

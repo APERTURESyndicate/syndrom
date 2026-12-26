@@ -1,6 +1,7 @@
 // `=`, `+=` and the like, and taking a tuple apart.
 use diag
 use table
+use wide
 use parse/ast
 use sema/defs as d
 use sema/hir
@@ -9,6 +10,7 @@ use sema/scope
 use sema/secret
 use sema/solve
 use sema/types as t
+use check/bounds
 use check/calls
 use check/cx
 use check/flow
@@ -22,15 +24,6 @@ use check/values
 fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
 	ret diag.wrong code span message:own
 
-// How the source writes a place, for messages.
-fn:pub path_text it(ast.Expr) -> str
-	match it.kind
-		ast.ExprKind.Name name -> ret name clone
-		ast.ExprKind.Field base name -> ret "{path_text base}.{name.name}"
-		ast.ExprKind.Index base at -> ret "{path_text base}.{at}"
-		ast.ExprKind.At base _ -> ret "{path_text base}.(…)"
-		_ -> ret "…"
-
 fn math_op op(ast.AssignOp) -> ast.BinaryOp
 	match op
 		ast.AssignOp.Sub -> ret ast.BinaryOp.Sub
@@ -40,9 +33,291 @@ fn math_op op(ast.AssignOp) -> ast.BinaryOp
 		_ -> ret ast.BinaryOp.Add
 
 fn:pub assignment s(p.Program):mut target(ast.Expr) op(ast.AssignOp) wish(ast.Expr) onFail(option<ast.OnFail>) span(diag.Span) -> result<list<hir.Hir>, diag.Wrong>
-	isSet op == ast.AssignOp.Set
+	match target.kind
+		ast.ExprKind.Tuple items -> ret assign_many s:mut items wish onFail span
+		ast.ExprKind.Index base at
+			found map_in:pass s:mut base
+			if found.is_some
+				key ast.Expr target.span (ast.ExprKind.Int (wide.of at)) false
+				ret change_entry s:mut target key op wish onFail span found:own
+			match (setter_in:pass s:mut base)
+				some owner
+					key shared (ast.Expr target.span (ast.ExprKind.Int (wide.of at)) false)
+					ret change_own s:mut target key op (shared (wish clone)) onFail span owner:own
+				none -> pass
+		ast.ExprKind.At base key
+			found map_in:pass s:mut base
+			if found.is_some
+				ret change_entry s:mut target key op wish onFail span found:own
+			match (setter_in:pass s:mut base)
+				some owner -> ret change_own s:mut target key op (shared (wish clone)) onFail span owner:own
+				none -> pass
+		_ -> pass
 	place target_of:pass s:mut target
-	what "`{path_text target}`"
+	ret change s:mut target place:own op wish onFail span
+
+// The value of a type of one's own whose `set` writes an element, `grid` of `grid.(x, y) = 5`.
+fn setter_in s(p.Program):mut base(ast.Expr) -> result<option<hir.Hir>, diag.Wrong>
+	place cx.strip (read_target:pass s:mut base)
+	match (values.owner_of s:mut place "set")
+		some owner
+			if (values.lends_place s:mut owner.type)
+				ret ok none
+			ret ok (some owner:own)
+		none -> ret ok none
+
+fn called s(p.Program):mut owner(hir.Hir) name(str) args(list<calls.CallArg>):own at(diag.Span) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	site calls.plain_site name args:own span
+	site.receiver = some (calls.Receiver (hir.copy owner) "")
+	ret calls.call_method s:mut site:own at
+
+fn put_own s(p.Program):mut target(ast.Expr) owner(hir.Hir) args(list<calls.CallArg>):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	done called:pass s:mut owner "set" args:own target.span span
+	if !(t.is_unit done.type)
+		base values.base_of target or (shared (target clone))
+		ret err (wrong "E2101" span "`{values.path_text target}` is written by `set`, and here it gives `{cx.show s done.type}`: call it itself, `{values.path_text base} set …`")
+	ret ok done:own
+
+// `grid.(x, y) = 5` of a type of one's own is its `set x y 5`, and `+=` asks its `get` first.
+fn change_own s(p.Program):mut target(ast.Expr) key(shared<ast.Expr>) op(ast.AssignOp) wish(shared<ast.Expr>) onFail(option<ast.OnFail>) span(diag.Span) from(hir.Hir):own -> result<list<hir.Hir>, diag.Wrong>
+	owner from:own
+	items values.keys_of s:mut owner.type "set" key 2
+	what "`{values.path_text target}`"
+	sign ast.assign_text op
+	args(list<calls.CallArg>) []
+	if op == ast.AssignOp.Set
+		for item:ref in items
+			args add (calls.split_mark (ast.Arg none (item clone)))
+		if onFail.is_some
+			given_ calls.given (flow.value_with:pass s:mut wish none onFail span)
+			given_.value = wish clone
+			args add given_:own
+		else
+			args add (calls.split_mark (ast.Arg none (wish clone)))
+		ret ok [(put_own:pass s:mut target owner args:own span)]
+	match onFail
+		some handler -> ret err (wrong "E1101" handler.span "`on_fail` cannot go under `{sign}`: first get the value on its own line")
+		none -> pass
+	early(list<hir.Hir>) []
+	owner = steady:pass s:mut owner:own early:mut
+	setters calls.methods_named s:mut owner.type "set"
+	for at, item:ref in items
+		want(option<t.Type>) none
+		match setters.0
+			some setter
+				if setter.typeParams.is_empty
+					match setter.params.(at + 1)
+						some param -> want = some ((t.deref_type param.type) clone)
+						none -> pass
+			none -> pass
+		found cx.settle:pass s:mut (p.expr:pass s:mut item want)
+		if (t.is_error found.type)
+			ret err (diag.quiet span)
+		if !(is_written_out found)
+			kept cx.hidden s:mut "key" (found.type clone) item.span
+			early add (cx.let_of kept found:own item.span)
+			found = cx.read_local s:mut kept item.span
+		one calls.given found:own
+		one.value = item clone
+		args add one:own
+	if !(calls.has_method s:mut owner.type "get")
+		ret err (wrong "E2101" span "`{sign}` reads {what} first, and `{cx.show s owner.type}` has no `get`")
+	now cx.strip (called:pass s:mut owner "get" (args clone) target.span span)
+	cx.reject_wrapped:pass s now "`{sign}` needs the value itself"
+	want(option<t.Type>) none
+	if (cx.is_numeric s:mut now.type) or (is_adt now.type)
+		want = some (now.type clone)
+	right cx.strip (p.expr:pass s:mut wish want)
+	if (t.is_error right.type)
+		ret err (diag.quiet span)
+	sum calls.given (operators.math:pass s:mut (math_op op) now:own right:own span)
+	sum.value = wish clone
+	args add sum:own
+	early add (put_own:pass s:mut target owner args:own span)
+	ret ok early:own
+
+fn is_written_out it(hir.Hir) -> bool
+	match it.kind
+		hir.HirKind.Int _ -> ret true
+		hir.HirKind.Str _ -> ret true
+		_ -> ret false
+
+// The type of what is written, if it can be told without a mistake: that is reported when it is written.
+fn type_behind s(p.Program):mut target(ast.Expr) -> option<t.Type>
+	depth flow.depth s
+	if (is_entry target)
+		match (map_in s:mut (values.base_of target or ret none))
+			ok found
+				match found:own
+					some map -> ret some (t.arg_at map.type 1)
+					_ -> pass
+			err _ -> flow.rewind s:mut depth
+	match (target_of s:mut target)
+		ok place -> ret some ((cx.strip place:own).type clone)
+		err _ -> flow.rewind s:mut depth
+	ret none
+
+fn is_entry target(ast.Expr) -> bool
+	match target.kind
+		ast.ExprKind.Index _ _ -> ret true
+		ast.ExprKind.At _ _ -> ret true
+		_ -> ret false
+
+// `a, b = b, a`: all the values are there before the first of them is put in its place.
+fn assign_many s(p.Program):mut targets(list<shared<ast.Expr>>) wish(ast.Expr) onFail(option<ast.OnFail>) span(diag.Span) -> result<list<hir.Hir>, diag.Wrong>
+	expect_known:pass s:mut targets
+	given_(option<list<shared<ast.Expr>>>) none
+	match wish.kind
+		ast.ExprKind.Tuple items
+			if onFail.is_none
+				given_ = some (items clone)
+		_ -> pass
+	made(list<hir.Hir>) []
+	kept(list<int>) []
+	match given_
+		some items
+			match (exchanged:pass s:mut targets items span)
+				some swap -> ret ok [swap:own]
+				none -> pass
+			for at, item:ref in items
+				target table.at targets at
+				want type_behind s:mut target
+				value p.expr:pass s:mut item want
+				match want
+					some type -> value = cx.fit:pass s:mut value:own type "`{values.path_text target}`"
+					none -> value = cx.settle:pass s:mut value:own
+				if (t.is_error value.type)
+					ret err (diag.quiet span)
+				local cx.keeper s:mut (name_of at) value item.span
+				kept add local
+				made add (cx.let_of local value:own item.span)
+		none
+			whole flow.value_with:pass s:mut wish none onFail span
+			if onFail.is_none
+				whole = cx.take:pass s:mut (cx.strip whole:own)
+			type whole.type clone
+			if (t.is_error type)
+				ret err (diag.quiet span)
+			cx.reject_wrapped:pass s whole "several variables need a tuple"
+			types(list<t.Type>) []
+			match type
+				t.Type.Tuple all -> types = t.list_of all
+				_ -> ret err (wrong "E2101" wish.span "several variables need a tuple, but this is `{cx.show s type}`")
+			if types.len != targets.len
+				ret err (wrong "E2101" span "wrong number of names for `{cx.show s type}`: expected {types.len}, found {targets.len}")
+			locals(list<option<int>>) []
+			for at, one:own in types:own
+				part whole clone
+				part.type = one:own
+				local cx.keeper s:mut (name_of at) part span
+				kept add local
+				locals add (some local)
+			made add (hir.make (hir.HirKind.Unpack locals:own (shared whole:own)) t.Type.Unit span)
+	cx.open_scope s:mut
+	for at, local in kept
+		inner table.edit s.cx.scopes:mut (s.cx.scopes.len - 1)
+		inner.names set (name_of at) local
+	for at, target:ref in targets
+		value ast.Expr target.span (ast.ExprKind.Name (name_of at)) false
+		steps assignment:pass s:mut target ast.AssignOp.Set value none span
+		made add steps:own
+	cx.close_scope s:mut
+	ret ok made:own
+
+// No variable of a program has a name with a space.
+fn name_of at(int) -> str
+	ret "value {at + 1}"
+
+fn expect_known s(p.Program):mut targets(list<shared<ast.Expr>>) -> result<unit, diag.Wrong>
+	unknown(option<shared<ast.Expr>>) none
+	names_(list<str>) []
+	for target:ref in targets
+		match target.kind
+			ast.ExprKind.Name name
+				names_ add (name clone)
+				if unknown.is_none and (cx.lookup s name).is_none
+					unknown = some (target clone)
+			_ -> ret ok
+	match unknown
+		some target
+			name values.path_text target
+			if (cx.find s:mut name).is_none
+				ret err (wrong "E2001" target.span "unknown variable `{name}`: several variables are declared from a tuple and without `=`, `{names_ join ", "} (…, …)`")
+		none -> pass
+	ret ok
+
+// Two variables that trade their values, with no copy in between.
+fn exchanged s(p.Program):mut targets(list<shared<ast.Expr>>) items(list<shared<ast.Expr>>) span(diag.Span) -> result<option<hir.Hir>, diag.Wrong>
+	if targets.len != 2 or items.len != 2
+		ret ok none
+	one(ref ast.Expr) table.at targets 0
+	two(ref ast.Expr) table.at targets 1
+	if !(is_path one) or !(is_path two)
+		ret ok none
+	if (values.path_text one) != (values.path_text (table.at items 1)) or (values.path_text two) != (values.path_text (table.at items 0))
+		ret ok none
+	a cx.strip (target_of:pass s:mut one)
+	b cx.strip (target_of:pass s:mut two)
+	if a.type != b.type or (cx.is_copy s:mut a.type) or (limits.limit_of s a).is_some or (limits.limit_of s b).is_some
+		ret ok none
+	type a.type clone
+	left cx.borrow_mut:pass s:mut a:own one.span
+	right cx.borrow_mut:pass s:mut b:own two.span
+	ret ok (some (values.call_hook s "_exchange" [type:own] [left:own, right:own] span))
+
+// The map whose value is written, `counts` of `counts.(word) += 1`.
+fn map_in s(p.Program):mut base(ast.Expr) -> result<option<hir.Hir>, diag.Wrong>
+	place cx.strip (read_target:pass s:mut base)
+	while (t.is_adt place.type t.Lang.Locked) or ((t.is_boxed place.type) and !(t.is_adt place.type t.Lang.Atomic))
+		place = cx.unbox s:mut place:own
+	if (t.is_adt place.type t.Lang.Map) and (cx.is_place place) and !(cx.is_temp place)
+		ret ok (some place:own)
+	ret ok none
+
+fn change_entry s(p.Program):mut target(ast.Expr) at(ast.Expr) op(ast.AssignOp) wish(ast.Expr) onFail(option<ast.OnFail>) span(diag.Span) found(option<hir.Hir>):own -> result<list<hir.Hir>, diag.Wrong>
+	map found:own or ret err (diag.quiet span)
+	types t.args_of map.type
+	keyType t.arg_at map.type 0
+	type t.arg_at map.type 1
+	what "`{values.path_text target}`"
+	key cx.strip (p.expr:pass s:mut at (some (keyType clone)))
+	if (t.is_error key.type)
+		ret err (diag.quiet span)
+	if key.type != keyType
+		key = cx.fit:pass s:mut key:own keyType "a key"
+	if !(cx.has s:mut keyType "clone")
+		name values.path_text (values.base_of target or (shared (target clone)))
+		ret err (wrong "E2101" at.span "a new key is copied into the map, and `{cx.show s keyType}` cannot be copied: give it away with `{name} set key:own value`")
+	if op != ast.AssignOp.Set
+		sign ast.assign_text op
+		if op != ast.AssignOp.Add and op != ast.AssignOp.Sub
+			ret err (wrong "E2101" span "the key may be missing, and `{sign}` has nothing to begin with then: `+=` and `-=` begin with zero")
+		if !(cx.is_numeric s:mut type) and !((is_library s type) and (solve.has_zero s.facts:mut s.defs type))
+			ret err (wrong "E2101" span "`{sign}` works with numbers, but {what} is `{cx.show s type}`; to change a value of another type, take it with `get_or_add`")
+		start calls.zero:pass s:mut type none what span
+		into cx.borrow_mut:pass s:mut map:own target.span
+		by cx.borrow:pass s:mut key:own false
+		slot values.call_hook s "_map_slot" types:own [into:own, by:own, start:own] span
+		ret change s:mut target (cx.strip slot:own) op wish onFail span
+	value flow.value_with:pass s:mut wish (some (type clone)) onFail span
+	if !(t.is_never value.type)
+		value = cx.fit:pass s:mut value:own type what
+	if (t.is_never value.type)
+		ret ok [value:own]
+	kept cx.hidden s:mut "value" type:own span
+	into cx.borrow_mut:pass s:mut map:own target.span
+	by cx.borrow:pass s:mut key:own false
+	inside cx.take:pass s:mut (cx.read_local s:mut kept span)
+	ret ok [(cx.let_of kept value:own span), (values.call_hook s "_map_write" types:own [into:own, by:own, inside:own] span)]
+
+fn is_library s(p.Program) type(t.Type) -> bool
+	match (d.adt_of s.defs type)
+		some adt -> ret adt.isStd
+		none -> ret false
+
+fn change s(p.Program):mut target(ast.Expr) place(hir.Hir):own op(ast.AssignOp) wish(ast.Expr) onFail(option<ast.OnFail>) span(diag.Span) -> result<list<hir.Hir>, diag.Wrong>
+	isSet op == ast.AssignOp.Set
+	what "`{values.path_text target}`"
 	line line_of s place
 	real place:own
 	if !(isSet and (is_rebound s real))
@@ -63,6 +338,7 @@ fn:pub assignment s(p.Program):mut target(ast.Expr) op(ast.AssignOp) wish(ast.Ex
 		real = steady:pass s:mut real:own early:mut
 	limit limits.limit_of s real
 	value cx.unit_at span
+	way ""
 	if isSet
 		value = flow.value_with:pass s:mut wish (some (type clone)) onFail span
 		if !(t.is_never value.type)
@@ -71,13 +347,63 @@ fn:pub assignment s(p.Program):mut target(ast.Expr) op(ast.AssignOp) wish(ast.Ex
 		match onFail
 			some handler -> ret err (wrong "E1101" handler.span "`on_fail` cannot go under `{ast.assign_text op}`: first get the value on its own line")
 			none -> pass
-		value = changed:pass s:mut target real op wish what span
-	cx.expect_mutable:pass s:mut real target.span
+		by step_of:pass s:mut target real op wish what span
+		if op == ast.AssignOp.Add and (bounds.goes_up s:mut real by)
+			way = "up"
+		if op == ast.AssignOp.Sub and (is_forward s by)
+			way = "down"
+		// The element is held while the sum is computed, and the value may ask the same list for something.
+		if (holds_element early) and !(is_number by)
+			first cx.hidden s:mut "by" (by.type clone) by.span
+			at by.span
+			all [(cx.let_of first (cx.take:pass s:mut by:own) at)]
+			all add early:own
+			early = all:own
+			by = cx.read_local s:mut first at
+		// A number times a vector is a vector, and there is no room for it here.
+		made operators.math:pass s:mut (math_op op) (hir.copy real) by:own span
+		value = cx.fit:pass s:mut made:own type what
+	cx.expect_mutable:pass s:mut real target.span way
 	if (t.is_never value.type)
 		ret ok [value:own]
+	match real.kind
+		hir.HirKind.Local local
+			if isSet
+				bounds.declared s:mut local value (length_in wish)
+		_ -> pass
 	checked limits.limited:pass s value:own limit what
 	early add (flow.assign_of real:own checked:own span)
 	ret ok early:own
+
+// How many items a list has that is written down, or -1.
+fn:pub length_in it(ast.Expr) -> int
+	match it.kind
+		ast.ExprKind.List items _ -> ret items.len
+		_ -> ret -1
+
+fn is_forward s(p.Program) by(hir.Hir) -> bool
+	match (limits.interval_of s by)
+		some known -> ret !(wide.is_negative known.min)
+		none -> ret false
+
+fn is_number it(hir.Hir) -> bool
+	match it.kind
+		hir.HirKind.Int _ -> ret true
+		hir.HirKind.Float _ -> ret true
+		_ -> ret false
+
+fn holds_element early(list<hir.Hir>) -> bool
+	for one:ref in early
+		match one.kind
+			hir.HirKind.Let _ init
+				match init
+					some value
+						match value.kind
+							hir.HirKind.Call _ _ _ -> ret true
+							_ -> pass
+					none -> pass
+			_ -> pass
+	ret false
 
 // `shop.hero`: names all the way.
 fn is_path it(ast.Expr) -> bool
@@ -90,7 +416,7 @@ fn is_path it(ast.Expr) -> bool
 fn changed_in_place s(p.Program):mut target(ast.Expr) real(hir.Hir) wish(ast.Expr) span(diag.Span) -> result<option<list<hir.Hir>>, diag.Wrong>
 	match wish.kind
 		ast.ExprKind.Seq head args
-			if (path_text head) != (path_text target) or !(names.is_with s:mut real.type args)
+			if (values.path_text head) != (values.path_text target) or !(names.is_with s:mut real.type args)
 				ret ok none
 			cx.expect_mutable:pass s:mut real target.span
 			found names.changes_of:pass s:mut real (names.rest_after args) span
@@ -125,26 +451,25 @@ fn counts s(p.Program) type(t.Type) -> bool
 		some adt -> ret adt.isStd and adt.lang != "str"
 		none -> ret false
 
-// The value of `place + wish`.
-fn changed s(p.Program):mut target(ast.Expr) place(hir.Hir) op(ast.AssignOp) wish(ast.Expr) what(str) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+// What is added in `place += wish`.
+fn step_of s(p.Program):mut target(ast.Expr) place(hir.Hir) op(ast.AssignOp) wish(ast.Expr) what(str) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	type place.type clone
 	isNumeric cx.is_numeric s:mut type
 	want(option<t.Type>) none
 	if isNumeric or (is_adt type)
 		want = some (type clone)
 	right cx.strip (patterns.hinted:pass s:mut wish want)
-	if !isNumeric and !(counts s type)
-		add ""
+	sign ast.assign_text op
+	if !isNumeric and !(counts s type) and !(calls.has_method s:mut type (sign slice 0 1 or ""))
+		add calls.sign_advice s type (sign slice 0 1 or "")
 		if (t.is_str type) or (t.is_adt type t.Lang.List)
-			add = "; to append, use `{path_text target} add …`"
+			add = "; to append, use `{values.path_text target} add …`"
 		ret err (wrong "E2101" span "`{ast.assign_text op}` works with numbers, but {what} is `{cx.show s type}`{add}")
 	if (t.is_error right.type)
 		ret err (diag.quiet span)
 	if (t.is_number type) and (t.is_number right.type) and right.type != type
 		cx.fit:pass s:mut (hir.copy right) type what
-	// A number times a vector is a vector, and there is no room for it here.
-	made operators.math:pass s:mut (math_op op) (hir.copy place) right:own span
-	ret cx.fit s:mut made:own type what
+	ret ok right:own
 
 // One step for all the other tasks; no permission to change is needed, that is what the type is for.
 fn atomic_change s(p.Program):mut cell(hir.Hir):own op(ast.AssignOp) wish(ast.Expr) onFail(option<ast.OnFail>) what(str) span(diag.Span) -> result<list<hir.Hir>, diag.Wrong>
@@ -215,10 +540,7 @@ fn:pub target_of s(p.Program):mut target(ast.Expr) -> result<hir.Hir, diag.Wrong
 	match root
 		some id -> wasRead = (cx.local_at s id).isRead
 		none -> pass
-	s.cx.isWriting = true
-	got(result<hir.Hir, diag.Wrong>) written_place s:mut target
-	s.cx.isWriting = false
-	place got:pass
+	place read_target:pass s:mut target
 	match root
 		some id
 			type cx.local_type s id
@@ -232,14 +554,28 @@ fn:pub target_of s(p.Program):mut target(ast.Expr) -> result<hir.Hir, diag.Wrong
 	fixed constant_in:pass s:mut target
 	if fixed != ""
 		ret err (wrong "E3002" span "`{fixed}` cannot be changed: it is a module constant")
-	match (base_of target)
-		some base
-			type t.deref_type (p.expr:pass s:mut base none).type
-			name path_text base
-			if (t.is_adt type t.Lang.Map)
-				ret err (wrong "E2101" span "to write into a map, use `{name} set key value`")
-			ret err (wrong "E2101" span "the index is not proven, so the write is checked: `{name} set_at:safe index value`")
-		none -> ret err (wrong "E1101" span "the left side of `=` must be a name, a field or an element")
+	if (is_entry target)
+		base values.base_of target or ret err (diag.quiet span)
+		whole cx.bare s:mut (p.expr:pass s:mut base none)
+		if (calls.methods_named s:mut whole.type "set_at").len > 0
+			ret err (wrong "E2101" span "the index is not proven, so the write is checked: `{values.path_text base} set_at:safe {values.source_of_index target} value`")
+		match place.kind
+			hir.HirKind.Call callee _ given_
+				one(ref d.Fn) d.fn_at s.defs callee
+				if one.name == "get" and !one.isStd
+					match given_.0
+						some owner
+							type cx.show s (t.deref_type owner.type)
+							ret err (wrong "E2101" span "`{type}` has no `set`, so `{values.path_text target}` can only be read: `fn set self:mut key(…) value(…)` in `impl` writes it")
+						none -> pass
+			_ -> pass
+	ret err (wrong "E1101" span "the left side of `=` must be a name, a field or an element")
+
+fn read_target s(p.Program):mut target(ast.Expr) -> result<hir.Hir, diag.Wrong>
+	s.cx.written = some (shared (target clone))
+	got(result<hir.Hir, diag.Wrong>) written_place s:mut target
+	s.cx.written = none
+	ret got
 
 fn written_place s(p.Program):mut target(ast.Expr) -> result<hir.Hir, diag.Wrong>
 	match target.kind
@@ -251,7 +587,7 @@ fn constant_in s(p.Program):mut target(ast.Expr) -> result<str, diag.Wrong>
 	match (paths.path_def:pass s:mut target)
 		some id
 			match (d.def_at s.defs id).kind
-				d.DefKind.Const _ -> ret ok (path_text target)
+				d.DefKind.Const _ -> ret ok (values.path_text target)
 				_ -> pass
 		none -> pass
 	match target.kind
@@ -259,12 +595,6 @@ fn constant_in s(p.Program):mut target(ast.Expr) -> result<str, diag.Wrong>
 		ast.ExprKind.Index base _ -> ret constant_in s:mut base
 		ast.ExprKind.At base _ -> ret constant_in s:mut base
 		_ -> ret ok ""
-
-fn base_of target(ast.Expr) -> option<shared<ast.Expr>>
-	match target.kind
-		ast.ExprKind.Index base _ -> ret some (base clone)
-		ast.ExprKind.At base _ -> ret some (base clone)
-		_ -> ret none
 
 fn named_target s(p.Program):mut name(str) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	known cx.lookup_local s name
@@ -315,6 +645,12 @@ fn steady s(p.Program):mut place(hir.Hir):own early(list<hir.Hir>):mut -> result
 			early add (cx.let_of local (hir.copy index) index.span)
 			at cx.take:pass s:mut (cx.read_local s:mut local index.span)
 			ret ok (hir.make (hir.HirKind.Item (shared inner:own) (shared at:own)) type:own span)
+		hir.HirKind.Call callee _ _
+			called_(ref d.Fn) d.fn_at s.defs callee
+			if ["_list_slot", "_array_slot", "_map_slot"] has called_.name or (called_.name == "get_mut" and !called_.isStd)
+				slot cx.hidden s:mut "slot" type:own span
+				early add (cx.let_of slot place:own span)
+				ret ok (cx.read_local s:mut slot span)
 		_ -> pass
 	ret ok place:own
 

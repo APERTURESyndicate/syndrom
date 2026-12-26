@@ -77,6 +77,10 @@ function fromSelf(text: string): unknown {
     if (!isTree(value)) return value;
     if ("col" in value) return place(value as Place);
     if ("high" in value) return (big(value.high) << 64n) + BigInt.asUintN(64, big(value.low));
+    if ("side" in value && "digits" in value) {
+      const { text, side, width, isGrouped, digits } = value;
+      return { text, isGrouped, side: side || undefined, width: width || undefined, digits: Number(digits) < 0 ? undefined : digits };
+    }
     if ("Fine" in value) return { ok: convert((value.Fine as Tree).expr) };
     if ("Wrong" in value) return { error: convert((value.Wrong as Tree).diag) };
     if ("Text" in value) return convert(value.Text);
@@ -92,6 +96,8 @@ function fromSelf(text: string): unknown {
       else if (key === "from" && "children" in value) made.size = Number(value.to) - Number(one);
       else if (key === "to" && "children" in value) continue;
       else if (key === "isFlag") made.kind = one ? "flag" : "arg";
+      // Only an argument of `dbg` keeps its text.
+      else if (key === "text" && one === "" && "tag" in value) continue;
       else if (key !== "isGrouped") made[renamed[key] ?? key] = convert(one);
     }
     if ("isUi" in value) made.kind = "fn";

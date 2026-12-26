@@ -13,14 +13,23 @@ const usualFolders: Partial<Record<NodeJS.Platform, string[]>> = {
 };
 const otherFolders = ["/usr/lib/llvm-22/bin", "/usr/local/bin", "/usr/bin"];
 
-export function findToolchain(family: Family): Toolchain {
-  const isWindows = process.platform === "win32";
+function pathsOf(name: string): string[] {
   const folders = process.env.SYNDROM_LLVM ? [process.env.SYNDROM_LLVM] : (usualFolders[process.platform] ?? otherFolders);
-  const tool = (name: string): string => {
-    const paths = folders.map((folder) => join(folder, isWindows ? `${name}.exe` : name));
-    const found = paths.find((path) => existsSync(path));
-    if (!found) throw new Error(`${paths[0]} not found: LLVM is needed, the SYNDROM_LLVM variable names the folder with its programs`);
-    return found;
-  };
-  return { clang: tool("clang"), linker: tool(linkers[family]) };
+  return folders.map((folder) => join(folder, process.platform === "win32" ? `${name}.exe` : name));
+}
+
+function findTool(name: string): string {
+  const paths = pathsOf(name);
+  const found = paths.find((path) => existsSync(path));
+  if (!found) throw new Error(`${paths[0]} not found: LLVM is needed, the SYNDROM_LLVM variable names the folder with its programs`);
+  return found;
+}
+
+export const findToolchain = (family: Family): Toolchain => ({ clang: findTool("clang"), linker: findTool(linkers[family]) });
+
+// Gathers what a debugger wants to know about a macOS program from its objects. The tools of Apple have it too.
+export function findGatherer(): string {
+  const found = [...pathsOf("dsymutil"), "/usr/bin/dsymutil"].find((path) => existsSync(path));
+  if (!found) throw new Error("there is no dsymutil here, and a debugger on macOS needs what it makes: build with --debug on a Mac");
+  return found;
 }

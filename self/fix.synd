@@ -1,0 +1,620 @@
+// The edits that a message asks for, where there is only one way to read it. They are worked out from the message and
+// the text it is about, so that the checks know nothing of them. compiler/src/fix.ts is the same.
+use std/text as letters
+use diag
+
+SPACE_MESSAGE(str):const:pub "a space at the start of a line: indent with Tab only"
+COLON_MESSAGE(str):const "`:` is not needed here: a new line indented with a Tab opens the block"
+
+// A place in characters, counted as in a message, and what goes there. `note` says it to a person.
+struct:pub Fix
+	line(int):pub
+	col(int):pub
+	len(int):pub
+	text(str):pub
+	note(str):pub
+
+// A text that messages are about. The Tabs of the whole file go with the first message about spaces.
+struct:pub Page
+	lines(list<str>)
+	hasTabs(bool)
+	tabs(list<Fix>)
+
+// The lines of a text as a message counts them: without the ends of lines and the BOM.
+fn lines_of text(str) -> list<str>
+	from 0
+	if (text.code 0 or 0) == 0xFEFF
+		from = 3
+	lines(list<str>) []
+	for line in (text.cut from text.bytes or "") split "\n"
+		if line ends "\r"
+			lines add (line.cut 0 (line.bytes - 1) or "")
+		else
+			lines add (line clone)
+	ret lines
+
+fn:pub new_page text(str) -> Page
+	ret Page (lines_of text) false []
+
+// ---- Signs ----
+
+fn sign_at signs(list<str>) at(int) -> str
+	ret signs get_clone at or ""
+
+fn joined signs(list<str>) from(int) till(int) -> str
+	out ""
+	for at in from..(signs.len - 1)
+		if at >= till
+			break
+		out add (sign_at signs at)
+	ret out
+
+fn tail signs(list<str>) from(int) -> str
+	ret joined signs (from max 0) signs.len
+
+fn is_blank sign(str) -> bool
+	ret sign == " " or sign == "\t"
+
+fn is_name_sign sign(str) -> bool
+	ret !sign.is_empty and (letters.is_name_part (sign.code 0 or 0))
+
+fn is_name_first sign(str) -> bool
+	ret !sign.is_empty and (letters.is_name_start (sign.code 0 or 0))
+
+fn blanks_at signs(list<str>) from(int) -> int
+	at from
+	while (is_blank (sign_at signs at))
+		at += 1
+	ret at - from
+
+// Nothing but space and a comment from here on.
+fn is_over signs(list<str>) from(int) -> bool
+	at from + (blanks_at signs from)
+	sign sign_at signs at
+	ret at >= signs.len or sign == "#" or (sign == "/" and (sign_at signs (at + 1)) == "/")
+
+// ---- Tabs ----
+
+enum:copy Kind
+	Code
+	Comment
+	// A line that goes on inside of brackets.
+	More
+
+struct Shape
+	line(int)
+	lead(str)
+	kind(Kind)
+	rest(str)
+
+// What the scan has to remember from one line to the next. `triple` is "text" or "raw" inside of a text in triple quotes.
+struct Open
+	parens(int)
+	triple(str)
+
+fn ends_with_raw signs(list<str>) till(int) -> bool
+	ret (joined signs 0 till).trim ends "raw"
+
+// The end of a string that begins with `"` at `from`.
+fn string_end signs(list<str>) from(int) -> int
+	isRaw ends_with_raw signs from
+	braces 0
+	at from + 1
+	while at < signs.len
+		sign sign_at signs at
+		next_ sign_at signs (at + 1)
+		if isRaw
+			if sign == "\""
+				ret at + 1
+		elif sign == "\\"
+			at += 1
+		elif sign == "{{" and next_ == "{{"
+			at += 1
+		elif sign == "{{"
+			braces += 1
+		elif sign == "}}" and braces > 0
+			braces -= 1
+		elif sign == "\"" and braces == 0
+			ret at + 1
+		elif sign == "\""
+			at = (string_end signs at) - 1
+		at += 1
+	ret signs.len
+
+fn is_triple signs(list<str>) at(int) -> bool
+	ret (sign_at signs at) == "\"" and (sign_at signs (at + 1)) == "\"" and (sign_at signs (at + 2)) == "\""
+
+fn scan signs(list<str>) from(int) open(Open):mut
+	at from
+	while at < signs.len
+		sign sign_at signs at
+		if !open.triple.is_empty
+			if (is_triple signs at)
+				open.triple = ""
+				at += 3
+			elif open.triple == "text" and sign == "\\"
+				at += 2
+			else
+				at += 1
+		elif sign == "#" or (sign == "/" and (sign_at signs (at + 1)) == "/")
+			ret
+		elif (is_triple signs at)
+			open.triple = "text"
+			if (ends_with_raw signs at)
+				open.triple = "raw"
+			at += 3
+		elif sign == "\""
+			at = string_end signs at
+		else
+			if sign == "(" or sign == "["
+				open.parens += 1
+			elif (sign == ")" or sign == "]") and open.parens > 0
+				open.parens -= 1
+			at += 1
+
+fn shapes_of lines(list<str>) -> list<Shape>
+	open Open 0 ""
+	shapes(list<Shape>) []
+	for at, text:ref in lines
+		signs text.chars
+		if !open.triple.is_empty
+			scan signs 0 open:mut
+			next
+		width blanks_at signs 0
+		rest tail signs width
+		kind Kind.Code
+		if (rest starts "//") or (rest starts "#")
+			kind = Kind.Comment
+		elif open.parens > 0
+			kind = Kind.More
+		scan signs width open:mut
+		if !rest.is_empty
+			shapes add (Shape (at + 1) (joined signs 0 width) kind rest:own)
+	ret shapes
+
+fn width_of lead(str) step(int) -> int
+	width 0
+	for sign in lead
+		if sign == "\t"
+			width = (width / step + 1) * step
+		else
+			width += 1
+	ret width
+
+fn is_spaces lead(str) -> bool
+	ret !lead.is_empty and !(lead has "\t")
+
+fn named_indent lead(str) -> str
+	if lead.is_empty
+		ret "no indent"
+	if !(is_spaces lead)
+		ret "spaces and tabs"
+	if lead.len == 1
+		ret "1 space"
+	ret "{lead.len} spaces"
+
+fn named_tabs count(int) -> str
+	if count == 0
+		ret "no indent"
+	if count == 1
+		ret "a tab"
+	ret "{count} tabs"
+
+fn deepest depths(list<int>) -> int
+	ret depths.(depths.len - 1) or 0
+
+// Every line that is indented with spaces gets Tabs instead, by the depth of its block. Lines of a text in triple
+// quotes stay, and one that goes on in brackets stands a Tab deeper than the line it belongs to. Nothing when a line
+// steps back to a depth that no line above has.
+fn tab_fixes lines(list<str>) -> list<Fix>
+	shapes shapes_of lines
+	step 0
+	for one:ref in shapes
+		if one.kind == Kind.Code and (is_spaces one.lead) and (step == 0 or one.lead.len < step)
+			step = one.lead.len
+	if step == 0
+		step = 4
+	depths(list<int>) [0]
+	opening 0
+	fixes(list<Fix>) []
+	for one:ref in shapes
+		width width_of one.lead step
+		level 0
+		match one.kind
+			Kind.Code
+				if width > (deepest depths)
+					depths add width
+				while (deepest depths) > width
+					drop (depths.pop)
+				if (deepest depths) != width
+					ret []
+				opening = depths.len - 1
+				level = opening
+			Kind.More
+				level = opening + 1
+				if (one.rest starts ")") or (one.rest starts "]")
+					level = opening
+			Kind.Comment
+				if width > (deepest depths)
+					level = depths.len
+				else
+					for at, depth:ref in depths
+						if depth <= width
+							level = at
+		tabs "\t" repeat level
+		if !(one.lead has " ") or one.lead == tabs
+			next
+		note "{named_indent one.lead} -> {named_tabs level}"
+		fixes add (Fix one.line 1 one.lead.len tabs:own note:own)
+	ret fixes
+
+// ---- One place ----
+
+fn replaced line(int) col(int) was(str) now(str) -> Fix
+	ret Fix line col was.len (now clone) "`{was}` -> `{now}`"
+
+// Where `word` stands as a whole word in `signs`, between `from` and `till`; -1 when it is there twice or not at all.
+fn place_of signs(list<str>) word(str) from(int) till(int) -> int
+	wanted word.chars
+	found -1
+	count 0
+	first sign_at wanted 0
+	last sign_at wanted (wanted.len - 1)
+	at from
+	while at + wanted.len <= till
+		isSame true
+		for i, sign:ref in wanted
+			if (sign_at signs (at + i)) != sign
+				isSame = false
+				break
+		isJoined (is_name_sign first) and at > 0 and (is_name_sign (sign_at signs (at - 1)))
+		if (is_name_sign last) and (is_name_sign (sign_at signs (at + wanted.len)))
+			isJoined = true
+		if isSame and !isJoined
+			found = at
+			count += 1
+		at += 1
+	if count == 1
+		ret found
+	ret -1
+
+// `; did you mean `count`?` after the name that is meant, which the message has named before.
+fn near_fix span(diag.Span) message(str) signs(list<str>) -> option<Fix>
+	parts message split "`"
+	at -1
+	for i, part:ref in parts
+		if i % 2 == 0 and part ends "did you mean "
+			at = i
+			break
+	if at < 0 or at + 2 >= parts.len
+		ret none
+	near parts get_clone (at + 1) or ""
+	if !((parts get_clone (at + 2) or "") starts "?")
+		ret none
+	from span.col - 1
+	i at - 1
+	while i > 0
+		was parts get_clone i or ""
+		if !was.is_empty
+			found place_of signs was from ((from + span.len) min signs.len)
+			if found >= 0
+				if was == near
+					ret none
+				ret some (replaced span.line (found + 1) was near)
+		i -= 2
+	ret none
+
+// Words of other languages that have one word of this one.
+fn statement_word name(str) -> str
+	match name
+		"println" -> ret "print"
+		"puts" -> ret "print"
+		"echo" -> ret "print"
+		"foreach" -> ret "for"
+		_ -> ret ""
+
+fn begins_word signs(list<str>) at(int) word(str) -> bool
+	ret (joined signs at (at + word.len)) == word and !(is_name_sign (sign_at signs (at + word.len)))
+
+// `not x` is `!x` only when nothing after the operand could belong to it.
+fn is_sole_operand signs(list<str>) from(int) -> bool
+	if (sign_at signs from) == "("
+		ret true
+	if !(is_name_first (sign_at signs from))
+		ret false
+	at from + 1
+	while (is_name_sign (sign_at signs at)) or (sign_at signs at) == "."
+		at += 1
+	if (is_over signs at)
+		ret true
+	at += blanks_at signs at
+	sign sign_at signs at
+	if sign == ")" or sign == ","
+		ret true
+	ret (begins_word signs at "and") or (begins_word signs at "or") or (begins_word signs at "else")
+
+fn word_fix span(diag.Span) message(str) signs(list<str>) -> option<Fix>
+	line span.line
+	col span.col
+	if message == "`else if` is written as one word: `elif`"
+		gap blanks_at signs (col + 3)
+		if !(begins_word signs (col - 1) "else") or gap == 0 or !(begins_word signs (col + 3 + gap) "if")
+			ret none
+		ret some (Fix line col (6 + gap) "elif" "`else if` -> `elif`")
+	parts message split "`"
+	first parts get_clone 0 or ""
+	was parts get_clone 1 or ""
+	if first == "Syndrom has no " and (parts get_clone 2 or "") starts ": "
+		other statement_word was
+		if other.is_empty or (place_of signs was (col - 1) ((col - 1 + was.len) min signs.len)) != col - 1
+			ret none
+		ret some (replaced line col was other)
+	if parts.len != 5 or !first.is_empty or (parts get_clone 2 or "") != " is written " or (parts get_clone 4 or "") != " in Syndrom"
+		ret none
+	now parts get_clone 3 or ""
+	if (place_of signs was (col - 1) ((col - 1 + was.len) min signs.len)) != col - 1
+		ret none
+	if was != "not"
+		ret some (replaced line col was now)
+	after col - 1 + was.len
+	gap blanks_at signs after
+	if !(is_sole_operand signs (after + gap))
+		ret none
+	ret some (Fix line col (was.len + gap) now:own "`not` -> `!`")
+
+// `&&` and `||`, with the spaces that a word needs around it.
+fn sign_fix span(diag.Span) message(str) signs(list<str>) -> option<Fix>
+	sign ""
+	word ""
+	if message starts "invalid character `&&`: "
+		sign = "&&"
+		word = "and"
+	elif message starts "invalid character `||`: "
+		sign = "||"
+		word = "or"
+	else
+		ret none
+	at span.col - 1
+	if (joined signs at (at + 2)) != sign
+		ret none
+	text word clone
+	if at > 0 and !(is_blank (sign_at signs (at - 1))) and (sign_at signs (at - 1)) != "("
+		text = " {word}"
+	after sign_at signs (at + 2)
+	if !after.is_empty and !(is_blank after) and after != ")"
+		text add " "
+	ret some (Fix span.line span.col 2 text:own "`{sign}` -> `{word}`")
+
+// `if x > 3:`, when nothing but a comment follows.
+fn colon_fix span(diag.Span) message(str) signs(list<str>) -> option<Fix>
+	if message != COLON_MESSAGE
+		ret none
+	at span.col - 1
+	if (sign_at signs at) != ":" or !(is_over signs (at + 1))
+		ret none
+	while at > 0 and (is_blank (sign_at signs (at - 1)))
+		at -= 1
+	ret some (Fix span.line (at + 1) (span.col - at) "" "removed `:`")
+
+// Whether the line stands right in a function, in `main` or at the top, and not in a block inside of them.
+fn is_in_body lines(list<str>) line(int) -> bool
+	level depth_of (lines get_clone (line - 1) or "")
+	at line - 2
+	while at >= 0 and level > 0
+		text lines get_clone at or ""
+		at -= 1
+		if !text.trim.is_empty and (depth_of text) < level
+			signs text.trim.chars
+			ret (begins_word signs 0 "main") or (begins_word signs 0 "fn")
+	ret level == 0
+
+// `x = 5` where nothing has declared `x`. In an inner block the variable may be meant for the lines after it.
+fn equals_fix span(diag.Span) message(str) lines(list<str>) signs(list<str>) -> option<Fix>
+	isTop (message starts "a variable is declared without `=`: ") or (message starts "a module constant is written without `=`: ")
+	isAsked isTop or ((message starts "unknown variable `") and (message ends "`: a declaration has no `=`"))
+	if !isAsked or !(is_in_body lines span.line) or !(is_name_first (sign_at signs (span.col - 1)))
+		ret none
+	from span.col
+	while (is_name_sign (sign_at signs from))
+		from += 1
+	at from + (blanks_at signs from)
+	if (sign_at signs at) != "="
+		ret none
+	till at + 1 + (blanks_at signs (at + 1))
+	if till >= signs.len or (sign_at signs till) == "="
+		ret none
+	ret some (Fix span.line (from + 1) (till - from) " " "removed `=`")
+
+// The module that the message asks for after `before`.
+fn asked_module message(str) before(str) -> str
+	parts message split before
+	if parts.len < 2
+		ret ""
+	name (parts get_clone 1 or "") split "`"
+	ret "std/{name get_clone 0 or ""}"
+
+fn is_quiet line(str) -> bool
+	signs line.chars
+	at blanks_at signs 0
+	ret (is_over signs at) or (sign_at signs at) == "!"
+
+fn has_use lines(list<str>) module(str) -> bool
+	for line in lines
+		words(list<str>) []
+		for word in (line replace "\t" " ") split " "
+			if !word.is_empty and words.len < 2
+				words add (word clone)
+		if (words join " ") == "use {module}"
+			ret true
+	ret false
+
+// `use std/math` after the last `use`, or before the first line of code with the comment that belongs to it.
+fn use_fix span(diag.Span) message(str) lines(list<str>) signs(list<str>) -> option<Fix>
+	module asked_module message ": add `use std/"
+	if module.is_empty and (message ends "` brings it in") and (sign_at signs (span.col - 1 + span.len)) == "."
+		// Only a name that is asked for something is surely a module.
+		module = asked_module message "; if it is a module, `use std/"
+	if module.is_empty or (has_use lines module)
+		ret none
+	last -1
+	for at, line:ref in lines
+		if line starts "use "
+			last = at
+	at last + 1
+	gap ""
+	if last < 0
+		code -1
+		for i, line:ref in lines
+			if !(is_quiet line)
+				code = i
+				break
+		at = code max 0
+		while at > 0
+			above lines get_clone (at - 1) or ""
+			if !(above starts "//") and !(above starts "#")
+				break
+			at -= 1
+		gap = "\n"
+	ret some (Fix (at + 1) 1 0 "use {module}\n{gap}" "added `use {module}`")
+
+fn depth_of line(str) -> int
+	ret blanks_at line.chars 0
+
+// Whether the variable is given away for good: no loop around the line, and nothing below that names it again.
+fn is_last_use lines(list<str>) line(int) name(str) -> bool
+	level depth_of (lines get_clone (line - 1) or "")
+	at line - 2
+	while at >= 0 and level > 0
+		text lines get_clone at or ""
+		at -= 1
+		if text.trim.is_empty or (depth_of text) >= level
+			next
+		level = depth_of text
+		head text.trim
+		for word in ["for", "while", "loop"]
+			if head == word or (head starts "{word} ")
+				ret false
+	for i in line..(lines.len - 1)
+		text lines get_clone i or ""
+		if !text.is_empty and (depth_of text) == 0
+			break
+		signs text.chars
+		size name.len
+		for from in 0..(signs.len - 1)
+			if (place_of signs name from ((from + size) min signs.len)) == from
+				ret false
+	ret true
+
+fn name_end signs(list<str>) from(int) -> int
+	at from
+	if !(is_name_first (sign_at signs at))
+		ret from
+	while (is_name_sign (sign_at signs at))
+		at += 1
+	while (sign_at signs at) == "." and (is_name_first (sign_at signs (at + 1)))
+		at += 1
+		while (is_name_sign (sign_at signs at))
+			at += 1
+	ret at
+
+// The marker that the message asks for, after the argument.
+fn mark_fix span(diag.Span) message(str) lines(list<str>) signs(list<str>) -> option<Fix>
+	isMut (message ends "is changed by the function: the call needs the `:mut` marker") or (message ends "is changed by the function: it needs the `:mut` marker")
+	if !isMut and !((message has "takes the value: write the `:own` marker or pass a copy") or (message ends "takes the value: write the `:own` marker"))
+		ret none
+	from span.col - 1
+	if from > 0 and (sign_at signs (from - 1)) == "."
+		ret none
+	end name_end signs from
+	if end == from
+		ret none
+	after sign_at signs end
+	if after == "." or after == "(" or after == ":" or after == "<"
+		ret none
+	if !isMut and !(is_last_use lines span.line (joined signs from end))
+		ret none
+	marker ":own"
+	if isMut
+		marker = ":mut"
+	ret some (Fix span.line (end + 1) 0 marker:own "added `{marker}`")
+
+fn one_fix page(Page) span(diag.Span) message(str) -> option<Fix>
+	signs (page.lines get_clone (span.line - 1) or "").chars
+	found near_fix span message signs
+	if found.is_none
+		found = word_fix span message signs
+	if found.is_none
+		found = sign_fix span message signs
+	if found.is_none
+		found = colon_fix span message signs
+	if found.is_none
+		found = equals_fix span message page.lines signs
+	if found.is_none
+		found = use_fix span message page.lines signs
+	if found.is_none
+		found = mark_fix span message page.lines signs
+	ret found
+
+// What a message about this text can be put right with. The first one about spaces brings the Tabs of the whole file,
+// each of the others those of its own line.
+fn:pub fixes_in page(Page):mut span(diag.Span) message(str) -> list<Fix>
+	made(list<Fix>) []
+	if message == SPACE_MESSAGE
+		if !page.hasTabs
+			page.hasTabs = true
+			page.tabs = tab_fixes page.lines
+			ret page.tabs clone
+		for one:ref in page.tabs
+			if one.line == span.line
+				made add (one clone)
+		ret made
+	match (one_fix page span message)
+		some found -> made add found:own
+		none -> pass
+	ret made
+
+// ---- Putting them in ----
+
+// The edits of one file that do not get in each other's way, in the order of the text; what is asked twice is done
+// once. Two insertions at one place wait for the next check.
+fn:pub apart fixes(list<Fix>) -> list<Fix>
+	order(list<tuple<int, int, int, int>>) []
+	for at, one:ref in fixes
+		order add (one.line, one.col, one.len, at)
+	order sort
+	taken(list<Fix>) []
+	lastLine 0
+	lastCol 0
+	lastEnd 0
+	for key in order
+		if key.0 == lastLine and (key.1 < lastEnd or key.1 == lastCol)
+			next
+		match fixes get_clone key.3
+			some one
+				lastLine = one.line
+				lastCol = one.col
+				lastEnd = one.col + one.len
+				taken add one:own
+			none -> pass
+	ret taken
+
+// The ends of lines and the BOM stay as they are.
+fn:pub applied text(str) fixes(list<Fix>) -> str
+	eol "\n"
+	if text has "\r\n"
+		eol = "\r\n"
+	from 0
+	if (text.code 0 or 0) == 0xFEFF
+		from = 3
+	lines (text.cut from text.bytes or "") split "\n"
+	i fixes.len - 1
+	while i >= 0
+		match fixes get_clone i
+			some one
+				at one.line - 1
+				signs (lines get_clone at or "").chars
+				made "{joined signs 0 (one.col - 1)}{one.text replace "\n" eol}{tail signs (one.col - 1 + one.len)}"
+				lines set_at:safe at made:own or unit
+			none -> pass
+		i -= 1
+	ret "{text.cut 0 from or ""}{lines join "\n"}"

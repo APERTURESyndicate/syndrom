@@ -78,7 +78,7 @@ export function expr(e: Expr): string {
     case "range":
       return `(.. ${expr(e.from)} ${expr(e.to)})`;
     case "list":
-      return `[${list(e.items, expr)}]`;
+      return `[${e.isPairs ? "-> " : ""}${list(e.items, expr)}]`;
     case "tuple":
       return `(tuple ${list(e.items, expr)})`;
     case "lambda": {
@@ -89,8 +89,8 @@ export function expr(e: Expr): string {
     }
     case "member":
       return `(fn ${expr(e.body)})`;
-    case "fixed":
-      return `${expr(e.value)}:.${e.digits}`;
+    case "shaped":
+      return `${expr(e.value)}:${e.shape.text}`;
     case "angle":
       return `<${expr(e.body)}>`;
     case "pipe":
@@ -219,6 +219,8 @@ export function stmt(s: Stmt): string {
       const arms = list(s.arms, (a) => `${expr(a.event)}${a.name ? ` as ${a.name.name}` : ""} ${block(a.body)}`, " | ");
       return `select [${arms}]`;
     }
+    case "yield":
+      return `yield ${list(s.values, expr)}`;
     case "ret":
       return ["ret", ...s.values.map(expr)].join(" ");
     case "fail":
@@ -255,7 +257,7 @@ export function item(i: Item): string {
       return `enum${markers(i.markers)} ${i.name.name}${generics(i.generics)} { ${variants} }`;
     }
     case "trait":
-      return `trait${markers(i.markers)} ${i.name.name}${generics(i.generics)} { ${list(i.methods, fn, "; ")} }`;
+      return `trait${markers(i.markers)} ${i.name.name}${generics(i.generics)} { ${list(i.methods, (one) => (one.body ? `${fn(one)} ${block(one.body)}` : fn(one)), "; ")} }`;
     case "impl": {
       const trait = i.trait ? `${type(i.trait)} for ` : "";
       return `impl${generics(i.generics)} ${trait}${type(i.type)} { ${list(i.methods, item, "; ")} }`;

@@ -10,6 +10,7 @@ use sema/hir
 use sema/program as p
 use sema/secret
 use sema/types as t
+use check/bounds
 use check/calls
 use check/cx
 use check/results
@@ -22,18 +23,22 @@ fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
 struct:pub:copy Depth
 	scopes(int)
 	loops(int)
+	turns(int)
 	unsafeDepth(int)
 	deferDepth(int)
 	buildDepth(int)
 
 fn:pub depth s(p.Program) -> Depth
-	ret Depth s.cx.scopes.len s.cx.loops.len s.cx.unsafeDepth s.cx.deferDepth s.cx.buildDepth
+	ret Depth s.cx.scopes.len s.cx.loops.len s.cx.bounds.turns.len s.cx.unsafeDepth s.cx.deferDepth s.cx.buildDepth
 
 fn:pub rewind s(p.Program):mut to(Depth)
 	while s.cx.scopes.len > to.scopes
-		drop (s.cx.scopes pop)
+		cx.close_scope s:mut
 	while s.cx.loops.len > to.loops
 		drop (s.cx.loops pop)
+	while s.cx.bounds.turns.len > to.turns
+		drop (bounds.end_turn s:mut)
+	s.cx.bounds.isCalm = false
 	s.cx.unsafeDepth = to.unsafeDepth
 	s.cx.deferDepth = to.deferDepth
 	s.cx.buildDepth = to.buildDepth
@@ -43,10 +48,13 @@ fn:pub start_loop s(p.Program):mut -> p.Loop
 	next_ cx.new_label s:mut t.Type.Unit
 	end cx.new_label s:mut t.Type.Unit
 	s.cx.loops add (p.Loop next_ end)
+	bounds.start_turn s:mut
 	ret p.Loop next_ end
 
 fn:pub end_loop s(p.Program):mut labels(p.Loop) body(list<hir.Hir>):own span(diag.Span) -> hir.Hir
 	drop (s.cx.loops pop)
+	if :lost (bounds.end_turn s:mut)
+		p.report s:mut lost:own
 	round hir.make (hir.HirKind.Block body:own none) t.Type.Unit span
 	endless hir.make (hir.HirKind.Loop (shared round:own)) t.Type.Never span
 	if !(cx.is_used s labels.end)
@@ -96,8 +104,10 @@ fn:pub finish s(p.Program) value(hir.Hir):own span(diag.Span) -> hir.Hir
 	whole hir.make (hir.HirKind.Make 0 [value:own]) (s.cx.owner.gives clone) span
 	ret hir.make (hir.HirKind.Ret (shared whole:own)) t.Type.Never span
 
-// `subject` with the handler below it: the value inside, or whatever the handler recovers with.
-fn:pub handled s(p.Program):mut subject(hir.Hir):own onFail(ast.OnFail) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+// `subject` with the handler below it: the value inside, or whatever the handler recovers with. Nobody needs the value
+// of a line of its own, so its handler may come to the end without one.
+fn:pub handled s(p.Program):mut given(hir.Hir):own onFail(ast.OnFail) isAlone(bool) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	subject values.as_result s given:own
 	type t.deref_type subject.type
 	if (t.is_error type)
 		ret err (diag.quiet span)
@@ -105,6 +115,9 @@ fn:pub handled s(p.Program):mut subject(hir.Hir):own onFail(ast.OnFail) span(dia
 		ret err (wrong "E1101" onFail.span "`on_fail` is not needed here: the call returns `{cx.show s type}` and cannot fail")
 	value t.arg_at type 0
 	label cx.new_label s:mut (value clone)
+	end(option<int>) none
+	if isAlone and !(t.is_unit value)
+		end = some (cx.new_label s:mut t.Type.Unit)
 	// What a failure says may quote the value it is about.
 	isHidden secret.is_secret s subject
 	taken cx.take:pass s:mut (cx.strip subject:own)
@@ -113,14 +126,20 @@ fn:pub handled s(p.Program):mut subject(hir.Hir):own onFail(ast.OnFail) span(dia
 	cause results.error_in:pass s:mut opened span
 	before mem.replace s.cx.handler:mut (some (p.Handler label (value clone)))
 	cx.open_scope s:mut
-	got(result<hir.Hir, diag.Wrong>) handler_body s:mut cause:own onFail value isHidden
+	got(result<hir.Hir, diag.Wrong>) handler_body s:mut cause:own onFail value end isHidden
 	cx.close_scope s:mut
 	s.cx.handler = before:own
 	bad got:pass
 	split results.close s:mut opened:own good:own bad:own (value clone) span
-	if !(cx.is_used s label)
-		ret ok split:own
-	ret ok (cx.label_of label split:own value:own span)
+	whole split:own
+	if (cx.is_used s label)
+		whole = cx.label_of label whole:own value:own span
+	match end
+		some out
+			if (cx.is_used s out)
+				ret ok (cx.label_of out (cx.block_of [whole:own] none span) t.Type.Unit span)
+		none -> pass
+	ret ok whole:own
 
 // `recovr 0` as the last line makes a variable that nobody reads: it was to be a way out.
 fn:pub misspelled_end stmts(list<ast.Stmt>) -> str
@@ -140,7 +159,7 @@ fn:pub misspelled_end stmts(list<ast.Stmt>) -> str
 		some near -> ret "; maybe line {head.span.line} needs `{near}`"
 		none -> ret ""
 
-fn handler_body s(p.Program):mut cause(option<hir.Hir>):own onFail(ast.OnFail) value(t.Type) isHidden(bool) -> result<hir.Hir, diag.Wrong>
+fn handler_body s(p.Program):mut cause(option<hir.Hir>):own onFail(ast.OnFail) value(t.Type) end(option<int>) isHidden(bool) -> result<hir.Hir, diag.Wrong>
 	error cx.unit_at onFail.span
 	match cause:own
 		some one -> error = one:own
@@ -150,6 +169,12 @@ fn handler_body s(p.Program):mut cause(option<hir.Hir>):own onFail(ast.OnFail) v
 	local cx.declare:pass s:mut onFail.error (error.type clone) more:own
 	before s.diags.len
 	body p.block s:mut onFail.body onFail.span
+	match end
+		some out
+			if !(t.is_never body.type)
+				away cx.leave s:mut out none onFail.span
+				ret ok (cx.block_of [(cx.let_of local error:own onFail.span), body:own] (some away:own) onFail.span)
+		none -> pass
 	if !(t.is_never body.type) and !(t.is_unit value) and s.diags.len == before
 		what "the handler must give `{cx.show s value}` with `recover` or leave with `ret`, `fail` or `exit`{misspelled_end onFail.body}"
 		ret err (wrong "E2301" onFail.span what:own)
@@ -159,7 +184,7 @@ fn handler_body s(p.Program):mut cause(option<hir.Hir>):own onFail(ast.OnFail) v
 fn:pub value_with s(p.Program):mut it(ast.Expr) want(option<t.Type>) onFail(option<ast.OnFail>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	made p.expr:pass s:mut it want
 	match onFail
-		some handler -> ret handled s:mut made:own handler span
+		some handler -> ret handled s:mut made:own handler false span
 		none -> ret ok made:own
 
 // The body is the same with the profiler and without it; the probe in front of it ends on every way out.

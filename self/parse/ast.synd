@@ -1,6 +1,7 @@
 // The tree of a program. It is free of names: what `a b c` means (a call, a declaration, a method) depends on what `a`
 // is, so such a line keeps every reading and the checker picks one.
 use diag
+use table
 use wide
 use lex/token as tok
 
@@ -109,6 +110,8 @@ enum:pub:json StrPart
 struct:pub:json Arg
 	tag(option<Ident>):pub
 	value(shared<Expr>):pub
+	// How an argument of `dbg` is written.
+	text(str):pub ""
 
 struct:pub:json Expr
 	span(diag.Span):pub
@@ -137,15 +140,16 @@ enum:pub:json ExprKind
 	Unary op(UnaryOp) arg(shared<Expr>)
 	Binary op(BinaryOp) left(shared<Expr>) right(shared<Expr>)
 	Range from(shared<Expr>) to(shared<Expr>)
-	List items(list<shared<Expr>>)
+	// `isPairs`: `["Ann" -> 7, "Bob" -> 5]`, where every key is followed by its value.
+	List items(list<shared<Expr>>) isPairs(bool)
 	Tuple items(list<shared<Expr>>)
 	Lambda it(shared<Lambda>)
 	// `<x.age >= 18>` after `filter` and `find`.
 	Angle body(shared<Expr>)
 	// `.pos.x`: a function of one value. The path in it starts at the name "", which nothing else can have.
 	Member body(shared<Expr>)
-	// `{price:.2}`, only in a string.
-	Fixed value(shared<Expr>) digits(int)
+	// `{price:.2}` and `{name:>8}`, only in a string.
+	Shaped value(shared<Expr>) shape(Shape)
 	Pipe source(shared<Expr>) stages(list<shared<Expr>>)
 	// `match n` on the right side of a line; its branches are in `Bodies` under the number of the word `match`.
 	Match subject(shared<Expr>) token(int)
@@ -156,7 +160,17 @@ enum:pub:json ExprKind
 	Await job(shared<Expr>) timeout(option<shared<Expr>>)
 	Task markers(list<Marker>) call(shared<Expr>)
 
+// How a value is written in a string: `>8`, `<8`, `03`, `,` and `.2`. `text` is all of it as it stands there, `side` is
+// "left", "right", "zeros" or nothing, `width` is 0 and `digits` is -1 when they are not said.
+struct:pub:json Shape
+	text(str):pub
+	side(str):pub
+	width(int):pub
+	isGrouped(bool):pub
+	digits(int):pub
+
 struct:pub:json Lambda
+	isSafe(bool):pub
 	captures(list<Capture>):pub
 	params(list<Param>):pub
 	gives(option<RetType>):pub
@@ -222,9 +236,17 @@ struct:pub:json MatchArm
 	body(list<Stmt>):pub
 	span(diag.Span):pub
 
+// `for (name, age) in pairs` has `parts`, and `name` is all that stands in the parentheses.
 struct:pub:json Binding
 	name(Ident):pub
 	marker(option<Marker>):pub
+	parts(list<Ident>):pub
+
+// The parameter of a lambda that is written without its type.
+fn:pub is_bare type(TypeExpr) -> bool
+	match type.kind
+		TypeKind.Name path _ -> ret path.len == 1 and (table.at path 0).name == "_"
+		_ -> ret false
 
 struct:pub:json SelectArm
 	event(shared<Expr>):pub
@@ -263,6 +285,7 @@ enum:pub:json StmtKind
 	// `a b c`: a declaration of `a` or a call, whichever `a` allows. `init` is absent when nothing follows `a`.
 	Line head(Ident) init(option<Reading>) call(Reading) tail(Tail)
 	Expr expr(shared<Expr>) tail(Tail)
+	// The target may be a tuple, and then the value is one too or gives one: `a, b = b, a`.
 	Assign target(shared<Expr>) op(AssignOp) value(shared<Expr>) onFail(option<OnFail>)
 	Unpack names(list<Ident>) value(shared<Expr>) onFail(option<OnFail>)
 	If arms(list<IfArm>) otherwise(option<list<Stmt>>)
@@ -271,6 +294,8 @@ enum:pub:json StmtKind
 	For bindings(list<Binding>) iter(shared<Expr>) step(option<shared<Expr>>) body(list<Stmt>)
 	Match subject(shared<Expr>) arms(list<MatchArm>)
 	Ret values(list<shared<Expr>>)
+	// In a function whose result is a `gen<…>`: gives a value out and waits until the next one is asked for.
+	Yield values(list<shared<Expr>>)
 	Fail value(shared<Expr>)
 	Recover value(shared<Expr>)
 	Assert value(shared<Expr>) message(option<shared<Expr>>)
@@ -329,12 +354,17 @@ struct:pub:json UiEvent
 	body(option<list<Stmt>>):pub
 	span(diag.Span):pub
 
-// `route get "/ping" req` or `before req` with a block.
+// `route get "/ping" req` or `before req` with a block, or `static "/assets" "public"` without one.
 struct:pub:json ServerPart
 	route(option<Route>):pub
 	name(option<Ident>):pub
 	body(list<Stmt>):pub
 	span(diag.Span):pub
+	files(option<Folder>):pub none
+
+struct:pub:json Folder
+	address(shared<Expr>):pub
+	source(shared<Expr>):pub
 
 struct:pub:json Route
 	method(Ident):pub
@@ -385,7 +415,7 @@ struct:pub:json FnDecl
 	generics(list<GenericParam>):pub
 	params(list<Param>):pub
 	gives(option<RetType>):pub
-	// Empty in a trait and in `extern`: there only the head is written.
+	// Empty in `extern` and mostly in a trait: there only the head is written.
 	body(list<Stmt>):pub
 	// Declared by `ui`: only `draw_ui` and other components may call it.
 	isUi(bool):pub
@@ -448,6 +478,8 @@ struct:pub:json UseDecl
 struct:pub:json TestDecl
 	title(str):pub
 	isIsolated(bool):pub
+	// `bench "name"` is read like a test.
+	isBench(bool):pub
 	params(list<Param>):pub
 	body(list<Stmt>):pub
 	span(diag.Span):pub
@@ -473,4 +505,7 @@ struct:pub Program
 	startSpan(option<diag.Span>):pub
 	// Declarations at the top level of a module that is not a script.
 	consts(list<Stmt>):pub
+	// The first line that only runs, in a file with neither `main` nor `!script`: then `consts` holds every line, and the
+	// main file is a script.
+	loose(option<diag.Span>):pub
 	bodies(Bodies):pub

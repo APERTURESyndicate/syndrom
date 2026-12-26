@@ -1,9 +1,10 @@
 import { DiagError, type Span } from "../diag.ts";
 import type * as ast from "../parse/ast.ts";
 import { fail } from "../parse/cursor.ts";
-import { isOfNumber } from "../habits.ts";
+import { isOfNumber, isOfText } from "../habits.ts";
 import { closestName, isAddedBy } from "./closest-name.ts";
 import type { Const, Def, Module } from "./defs.ts";
+import { sizePlace, Sizes, typePlace } from "./sizes.ts";
 import type { Solver } from "./solve.ts";
 import {
   adtOf,
@@ -54,6 +55,10 @@ const otherNames: Record<string, string> = {
   dict: "map",
   usize: "int",
   char: "str",
+  generator: "gen",
+  Generator: "gen",
+  iterator: "gen",
+  Iterator: "gen",
 };
 
 // Where a type is read: its module and the type parameters in force.
@@ -68,6 +73,8 @@ export const needsUnsafe = (module: Module, name: string): boolean => unsafeName
 const isOffered = (module: Module, name: string): boolean => module.isStd || !(name.startsWith("_") || needsUnsafe(module, name));
 
 export class Names {
+  readonly sizes = new Sizes();
+
   constructor(
     readonly prelude: Map<string, Def>,
     readonly solver: Solver,
@@ -106,7 +113,8 @@ export class Names {
       fail("E6001", name.span, `\`${name.name}\` from ${module.path} is needed before the file is read: write the number itself in type bounds for now`);
     }
     if (!def || (def.kind === "module" && !module.data)) {
-      if (isAddedBy(module.path, name.name) || (module.path === "std/math" && isOfNumber(name.name))) fail("E2001", name.span, `\`${name.name}\` is a method and goes after the value: \`x.${name.name}\``);
+      const isOfCore = (module.path === "std/math" && isOfNumber(name.name)) || (module.path === "std/text" && isOfText(name.name));
+      if (isAddedBy(module.path, name.name) || isOfCore) fail("E2001", name.span, `\`${name.name}\` is a method and goes after the value: \`x.${name.name}\``);
       const near = closestName(name.name, [...module.scope.keys()].filter((known) => !isInside(known)));
       fail("E2001", name.span, `the module ${module.path} has no \`${name.name}\`${near ? `; did you mean \`${near}\`?` : module.isStd ? `; \`synd doc ${module.path}\` shows what it has` : ""}`);
     }
@@ -130,7 +138,10 @@ export class Names {
       if (first.name === "Self" && scope.self) return scope.self;
       if (first.name === "never" && scope.module.isStd) return neverType;
       const param = scope.params.get(first.name);
-      if (param) return paramOf(param);
+      if (param) {
+        this.sizes.link(typePlace, paramOf(param), "", expr.span);
+        return paramOf(param);
+      }
       if (builtTypes.includes(first.name)) return this.builtType(first.name, expr, scope);
     }
     const def = this.typeDef(expr.path, scope.module);
@@ -139,13 +150,13 @@ export class Names {
       // `result<int>`: the error is almost always the one of the library.
       const own = adt.lang === "result" && expr.args.length === 1 ? this.prelude.get("Error") : undefined;
       if (!own) this.expectArgs(expr, adt.params.length);
-      const args = expr.args.map((arg) => this.typeArg(arg, scope));
+      const args = this.typeArgs(expr, adt.params, scope);
       if (own?.kind === "adt") args.push(adtOf(own.adt, []));
       return adtOf(adt, args);
     }
     if (def?.kind === "alias") {
       this.expectArgs(expr, def.params.length);
-      return substitute(def.type, substOf(def.params, expr.args.map((arg) => this.typeArg(arg, scope))));
+      return substitute(def.type, substOf(def.params, this.typeArgs(expr, def.params, scope)));
     }
     const name = expr.path.map((part) => part.name).join(".");
     if (def?.kind === "trait") {
@@ -162,7 +173,7 @@ export class Names {
     const def = expr.kind === "name" ? this.pathDef(expr.path, scope.module) : undefined;
     if (def?.kind !== "trait" || expr.kind !== "name") fail("E2001", expr.span, `unknown contract \`${name}\``);
     this.expectArgs(expr, def.trait.params.length, "a contract");
-    return { trait: def.trait, args: expr.args.map((arg) => this.typeArg(arg, scope)) };
+    return { trait: def.trait, args: this.typeArgs(expr, def.trait.params, scope) };
   }
 
   // The names of the prelude that a file may write.
@@ -194,9 +205,21 @@ export class Names {
     return def;
   }
 
+  private typeArgs(expr: ast.TypeExpr & { kind: "name" }, params: TypeParam[], scope: TypeScope): Type[] {
+    const args = expr.args.map((arg) => this.typeArg(arg, scope));
+    for (const [at, arg] of expr.args.entries()) {
+      const param = params[at];
+      if (param) this.sizes.link(param, args[at], source(expr), spanOf(arg));
+    }
+    return args;
+  }
+
+  // `N` alone may be a type and may be a number: whoever asks knows what it has to be.
   typeArg(arg: ast.TypeArg, scope: TypeScope): Type {
     if (arg.kind === "value") return countOf(arg.value);
-    if (arg.type.kind === "name" && arg.type.args.length === 0 && !scope.params.has(source(arg.type))) {
+    if (arg.type.kind === "name" && arg.type.args.length === 0) {
+      const param = scope.params.get(source(arg.type));
+      if (param) return paramOf(param);
       const def = this.pathDef(arg.type.path, scope.module);
       if (def?.kind === "const") return countOf(this.readSize(def.const));
     }
@@ -214,6 +237,10 @@ export class Names {
       return dynOf(contract);
     }
     const args = expr.args.map((arg) => this.typeArg(arg, scope));
+    for (const [at, arg] of expr.args.entries()) {
+      const isSize = name === "array" && at === 1;
+      if (!isSize || args[at]?.kind === "param") this.sizes.link(isSize ? sizePlace : typePlace, args[at], "", spanOf(arg));
+    }
     if (name === "tuple") return tupleOf(args);
     if (name === "func") {
       const ret = args.at(-1);
@@ -238,6 +265,8 @@ export class Names {
     fail("E2101", expr.span, `${what} \`${name}\` ${wants}`);
   }
 }
+
+const spanOf = (arg: ast.TypeArg): Span => (arg.kind === "value" ? arg.span : arg.type.span);
 
 function source(expr: ast.TypeExpr): string {
   return expr.kind === "name" ? expr.path.map((part) => part.name).join(".") : expr.kind;

@@ -1,4 +1,4 @@
-// One `fn:shader` after type checking, written as a function of HLSL. Whatever is not known here is refused.
+// One `fn:shader` after type checking, written as a function of HLSL or GLSL. Whatever is not known here is refused.
 use std/mem
 use diag
 use table
@@ -32,7 +32,7 @@ fn what_is kind(hir.HirKind) -> str
 fn refuse it(hir.Hir) -> diag.Wrong
 	ret wrong "E6001" it.span "a shader has no {what_is it.kind}"
 
-// A place that `break` of HLSL leaves. `gone` are the labels further out that somebody inside jumps to.
+// A place that `break` of a shader leaves. `gone` are the labels further out that somebody inside jumps to.
 struct Nest
 	label(option<int>)
 	gone(list<int>)
@@ -59,7 +59,7 @@ struct:pub Written
 	text(str):pub
 	calls(list<Called>):pub
 
-// Letters of other alphabets do not go into HLSL, so a name is a number.
+// Letters of other alphabets do not go into a shader, so a name is a number.
 fn name_of w(Writer):mut local(int) -> str
 	match w.met index_of local
 		some at -> ret "v{at}"
@@ -69,7 +69,7 @@ fn name_of w(Writer):mut local(int) -> str
 
 fn:pub write defs(shared<d.Defs>) names(types.Names):mut it(d.Fn) body(shared<hir.Body>) -> result<Written, diag.Wrong>
 	flags(map<int, str>)
-	w Writer (defs clone) (mem.replace names:mut types.no_names) (body clone) [] [] flags 0 [] []
+	w Writer (defs clone) (mem.replace names:mut (types.no_names names.isGlsl)) (body clone) [] [] flags 0 [] []
 	params(list<str>) []
 	for at, local in body.params
 		params add (param_text:pass w:mut (table.at body.locals local) local ((table.at it.params at).passing == d.Passing.Mut))
@@ -79,7 +79,7 @@ fn:pub write defs(shared<d.Defs>) names(types.Names):mut it(d.Fn) body(shared<hi
 	stmt:pass w:mut body.value
 	// The compiler of the card does not see that a loop always returns.
 	if !(t.is_unit it.gives) and !(is_over w.lines)
-		w.lines add "return ({gives})0;"
+		w.lines add "return {types.zero:pass w.defs w.names:mut it.gives gives it.span};"
 	text "{gives} {types.fn_name w.names:mut it.id}({params join ", "})\n{{\n{all_lines w.lines}}}"
 	match w:own
 		Writer _ met _ _ _ _ _ _ calls
@@ -100,9 +100,14 @@ fn param_text w(Writer):mut local(hir.Local) id(int) isMut(bool) -> result<str, 
 	what "the parameter `{local.name}`"
 	name name_of w:mut id
 	if (types.is_texture w.defs local.type)
+		if w.names.isGlsl
+			ret ok "sampler2D {name}"
 		ret ok "Texture2D {name}, bool {name}_smooth"
 	if (types.is_buffer w.defs local.type)
 		item types.name_of:pass w.defs w.names:mut (types.item_of local.type) what local.span
+		// A function of GLSL takes no buffers: it is told the number of one.
+		if w.names.isGlsl
+			ret ok "int {name}"
 		ret ok "{if_mut isMut "RW"}StructuredBuffer<{item}> {name}"
 	type types.name_of:pass w.defs w.names:mut local.type what local.span
 	ret ok "{if_mut isMut "inout "}{type} {name}"
@@ -205,7 +210,8 @@ fn let_stmt w(Writer):mut id(int) init(option<shared<hir.Hir>>) span(diag.Span) 
 		some one -> text = some (value:pass w:mut one)
 		none -> pass
 	type types.name_of:pass w.defs w.names:mut local.type "`{local.name}`" local.span
-	put w:mut "{type} {name_of w:mut id} = {text or "({type})0"};"
+	given types.zero:pass w.defs w.names:mut local.type type local.span
+	put w:mut "{type} {name_of w:mut id} = {text or given};"
 	ret ok
 
 fn is_loop it(hir.Hir) -> bool
@@ -219,7 +225,7 @@ fn is_left lines(list<str>) -> bool
 			ret true
 	ret false
 
-// HLSL has no `goto`: a jump further out sets a flag and leaves one place after another.
+// A shader has no `goto`: a jump further out sets a flag and leaves one place after another.
 fn nest w(Writer):mut body(hir.Hir) label(option<int>) -> result<unit, diag.Wrong>
 	isLoop is_loop body
 	w.nests add (Nest label [])
@@ -321,6 +327,9 @@ fn pair w(Writer):mut op(ast.BinaryOp) left(hir.Hir) right(hir.Hir) span(diag.Sp
 	if (types.scalar_of (t.deref_type left.type)).is_none
 		ret err (wrong "E6001" span "only numbers are compared in a shader: compare vectors part by part")
 	texts all_values:pass w:mut [(left clone), (right clone)]
+	// There `%` knows no floats and promises nothing about numbers below zero.
+	if w.names.isGlsl and op == ast.BinaryOp.Rem and !(is_unsigned (t.deref_type left.type))
+		ret ok "syn_mod({texts.0 or ""}, {texts.1 or ""})"
 	ret ok "({texts.0 or ""} {ast.op_text op} {texts.1 or ""})"
 
 // The right side runs only when the left one has not decided yet; where it does something, that has to be written out.
@@ -385,22 +394,27 @@ fn bound edge(t.Scalar) it(hir.Hir) -> result<str, diag.Wrong>
 
 fn convert w(Writer):mut arg(hir.Hir) type(t.Type) span(diag.Span) -> result<str, diag.Wrong>
 	text value:pass w:mut arg
+	word ""
 	match type
 		t.Type.Float _
 			if (t.is_float arg.type)
 				ret ok text:own
-			ret ok "((float){text})"
+			word = "float"
 		t.Type.Int bits isSigned
 			if bits >= 32 and isSigned
-				ret ok "((int){text})"
-			if bits >= 32
-				ret ok "((uint){text})"
+				word = "int"
+			elif bits >= 32
+				word = "uint"
 		_ -> pass
-	ret err (types.reject_type w.defs type "a conversion" span)
+	if word == ""
+		ret err (types.reject_type w.defs type "a conversion" span)
+	if w.names.isGlsl
+		ret ok "{word}({text})"
+	ret ok "(({word}){text})"
 
 fn call w(Writer):mut callee(int) args(list<hir.Hir>) span(diag.Span) -> result<str, diag.Wrong>
 	it d.fn_of w.defs callee
-	match (builtins.builtin_of w.defs it)
+	match (builtins.builtin_of w.defs it w.names.isGlsl)
 		some shape -> ret ok (builtins.fill_in shape (all_values:pass w:mut args))
 		none -> pass
 	if it.owner != d.Owner.None and (d.module_at w.defs it.module).path == "std/gpu"
@@ -413,7 +427,7 @@ fn call w(Writer):mut callee(int) args(list<hir.Hir>) span(diag.Span) -> result<
 	texts all_values:pass w:mut args
 	given(list<str>) []
 	for at, text:ref in texts
-		if (types.is_texture w.defs (table.at args at).type)
+		if !w.names.isGlsl and (types.is_texture w.defs (table.at args at).type)
 			given add "{text}, {text}_smooth"
 		else
 			given add (text clone)
@@ -438,6 +452,8 @@ fn of_resource w(Writer):mut it(d.Fn) args(list<hir.Hir>) span(diag.Span) -> res
 	texts all_values:pass w:mut args
 	resource(ref str) texts.0 or ""
 	first(ref str) texts.1 or ""
+	if w.names.isGlsl
+		ret in_glsl w:mut it args texts span
 	match it.name
 		"sample" -> ret ok "syn_sample({resource}, {resource}_smooth, {first})"
 		"get" -> ret ok "{resource}[{first}]"
@@ -452,6 +468,20 @@ fn of_resource w(Writer):mut it(d.Fn) args(list<hir.Hir>) span(diag.Span) -> res
 	if it.name == "len"
 		ret ok "((int){across})"
 	ret ok "float2({across}, {down})"
+
+fn in_glsl w(Writer):mut it(d.Fn) args(list<hir.Hir>) texts(list<str>) span(diag.Span) -> result<str, diag.Wrong>
+	resource(ref str) texts.0 or ""
+	if it.name == "sample"
+		ret ok "syn_sample({resource}, {texts.1 or ""})"
+	if it.name == "size"
+		ret ok "vec2(textureSize({resource}, 0))"
+	if it.name != "get" and it.name != "set" and it.name != "len"
+		ret err (wrong "E6001" span (builtins.why_not_called w.defs it))
+	item types.item_of (table.at args 0).type
+	if it.name == "len"
+		ret ok "(syn_len({resource}) / {types.words_of w.defs item})"
+	name types.item_name:pass w.defs w.names:mut item "the value" span
+	ret ok "syn_{it.name}_{name}({texts join ", "})"
 
 fn is_changed it(hir.Hir) -> bool
 	match it.kind
@@ -491,12 +521,14 @@ fn fresh w(Writer):mut name(str) -> str
 	w.count += 1
 	ret made
 
-fn int_text number(wide.Wide) type(t.Type) span(diag.Span) -> result<str, diag.Wrong>
+fn is_unsigned type(t.Type) -> bool
 	match type
-		t.Type.Int _ isSigned
-			if !isSigned
-				ret ok "{wide.show number}u"
-		_ -> pass
+		t.Type.Int _ isSigned -> ret !isSigned
+		_ -> ret false
+
+fn int_text number(wide.Wide) type(t.Type) span(diag.Span) -> result<str, diag.Wrong>
+	if is_unsigned type
+		ret ok "{wide.show number}u"
 	least wide.of -2147483648
 	if (wide.less number least) or (wide.less (wide.of 2147483647) number)
 		ret err (wrong "E6001" span "number `{wide.show number}` does not fit in 32 bits, and a shader has no wider integers")

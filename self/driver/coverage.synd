@@ -1,0 +1,135 @@
+// What `synd test --coverage` has seen: the lines of the program that have a probe and whether they have run.
+use std/fs
+use std/text
+use driver/fixing
+use driver/load
+use sema/program as p
+use table
+
+WORD_BYTES:const 8
+
+struct FileLines
+	// As the compiler has it.
+	path(str)
+	// Every line that has a probe, and whether it has run.
+	lines(map<int, bool>)
+
+struct:pub Coverage
+	// By the keys of the files.
+	files(map<str, FileLines>):pub
+
+struct:pub FileCoverage
+	file(str):pub
+	lines(list<tuple<int, bool>>):pub
+
+fn:pub new_coverage -> Coverage
+	files(map<str, FileLines>)
+	ret Coverage files
+
+// The file that the tests mark, one word for every place.
+fn:pub marks_file places(int) -> list<u8>
+	made(list<u8>) []
+	for _ in 0..(places * WORD_BYTES - 1)
+		made add 0
+	ret made
+
+// Several programs may have the same file: a line has run when it has run in any of them. `marks` is empty before the
+// tests have run.
+fn:pub add it(Coverage):mut places(ref list<p.CoverPlace>) names(ref list<str>) marks(ref list<u8>)
+	for at, place:ref in places
+		path names get_clone place.file or ""
+		key load.key_of path
+		if !(it.files has key)
+			lines(map<int, bool>)
+			it.files set (key clone) (FileLines path:own lines)
+		isHit (marks get_clone (at * WORD_BYTES) or 0) == 1
+		match it.files get_mut key
+			some file
+				before file.lines get_clone place.line or false
+				file.lines set place.line (before or isHit)
+			none -> pass
+
+// The files of the program itself, named from the folder `base`, in the order of those names: not those of the library
+// and not those of packages. `root` and `folder` are those of `fixing.is_own`.
+fn:pub report it(ref Coverage) base(str) root(str) folder(str) -> list<FileCoverage>
+	found(map<str, list<tuple<int, bool>>>)
+	for _, file:ref in it.files
+		if !(fixing.is_own file.path root folder)
+			next
+		full fs.absolute:safe file.path or (file.path clone)
+		name (fs.relative:safe full base or (full clone)) replace "\\" "/"
+		numbers file.lines.keys
+		numbers sort
+		lines(list<tuple<int, bool>>) []
+		for line in numbers
+			lines add (line, file.lines get_clone line or false)
+		found set name:own lines:own
+	names found.keys
+	names sort
+	made(list<FileCoverage>) []
+	for name:ref in names
+		made add (FileCoverage (name clone) (found get_clone name or []))
+	ret made
+
+// Lines that have not run, with no line that has between them, are written as one range.
+fn missed_of it(ref FileCoverage) -> str
+	ranges(list<tuple<int, int>>) []
+	isOpen false
+	for pair:ref in it.lines
+		line, isHit pair
+		if !isHit
+			if isOpen
+				from, _ table.at ranges (ranges.len - 1)
+				ranges set_at:safe (ranges.len - 1) (from, line) or unit
+			else
+				ranges add (line, line)
+		isOpen = !isHit
+	shown(list<str>) []
+	for pair:ref in ranges
+		from, to pair
+		if from == to
+			shown add "{from}"
+		else
+			shown add "{from}-{to}"
+	ret shown join ", "
+
+fn hit_of it(ref FileCoverage) -> int
+	made 0
+	for pair:ref in it.lines
+		_, isHit pair
+		if isHit
+			made += 1
+	ret made
+
+fn:pub coverage_lines files(ref list<FileCoverage>) -> list<str>
+	if files.is_empty
+		ret ["coverage: there are no lines to count"]
+	width 0
+	for one:ref in files
+		width = width max one.file.len
+	made(list<str>) ["coverage:"]
+	for one:ref in files
+		hit hit_of one
+		total one.lines.len
+		// Rounded down: `100.0%` means that every line has run.
+		permille hit * 1000 / total
+		share "{permille / 10}.{permille % 10}%"
+		pad (" ").repeat ((6 - share.len) max 0)
+		missed ""
+		if hit < total
+			missed = ", not run: {missed_of one}"
+		made add "  {one.file}{(" ").repeat (width - one.file.len)}  {pad}{share}  {hit} of {total} lines{missed}"
+	ret made
+
+fn:pub lcov_text files(ref list<FileCoverage>) -> str
+	made ""
+	for one:ref in files
+		made add "SF:{one.file}\n"
+		for pair:ref in one.lines
+			line, isHit pair
+			count 0
+			if isHit
+				count = 1
+			made add "DA:{line},{count}\n"
+		made add "LF:{one.lines.len}\nLH:{hit_of one}\nend_of_record\n"
+	ret made

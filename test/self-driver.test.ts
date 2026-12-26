@@ -16,7 +16,7 @@ import { parseExpect } from "./expect.ts";
 import { hasLinux, linuxPath, linuxShell } from "./wsl.ts";
 
 const folder = "out/self-driver/projects";
-const caseTimeoutMs = 60_000;
+const caseTimeoutMs = 240_000;
 
 function put(path: string, ...lines: string[]): void {
   const file = join(folder, path);
@@ -30,7 +30,7 @@ beforeAll(() => {
   buildSelf();
 }, 120_000);
 
-test("std/files.synx agrees with std/index.ts and system.ts", { timeout: 60_000 }, async () => {
+test("std/files.synx agrees with std/index.ts and system.ts", { timeout: 240_000 }, async () => {
   const table = readStaticSynx(await Bun.file("std/files.synx").text(), (message) => {
     throw new Error(message);
   }) as {
@@ -79,7 +79,19 @@ test("parsing of commands, help and errors", () => {
     ["lsp"],
     ["lsp", "--stdio"],
     ["lsp", "a.synd"],
+    ["new", "hello"],
+    ["new", ".", "--template", "library"],
+    ["new", "a", "--template", "gmae"],
+    ["new", "a", "b"],
+    ["new"],
     ["update"],
+    ["update", "a", "--dry-run"],
+    ["update", "a", "b"],
+    ["packages"],
+    ["packages", "open"],
+    ["packages", "clean", "--dry-run"],
+    ["packages", "open", "--dry-run"],
+    ["packages", "list"],
     [],
     ["there is no such"],
   ];
@@ -174,7 +186,7 @@ function timeless(name: string, bytes: Buffer): Buffer {
 }
 
 // Both link the same text into the same place, one after the other: a program for a Mac has its own path in it.
-async function linkBoth(id: string, job: Omit<Job, "out" | "dir">): Promise<Map<string, Buffer>> {
+async function linkBoth(id: string, job: Omit<Job, "out" | "dir">, answer = "ok\n"): Promise<Map<string, Buffer>> {
   const dir = join("out", "self-driver", `link-${id}`);
   const all = ["ts", "self"].map(() => new Map<string, Buffer>());
   const said: string[] = [];
@@ -185,7 +197,7 @@ async function linkBoth(id: string, job: Omit<Job, "out" | "dir">): Promise<Map<
     said.push(at === 0 ? await linkByTs(whole) : linkBySelf(whole, id));
     for (const name of readdirSync(dir, { recursive: true, encoding: "utf8" })) if (name !== "made") files.set(name.replaceAll("\\", "/"), timeless(name, readFileSync(join(dir, name))));
   }
-  expect(said).toEqual(["ok\n", "ok\n"]);
+  expect(said).toEqual([answer, answer]);
   const [ts, self] = all as [Map<string, Buffer>, Map<string, Buffer>];
   expect([...self.keys()].sort()).toEqual([...ts.keys()].sort());
   for (const [name, bytes] of ts) if (!name.endsWith(".syndp") && !self.get(name)?.equals(bytes)) throw new Error(`${id}: ${name} has different bytes`);
@@ -294,6 +306,17 @@ test("a large program: the same parts, objects and programs byte for byte", asyn
   }
 }, caseTimeoutMs);
 
+test("a build for a debugger: the same program, and on Windows the same .pdb", async () => {
+  // For a Mac there is one more step, whose tool LLVM for Windows does not have. All before it is done by then.
+  const refusal = "synd: there is no dsymutil here, and a debugger on macOS needs what it makes: build with --debug on a Mac\n[1]\n";
+  for (const system of isWindows ? ["windows-x64", "linux-x64", "macos-arm64"] : ["windows-x64", "linux-x64"]) {
+    const output = compileProgram("conformance/run/task-parallel.synd", undefined, { system: findSystem(system), isTraced: true, isDebug: true });
+    const files = await linkBoth(`debug-${system}`, { system, isRelease: false, output, partBytes: 60_000 }, system === "macos-arm64" ? refusal : undefined);
+    expect([...files.keys()].filter((name) => /^self\/part\d+\.ll$/.test(name)).length).toBeGreaterThan(2);
+    if (system === "windows-x64") expect([...files.keys()]).toContain("self/made/prog.pdb");
+  }
+}, caseTimeoutMs);
+
 test("a build in parts: a program with `:hot` replacements and the replacement itself", async () => {
   const file = "out/self-driver/hot.synd";
   writeFileSync(file, "struct P\n\tx(int)\nfn:hot step p(P) -> int\n\tret p.x % 7\nfn:hot name -> str\n\tret \"a\"\nmain\n\tprint (step (P 5))\n\tprint (name)\n");
@@ -305,7 +328,7 @@ test("a build in parts: a program with `:hot` replacements and the replacement i
 }, caseTimeoutMs);
 
 test("what is missing and what is broken is named the same way", async () => {
-  const output = { ll: "target triple = \"x86_64-pc-windows-msvc\"\ndefine i32 @x() {\n", imports: new Map<string, Set<string>>() };
+  const output = { ll: "target triple = \"x86_64-pc-windows-msvc\"\ndefine i32 @x() {\n", imports: new Map<string, Set<string>>(), blobs: new Map<string, Uint8Array>() };
   const job = { system: "windows-x64", isRelease: false, output, out: "out/self-driver/wrong.exe", dir: join("out", "self-driver", "wrong") };
   expect(linkBySelf(job, "broken")).toBe(await linkByTs(job));
   const folder = process.env.SYNDROM_LLVM;

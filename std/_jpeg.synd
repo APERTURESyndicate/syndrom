@@ -1,0 +1,794 @@
+// JPEG for std/image: baseline and progressive, gray or three colors. The inverse transform, the upsampling and the
+// colors are computed as libjpeg does them, so that the pixels are the same as in most programs.
+use std/_png
+
+// Encoders write about ten scans. A file of thousands of them would take minutes to read.
+_JPEG_SCANS:const 100
+_JPEG_QUICK:const 9
+
+// In what order the sixty four numbers of a block are stored.
+_JPEG_ORDER:const "0 1 8 16 9 2 3 10 17 24 32 25 18 11 4 5 12 19 26 33 40 48 41 34 27 20 13 6 7 14 21 28 35 42 49 56 57 50 43 36 29 22 15 23 30 37 44 51 58 59 52 45 38 31 39 46 53 60 61 54 47 55 62 63"
+
+struct _jpeg_Huff
+	// By the next nine bits: the symbol above four bits of the length, 0 for a longer code.
+	quick(list<u32>)
+	// By the length of a code: one more than the largest, and what turns a code into the place of its symbol.
+	tops(list<int>)
+	shifts(list<int>)
+	symbols(list<int>)
+	isSet(bool)
+
+struct _jpeg_Comp
+	id(int)
+	across(int)
+	down(int)
+	quant(int)
+	// Samples of this color: the picture divided by how much it is shrunk.
+	width(int)
+	height(int)
+	// Blocks of the plane, a whole number of units.
+	wide(int)
+	high(int)
+	// The tables of the current scan and the last value of the first number.
+	dc(int)
+	ac(int)
+	last(int)
+	plane(list<u8>)
+	// Numbers of all blocks, only for a progressive picture.
+	numbers(list<i16>)
+
+struct _jpeg_Bits
+	data(ptr<u8>)
+	size(int)
+	at(int)
+	// The next bits are the highest.
+	word(u64)
+	held(int)
+	// Zeros put in after the data has ended. More of them used than left means that the picture is cut off.
+	made(int)
+
+impl _jpeg_Bits
+	fn _fill self:mut
+		while self.held <= 56
+			byte 0
+			isReal false
+			if self.at < self.size
+				byte = _png._img_byte self.data self.at
+				if byte != 255
+					self.at += 1
+					isReal = true
+				elif self.at + 1 < self.size and (_png._img_byte self.data (self.at + 1)) == 0
+					self.at += 2
+					isReal = true
+				else
+					byte = 0
+			if !isReal
+				self.made += 8
+			self.word = _or self.word (_shl (_cast<u64, int> byte) (_cast<u64, int> (56 - self.held)))
+			self.held += 8
+
+	fn:inline _skip self:mut count(int)
+		self.word = _shl self.word (_cast<u64, int> count)
+		self.held -= count
+
+	fn:inline _take self:mut count(int) -> int
+		if count == 0
+			ret 0
+		if self.held < count
+			self._fill
+		value _cast<int, u64> (_shr self.word (_cast<u64, int> (64 - count)))
+		self._skip count
+		ret value
+
+	// A signed number of `count` bits, as the format spells it.
+	fn:inline _number self:mut count(int) -> int
+		value self._take count
+		if count > 0 and value < (_shl 1 (count - 1))
+			ret value - (_shl 1 count) + 1
+		ret value
+
+	// The next symbol, or -1 for a code that the table does not have.
+	fn:inline _symbol self:mut table(_jpeg_Huff):ref -> int
+		if self.held < 16
+			self._fill
+		found _load (_at table.quick.data (_cast<int, u64> (_shr self.word (64 - 9))))
+		if found != 0
+			self._skip (_cast<int, u32> (_and found 15))
+			ret _cast<int, u32> (_shr found 4)
+		ret self._long table
+
+	fn _long self:mut table(_jpeg_Huff):ref -> int
+		length _JPEG_QUICK + 1
+		while length <= 16
+			code _cast<int, u64> (_shr self.word (_cast<u64, int> (64 - length)))
+			if code < (_load (_at table.tops.data length))
+				self._skip length
+				ret _load (_at table.symbols.data ((code + (_load (_at table.shifts.data length))) max 0))
+			length += 1
+		ret -1
+
+	fn _is_cut self:ref -> bool
+		ret self.made > self.held
+
+struct _jpeg_File
+	data(ptr<u8>)
+	size(int)
+	width(int)
+	height(int)
+	across(int)
+	down(int)
+	isProgressive(bool)
+	comps(list<_jpeg_Comp>)
+	// Four tables of each kind.
+	dcs(list<_jpeg_Huff>)
+	acs(list<_jpeg_Huff>)
+	quants(list<int>)
+	quantSet(int)
+	restart(int)
+	scans(int)
+	turn(int)
+	isJfif(bool)
+	// The transform that an Adobe marker names, -1 without one.
+	adobe(int)
+	// How many blocks of the next units are all zeros, in a progressive scan.
+	run(int)
+	order(list<int>)
+
+fn _jpeg_wrong what(str):ref -> Error
+	ret Error.Decode "jpeg: {what}"
+
+fn _jpeg_huff -> _jpeg_Huff
+	ret _jpeg_Huff (_zeros<u32> 512) (_zeros<int> 17) (_zeros<int> 17) (_zeros<int> 256) false
+
+fn _jpeg_new data(ptr<u8>) size(int) -> _jpeg_File
+	dcs(list<_jpeg_Huff>) []
+	acs(list<_jpeg_Huff>) []
+	for _ in 0..3
+		dcs add _jpeg_huff
+		acs add _jpeg_huff
+	order(list<int>) []
+	for part:ref in _JPEG_ORDER split " "
+		order add (part.to_int or 0)
+	ret _jpeg_File data size 0 0 1 1 false [] dcs:own acs:own (_zeros<int> 256) 0 0 0 1 false -1 0 order:own
+
+// One table of codes. False when there cannot be such codes.
+fn _jpeg_build table(_jpeg_Huff):mut counts(ptr<u8>) symbols(ptr<u8>) total(int) -> bool
+	quick table.quick.data
+	_zero_mem quick 512
+	at 0
+	while at < total
+		_store (_at table.symbols.data at) (_png._img_byte symbols at)
+		at += 1
+	code 0
+	place 0
+	length 1
+	while length <= 16
+		count _png._img_byte counts (length - 1)
+		if code + count > (_shl 1 length)
+			ret false
+		_store (_at table.shifts.data length) (place - code)
+		_store (_at table.tops.data length) (code + count)
+		if length <= _JPEG_QUICK
+			for _ in 1..count
+				symbol _png._img_byte symbols place
+				first _shl code (_JPEG_QUICK - length)
+				slot 0
+				while slot < (_shl 1 (_JPEG_QUICK - length))
+					_store (_at quick (first + slot)) (_cast<u32, int> (symbol * 16 + length))
+					slot += 1
+				code += 1
+				place += 1
+		else
+			code += count
+			place += count
+		code *= 2
+		length += 1
+	table.isSet = true
+	ret true
+
+impl _jpeg_File
+	fn:safe _tables self:mut body(ptr<u8>) count(int)
+		at 0
+		while at < count
+			if count - at < 17
+				fail _jpeg_wrong "a table of codes is cut off"
+			kind _shr (_png._img_byte body at) 4
+			number _and (_png._img_byte body at) 15
+			total 0
+			for length in 1..16
+				total += _png._img_byte body (at + length)
+			if kind > 1 or number > 3 or total > 256 or total > count - at - 17
+				fail _jpeg_wrong "a wrong table of codes"
+			slot _at self.dcs.data number
+			if kind == 1
+				slot = _at self.acs.data number
+			table _ref_mut slot
+			if !(_jpeg_build table:mut (_at body (at + 1)) (_at body (at + 17)) total)
+				fail _jpeg_wrong "a wrong table of codes"
+			at += 17 + total
+
+	fn:safe _quants self:mut body(ptr<u8>) count(int)
+		at 0
+		while at < count
+			isWide _shr (_png._img_byte body at) 4
+			number _and (_png._img_byte body at) 15
+			length 64 * (isWide + 1)
+			if isWide > 1 or number > 3 or length > count - at - 1
+				fail _jpeg_wrong "a wrong table of quantization"
+			for i in 0..63
+				value 0
+				if isWide == 1
+					value = _png._img_be16 body (at + 1 + i * 2)
+				else
+					value = _png._img_byte body (at + 1 + i)
+				_store (_at self.quants.data (number * 64 + (_load (_at self.order.data i)))) value
+			self.quantSet = _or self.quantSet (_shl 1 number)
+			at += 1 + length
+
+	fn:safe _frame self:mut body(ptr<u8>) count(int) most(int)
+		if self.width != 0
+			fail _jpeg_wrong "there are two headers of a picture"
+		if count < 6 or (_png._img_byte body 0) != 8
+			fail _jpeg_wrong "only 8 bits per color are read"
+		self.height = _png._img_be16 body 1
+		self.width = _png._img_be16 body 3
+		colors _png._img_byte body 5
+		_png._img_size:pass "jpeg" self.width self.height most
+		if colors != 1 and colors != 3
+			fail _jpeg_wrong "only gray pictures and pictures of three colors are read, not of {colors}"
+		if count != 6 + colors * 3
+			fail _jpeg_wrong "the header of the picture has a wrong length"
+		for i in 0..(colors - 1)
+			part _at body (6 + i * 3)
+			across _shr (_png._img_byte part 1) 4
+			down _and (_png._img_byte part 1) 15
+			quant _png._img_byte part 2
+			if across < 1 or across > 4 or down < 1 or down > 4 or quant > 3
+				fail _jpeg_wrong "a wrong description of a color"
+			self.across = self.across max across
+			self.down = self.down max down
+			self.comps add (_jpeg_Comp (_png._img_byte part 0) across down quant 0 0 0 0 0 0 0 [] [])
+		// A picture of one color has no units to speak of.
+		if colors == 1
+			one _ref_mut (_at self.comps.data 0)
+			one.across = 1
+			one.down = 1
+			self.across = 1
+			self.down = 1
+		unitsAcross (self.width + self.across * 8 - 1) / (self.across * 8)
+		unitsDown (self.height + self.down * 8 - 1) / (self.down * 8)
+		blocks 0
+		for comp:mut in self.comps
+			if self.across % comp.across != 0 or self.down % comp.down != 0
+				fail _jpeg_wrong "this way of shrinking the colors is not supported"
+			comp.width = (self.width * comp.across + self.across - 1) / self.across
+			comp.height = (self.height * comp.down + self.down - 1) / self.down
+			comp.wide = unitsAcross * comp.across
+			comp.high = unitsDown * comp.down
+			blocks += comp.wide * comp.high
+		// Every block takes a bit at least, so a short file cannot make us take the memory of a large picture.
+		if self.size < blocks / 8
+			fail _jpeg_wrong "the file is cut off"
+		for comp:mut in self.comps
+			comp.plane = _zeros<u8> (comp.wide * comp.high * 64)
+			if self.isProgressive
+				comp.numbers = _zeros<i16> (comp.wide * comp.high * 64)
+
+// ---- The inverse transform ----
+
+fn:inline _jpeg_round value(int) by(int) -> int
+	ret _shr (value + (_shl 1 (by - 1))) by
+
+fn:inline _jpeg_clamp value(int) -> u8
+	ret _cast<u8, int> ((value max 0) min 255)
+
+// One pass of the transform over eight numbers: `in` in the order of the block, the answers go to `out`.
+fn _jpeg_pass in0(int) in1(int) in2(int) in3(int) in4(int) in5(int) in6(int) in7(int) to(ptr<int>) step(int)
+	z1 (in2 + in6) * 4433
+	even2 z1 - in6 * 15137
+	even3 z1 + in2 * 6270
+	even0 (in0 + in4) * 8192
+	even1 (in0 - in4) * 8192
+	a10 even0 + even3
+	a13 even0 - even3
+	a11 even1 + even2
+	a12 even1 - even2
+	y1 in7 + in1
+	y2 in5 + in3
+	y3 in7 + in3
+	y4 in5 + in1
+	y5 (y3 + y4) * 9633
+	odd0 in7 * 2446
+	odd1 in5 * 16819
+	odd2 in3 * 25172
+	odd3 in1 * 12299
+	w1 -(y1 * 7373)
+	w2 -(y2 * 20995)
+	w3 y5 - y3 * 16069
+	w4 y5 - y4 * 3196
+	odd0 += w1 + w3
+	odd1 += w2 + w4
+	odd2 += w2 + w3
+	odd3 += w1 + w4
+	_store to (a10 + odd3)
+	_store (_at to (step * 7)) (a10 - odd3)
+	_store (_at to step) (a11 + odd2)
+	_store (_at to (step * 6)) (a11 - odd2)
+	_store (_at to (step * 2)) (a12 + odd1)
+	_store (_at to (step * 5)) (a12 - odd1)
+	_store (_at to (step * 3)) (a13 + odd0)
+	_store (_at to (step * 4)) (a13 - odd0)
+
+// A block of numbers, already multiplied by the table, becomes 8 by 8 samples in a plane whose rows are `line` long.
+fn _jpeg_square block(ptr<int>) work(ptr<int>) to(ptr<u8>) line(int)
+	column 0
+	while column < 8
+		from _at block column
+		isFlat (_load (_at from 8)) == 0 and (_load (_at from 16)) == 0 and (_load (_at from 24)) == 0 and (_load (_at from 32)) == 0 and (_load (_at from 40)) == 0 and (_load (_at from 48)) == 0 and (_load (_at from 56)) == 0
+		out _at work column
+		if isFlat
+			value (_load from) * 4
+			for row in 0..7
+				_store (_at out (row * 8)) value
+		else
+			_jpeg_pass (_load from) (_load (_at from 8)) (_load (_at from 16)) (_load (_at from 24)) (_load (_at from 32)) (_load (_at from 40)) (_load (_at from 48)) (_load (_at from 56)) out 8
+			for row in 0..7
+				_store (_at out (row * 8)) (_jpeg_round (_load (_at out (row * 8))) 11)
+		column += 1
+	row 0
+	while row < 8
+		from _at work (row * 8)
+		out _at block (row * 8)
+		_jpeg_pass (_load from) (_load (_at from 1)) (_load (_at from 2)) (_load (_at from 3)) (_load (_at from 4)) (_load (_at from 5)) (_load (_at from 6)) (_load (_at from 7)) out 1
+		place _at to (row * line)
+		for x in 0..7
+			_store (_at place x) (_jpeg_clamp ((_jpeg_round (_load (_at out x)) 18) + 128))
+		row += 1
+
+fn:inline _jpeg_keep value(int) -> i16
+	ret _cast<i16, int> ((value max -32768) min 32767)
+
+// ---- The scans ----
+
+impl _jpeg_File
+	// One block of a picture that is not progressive: read, multiplied and turned into samples.
+	fn:safe _block self:mut bits(_jpeg_Bits):mut comp(_jpeg_Comp):mut block(ptr<int>) work(ptr<int>) column(int) row(int)
+		_zero_mem block 64
+		quant _at self.quants.data (comp.quant * 64)
+		size bits._symbol (_ref (_at self.dcs.data comp.dc))
+		if size < 0 or size > 15
+			fail _jpeg_wrong "the data is damaged"
+		comp.last = _cast<int, i16> (_jpeg_keep (comp.last + (bits._number size)))
+		_store block (comp.last * (_load quant))
+		table _ref (_at self.acs.data comp.ac)
+		at 1
+		while at < 64
+			code bits._symbol table
+			if code < 0
+				fail _jpeg_wrong "the data is damaged"
+			size = _and code 15
+			if size == 0
+				if code != 0xF0
+					break
+				at += 16
+				next
+			at += _shr code 4
+			if at > 63
+				fail _jpeg_wrong "the data is damaged"
+			place _load (_at self.order.data at)
+			_store (_at block place) ((bits._number size) * (_load (_at quant place)))
+			at += 1
+		_jpeg_square block work (_at comp.plane.data ((row * comp.wide * 8 + column) * 8)) (comp.wide * 8)
+
+	// What one progressive scan adds to one block.
+	fn:safe _refine self:mut bits(_jpeg_Bits):mut comp(_jpeg_Comp):mut numbers(ptr<i16>) from(int) until(int) high(int) low(int)
+		if from == 0
+			if high == 0
+				size bits._symbol (_ref (_at self.dcs.data comp.dc))
+				if size < 0 or size > 15
+					fail _jpeg_wrong "the data is damaged"
+				comp.last = _cast<int, i16> (_jpeg_keep (comp.last + (bits._number size)))
+				_store numbers (_jpeg_keep (comp.last * (_shl 1 low)))
+			elif (bits._take 1) == 1
+				_store numbers (_jpeg_keep (_or (_cast<int, i16> (_load numbers)) (_shl 1 low)))
+			ret
+		table _ref (_at self.acs.data comp.ac)
+		one _shl 1 low
+		at from
+		if high == 0
+			if self.run > 0
+				self.run -= 1
+				ret
+			while at <= until
+				code bits._symbol table
+				if code < 0
+					fail _jpeg_wrong "the data is damaged"
+				size _and code 15
+				zeros _shr code 4
+				if size == 0
+					if zeros < 15
+						self.run = (_shl 1 zeros) + (bits._take zeros) - 1
+						break
+					at += 16
+					next
+				at += zeros
+				if at > until
+					fail _jpeg_wrong "the data is damaged"
+				_store (_at numbers (_load (_at self.order.data at))) (_jpeg_keep ((bits._number size) * one))
+				at += 1
+			ret
+		if self.run == 0
+			while at <= until
+				code bits._symbol table
+				if code < 0
+					fail _jpeg_wrong "the data is damaged"
+				size _and code 15
+				zeros _shr code 4
+				value 0
+				if size != 0
+					value = -one
+					if (bits._take 1) == 1
+						value = one
+				elif zeros != 15
+					self.run = (_shl 1 zeros) + (bits._take zeros)
+					break
+				while at <= until
+					place _at numbers (_load (_at self.order.data at))
+					old _cast<int, i16> (_load place)
+					if old != 0
+						_jpeg_sharpen bits:mut place old one
+					else
+						zeros -= 1
+						if zeros < 0
+							break
+					at += 1
+				if value != 0
+					if at > until
+						fail _jpeg_wrong "the data is damaged"
+					_store (_at numbers (_load (_at self.order.data at))) (_jpeg_keep value)
+				at += 1
+		if self.run > 0
+			while at <= until
+				place _at numbers (_load (_at self.order.data at))
+				old _cast<int, i16> (_load place)
+				if old != 0
+					_jpeg_sharpen bits:mut place old one
+				at += 1
+			self.run -= 1
+
+	// Reads one scan; the bytes of it begin at `start`. Returns where the reading has stopped.
+	fn:safe _scan self:mut body(ptr<u8>) count(int) start(int) -> int
+		self.scans += 1
+		if self.scans > _JPEG_SCANS
+			fail _jpeg_wrong "there are more than {_JPEG_SCANS} scans"
+		colors 0
+		if count > 0
+			colors = _png._img_byte body 0
+		if self.width == 0 or colors < 1 or colors > self.comps.len or count != 4 + colors * 2
+			fail _jpeg_wrong "a wrong start of a scan"
+		from _png._img_byte body (1 + colors * 2)
+		until _png._img_byte body (2 + colors * 2)
+		high _shr (_png._img_byte body (3 + colors * 2)) 4
+		low _and (_png._img_byte body (3 + colors * 2)) 15
+		if !self.isProgressive
+			from = 0
+			until = 63
+			high = 0
+			low = 0
+		elif until > 63 or from > until or (from == 0 and until != 0) or (from > 0 and colors != 1) or high > 13 or low > 13
+			fail _jpeg_wrong "a wrong start of a scan"
+		picked(list<int>) []
+		for i in 0..(colors - 1)
+			id _png._img_byte body (1 + i * 2)
+			tables _png._img_byte body (2 + i * 2)
+			found -1
+			for at in 0..(self.comps.len - 1)
+				if (_ref (_at self.comps.data at)).id == id
+					found = at
+			if found < 0 or (picked has found)
+				fail _jpeg_wrong "a scan names a color that is not there"
+			picked add found
+			comp _ref_mut (_at self.comps.data found)
+			comp.dc = _shr tables 4
+			comp.ac = _and tables 15
+			comp.last = 0
+			if comp.dc > 3 or comp.ac > 3
+				fail _jpeg_wrong "a wrong start of a scan"
+			isNeeded from == 0 and high == 0
+			if isNeeded and !(_ref (_at self.dcs.data comp.dc)).isSet
+				fail _jpeg_wrong "a table of codes is missing"
+			if until > 0 and !(_ref (_at self.acs.data comp.ac)).isSet
+				fail _jpeg_wrong "a table of codes is missing"
+			if (_and self.quantSet (_shl 1 comp.quant)) == 0
+				fail _jpeg_wrong "a table of quantization is missing"
+		// Alone, a color goes block by block over its own size; together, unit by unit.
+		first _ref (_at self.comps.data (picked.0 or 0))
+		across (self.width + self.across * 8 - 1) / (self.across * 8)
+		down (self.height + self.down * 8 - 1) / (self.down * 8)
+		if colors == 1
+			across = (first.width + 7) / 8
+			down = (first.height + 7) / 8
+		bits _jpeg_Bits self.data self.size start 0 0 0
+		block _zeros<int> 64
+		work _zeros<int> 64
+		self.run = 0
+		left self.restart
+		row 0
+		while row < down
+			column 0
+			while column < across
+				if self.restart > 0
+					if left == 0
+						self._resume:pass bits:mut picked
+						left = self.restart
+					left -= 1
+				for at in picked
+					comp _ref_mut (_at self.comps.data at)
+					wide 1
+					high_ 1
+					if colors > 1
+						wide = comp.across
+						high_ = comp.down
+					for blockRow in 0..(high_ - 1)
+						for blockColumn in 0..(wide - 1)
+							x column * wide + blockColumn
+							y row * high_ + blockRow
+							if self.isProgressive
+								self._refine:pass bits:mut comp:mut (_at comp.numbers.data ((y * comp.wide + x) * 64)) from until high low
+							else
+								self._block:pass bits:mut comp:mut block.data work.data x y
+				column += 1
+			if bits._is_cut
+				fail _jpeg_wrong "the file is cut off"
+			row += 1
+		ret bits.at
+
+	// The mark between two parts of a scan: what was held is dropped and everything begins anew.
+	fn:safe _resume self:mut bits(_jpeg_Bits):mut picked(list<int>):ref
+		if bits._is_cut
+			fail _jpeg_wrong "the file is cut off"
+		at bits.at
+		while at + 1 < self.size and !((_png._img_byte self.data at) == 255 and (_png._img_byte self.data (at + 1)) >= 0xD0 and (_png._img_byte self.data (at + 1)) <= 0xD7)
+			at += 1
+		if at + 1 >= self.size
+			fail _jpeg_wrong "the file is cut off"
+		bits.at = at + 2
+		bits.word = 0
+		bits.held = 0
+		bits.made = 0
+		self.run = 0
+		for one in picked
+			comp _ref_mut (_at self.comps.data one)
+			comp.last = 0
+
+	// The orientation that a camera has written down; anything odd is left alone.
+	fn _exif self:mut body(ptr<u8>) count(int)
+		if count < 14 or (_png._img_be32 body 0) != 0x45786966 or (_png._img_be16 body 4) != 0
+			ret
+		tiff _at body 6
+		size count - 6
+		isLittle (_png._img_be16 tiff 0) == 0x4949
+		if !isLittle and (_png._img_be16 tiff 0) != 0x4D4D
+			ret
+		start _jpeg_read tiff 4 4 isLittle
+		if start < 8 or start > size - 2
+			ret
+		entries _jpeg_read tiff start 2 isLittle
+		for i in 0..(entries - 1)
+			at start + 2 + i * 12
+			if at > size - 12
+				ret
+			if (_jpeg_read tiff at 2 isLittle) == 0x112 and (_jpeg_read tiff (at + 2) 2 isLittle) == 3
+				way _jpeg_read tiff (at + 8) 2 isLittle
+				if way >= 1 and way <= 8
+					self.turn = way
+				ret
+
+fn _jpeg_read data(ptr<u8>) at(int) count(int) isLittle(bool) -> int
+	if count == 2
+		if isLittle
+			ret _png._img_le16 data at
+		ret _png._img_be16 data at
+	if isLittle
+		ret _png._img_le32 data at
+	ret _png._img_be32 data at
+
+// A number that is already there gets one more bit of precision.
+fn _jpeg_sharpen bits(_jpeg_Bits):mut place(ptr<i16>) old(int) one(int)
+	if (bits._take 1) == 1 and (_and old one) == 0
+		more one
+		if old < 0
+			more = -one
+		_store place (_jpeg_keep (old + more))
+
+// ---- Samples into pixels ----
+
+// One row of a color, as wide as the picture or a little more.
+fn _jpeg_row comp(_jpeg_Comp):ref y(int) wider(int) taller(int) to(ptr<u8>) sums(ptr<int>)
+	line comp.wide * 8
+	row y / taller
+	near _at comp.plane.data (row * line)
+	count comp.width
+	isFancy wider <= 2 and taller <= 2 and (wider == 1 or count > 2)
+	if wider == 1 and taller == 1
+		_copy_mem to near count
+		ret
+	if !isFancy
+		x 0
+		while x < count * wider
+			_store (_at to x) (_load (_at near (x / wider)))
+			x += 1
+		ret
+	// The other row that this one lies close to.
+	other row
+	if taller == 2
+		other = row - 1
+		if y % 2 == 1
+			other = row + 1
+		other = (other max 0) min (comp.height - 1)
+	far _at comp.plane.data (other * line)
+	if wider == 1
+		bias 1 + y % 2
+		x 0
+		while x < count
+			_store (_at to x) (_cast<u8, int> (_shr ((_png._img_byte near x) * 3 + (_png._img_byte far x) + bias) 2))
+			x += 1
+		ret
+	// Twice as wide: each sample is a quarter of its neighbour. With rows halved too, a row is mixed in first.
+	x 0
+	while x < count
+		value _png._img_byte near x
+		if taller == 2
+			value = value * 3 + (_png._img_byte far x)
+		_store (_at sums x) value
+		x += 1
+	shift 2
+	leftBias 1
+	rightBias 2
+	if taller == 2
+		shift = 4
+		leftBias = 8
+		rightBias = 7
+	x = 0
+	while x < count
+		here (_load (_at sums x)) * 3
+		before _load (_at sums ((x - 1) max 0))
+		after _load (_at sums ((x + 1) min (count - 1)))
+		_store (_at to (x * 2)) (_cast<u8, int> (_shr (here + before + leftBias) shift))
+		_store (_at to (x * 2 + 1)) (_cast<u8, int> (_shr (here + after + rightBias) shift))
+		x += 1
+	// The two ends of a row that is not mixed with another stay as they are.
+	if taller == 1
+		_store to (_load near)
+		_store (_at to (count * 2 - 1)) (_load (_at near (count - 1)))
+
+fn _jpeg_pixels file(_jpeg_File):mut -> _png._ImgRaw
+	width file.width
+	height file.height
+	if file.isProgressive
+		block _zeros<int> 64
+		work _zeros<int> 64
+		for comp:mut in file.comps
+			quant _at file.quants.data (comp.quant * 64)
+			for row in 0..(comp.high - 1)
+				for column in 0..(comp.wide - 1)
+					from _at comp.numbers.data ((row * comp.wide + column) * 64)
+					for i in 0..63
+						_store (_at block.data i) ((_cast<int, i16> (_load (_at from i))) * (_load (_at quant i)))
+					_jpeg_square block.data work.data (_at comp.plane.data ((row * comp.wide * 8 + column) * 8)) (comp.wide * 8)
+	pixels _png._img_room (width * height * 4)
+	colors file.comps.len
+	// Three colors are light and two differences, unless the file says that they are red, green and blue.
+	isPlain false
+	if colors == 3 and !file.isJfif
+		if file.adobe >= 0
+			isPlain = file.adobe == 0
+		else
+			isPlain = (_ref (_at file.comps.data 0)).id == 82 and (_ref (_at file.comps.data 1)).id == 71 and (_ref (_at file.comps.data 2)).id == 66
+	rows(list<list<u8>>) []
+	for comp:ref in file.comps
+		rows add (_zeros<u8> (comp.width * (file.across / comp.across) + 8))
+	sums _zeros<int> (width + 8)
+	// libjpeg's way to the colors: fixed point of 16 bits, the halves go up.
+	reds _zeros<int> 256
+	blues _zeros<int> 256
+	greensRed _zeros<int> 256
+	greensBlue _zeros<int> 256
+	for i in 0..255
+		x i - 128
+		_store (_at reds.data i) (_shr (91881 * x + 32768) 16)
+		_store (_at blues.data i) (_shr (116130 * x + 32768) 16)
+		_store (_at greensRed.data i) (-46802 * x)
+		_store (_at greensBlue.data i) (32768 - 22554 * x)
+	y 0
+	while y < height
+		for at in 0..(colors - 1)
+			comp _ref (_at file.comps.data at)
+			_jpeg_row comp y (file.across / comp.across) (file.down / comp.down) (_ref (_at rows.data at)).data sums.data
+		to _at pixels.items.data (y * width * 4)
+		first (_ref (_at rows.data 0)).data
+		x 0
+		if colors == 1
+			while x < width
+				gray _load (_at first x)
+				place _at to (x * 4)
+				_store place gray
+				_store (_at place 1) gray
+				_store (_at place 2) gray
+				_store (_at place 3) 255
+				x += 1
+		else
+			second (_ref (_at rows.data 1)).data
+			third (_ref (_at rows.data 2)).data
+			while x < width
+				light _png._img_byte first x
+				blue _png._img_byte second x
+				red _png._img_byte third x
+				place _at to (x * 4)
+				if isPlain
+					_png._img_put4 place light blue red 255
+				else
+					_store place (_jpeg_clamp (light + (_load (_at reds.data red))))
+					_store (_at place 1) (_jpeg_clamp (light + (_shr ((_load (_at greensBlue.data blue)) + (_load (_at greensRed.data red))) 16)))
+					_store (_at place 2) (_jpeg_clamp (light + (_load (_at blues.data blue))))
+					_store (_at place 3) 255
+				x += 1
+		y += 1
+	ret _png._ImgRaw width height pixels
+
+fn _jpeg_is data(ptr<u8>) size(int) -> bool
+	ret size >= 3 and (_load data) == 0xFF and (_load (_at data 1)) == 0xD8 and (_load (_at data 2)) == 0xFF
+
+fn:safe _jpeg_read_all data(ptr<u8>) size(int) most(int) -> _png._ImgRaw
+	file _jpeg_new data size
+	at 2
+	loop
+		// A mark is a byte of ones, maybe several, and its number.
+		while at < size and (_png._img_byte data at) != 255
+			at += 1
+		while at < size and (_png._img_byte data at) == 255
+			at += 1
+		if at >= size
+			fail _jpeg_wrong "the file is cut off"
+		mark _png._img_byte data at
+		at += 1
+		if mark == 0xD9
+			break
+		if mark == 0 or mark == 1 or (mark >= 0xD0 and mark <= 0xD8)
+			next
+		if at + 2 > size or (_png._img_be16 data at) < 2 or (_png._img_be16 data at) > size - at
+			fail _jpeg_wrong "the file is cut off"
+		count (_png._img_be16 data at) - 2
+		body _at data (at + 2)
+		at += 2 + count
+		match mark
+			0xC4 -> file._tables:pass body count
+			0xDB -> file._quants:pass body count
+			0xC0
+				file._frame:pass body count most
+			0xC1
+				file._frame:pass body count most
+			0xC2
+				file.isProgressive = true
+				file._frame:pass body count most
+			0xDD
+				if count == 2
+					file.restart = _png._img_be16 body 0
+			0xDA
+				at = file._scan:pass body count at
+			0xE0
+				if count >= 5 and (_png._img_be32 body 0) == 0x4A464946
+					file.isJfif = true
+			0xE1 -> file._exif body count
+			0xEE
+				if count >= 12 and (_png._img_be32 body 0) == 0x41646F62
+					file.adobe = _png._img_byte body 11
+			_
+				if mark >= 0xC3 and mark <= 0xCF and mark != 0xC8 and mark != 0xCC
+					fail _jpeg_wrong "this kind of JPEG is not supported: only baseline and progressive"
+	if file.scans == 0
+		fail _jpeg_wrong "there is no picture in the file"
+	made _jpeg_pixels file:mut
+	if file.turn == 1
+		ret made
+	ret _png._img_turned made file.turn

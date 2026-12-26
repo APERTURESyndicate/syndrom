@@ -156,6 +156,8 @@ fn check_body s(p.Program):mut stmts(list<ast.Stmt>) params(list<int>):own befor
 	if s.cx.owner.isMain
 		gives = t.Type.Unit
 	made steps.body:pass s:mut stmts gives span
+	if s.cx.owner.isBench
+		made = keep_value:pass s:mut made:own
 	warn_unread s:mut
 	match s.cx.fn_id
 		some id
@@ -171,10 +173,33 @@ fn check_body s(p.Program):mut stmts(list<ast.Stmt>) params(list<int>):own befor
 		frames add (hir.Frame frame.parent (frame.captures clone))
 	ret ok (shared (hir.Body params:own (shared made:own) locals:own frames:own))
 
-// `World.update` for a function in `impl World`.
+// What the last expression of a `bench` gives has to be made, or the optimizer takes the work away.
+fn keep_value s(p.Program):mut it(hir.Hir):own -> result<hir.Hir, diag.Wrong>
+	match it.kind
+		hir.HirKind.Block body value
+			if body.is_empty
+				ret ok it:own
+			stmts(list<hir.Hir>) []
+			for one:ref in body
+				stmts add (hir.copy one)
+			last hir.copy (table.at stmts (stmts.len - 1))
+			if (t.is_unit last.type) or (t.is_never last.type) or (t.is_error last.type)
+				ret ok it:own
+			lent cx.borrow:pass s:mut last:own false
+			match lent.type
+				t.Type.Ref to _
+					at lent.span
+					drop stmts.pop
+					stmts add (values.call_in s "std/core/_bench" "_bench_keep" [(t.copy to)] [lent:own] at)
+				_ -> ret ok it:own
+			ret ok (cx.block_of stmts:own none it.span)
+		_ -> ret ok it:own
+
+// `World.update` for a function in `impl World`, `Shape.describe` for one that has its body in the contract.
 fn name_of s(p.Program) it(d.Fn) -> str
 	match it.owner
 		d.Owner.Impl id -> ret "{d.show s.defs (d.impl_at s.defs id).type}.{it.name}"
+		d.Owner.Trait id -> ret "{(d.trait_at s.defs id).name}.{it.name}"
 		_ -> ret it.name clone
 
 fn scope_of s(p.Program) it(d.Fn) -> p.TypeScope
@@ -193,6 +218,13 @@ fn fn_owner it(d.Fn) -> p.Owner
 	made.gives = it.gives clone
 	made.isSafe = it.isSafe
 	made.limit = it.limit clone
+	if it.isGen
+		made.yields = some (t.arg_at it.okType 0)
+		made.okType = t.Type.Unit
+		made.gives = t.Type.Unit
+		made.isSafe = false
+		made.limit = none
+	made.isUncounted = (d.has_marker it "shader") and !it.isStd
 	ret made
 
 fn check_default s(p.Program):mut it(d.Fn) param(d.ParamDef) value(ast.Expr)
@@ -271,7 +303,14 @@ fn:pub read_body s(p.Program):mut it(d.Fn) decl(ast.FnDecl) -> option<shared<hir
 			none -> pass
 	if decl.isUi
 		s.cx.timedIn = some s.cx.frame
-	got(result<shared<hir.Body>, diag.Wrong>) check_body s:mut decl.body locals:own [] it.span
+	before(list<hir.Hir>) []
+	if it.isGen
+		if (d.has_marker it "profile")
+			p.report s:mut (wrong "E1101" it.span "`:profile` measures one call, and `{it.name}` works bit by bit after it: put `profile \"…\"` around the loop that asks for the values")
+		if it.isSafe
+			p.report s:mut (wrong "E1101" it.span "`{it.name}` gives its values out later, when the call is over, so it cannot be `:safe`: give the errors out too, `-> gen<result<{cx.show s (t.arg_at it.okType 0)}, Error>>`")
+		before add (steps.begin_gen s it.span)
+	got(result<shared<hir.Body>, diag.Wrong>) check_body s:mut decl.body locals:own before:own it.span
 	made p.keep s:mut got:own
 	s.cx = outer:own
 	ret made
@@ -300,6 +339,8 @@ fn:pub check_main s(p.Program):mut module(int) -> option<shared<hir.Body>>
 fn:pub check_test s(p.Program):mut module(int) it(ast.TestDecl) -> option<shared<hir.Body>>
 	owner p.plain_owner "test `{it.title}`"
 	owner.isTest = true
+	owner.isUncounted = true
+	owner.isBench = it.isBench
 	ret alone_body s:mut module owner:own it.body it.params it.span
 
 fn alone_body s(p.Program):mut module(int) owner(p.Owner):own stmts(list<ast.Stmt>) params(list<ast.Param>) span(diag.Span) -> option<shared<hir.Body>>

@@ -1,14 +1,18 @@
 import type { Span } from "../diag.ts";
 import type * as ast from "../parse/ast.ts";
+import { isBareType } from "../parse/ast.ts";
 import { functionAdvice, isWord, nativeWord } from "../habits.ts";
-import { fail } from "../parse/cursor.ts";
+import { fail, joinSpans } from "../parse/cursor.ts";
 import { declMarkers } from "../parse/parser.ts";
 import { closestName, nearHint } from "../sema/closest-name.ts";
+import { isSecret } from "../sema/secret.ts";
 import { seesInside } from "../sema/defs.ts";
 import { fromRecord } from "./data-file.ts";
+import { digitsOf, isDecimal } from "./decimals.ts";
 import type { Adt, Const, Def, Fn, Module, ParamDef } from "../sema/defs.ts";
 import type { CaptureMode, Hir, Local, Pattern } from "../sema/hir.ts";
 import { basicTypes, needsUnsafe, type TypeScope } from "../sema/scope.ts";
+import { sizePlace } from "../sema/sizes.ts";
 import { isBoxed, isOption, isResult } from "../sema/solve.ts";
 import {
   adtOf,
@@ -35,16 +39,18 @@ import {
   type Type,
   type TypeOf,
 } from "../sema/types.ts";
-import { isFlexible, boundAdvice, debugAdvice, memberText, splitMark, type CallArg, type CallSite } from "./calls.ts";
+import { isFlexible, boundAdvice, memberText, signAdvice, splitMark, type CallArg, type CallSite } from "./calls.ts";
 import { blockOf, failQuietly, isPlace, leave, readLocal, toFloat, twins, unitAt, type Owner } from "./cx.ts";
+import { embedded, embedWords } from "./embed.ts";
 import { intervalOf, limited, limitOf } from "./limits.ts";
+import { mask } from "./logs.ts";
 import { pathOf } from "./paths.ts";
 import { Plugins } from "./plugins.ts";
 import { isMessageCall, lookUp, translate } from "./message-call.ts";
 
 const operatorMethods: Record<string, string> = { "+": "_add", "-": "_sub", "*": "_mul", "/": "_div", "%": "_rem" };
 const constructors: Record<string, "option" | "result"> = { some: "option", ok: "result", err: "result" };
-const timeUnits: Record<string, bigint> = { ns: 1n, us: 1000n, ms: 1_000_000n, s: 1_000_000_000n };
+const timeUnits: Record<string, bigint> = { ns: 1n, us: 1000n, ms: 1_000_000n, s: 1_000_000_000n, min: 60_000_000_000n, h: 3_600_000_000_000n, d: 86_400_000_000_000n };
 const sizeUnits: Record<string, bigint> = { kb: 1n << 10n, mb: 1n << 20n, gb: 1n << 30n };
 
 type Target = { expr: ast.Expr; types?: ast.TypeArg[]; markers: ast.Marker[] };
@@ -63,7 +69,7 @@ function unwrapTarget(head: ast.Expr): Target {
 
 export abstract class Exprs extends Plugins {
   // The statements of a lambda with their own scope.
-  abstract body(stmts: ast.Stmt[], ret: Type, span: Span): Hir;
+  abstract body(stmts: ast.Stmt[], wanted: Type | undefined, span: Span): Hir;
   abstract constValue(value: Const): Hir;
   abstract taskExpr(expr: ast.ExprOf<"task">): Hir;
   abstract matchValue(expr: ast.ExprOf<"match">, want: Type | undefined): Hir;
@@ -98,6 +104,7 @@ export abstract class Exprs extends Plugins {
         return this.int(expr.value, want && derefType(want), span);
       case "float": {
         const wanted = want && derefType(want);
+        if (wanted && isDecimal(wanted)) return this.decimal(expr.text, wanted, span);
         const isWanted = wanted?.kind === "float" || (wanted?.kind === "param" && this.solver.has(wanted, "_float"));
         const type = wanted && isWanted ? wanted : this.isShader ? floatOf(32) : floatType;
         const value = type.kind === "float" && type.bits === 32 ? Math.fround(expr.value) : expr.value;
@@ -122,14 +129,19 @@ export abstract class Exprs extends Plugins {
         const base = this.expr(expr.base);
         const place = this.strip(base);
         if (place.type.kind === "tuple") return this.tupleItem(place, place.type, expr.at, span);
-        return this.elementAt(place, { kind: "int", value: expr.at, type: intType, span }, span);
+        const own = this.ownElement(expr, place, { kind: "int", value: expr.at, span });
+        if (own) return own;
+        const key: Hir = { kind: "int", value: expr.at, type: intType, span };
+        return this.slotAt(expr, place, key) ?? this.elementAt(place, key, span);
       }
       case "at": {
         const place = this.strip(this.expr(expr.base));
+        const own = this.ownElement(expr, place, expr.key);
+        if (own) return own;
         const isMap = isAdt(place.type, "map");
         const key = this.expr(expr.key, isMap && place.type.kind === "adt" ? place.type.args[0] : intType);
         if (place.type.kind === "tuple") fail("E2101", span, "a tuple element is picked by number: pair.0");
-        return this.elementAt(place, key, span);
+        return this.slotAt(expr, place, key) ?? this.elementAt(place, key, span);
       }
       case "slice": {
         const place = this.strip(this.expr(expr.base));
@@ -173,8 +185,8 @@ export abstract class Exprs extends Plugins {
         return this.angle(expr, want);
       case "member":
         return this.memberFn(expr, want);
-      case "fixed":
-        fail("E1101", expr.span, `\`:.${expr.digits}\` makes text out of a number, so it goes only into an ordinary string`);
+      case "shaped":
+        fail("E1101", expr.span, `\`:${expr.shape.text}\` says how a value is written, so it goes only into an ordinary string`);
       case "pipe":
         return this.pipe(expr);
       case "match":
@@ -195,7 +207,15 @@ export abstract class Exprs extends Plugins {
     return hir;
   }
 
+  private decimal(text: string, type: Type, span: Span): Hir {
+    const digits = digitsOf(text);
+    if (!digits) fail("E2101", span, `number \`${text}\` does not fit in \`decimal\`: it has at most 18 digits`);
+    const int = (value: bigint): Hir => ({ kind: "int", value, type: intType, span });
+    return { kind: "make", variant: 0, fields: [int(digits.units), int(BigInt(digits.places))], type, span };
+  }
+
   int(value: bigint, want: Type | undefined, span: Span): Hir {
+    if (want && isDecimal(want)) return this.decimal(String(value), want, span);
     // In the standard library: the literal fits every number the parameter can stand for.
     if (want?.kind === "param" && this.isNumeric(want) && value <= 127n) return { kind: "int", value, type: want, span };
     if (want?.kind === "float") {
@@ -255,56 +275,74 @@ export abstract class Exprs extends Plugins {
       type,
       this.callHook("_str_new", [], [size], span),
       (into) =>
-        expr.parts.map((part): Hir => {
+        expr.parts.flatMap((part): Hir | Hir[] => {
           if ("text" in part) return this.callHook("_str_put", [], [into(), this.borrow(text(part.text), false)], span);
           const { expr: value } = part;
-          const own = this.expr(value.kind === "fixed" ? value.value : value);
+          const own = this.expr(value.kind === "shaped" ? value.value : value);
           const hir = hidden(own);
           const place = this.strip(hir);
           if (place.type.kind === "error") failQuietly();
-          if (value.kind === "fixed" && hir === own) return this.fixedPart(place, value.digits, into());
+          const shape = value.kind === "shaped" && hir === own ? value.shape : undefined;
           this.rejectWrapped(place, "`{…}` needs the value itself");
+          if (shape?.digits !== undefined) return this.shaped(place, shape, into, this.fixedPart(place, shape.digits, into()));
           this.expectValue(place, "`{…}`");
           if (!this.solver.has(place.type, "display")) {
-            const how = boundAdvice(place.type, "Display") || debugAdvice(this.solver, place.type);
-            fail("E2101", span, `\`{…}\` has a \`${showType(place.type)}\` in it: this type does not implement Display${how}`);
+            fail("E2101", span, `\`{…}\` has a \`${showType(place.type)}\` in it: this type does not implement Display${boundAdvice(place.type, "Display")}`);
           }
           const args = [this.borrow(place, false), into()];
-          return { kind: "call", fn: display, typeArgs: [place.type], args, type: unitType, span };
+          const put: Hir = { kind: "call", fn: display, typeArgs: [place.type], args, type: unitType, span };
+          return shape ? this.shaped(place, shape, into, put) : put;
         }),
       span,
     );
   }
 
+  // The value is put into the string as it is, and then the end of the string is made as wide as it has to be.
+  private shaped(place: Hir, shape: ast.Shape, into: () => Hir, put: Hir): Hir | Hir[] {
+    const { side, width, isGrouped, text } = shape;
+    const { type, span } = place;
+    const isNumber = this.isNumeric(type) || isDecimal(type);
+    if (!isNumber && (isGrouped || side === "zeros")) fail("E2101", span, `\`:${text}\` is for a number, but this is \`${showType(type)}\``);
+    if (!isGrouped && width === undefined) return put;
+    const mark = this.hidden("from", intType, span);
+    const from = (): Hir => this.take(readLocal(mark, span));
+    const int = (value: number): Hir => ({ kind: "int", value: BigInt(value), type: intType, span });
+    const made: Hir[] = [{ kind: "let", local: mark, init: this.callHook("_str_mark", [], [into()], span), type: unitType, span }, put];
+    if (isGrouped) made.push(this.callHook("_str_group", [], [into(), from()], span));
+    const way = side ?? (isNumber ? "right" : "left");
+    if (width !== undefined) made.push(this.callHook("_str_pad", [], [into(), from(), int(width), int(["left", "right", "zeros"].indexOf(way))], span));
+    return made;
+  }
+
   private fixedPart(place: Hir, digits: number, into: Hir): Hir {
     const { type, span } = place;
-    this.rejectWrapped(place, "`{…}` needs the value itself");
+    const count: Hir = { kind: "int", value: BigInt(digits), type: intType, span };
+    if (isDecimal(type)) return this.callHook("_put_decimal", [], [into, this.take(place), count], span);
     if (type.kind !== "float") {
       const why = type.kind === "int" ? ", which has no digits after the point" : "";
       fail("E2101", span, `\`:.${digits}\` is for a \`float\`, but this is \`${showType(type)}\`${why}`);
     }
-    const count: Hir = { kind: "int", value: BigInt(digits), type: intType, span };
     return this.callIn("std/text", "_put_float", [], [into, this.fit(place, floatType, "`{…}`"), count], span);
   }
 
   list(expr: ast.ExprOf<"list">, want: Type | undefined): Hir {
     const { items, span } = expr;
+    if (expr.isPairs || (items.length === 0 && want && isAdt(want, "map"))) return this.mapOf(pairsOf(items), want, span);
     if (want?.kind === "array") {
       const { size, item } = want;
       if (size.kind === "count" && size.value !== BigInt(items.length)) {
         fail("E2101", span, `wrong number of elements for ${showType(want)}: expected ${size.value}, found ${items.length}`);
       }
       const isKnown = !hasPart(item, (part) => part.kind === "error");
-      const fields = isKnown ? items.map((value, at) => this.value(value, item, `element ${at}`)) : this.sameTyped(items, span);
+      const fields = isKnown ? items.map((value, at) => this.value(value, item, `element ${at}`)) : this.sameTyped(items, span, item);
       const type = isKnown ? item : (fields[0]?.type ?? unitType);
       return { kind: "make", variant: 0, fields, type: arrayOf(type, countOf(BigInt(items.length))), span };
     }
     const lang = ["set", "buf"].find((name) => want && isAdt(want, name)) ?? "list";
     let item = want?.kind === "adt" && want.def.lang === lang ? want.args[0] : undefined;
     if (item && hasPart(item, (part) => part.kind === "error")) item = undefined;
-    const values = item ? items.map((value, at) => this.value(value, item as Type, `element ${at}`)) : this.sameTyped(items, span);
+    const values = item ? items.map((value, at) => this.value(value, item as Type, `element ${at}`)) : this.sameTyped(items, span, want?.kind === "adt" ? want.args[0] : undefined);
     const type = item ?? values[0]?.type;
-    if (!type && want && isAdt(want, "map")) fail("E2101", span, `\`[]\` is a list, and an empty map is only its type: \`name(${showType(want)})\` in a declaration, \`(${showType(want)})\` elsewhere`);
     if (!type) fail("E2101", span, "the type of an empty list cannot be inferred: declare it explicitly, for example `xs(list<int>) []`");
     return this.collection(lang, type, values, span);
   }
@@ -322,6 +360,33 @@ export abstract class Exprs extends Plugins {
     );
   }
 
+  mapOf(pairs: Pair[], want: Type | undefined, span: Span): Hir {
+    let types: Type[] = want && isAdt(want, "map") ? want.args : [];
+    if (types.some((type) => hasPart(type, (part) => part.kind === "error"))) types = [];
+    else if (want && types.length === 0) fail("E2101", span, `\`key -> value\` pairs make a map, not \`${showType(want)}\``);
+    const [first] = pairs;
+    if (types.length === 0 && first) {
+      types = [this.settle(this.expr(first.key)).type, this.settle(this.expr(first.value)).type];
+    }
+    const [key = unitType, value = unitType] = types;
+    if (key.kind === "ref" || value.kind === "ref") fail("E3002", span, "a map owns its values: put a copy in with `… clone`");
+    this.expectKey(key, span);
+    const seen = new Set<string>();
+    const type = this.program.langType("map", key, value);
+    const local = this.hidden("literal", type, span);
+    const into = (): Hir => ({ kind: "ref", place: readLocal(local, span), isMut: true, type: refOf(type, true), span });
+    const puts = pairs.map((pair): Hir => {
+      const name = pair.key.kind === "str" || pair.key.kind === "int" ? JSON.stringify(textOfKey(pair.key)) : undefined;
+      if (name !== undefined && seen.has(name)) fail("E2001", pair.key.span, `key \`${name}\` is repeated`);
+      if (name !== undefined) seen.add(name);
+      const args = [into(), this.value(pair.key, key, "a key"), this.value(pair.value, value, "the value")];
+      return this.callHook("_map_put", types, args, pair.span);
+    });
+    const size: Hir = { kind: "int", value: BigInt(pairs.length), type: intType, span };
+    const make: Hir = { kind: "let", local, init: this.callHook("_map_new", types, [size], span), type: unitType, span };
+    return { kind: "block", body: [make, ...puts], value: this.take(readLocal(local, span)), type, span };
+  }
+
   expectKey(type: Type, span: Span): void {
     const missing = ["eq", "hash"].find((lang) => !this.solver.has(type, lang));
     if (!missing) return;
@@ -330,10 +395,11 @@ export abstract class Exprs extends Plugins {
   }
 
   // Elements without a prescribed type: the first one that is not a bare literal decides.
-  private sameTyped(items: ast.Expr[], span: Span): Hir[] {
+  // `[[1, 2], [3, 4]]` where arrays are wanted and their size is not known yet: `partly` says that much.
+  private sameTyped(items: ast.Expr[], span: Span, partly: Type | undefined): Hir[] {
     const main = items.find((item) => !isFlexible(item)) ?? items.find(hasFloat) ?? items[0];
     if (!main) return [];
-    const first = this.expectValue(this.settle(this.expr(main)), "a list element");
+    const first = this.expectValue(this.settle(this.expr(main, partly?.kind === "array" ? partly : undefined)), "a list element");
     if (first.type.kind === "ref") fail("E3002", span, "a list owns its elements: put a copy in with `… clone`");
     const from = items.indexOf(main);
     return items.map((item, at) => (at === from ? first : this.value(item, first.type, `element ${at} (the type of the list comes from element ${from})`)));
@@ -343,6 +409,80 @@ export abstract class Exprs extends Plugins {
     const item = type.items[Number(at)];
     if (!item) fail("E2201", span, `\`${showType(type)}\` has no element ${at}: the last one is ${type.items.length - 1}`);
     return { kind: "field", base: isPlace(place) ? place : this.temp(place), index: Number(at), variant: 0, type: item, span };
+  }
+
+  // Whether the element is on the left of `=`, itself or with a part of it.
+  private isWritten(expr: ast.Expr): boolean {
+    let target = this.written;
+    while (target && target !== expr) target = "base" in target ? target.base : undefined;
+    return target !== undefined;
+  }
+
+  // The value of a type of one's own with this method, `grid` of `grid.(x, y)`; it may lie in a `shared` or the like.
+  protected ownerOf(place: Hir, name: string): Hir | undefined {
+    let owner = place;
+    while (isBoxed(owner.type) && !isAdt(owner.type, "atomic")) owner = this.unbox(owner);
+    const { type } = owner;
+    return type.kind === "adt" && !type.def.module.isStd && this.methodsNamed(type, name) ? owner : undefined;
+  }
+
+  // `x, y` of `grid.(x, y)` are two arguments, unless the method takes a tuple. `rest` is how many it has besides.
+  protected keysOf(type: Type, name: string, key: ast.Expr, rest: number): ast.Expr[] {
+    if (key.kind !== "tuple") return [key];
+    const count = key.items.length + rest;
+    return this.methodsNamed(type, name)?.some((fn) => fn.params.length === count) ? key.items : [key];
+  }
+
+  // Whether `get_mut` of the type gives the place itself: then a part of an element can be written too.
+  protected lendsPlace(type: Type): boolean {
+    return this.methodsNamed(type, "get_mut")?.some(({ ret }) => ret.kind === "ref" && ret.isMut) ?? false;
+  }
+
+  // `grid.(x, y)` of a type of one's own is its `get x y`.
+  private ownElement(expr: ast.Expr, place: Hir, key: ast.Expr): Hir | undefined {
+    const { span } = expr;
+    const lender = this.isWritten(expr) ? this.ownerOf(place, "get_mut") : undefined;
+    const name = lender && this.lendsPlace(lender.type) ? "get_mut" : "get";
+    const owner = name === "get" ? this.ownerOf(place, name) : lender;
+    if (!owner) return undefined;
+    const args = this.keysOf(owner.type, name, key, 1).map((value) => splitMark({ value }));
+    const found = this.callMethod({ name, isSafe: false, receiver: { hir: owner }, args, span }, span);
+    return name === "get" ? found : this.strip(found);
+  }
+
+  // `xs.(i) = 5` and `heroes.(i).hp -= 1`: on the left of `=` an element of a list is a place when its index is proved.
+  private slotAt(expr: ast.ExprOf<"index"> | ast.ExprOf<"at">, place: Hir, key: Hir): Hir | undefined {
+    if (!this.isWritten(expr)) return undefined;
+    let list = place;
+    while (isBoxed(list.type) && !isAdt(list.type, "atomic")) list = this.unbox(list);
+    if ((!isAdt(list.type, "list") && list.type.kind !== "array") || derefType(key.type).kind !== "int") return undefined;
+    if (list.type.kind === "array") {
+      const known = intervalOf(key);
+      const { size } = list.type;
+      // That is what `elementAt` can tell itself.
+      if (size.kind === "count" && known && (known.max < 0n || known.min >= size.value || (known.min >= 0n && known.max < size.value))) return undefined;
+    }
+    const { span } = expr;
+    const index = this.fit(key, intType, "an index");
+    const name = pathText(expr.base);
+    const answer = this.bounds.proves(list, index, span, name);
+    const holder = elementIn(expr.base);
+    if (answer !== "yes" && holder) {
+      fail("E2101", span, `the index is not proven, and an element has no name to ask about: take it with \`match (${pathText(holder.base)} get_mut ${sourceOfIndex(holder)})\` and write into it`);
+    }
+    if (answer === "walk") {
+      fail("E2101", span, `\`${name}\` is busy while the loop goes over it: change the items themselves, \`for item:mut in ${name}\`, or go by number, \`for i in 0..(${name}.len - 1)\``);
+    }
+    if (answer !== "yes") {
+      const at = sourceOfIndex(expr);
+      const ask = `ask first, \`if ${answer === "low" || at !== `${Number(at)}` ? `${at} >= 0 and ` : ""}${at} < ${name}.len\``;
+      const why = answer === "low" ? "the index may be below zero" : `the index is not proven: go over the list with \`for i in 0..(${name}.len - 1)\``;
+      const other = expr === this.written ? `write \`${name} set_at:safe ${at} value\`` : `take the element with \`match (${name} get_mut ${at})\``;
+      fail("E2101", span, answer === "low" ? `${why}: ${ask}, or ${other}` : `${why}, ${ask}, or ${other}`);
+    }
+    const lent = this.bounds.calm(() => this.borrow(list, true, span, true));
+    if (list.type.kind === "array") return this.strip(this.callHook("_array_slot", [list.type.item, list.type.size], [lent, index], span));
+    return this.strip(this.callHook("_list_slot", list.type.kind === "adt" ? list.type.args : [], [lent, index], span));
   }
 
   // `items.(i)`: a place when the index is proved, otherwise an option.
@@ -366,7 +506,10 @@ export abstract class Exprs extends Plugins {
     }
     const args: CallArg[] = [{ value: { kind: "unit", span }, hir: key }];
     this.rejectWrapped(place, "indexing needs the value itself");
-    if (!this.methodsNamed(type, "get")) fail("E2101", span, `\`${showType(type)}\` has no elements`);
+    if (!this.methodsNamed(type, "get")) {
+      const advice = type.kind === "adt" && !type.def.module.isStd ? `: \`fn get self:ref key(…) -> …\` in \`impl ${type.def.name}\` gives them` : "";
+      fail("E2101", span, `\`${showType(type)}\` has no elements${advice}`);
+    }
     return this.callMethod({ name: "get", isSafe: false, receiver: { hir: place }, args, span }, span);
   }
 
@@ -375,7 +518,7 @@ export abstract class Exprs extends Plugins {
     const [mark, extra] = target.markers;
     if (!mark || !["ref", "mut", "own"].includes(mark.name)) return this.callTarget(target, [], want, expr.span);
     if (extra) fail("E1101", extra.span, "only one marker goes here: `:ref`, `:mut` or `:own`");
-    const inner = this.expr(target.expr, want);
+    const inner = this.lent(target.expr, mark.name, want);
     if (mark.name === "own") return this.take(this.strip(inner));
     return this.borrow(inner, mark.name === "mut", expr.span);
   }
@@ -383,7 +526,7 @@ export abstract class Exprs extends Plugins {
   protected marksOf(markers: ast.Marker[]): CallMarks {
     const odd = markers.find((marker) => marker.name !== "safe" && marker.name !== "pass");
     if (odd && basicTypes.has(odd.name)) fail("E1101", odd.span, `the type goes in parentheses right after the name: \`x(${odd.name})\``);
-    if (odd?.name === "debug") fail("E1101", odd.span, "calls have no `:debug` marker: `print` shows a value of a `:debug` type anyway");
+    if (odd?.name === "debug") fail("E1101", odd.span, "calls have no `:debug` marker: `print` shows a value of any type of your own");
     if (odd && ["mut", "ref", "own"].includes(odd.name)) fail("E1101", odd.span, `\`:${odd.name}\` goes after the value it is about, not after the name: \`x value:${odd.name}\``);
     if (odd) fail("E1101", odd.span, `calls have no \`:${odd.name}\` marker${nearHint(odd.name, ["safe", "pass", "mut", "ref", "own", ...declMarkers], ":")}`);
     const has = (name: string): boolean => markers.some((marker) => marker.name === name);
@@ -395,7 +538,7 @@ export abstract class Exprs extends Plugins {
     const { expr, types, markers } = target;
     const [mark] = markers;
     if (mark && ["ref", "mut", "own"].includes(mark.name)) {
-      return this.receiverCall(this.expr(expr), mark.name, args, want, span);
+      return this.receiverCall(this.lent(expr, mark.name), mark.name, args, want, span);
     }
     const from = markers.find((marker) => marker.name === "from" || marker.name === "from_json");
     if (from) return this.fromData(target, from, args, span);
@@ -444,7 +587,7 @@ export abstract class Exprs extends Plugins {
     if (explicit.length !== adt.params.length) {
       fail("E2101", span, `wrong number of type parameters for \`${adt.name}\`: expected ${adt.params.length}, found ${explicit.length}`);
     }
-    return adtOf(adt, explicit);
+    return this.explicitAdt(adt, explicit, span);
   }
 
   // `items add x`: the method stands after its receiver.
@@ -539,6 +682,12 @@ export abstract class Exprs extends Plugins {
     return types.map((type) => this.program.names.typeArg(type, this.types));
   }
 
+  // `Grid<16>` in front of a function of the type or of its fields.
+  private explicitAdt(adt: Adt, args: Type[], span: Span): Type {
+    adt.params.forEach((param, at) => this.program.names.sizes.link(param, args[at], adt.name, span));
+    return adtOf(adt, args);
+  }
+
   // The field of the element inside `filter <age >= 18>`.
   private elementField(name: string, span: Span): Hir | undefined {
     const { element } = this;
@@ -568,6 +717,12 @@ export abstract class Exprs extends Plugins {
     }
     const kind = constructors[name];
     if (kind) return this.wrapper(name, kind, args, want, span);
+    const param = this.types.params.get(name);
+    if (param) {
+      const size = paramOf(param);
+      this.program.names.sizes.link(sizePlace, size, "", expr.span);
+      return this.receiverCall(this.callHook("_count", [size], [], expr.span), undefined, args, want, span);
+    }
     const def = this.program.names.find(this.module, name) ?? (name.endsWith("_response") ? this.net?.scope.get(name) : undefined) ?? this.shaderName(name);
     if (def) return this.useDef(def, name, args, marks, types, want, span);
     if (args.length > 0 && needsUnsafe(this.module, name)) this.failUnsafe(name, expr.span);
@@ -602,7 +757,7 @@ export abstract class Exprs extends Plugins {
     // `nme upper`: a variable that is asked for something, and not a function.
     const asked = first && unwrapTarget(first.value).expr;
     const isFn = asked && !(asked.kind === "name" && this.solver.isMethodName(asked.name));
-    this.failUnknown(name, expr.span, `${isFn ? "unknown function" : "unknown name"} \`${name}\`${this.keyAdvice(name, want) ?? this.suggestion(name)}`);
+    this.failUnknown(name, expr.span, `${isFn ? "unknown function" : "unknown name"} \`${name}\`${this.keyAdvice(name, want) ?? this.suggestion(name, true)}`);
   }
 
   // `heroes sort_by hp`: a field of the item stands where a function of the item is wanted.
@@ -610,6 +765,63 @@ export abstract class Exprs extends Plugins {
     const wanted = want && derefType(want);
     const item = wanted?.kind === "fn" && wanted.params.length === 1 && wanted.params[0] && derefType(wanted.params[0]);
     return item && this.fieldOf(item, name) ? `; a field of every element is written with a dot: \`.${name}\`` : undefined;
+  }
+
+  // `print a b` puts a space between the values, and `print` alone leaves an empty line.
+  private printed(args: ast.Arg[], span: Span): ast.Expr | undefined {
+    if (args.length === 1 || args.some((arg) => arg.tag)) return undefined;
+    // `print max a b` and `print xs len`: a call without its parentheses.
+    const isCall = args.some(({ value }, at) => value.kind === "name" && !this.lookup(value.name) && this.isBareCall(value.name, at === 0));
+    if (isCall) return undefined;
+    const parts = args.flatMap(({ value }, at): ast.ExprOf<"str">["parts"] => {
+      const own = { expr: value, span: value.span };
+      return at === 0 ? [own] : [{ text: " ", source: " ", span: value.span }, own];
+    });
+    return { kind: "str", parts, isRaw: false, span };
+  }
+
+  private isLooking(name: string, def: Def, args: ast.Arg[]): boolean {
+    if (def !== this.program.names.prelude.get(name) || args.some((arg) => arg.tag)) return false;
+    return args.length < 2 || !args.some(({ value }, at) => value.kind === "name" && !this.lookup(value.name) && this.isBareCall(value.name, at === 0));
+  }
+
+  // `dbg x (f y)` writes `x = 5, f y = 7 (main.synd:3)`, and `dbg` alone only the place.
+  private looked(args: ast.Arg[], span: Span): Hir {
+    const type = this.program.langType("str");
+    const line = this.hidden("line", type, span);
+    const into = (): Hir => ({ kind: "ref", place: readLocal(line, span), isMut: true, type: refOf(type, true), span });
+    const put = (text: Hir): Hir => this.callHook("_str_put", [], [into(), this.borrow(text, false)], span);
+    const word = (text: string): Hir => put({ kind: "str", text, type, span });
+    const place = `${span.file}:${span.line}`;
+    const size: Hir = { kind: "int", value: 64n, type: intType, span };
+    const body: Hir[] = [{ kind: "let", local: line, init: this.callHook("_str_new", [], [size], span), type: unitType, span }];
+    args.forEach(({ value, text }, at) => {
+      if (at > 0) body.push(word(", "));
+      const hir = this.strip(this.expr(value));
+      if (hir.type.kind === "error") failQuietly();
+      // A text in quotes is a note and not a value.
+      if (value.kind === "str") return void body.push(put(hir));
+      this.expectValue(hir, "`dbg`");
+      body.push(word(`${text ?? ""} = `));
+      body.push(isSecret(hir) ? word(mask) : this.shownIn(hir, into()));
+    });
+    body.push(word(args.length > 0 ? ` (${place})` : place), this.callHook("_dbg_end", [], [into()], span));
+    return { kind: "block", body, type: unitType, span };
+  }
+
+  private shownIn(hir: Hir, into: Hir): Hir {
+    const { type, span } = hir;
+    if (this.solver.has(type, "_show")) return this.callHook("_show_to", [type], [this.borrow(hir, false), into], span);
+    const display = this.solver.trait("display").methods.get("fmt");
+    if (display && this.solver.has(type, "display")) return callOf(display, [type], [this.borrow(hir, false), into], span);
+    fail("E2101", span, `\`dbg\` cannot show a value of type \`${showType(type)}\`${boundAdvice(type, "Display")}`);
+  }
+
+  private isBareCall(name: string, isFirst: boolean): boolean {
+    const def = this.program.names.find(this.module, name);
+    // `print xs map f`: `map` is a type too, but one without values of its own.
+    if (!def || (!isFirst && def.kind === "adt" && def.adt.module.isStd)) return this.solver.isMethodName(name);
+    return isFirst && def.kind === "fn" && def.fns.length > 0 && def.fns.every((fn) => fn.params.some((param) => !param.default && !param.hasZero));
   }
 
   private useDef(
@@ -633,11 +845,14 @@ export abstract class Exprs extends Plugins {
         if (args.length === 0 && wanted?.kind === "fn" && def.fns.every((fn) => fn.params.length === wanted.params.length)) {
           return this.fnValue(def.fns, wanted, name, span);
         }
+        if (name === "dbg" && !types && !marks.isSafe && this.isLooking(name, def, args)) return this.looked(args, span);
+        if (embedWords.has(name) && def === this.program.names.prelude.get(name) && !types && !marks.isSafe) return embedded(this, name, args, span);
+        const line = name === "print" && def === this.program.names.prelude.get(name) && !types && !marks.isSafe ? this.printed(args, span) : undefined;
         const site: CallSite = {
           name,
           ...(explicit && { explicit }),
           isSafe: marks.isSafe,
-          args: args.map(splitMark),
+          args: line ? [{ value: line }] : args.map(splitMark),
           ...(want && { want }),
           span,
         };
@@ -655,7 +870,7 @@ export abstract class Exprs extends Plugins {
           if (explicit && explicit.length !== def.adt.params.length) {
             fail("E2101", span, `wrong number of type parameters for \`${name}\`: expected ${def.adt.params.length}, found ${explicit.length}`);
           }
-          const on = explicit && adtOf(def.adt, explicit);
+          const on = explicit && this.explicitAdt(def.adt, explicit, span);
           const site: CallSite = { name, ...(on && { on }), isSafe: false, args: args.map(splitMark), ...(want && { want }), span };
           if (makers.length > 0) return this.callFns(makers, site);
           // `(map<str, int>)` is an empty one: it has no literal of its own.
@@ -747,7 +962,7 @@ export abstract class Exprs extends Plugins {
     span: Span,
   ): Hir {
     if (adt.lang === "range" && !this.module.isStd) fail("E1101", span, "a range is written with two numbers, and both are included: 0..9");
-    const maker = this.makerOf(adt, variant);
+    const maker = this.makerOf(adt, variant, explicit);
     const isForeign = !seesInside(this.module, adt.module);
     const fields = adt.variants[variant]?.fields ?? [];
     if (isForeign && adt.kind === "struct") {
@@ -771,16 +986,18 @@ export abstract class Exprs extends Plugins {
   }
 
   // A constructor is checked like a function whose parameters are the fields.
-  private makerOf(adt: Adt, variant: number): Fn {
+  private makerOf(adt: Adt, variant: number, explicit: Type[] | undefined): Fn {
     const key = `${adt.id}.${variant}`;
-    const known = this.makers.get(key);
+    // `(Grid<int, 64, 64>)`: whether its fields may be left out depends on what is in them.
+    const own = explicit && adt.params.length > 0 && explicit.length === adt.params.length ? substOf(adt.params, explicit) : undefined;
+    const known = own ? undefined : this.makers.get(key);
     if (known) return known;
     const shape = adt.variants[variant];
     if (!shape) throw new Error(`makerOf: ${adt.name} has no variant ${variant}`);
     const type = adtOf(adt, adt.params.map(paramOf));
     const params = shape.fields.map((field): ParamDef => {
       const { name, limit, isRequired, span } = field;
-      const hasZero = adt.kind === "struct" && !isRequired && !field.default && this.hasZero(field.type);
+      const hasZero = adt.kind === "struct" && !isRequired && !field.default && this.hasZero(own ? substitute(field.type, own) : field.type);
       const base = { name, type: field.type, passed: field.type, passing: "own" as const, isMarked: false, span };
       return { ...base, ...(limit && { limit }), ...(field.default && { default: field.default }), ...(hasZero && { hasZero }) };
     });
@@ -799,7 +1016,7 @@ export abstract class Exprs extends Plugins {
       makes: { adt, variant },
       span: shape.span,
     };
-    this.makers.set(key, maker);
+    if (!own) this.makers.set(key, maker);
     return maker;
   }
 
@@ -824,6 +1041,9 @@ export abstract class Exprs extends Plugins {
       if (!fn) throw new Error("zero: Default has no default");
       return { kind: "call", fn, typeArgs: [type], args: [], type, span };
     }
+    if (type.kind === "array" && this.hasZero(type)) {
+      return this.callHook("_array_filled", [type.item, type.size], [this.zero(type.item, undefined, what, span)], span);
+    }
     if (type.kind === "adt" && type.def.kind === "struct" && this.hasZero(type)) {
       return this.construct(type.def, 0, type.def.name, type.args, [], type, span);
     }
@@ -843,7 +1063,9 @@ export abstract class Exprs extends Plugins {
 
   namesFn(expr: ast.Expr): boolean {
     const def = this.pathDef(expr);
-    return def?.kind === "fn" && def.fns.length > 0 && def.fns.every((fn) => fn.params.length > 0);
+    const owner = !def && expr.kind === "field" ? this.pathDef(expr.base) : undefined;
+    const fns = def?.kind === "fn" ? def.fns : owner?.kind === "adt" && expr.kind === "field" ? this.staticsOf(owner.adt, expr.name.name) : [];
+    return fns.length > 0 && fns.every((fn) => fn.params.length > 0);
   }
 
   beginsCall(expr: ast.Expr): string | undefined {
@@ -959,6 +1181,7 @@ export abstract class Exprs extends Plugins {
         ...(types && { explicit: this.explicit(types) }),
         isSafe: marks.isSafe,
         receiver: { hir: base },
+        isDotted: true,
         args: args.map(splitMark),
         ...(want && { want }),
         span,
@@ -991,8 +1214,17 @@ export abstract class Exprs extends Plugins {
       return this.construct(adt, variant, `${adt.name}.${name}`, typeArgs, args.map(splitMark), want, span);
     }
     const statics = this.staticsOf(adt, name);
-    if (statics.length > 0) {
-      const site = { name: `${adt.name}.${name}`, isSafe: marks.isSafe, args: args.map(splitMark), ...(want && { want }), span };
+    if (statics[0]) {
+      this.expectShared(statics[0], expr.name.span);
+      const wanted = want && derefType(want);
+      if (args.length === 0 && wanted?.kind === "fn" && statics.every((fn) => fn.params.length === wanted.params.length)) {
+        return this.fnValue(statics, wanted, `${adt.name}.${name}`, span);
+      }
+      if (typeArgs && typeArgs.length !== adt.params.length) {
+        fail("E2101", span, `wrong number of type parameters for \`${adt.name}\`: expected ${adt.params.length}, found ${typeArgs.length}`);
+      }
+      const on = typeArgs && this.explicitAdt(adt, typeArgs, span);
+      const site = { name: `${adt.name}.${name}`, ...(on && { on }), isSafe: marks.isSafe, args: args.map(splitMark), ...(want && { want }), span };
       return this.callFns(statics, site);
     }
     // `Settings.default`: a function of a contract that the type implements.
@@ -1078,34 +1310,51 @@ export abstract class Exprs extends Plugins {
     const declared = expr.ret && this.program.names.type(expr.ret.type, scope);
     const known = shape && !hasPart(shape.ret, (part) => part.kind === "error") ? shape.ret : undefined;
     const isBlock = Array.isArray(expr.body);
-    const ret = declared ?? known ?? (isBlock ? unitType : undefined);
-    const owner: Owner = { name: "lambda", ok: ret ?? unitType, ret: ret ?? unitType, isSafe: false, isMain: false, isValue: !Array.isArray(expr.body) };
+    const { isSafe } = expr;
+    const asks = isSafe ? this.safeRet(declared, known, isBlock, span) : (declared ?? known);
+    const ok = isSafe && asks && isResult(asks) ? (asks.args[0] ?? unitType) : (asks ?? unitType);
+    const owner: Owner = { name: "lambda", ok, ret: asks ?? unitType, isSafe, isMain: false, isValue: !isBlock, isOpen: isBlock && !asks };
     const { result, frame } = this.inFrame(owner, asked, () => {
       const prologue: Hir[] = [];
       // What is written in `capture` goes into the closure even if the body does not name it.
       for (const [local, { span: at }] of asked) this.reach(local, at);
       const params = expr.params.map((param, at) => this.lambdaParam(param, shape?.params[at], prologue));
-      const inner = this.lambdaBody(expr.body, ret, span);
+      const inner = this.lambdaBody(expr.body, asks, span);
       return { params, body: prologue.length > 0 ? blockOf(prologue, inner, span) : inner };
     });
+    const ret = asks ?? (isBlock ? owner.ret : undefined);
     const bodyType = result.body.type.kind === "never" ? (ret ?? unitType) : (ret ?? result.body.type);
     if (bodyType.kind === "ref") fail("E3002", span, "the lambda returns a reference: return a copy with `… clone`");
     const type = fnOf(result.params.map((param) => param.type), bodyType);
     return { kind: "closure", frame, params: result.params, body: result.body, type, span };
   }
 
+  // What `fn:safe` gives: whoever takes it has to expect a `result`, or the lambda says itself what it gives.
+  private safeRet(declared: Type | undefined, known: Type | undefined, isBlock: boolean, span: Span): Type {
+    if (declared) return this.resultOf(declared);
+    if (!known) {
+      if (!isBlock) fail("E2101", span, "nothing here tells what `fn:safe` gives: write it before `=>`, as in `fn:safe line -> int => line.to_int:pass`");
+      return this.resultOf(unitType);
+    }
+    if (isResult(known) && known.args[1] === this.program.langType("error")) return known;
+    fail("E2101", span, `the function expected here gives \`${showType(known)}\` and cannot fail: write \`fn\` without \`:safe\` and handle the error inside`);
+  }
+
   private lambdaBody(body: ast.Expr | ast.Stmt[], ret: Type | undefined, span: Span): Hir {
-    if (Array.isArray(body)) return this.body(body, ret ?? unitType, span);
-    if (ret === unitType) {
+    if (Array.isArray(body)) return this.body(body, ret, span);
+    const { isSafe, ok } = this.owner;
+    if (isSafe && ret && ok !== unitType) return { kind: "make", variant: 0, fields: [this.value(body, ok, "the result of the lambda")], type: ret, span };
+    if (ok === unitType && ret) {
       const hir = this.expr(body);
       this.rejectWrapped(hir, "the error of the lambda gets lost");
-      return blockOf([hir], undefined, span);
+      return blockOf([hir], isSafe ? { kind: "make", variant: 0, fields: [unitAt(span)], type: ret, span } : undefined, span);
     }
     return ret ? this.value(body, ret, "the result of the lambda") : this.settle(this.expr(body));
   }
 
   private lambdaParam(param: ast.Param, want: Type | undefined, prologue: Hir[]): Local {
     const { span } = param;
+    if (isBareType(param.type)) return this.bareParam(param, want, prologue);
     const type = this.program.names.type(param.type, this.types);
     const mark = param.markers.find((marker) => ["ref", "mut", "own"].includes(marker.name))?.name;
     const natural = mark === "mut" ? refOf(type, true) : mark === "ref" ? refOf(type, false) : type;
@@ -1125,6 +1374,18 @@ export abstract class Exprs extends Plugins {
     const outer = this.hidden(param.name.name, want, span);
     const init = this.take(this.strip(readLocal(outer, span)));
     prologue.push({ kind: "let", local: this.declare(param.name, type), init, type: unitType, span });
+    return outer;
+  }
+
+  // `fn n => n * 2`: the parameter is what the function that takes the lambda says; what is copied by itself comes as a value.
+  private bareParam({ name, span }: ast.Param, want: Type | undefined, prologue: Hir[]): Local {
+    if (!want || hasPart(want, (part) => part.kind === "error")) {
+      fail("E2101", span, `nothing here tells what \`${name.name}\` is, so the lambda needs its type: \`${name.name}(int)\``);
+    }
+    if (want.kind !== "ref" || want.isMut || !this.solver.isCopy(want.to)) return this.declare(name, want);
+    const outer = this.hidden(name.name, want, span);
+    const init = this.take(this.strip(readLocal(outer, span)));
+    prologue.push({ kind: "let", local: this.declare(name, want.to), init, type: unitType, span });
     return outer;
   }
 
@@ -1207,21 +1468,30 @@ export abstract class Exprs extends Plugins {
     const place = this.bare(this.hinted(expr.arg, want));
     const { type } = place;
     if (type.kind === "error") failQuietly();
+    // `-19.99` where a decimal is wanted is one number.
+    if (place.kind === "make" && isDecimal(type)) {
+      const [units, places] = place.fields;
+      if (units?.kind === "int" && places) return { ...place, fields: [{ ...units, value: -units.value }, places], span };
+    }
+    if (type.kind === "adt" && this.methodsNamed(type, "-")?.some((fn) => fn.params.length === 1)) {
+      return this.callMethod({ name: "-", isSafe: false, receiver: { hir: place }, args: [], span }, span);
+    }
     if (type.kind === "adt" && this.methodsNamed(type, "_neg")) {
       return this.callMethod({ name: "_neg", isSafe: false, receiver: { hir: place }, args: [], span }, span);
     }
-    if (!this.isNumeric(type)) this.failOperand("-", place);
+    if (!this.isNumeric(type)) this.failOperand("-", place, true);
     if (type.kind === "int" && !type.isSigned) fail("E2101", span, `\`${showType(type)}\` has no sign: \`-\` cannot be applied`);
     return { kind: "negate", arg: this.take(place), type, span };
   }
 
-  private failOperand(op: string, hir: Hir): never {
+  private failOperand(op: string, hir: Hir, isAlone = false): never {
     this.rejectWrapped(hir, `\`${op}\` needs the value itself`);
     const type = derefType(hir.type);
     let advice = "";
     if (op === "+" && isAdt(type, "str")) advice = '; interpolation joins texts: "{a}{b}"';
     if (op === "+" && isAdt(type, "list")) advice = "; `add` appends to a list: `xs add 5` or `xs add ys:own`";
-    fail("E2101", hir.span, `\`${op}\` works with numbers, but this is \`${showType(type)}\`${advice}`);
+    if (op === "*" && (isAdt(type, "str") || isAdt(type, "list"))) advice = `; \`repeat\` makes one of several copies: \`${isAdt(type, "str") ? '"ab"' : "[0]"} repeat 3\``;
+    fail("E2101", hir.span, `\`${op}\` works with numbers, but this is \`${showType(type)}\`${advice || signAdvice(type, op, isAlone)}`);
   }
 
   // Both sides of an operator; a literal takes the type of the other side.
@@ -1245,7 +1515,12 @@ export abstract class Exprs extends Plugins {
       if (this.isWider(left.type, right.type)) return [this.take(left), this.fit(right, left.type, `\`${op}\``)];
     }
     const isMixed = this.isNumeric(left.type) && this.isNumeric(right.type) && left.type.kind !== right.type.kind;
-    const advice = isMixed ? `; convert the integer explicitly: ${toFloat(left.type.kind === "float" ? left.type : right.type)}` : twins(left.type, right.type);
+    const isMoney = [left, right].some(({ type }) => isDecimal(type)) && [left, right].some(({ type }) => type.kind === "float");
+    const advice = isMixed
+      ? `; convert the integer explicitly: ${toFloat(left.type.kind === "float" ? left.type : right.type)}`
+      : isMoney
+        ? "; a `float` is only near to what is written, so it is turned into a decimal by hand: `x.to_decimal:pass`"
+        : twins(left.type, right.type);
     const pair = `\`${showType(left.type)}\` and \`${showType(right.type)}\``;
     fail("E2101", span, `\`${op}\` works with values of one type, but this is ${pair}${advice}`);
   }
@@ -1286,7 +1561,7 @@ export abstract class Exprs extends Plugins {
       case "*":
       case "/":
       case "%":
-        return this.math(op, expr, want && this.isNumeric(derefType(want)) ? derefType(want) : undefined);
+        return this.math(op, expr, want && (this.isNumeric(derefType(want)) || isDecimal(derefType(want))) ? derefType(want) : undefined);
       default:
         return this.compare(op, expr);
     }
@@ -1302,7 +1577,7 @@ export abstract class Exprs extends Plugins {
     const [left, low, high] = sides.map((side) => (side === lead && known ? known : this.bare(this.hinted(side, wish)))) as [Hir, Hir, Hir];
     for (const side of [left, low, high]) {
       if (side.type.kind === "error") failQuietly();
-      if (this.isNumeric(side.type)) continue;
+      if (this.isNumeric(side.type) || isDecimal(side.type)) continue;
       this.rejectWrapped(side, "`in` needs the value itself");
       fail("E2101", side.span, `\`in\` with a range works with numbers, but this is \`${showType(side.type)}\``);
     }
@@ -1314,6 +1589,7 @@ export abstract class Exprs extends Plugins {
       item = readLocal(once, span);
     }
     const compare = (op: ast.CompareOp, side: Hir): Hir => {
+      if (isDecimal(item.type) || isDecimal(side.type)) return this.compared(op, { ...item }, side, span);
       const [a, b] = this.join(item, side, "in", span);
       return { kind: "compare", op, left: a, right: b, type: boolType, span };
     };
@@ -1350,8 +1626,20 @@ export abstract class Exprs extends Plugins {
     return this.mathOf(op, left, right, span);
   }
 
-  mathOf(op: ast.ArithOp, left: Hir, right: Hir, span: Span): Hir {
-    const method = operatorMethods[op] ?? "";
+  // An integer beside a decimal becomes one: nothing is lost by that. A float has to be turned into it by hand.
+  private evened(left: Hir, right: Hir, op: string, span: Span): [Hir, Hir] {
+    const [isLeft, isRight] = [isDecimal(left.type), isDecimal(right.type)];
+    if (isLeft === isRight) return [left, right];
+    const other = isLeft ? right : left;
+    if (other.type.kind === "float") this.join(left, right, op, span);
+    if (other.type.kind !== "int") return [left, right];
+    const made = this.callMethod({ name: "to_decimal", isSafe: false, receiver: { hir: other }, args: [], span: other.span }, other.span);
+    return isLeft ? [left, made] : [made, right];
+  }
+
+  mathOf(op: ast.ArithOp, first: Hir, second: Hir, span: Span): Hir {
+    const [left, right] = this.evened(first, second, op, span);
+    const method = this.methodsNamed(left.type, op) ? op : (operatorMethods[op] ?? "");
     if (left.type.kind === "adt" && this.methodsNamed(left.type, method)) {
       const args: CallArg[] = [{ value: { kind: "unit", span }, hir: right }];
       return this.callMethod({ name: method, isSafe: false, receiver: { hir: left }, args, span }, span);
@@ -1365,7 +1653,7 @@ export abstract class Exprs extends Plugins {
   // Whether a number may stand on either side of its `*`, as with vectors.
   private scales(type: Type): boolean {
     if (type.kind !== "adt") return false;
-    return this.methodsNamed(type, "_mul")?.some((fn) => fn.params[1] !== undefined && this.isNumeric(fn.params[1].type)) ?? false;
+    return (this.methodsNamed(type, "*") ?? this.methodsNamed(type, "_mul"))?.some((fn) => fn.params[1] !== undefined && this.isNumeric(fn.params[1].type)) ?? false;
   }
 
   // `2.0 * v` is `v * 2.0`, but what stands on the left is still computed first.
@@ -1377,10 +1665,81 @@ export abstract class Exprs extends Plugins {
     return { kind: "block", body: [init], value, type: value.type, span };
   }
 
-  private compare(op: ast.CompareOp, expr: ast.ExprOf<"binary">): Hir {
-    const { span } = expr;
+  asserted(cond: Hir, trap: Hir, span: Span): Hir {
+    this.bounds.learn(cond, true);
+    return { kind: "if", cond, then: blockOf([], undefined, span), else: trap, type: unitType, span };
+  }
+
+  // A comparison that does not hold shows both its sides, and each of them is worked out once.
+  assertion(op: ast.CompareOp, expr: ast.ExprOf<"binary">, span: Span): Hir {
     const [left, right] = this.pair(expr, undefined);
     if (left.type.kind === "error" || right.type.kind === "error") failQuietly();
+    const sign = this.borrow({ kind: "str", text: op, type: this.program.langType("str"), span }, false);
+    const isShown = [left, right].every(({ type }) => type !== unitType && this.solver.has(type, "_show"));
+    const isNumber = [left, right].every(({ type }) => this.isNumeric(type) || type === boolType);
+    if (!isShown) return this.asserted(this.compared(op, left, right, expr.span), { kind: "trap", reason: "assertion failed", type: neverType, span }, span);
+    if (!isNumber) {
+      const cond = this.compared(op, left, right, expr.span);
+      const call = cond.kind === "not" ? cond.arg : cond.kind === "compare" ? cond.left : cond;
+      if (call.kind !== "call") throw new Error("assertion: a comparison without a call");
+      if (op === "==" || op === "!=") return this.callHook("_assert_same", call.typeArgs, [...call.args, sign, { kind: "bool", value: op === "==", type: boolType, span }], span);
+      return this.callHook("_assert_order", call.typeArgs, [...call.args, sign, { kind: "int", value: fitting[op], type: intType, span }], span);
+    }
+    // The checker learns from a comparison of numbers, so it stays as it is written.
+    const early: Hir[] = [];
+    const sides = [this.hold(left, early), this.hold(right, early)] as const;
+    const again = sides.map((side) => this.borrow(this.hold(side, []), false));
+    const trap = this.callHook("_assert_sides", sides.map(({ type }) => type), [...again.slice(0, 1), sign, ...again.slice(1)], span);
+    const made = this.asserted(this.compared(op, ...sides, expr.span), trap, span);
+    return early.length > 0 ? blockOf([...early, made], undefined, span) : made;
+  }
+
+  // The same number for a second reading. A call and whatever else is made anew goes into a hidden variable; a place in one
+  // that is there already does not, nor does its length, since the checker learns from them.
+  private hold(hir: Hir, early: Hir[]): Hir {
+    const place = (part: Hir): Hir => this.hold(part, early);
+    const value = (part: Hir): Hir => {
+      const held = this.hold(part, early);
+      return isPlace(held) && !isPlace(part) ? this.take(held) : held;
+    };
+    switch (hir.kind) {
+      case "int":
+      case "float":
+      case "bool":
+      case "static":
+      case "local":
+        return { ...hir };
+      case "field":
+      case "deref":
+        if (isLasting(hir)) return { ...hir, base: place(hir.base) };
+        break;
+      case "copy":
+      case "ref":
+        if (isLasting(hir)) return { ...hir, place: place(hir.place) };
+        break;
+      case "negate":
+      case "not":
+      case "convert":
+        return { ...hir, arg: value(hir.arg) };
+      case "math":
+        return { ...hir, left: value(hir.left), right: value(hir.right) };
+      case "call":
+        if (hir.fn.name === "len" && hir.fn.module.isStd && hir.args.every(isLasting)) return { ...hir, args: hir.args.map(value) };
+    }
+    const { type, span } = hir;
+    const once = this.hidden("side", type, span);
+    early.push({ kind: "let", local: once, init: this.take(hir), type: unitType, span });
+    return readLocal(once, span);
+  }
+
+  private compare(op: ast.CompareOp, expr: ast.ExprOf<"binary">): Hir {
+    const [left, right] = this.pair(expr, undefined);
+    return this.compared(op, left, right, expr.span);
+  }
+
+  private compared(op: ast.CompareOp, first: Hir, second: Hir, span: Span): Hir {
+    if (first.type.kind === "error" || second.type.kind === "error") failQuietly();
+    const [left, right] = this.evened(first, second, op, span);
     const isEquality = op === "==" || op === "!=";
     const isPlain = (type: Type): boolean => this.isNumeric(type) || (isEquality && type === boolType);
     if (isPlain(left.type) && isPlain(right.type)) {
@@ -1446,7 +1805,8 @@ export abstract class Exprs extends Plugins {
     }
   }
 
-  private orElse(expr: ast.ExprOf<"binary">, want: Type | undefined): Hir {
+  // `isIgnored`: `call or unit` on a line of its own, where neither the value nor the error is needed.
+  orElse(expr: ast.ExprOf<"binary">, want: Type | undefined, isIgnored = false): Hir {
     const { span } = expr;
     const silent = this.silentCall(expr.left);
     if (silent) {
@@ -1454,7 +1814,7 @@ export abstract class Exprs extends Plugins {
     }
     const isBoolWanted = want === undefined || derefType(want) === boolType;
     const hint = want && !isBoolWanted && !isFlexible(expr.left) ? this.wrapWish(expr.left, want) : undefined;
-    const left = this.beforeOr(expr.left, hint);
+    const left = this.asResult(this.beforeOr(expr.left, hint));
     const type = derefType(left.type);
     if (type.kind === "error") failQuietly();
     if (!isOption(type) && !isResult(type)) {
@@ -1470,6 +1830,7 @@ export abstract class Exprs extends Plugins {
     }
     const subject = this.take(this.strip(left));
     const [inner = unitType] = type.args;
+    if (isIgnored) return this.split(subject, (value) => blockOf([value], undefined, span), () => unitAt(expr.right.span), unitType, span);
     // `items."x" or "none"`: the wanted value decides whether a copied element is meant.
     const other = this.expr(expr.right, derefType(inner));
     if (inner.kind === "unit" && !["unit", "never", "error"].includes(other.type.kind)) {
@@ -1505,7 +1866,8 @@ export abstract class Exprs extends Plugins {
   }
 
   // `:pass`: gives the value inside or returns the error from the function.
-  unwrapPass(hir: Hir, span: Span): Hir {
+  unwrapPass(given: Hir, span: Span): Hir {
+    const hir = this.asResult(given);
     const type = derefType(hir.type);
     if (type.kind === "error") failQuietly();
     if (!isOption(type) && !isResult(type)) {
@@ -1514,15 +1876,18 @@ export abstract class Exprs extends Plugins {
     if (this.deferDepth > 0) fail("E1101", span, "`:pass` is not allowed in `defer`: handle the error right there with `or` or `on_fail`");
     const { owner } = this;
     const outer = owner.ret;
-    if (owner.isTest) {
+    if (owner.isTest || owner.isMain) {
       const [value = unitType, kind] = type.args;
-      if (kind && kind !== this.program.langType("error")) fail("E2101", span, `in a test \`:pass\` takes an Error, but this is \`${showType(kind)}\`: handle it with \`match\``);
-      const wrong = (found: Hir | undefined): Hir => this.callHook("_fail_test", [], [found ?? this.missingError(span)], span);
+      const where = owner.isTest ? "a test" : "`main`";
+      if (kind && kind !== this.program.langType("error")) fail("E2101", span, `in ${where} \`:pass\` takes an Error, but this is \`${showType(kind)}\`: handle it with \`match\``);
+      const wrong = (found: Hir | undefined): Hir => {
+        const cause = found ?? this.missingError(span);
+        return owner.isTest ? this.callHook("_fail_test", [], [cause], span) : this.endMain(cause, span);
+      };
       return this.split(this.take(this.strip(hir)), (inner) => inner, wrong, value, span);
     }
     if (!isResult(outer)) {
-      const where = owner.isMain ? "`main` cannot return an error" : `\`${owner.name}\` is not declared as \`fn:safe\``;
-      fail("E1101", span, `\`:pass\` returns the error to the caller, but ${where}: handle it with \`or\`, \`on_fail\` or \`match\``);
+      fail("E1101", span, `\`:pass\` returns the error to the caller, but \`${owner.name}\` is not declared as \`fn:safe\`: handle it with \`or\`, \`on_fail\` or \`match\``);
     }
     const [value = unitType, error] = type.args;
     const wanted = outer.args[1] ?? unitType;
@@ -1540,6 +1905,12 @@ export abstract class Exprs extends Plugins {
       value,
       span,
     );
+  }
+
+  // An error that leaves `main` is said in stderr, and the program ends with 1.
+  endMain(error: Hir, span: Span): Hir {
+    const end: Hir = { kind: "ret", value: { kind: "int", value: 1n, type: intType, span }, type: neverType, span };
+    return blockOf([this.callHook("_say_error", [], [error], span)], end, span);
   }
 
   // Ends the function with an error, by way of the blocks that put values back.
@@ -1565,6 +1936,9 @@ function callOf(fn: Fn, typeArgs: Type[], args: Hir[], span: Span): Hir {
 }
 
 // Whether it is the same however many times it is read: nothing is called and nothing is made.
+// What `cmp` may have found for the comparison to hold: 1 is less, 2 the same, 4 more.
+const fitting = { "<": 1n, "<=": 3n, ">": 4n, ">=": 6n };
+
 function isCalm(hir: Hir): boolean {
   if (hir.kind === "field" || hir.kind === "deref") return isCalm(hir.base);
   return ["int", "float", "local"].includes(hir.kind);
@@ -1575,6 +1949,55 @@ function isPlain(expr: ast.Expr): boolean {
   if (expr.kind === "unary") return isPlain(expr.arg);
   if (expr.kind === "str") return expr.parts.every((part) => "text" in part);
   return ["int", "float", "bool", "name", "none"].includes(expr.kind);
+}
+
+type Pair = { key: ast.Expr; value: ast.Expr; span: Span };
+
+function pairsOf(items: ast.Expr[]): Pair[] {
+  return items.flatMap((key, at) => {
+    const value = at % 2 === 0 ? items[at + 1] : undefined;
+    return value ? [{ key, value, span: joinSpans(key.span, value.span) }] : [];
+  });
+}
+
+function textOfKey(expr: ast.Expr): string {
+  if (expr.kind === "int") return String(expr.value);
+  return expr.kind === "str" ? expr.parts.map((part) => ("text" in part ? part.text : "{}")).join("") : "";
+}
+
+// `grid.(y)` of `grid.(y).cells`.
+function elementIn(expr: ast.Expr): ast.ExprOf<"index"> | ast.ExprOf<"at"> | undefined {
+  if (expr.kind === "field") return elementIn(expr.base);
+  if (expr.kind !== "index" && expr.kind !== "at") return undefined;
+  return elementIn(expr.base) ?? expr;
+}
+
+// Whether it is a place in something that has a name, and not in what is made only for this line.
+function isLasting(hir: Hir): boolean {
+  if (hir.kind === "static" || hir.kind === "local") return true;
+  if (hir.kind === "field" || hir.kind === "deref") return isLasting(hir.base);
+  return (hir.kind === "copy" || hir.kind === "ref") && isLasting(hir.place);
+}
+
+// `i` of `xs.(i)`, as far as it is short to say.
+export function sourceOfIndex(expr: ast.ExprOf<"index"> | ast.ExprOf<"at">): string {
+  if (expr.kind === "index") return String(expr.at);
+  return expr.key.kind === "name" ? expr.key.name : "index";
+}
+
+export function pathText(expr: ast.Expr): string {
+  switch (expr.kind) {
+    case "name":
+      return expr.name;
+    case "field":
+      return `${pathText(expr.base)}.${expr.name.name}`;
+    case "index":
+      return `${pathText(expr.base)}.${expr.at}`;
+    case "at":
+      return `${pathText(expr.base)}.(…)`;
+    default:
+      return "…";
+  }
 }
 
 export function hasFloat(expr: ast.Expr): boolean {

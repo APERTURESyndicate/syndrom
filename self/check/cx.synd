@@ -13,8 +13,10 @@ use sema/notes
 use sema/program as p
 use sema/scope as names
 use sema/secret
+use sema/sizes
 use sema/solve
 use sema/types as t
+use check/bounds
 use check/limits
 
 fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
@@ -116,6 +118,11 @@ fn:pub type_of s(p.Program):mut it(ast.TypeExpr) -> result<t.Type, diag.Wrong>
 	scope s.cx.types clone
 	ret names.type_of s:mut defs it scope
 
+// `arg` stands where the parameter is declared, or in a place of `sema/sizes`.
+fn:pub link s(p.Program):mut param(int) arg(t.Type) owner(str) span(diag.Span) -> result<unit, diag.Wrong>
+	defs s.defs clone
+	ret sizes.link s.sizes:mut defs param arg owner span
+
 fn:pub type_args s(p.Program):mut args(list<ast.TypeArg>) -> result<list<t.Type>, diag.Wrong>
 	defs s.defs clone
 	scope s.cx.types clone
@@ -136,9 +143,12 @@ fn:pub step_aside s(p.Program):mut module(int) name(str) -> p.Cx
 fn:pub open_scope s(p.Program):mut
 	known(map<str, int>)
 	s.cx.scopes add (p.Scope known:own)
+	s.cx.marks add (bounds.open s)
 
 fn:pub close_scope s(p.Program):mut
 	drop (s.cx.scopes pop)
+	if :mark s.cx.marks pop
+		bounds.close s:mut mark
 
 fn:pub new_label s(p.Program):mut type(t.Type):own -> int
 	s.cx.labels add (p.Label type:own false)
@@ -529,9 +539,9 @@ fn declares stmt(ast.Stmt) name(str) -> bool
 		_ -> ret false
 
 // The names that a misspelled one may stand for.
-fn:pub suggestion s(p.Program) name(str) -> str
+fn:pub suggestion s(p.Program) name(str) isRead(bool) false -> str
 	if s.cx.fn_id.is_some and (is_in_main s name)
-		ret ": it is a variable of the main code, which the function cannot see, so pass it as a parameter"
+		ret ": it is a variable of the main code, which the function cannot see, so pass it as a parameter; if it never changes, `{name}:const …` outside of functions is seen by all of them"
 	for path:ref in (module_of s).beside
 		if path == name or (path ends "/{name}")
 			ret "; if it is the module next to this file, `use {path}` brings it in"
@@ -547,6 +557,7 @@ fn:pub suggestion s(p.Program) name(str) -> str
 	for scope:ref in s.cx.scopes
 		for known, _ in scope.names
 			all add (known clone)
+	locals all.len
 	if (is_ui_fn s)
 		for part:ref in (elements.element_names)
 			all add (part clone)
@@ -561,7 +572,18 @@ fn:pub suggestion s(p.Program) name(str) -> str
 			for known, _ in shared_.names
 				all add (known clone)
 		none -> pass
-	match (closest.closest_name name all)
+	found closest.closest_name name all
+	isLocal false
+	match found
+		some near
+			for at, known:ref in all
+				if at < locals and known == near
+					isLocal = true
+		none -> pass
+	// `text.trim clone`, `clone text`.
+	if isRead and !isLocal and (solve.is_method_name s.defs name)
+		ret "; `{name}` is a method, it goes after its value: `x {name}`, or `(x f) {name}` after another call"
+	match found
 		some near -> ret "; did you mean `{near}`?"
 		none -> ret ""
 
@@ -652,6 +674,8 @@ fn why_captured s(p.Program) id(int) -> option<str>
 	local local_at s id
 	if !local.isHidden or (table.at s.cx.frames local.frame).parent.is_none
 		ret none
+	if s.cx.owner.answers != p.Answers.None
+		ret some "requests are answered side by side, so a route only reads what is outside it: make a counter an atomic and a shared value a mutex"
 	if (table.at s.cx.frames s.cx.frame).handles.is_some
 		ret some "a task only reads what is outside it: make a counter an atomic and a shared value a mutex"
 	ret some "the lambda captured it for reading only; to change it write `fn capture [{local.name}:mut] …`"
@@ -704,8 +728,12 @@ fn expect_open s(p.Program) base(hir.Hir) span(diag.Span) -> result<unit, diag.W
 		_ -> pass
 	ret err (wrong "E3002" span "{what} is read-only: changing it needs `:mut`")
 
-// Checks that the place may be written or borrowed as `:mut`, and remembers that it is.
-fn:pub expect_mutable s(p.Program):mut place(hir.Hir) span(diag.Span) -> result<unit, diag.Wrong>
+// Checks that the place may be written or borrowed as `:mut`, and remembers that it is. `way` is how a number changes.
+fn:pub expect_mutable s(p.Program):mut place(hir.Hir) span(diag.Span) way(str) "" -> result<unit, diag.Wrong>
+	bounds.change s:mut place way
+	ret expect_open_place s:mut place span
+
+fn expect_open_place s(p.Program):mut place(hir.Hir) span(diag.Span) -> result<unit, diag.Wrong>
 	match place.kind
 		hir.HirKind.Local id
 			local local_at s id
@@ -724,11 +752,11 @@ fn:pub expect_mutable s(p.Program):mut place(hir.Hir) span(diag.Span) -> result<
 					if field.isConst
 						ret err (wrong "E3002" span "field `{field.name}` is declared `:const`: it cannot change after creation")
 				none -> pass
-			ret expect_mutable s:mut base span
-		hir.HirKind.Item base _ -> ret expect_mutable s:mut base span
+			ret expect_open_place s:mut base span
+		hir.HirKind.Item base _ -> ret expect_open_place s:mut base span
 		hir.HirKind.Deref base
 			if (t.is_adt base.type t.Lang.Box) or (t.is_adt base.type t.Lang.Locked)
-				ret expect_mutable s:mut base span
+				ret expect_open_place s:mut base span
 			expect_sole:pass s place span
 			// The reference may lie in a part of the variable.
 			match (root_of base)
@@ -1225,7 +1253,7 @@ fn wrapped s(p.Program) it(hir.Hir) what(str) more(str) "" -> option<diag.Wrong>
 		ret some (wrong "E2301" it.span "{what}, but this is still a wrapped `{show s type}`: handle the error with {ways}{more}")
 	if (t.is_option type)
 		way "unwrap it with `or` or `match`"
-		if s.cx.isWriting
+		if s.cx.written.is_some
 			way = "to change the element in place, get it with `match (… get_mut …)`"
 		ret some (wrong "E2301" it.span "{what}, but this is `{show s type}`: the value may be absent, {way}")
 	ret none
@@ -1239,6 +1267,16 @@ fn conversion s(p.Program):mut has_(t.Type) want(t.Type) -> str
 		ret "; `to_str` gives a string"
 	if (t.is_adt want t.Lang.Sqlquery) and (t.is_str has_)
 		ret "; the `q:sql \"… {{id}}\"` marker builds a query, and for text known only when the program runs use `db.sql:safe text params`"
+	if (t.is_decimal want) and (t.is_number has_)
+		if (t.is_float has_)
+			ret "; to convert, write `x.to_decimal:pass`"
+		ret "; to convert, write `x.to_decimal`"
+	if (t.is_decimal want) and (t.is_str has_)
+		ret "; `to_decimal:safe` reads a number from a string"
+	if (t.is_decimal has_) and (t.is_number want)
+		if (t.is_float want)
+			ret "; to convert, write `to_float`"
+		ret "; to convert, write `to_int:safe`"
 	if (t.is_float want) and (t.is_number has_)
 		ret "; to convert, write {to_float want}"
 	if (t.is_int want) and (t.is_float has_)

@@ -8,6 +8,7 @@ import { DiagError, type Diag, type Span } from "../compiler/src/diag.ts";
 import { checkOwners } from "../compiler/src/driver/compile.ts";
 import { loadModules } from "../compiler/src/driver/load.ts";
 import type { Module } from "../compiler/src/sema/defs.ts";
+import { systems } from "../compiler/src/system.ts";
 import { differences, parseJson, readJson } from "./json-diff.ts";
 import { exe, sourcesOf, spoil } from "./self-check.ts";
 import { sourceOf } from "./self-collect.ts";
@@ -159,9 +160,9 @@ class Reading {
   }
 }
 
-// Functions, structures and variables of HLSL are named by their numbers; those of the variables count in one function.
+// Functions, structures and variables of HLSL and GLSL are named by their numbers; those of the variables count in one function.
 function shaderText(text: string): string | string[] {
-  if (!text.includes("cbuffer Params : register(b0)")) return text;
+  if (!/cbuffer Params : register\(b0\)|uniform Params \{/.test(text)) return text;
   const [global, local] = [new Map<string, string>(), new Map<string, string>()];
   return text.split("\n").map((line) => {
     if (line === "}") local.clear();
@@ -180,7 +181,7 @@ const spanText = ({ file, line, col, len }: Span): string => `${file}:${line}:${
 type Wanted = { path: string; answer: Answer; numbers: Map<number, number>; diags: string[]; warnings: string[] };
 
 function wantOf(path: string, modules: Module[], how: How): Wanted {
-  const analysis = inspectModules(modules, { isTest: how === "tests" });
+  const analysis = inspectModules(modules, { isTest: how === "tests", system: systems["windows-x64"] });
   const { program } = analysis;
   // What the check of owners finds stays in the order in which it was found, as in the compiler itself.
   const diags = analysis.diags.length > 0 ? inOrder(analysis.diags, modules) : checkOwners(analysis).diags;

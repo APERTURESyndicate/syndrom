@@ -5,7 +5,7 @@ import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildSelf, exe } from "../tools/self-check.ts";
 import { parseExpect } from "./expect.ts";
-import { hasLinux, linuxPath, readLines, runScript } from "./wsl.ts";
+import { hasLinux, hasLinuxScreen, linuxPath, readLines, runScript } from "./wsl.ts";
 
 const root = join(import.meta.dir, "..");
 const out = join(root, "out", "self-linux");
@@ -15,7 +15,8 @@ const programs = readdirSync(join(root, "conformance/run"))
   .sort();
 const textOf = (name: string): string => readLines(join(root, "conformance/run", name));
 // The same as in linux.test.ts.
-const built = programs.filter((name) => !textOf(`${name}.synd`).startsWith("// only windows") && !/^use std\/(audio|gpu)$/m.test(textOf(`${name}.synd`)));
+const isDrawn = (name: string): boolean => /^use std\/gpu$/m.test(textOf(`${name}.synd`));
+const built = programs.filter((name) => !textOf(`${name}.synd`).startsWith("// only windows") && (hasLinuxScreen || !isDrawn(name)));
 const read = (name: string): string => readLines(join(out, name));
 
 beforeAll(async () => {

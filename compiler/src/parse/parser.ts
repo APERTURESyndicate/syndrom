@@ -47,7 +47,25 @@ const typedNames = new Set(
 );
 // What a branch of a `match` with a value may do instead of giving one.
 const exitWords = ["ret", "fail", "recover", "break", "next"];
+// The signs that a type of one's own can give a meaning to.
+export const ownSigns = ["+", "-", "*", "/", "%"];
 const itemWords = ["use", "fn", "struct", "enum", "trait", "impl", "extern", "test", "main"];
+
+// `bench "name"` with lines below. `bench` is a name like any other everywhere else.
+export function isBenchLine({ tokens, children }: Line): boolean {
+  const [word, title] = tokens;
+  return word?.kind === "id" && word.text === "bench" && title?.kind === "str" && children.length > 0;
+}
+
+// The number in `repeat 3` with lines below it, a loop of other languages. `repeat Hero` with fields is a variable.
+function repeated({ tokens, children }: Line): string | undefined {
+  const [first, count, times] = tokens;
+  const below = children[0]?.tokens[0];
+  if (first?.text !== "repeat" || !count?.spaceBefore || !below || tokens.length > 3 || (times && times.text !== "times")) return undefined;
+  const isName = count.kind === "id" && !/^[_\p{Lu}]/u.test(count.text);
+  if (!isName && count.kind !== "int") return undefined;
+  return isOp(below, "|") || below.text === "on_fail" ? undefined : count.text;
+}
 
 // `else if` goes on with the chain, so that this one mistake does not leave the next `else` without its `if`.
 function isElseIf(line: Line | undefined): boolean {
@@ -88,6 +106,11 @@ function isFrame(tokens: Token[]): boolean {
   return !more && name?.kind === "id" && !/^\p{Lu}/u.test(name.text) && !["words", "map", "set"].includes(name.text);
 }
 
+// What a value can be written into.
+function isPlace(expr: Expr): boolean {
+  return expr.kind === "name" || ((expr.kind === "field" || expr.kind === "index" || expr.kind === "at") && isPlace(expr.base));
+}
+
 function isStage(line: Line): boolean {
   return isOp(line.tokens[0], "|");
 }
@@ -97,6 +120,10 @@ class Parser {
   private readonly directives = new Set<string>();
   // The file has `use std/ui`.
   private hasUi = false;
+  // Neither `main` nor `!script`: lines that run may stand at the top.
+  private isOpen = false;
+  // The names whose first line at the top has been `x = 5`: the next one changes them.
+  private readonly begun = new Set<string>();
   // The lines stand under `ui`, where `row gap 8` is an element.
   private isTree = false;
   // How deep the lines being read stand.
@@ -122,6 +149,7 @@ class Parser {
     const isScript = directives.has("script");
     this.hasUi = lines.some(({ tokens }) => isKw(tokens[0], "use") && source(tokens.slice(1)).split(" ")[0] === "std/ui");
     const program: Program = { file, directives, isScript, items: [], main: [], consts: [], inspects };
+    this.isOpen = !isScript && !lines.some(({ tokens }) => isKw(tokens[0], "main"));
     while (at < lines.length) at = this.readTopLine(lines, at, program);
     if (this.diags.length > 0) throw new DiagError(this.diags);
     return program;
@@ -192,7 +220,7 @@ class Parser {
       this.readMain(line, program);
       return at + 1;
     }
-    if (isKw(first, ...itemWords)) {
+    if (isKw(first, ...itemWords) || isBenchLine(line)) {
       const item = this.readItem(line);
       if (item) program.items.push(item);
       return at + 1;
@@ -223,8 +251,17 @@ class Parser {
     const isBare = stmt?.kind === "line" && !stmt.init && stmt.block.length === 0;
     if (stmt?.kind === "decl" || (stmt?.kind === "line" && !isBare)) program.consts.push(stmt);
     else if (stmt && this.diags.length === from) {
-      const isValue = stmt.kind === "assign" && stmt.op === "=" && stmt.target.kind === "name";
-      const why = isValue ? `a module constant is written without \`=\`: \`${first.text} ${source(line.tokens.slice(2))}\`` : "statements outside of `fn` and `main`: move them into `main` or add `!script`";
+      const isKnown = program.consts.some((one) => (one.kind === "decl" ? one.name : one.kind === "line" ? one.head : undefined)?.name === first.text);
+      const isValue = stmt.kind === "assign" && stmt.op === "=" && stmt.target.kind === "name" && !(this.isOpen && isKnown) && !this.begun.has(first.text);
+      if (isValue) this.begun.add(first.text);
+      if (this.isOpen && !isValue) {
+        program.loose ??= line.span;
+        program.consts.push(stmt);
+        return next;
+      }
+      if (this.isOpen) this.attempt(() => fail("E1101", line.span, `a variable is declared without \`=\`: \`${first.text} ${source(line.tokens.slice(2))}\``));
+      if (this.isOpen) return next;
+      const why = isValue ? `a module constant is written without \`=\`: \`${first.text} ${source(line.tokens.slice(2))}\`` : "statements outside of `fn` and `main`: move them into `main`";
       this.attempt(() => fail("E1101", line.span, why));
     }
     return next;
@@ -265,7 +302,9 @@ class Parser {
         return this.readImpl(line);
       case "extern":
         return this.readExtern(line);
+      case "bench":
       case "test": {
+        const isBench = word.text === "bench";
         const read = this.readOpener(line, () => {
           const cursor = new ExprParser(line.tokens.slice(1), line.span);
           const markers = cursor.readMarkers();
@@ -276,11 +315,12 @@ class Parser {
           if (title?.kind !== "str" || more || part?.kind === "expr") {
             fail("E1101", title?.span ?? line.span, 'a test is written `test "name"`');
           }
+          if (isBench && !cursor.atEnd()) fail("E1101", line.span, "a `bench` takes no values: write them in its body");
           const params: Param[] = [];
           while (!cursor.atEnd()) params.push(cursor.readParam());
           return { title: part?.text ?? "", isIsolated: markers.length > 0, params };
         });
-        return read.head && { kind: "test", ...read.head, body: read.body, span: line.span };
+        return read.head && { kind: "test", isBench, ...read.head, body: read.body, span: line.span };
       }
     }
     return undefined;
@@ -319,12 +359,27 @@ class Parser {
     return params;
   }
 
-  private readFnHead(line: Line): FnHead {
+  // `fn + self other(Money) -> Money`: what the sign does with a type of one's own.
+  private readSign(parser: ExprParser, inImpl: boolean): Ident | undefined {
+    const sign = parser.peek();
+    if (sign?.kind !== "op") return undefined;
+    const { text, span } = sign;
+    if (["==", "!=", "<", "<=", ">", ">="].includes(text)) {
+      const [contract, head] = text.endsWith("=") && !/[<>]/.test(text) ? ["Eq", "fn eq self:ref other(Self):ref -> bool"] : ["Ord", "fn cmp self:ref other(Self):ref -> int"];
+      fail("E1101", span, `\`${text}\` comes from the contract \`${contract}\`: \`impl ${contract} for Type\` with \`${head}\``);
+    }
+    if (!ownSigns.includes(text)) return undefined;
+    if (!inImpl) fail("E1101", span, `\`${text}\` belongs to a type: write it in \`impl Type\``);
+    parser.skip();
+    return { name: text, span };
+  }
+
+  private readFnHead(line: Line, inImpl = false): FnHead {
     const parser = new ExprParser(line.tokens.slice(1), line.span);
     const markers = parser.readMarkers();
     // Others call a public function through its module, `audio.loop`, and there a reserved word is a name like any other.
     const isPub = markers.some((marker) => marker.name === "pub");
-    const name = parser.readIdent("a function name is expected after `fn`", isPub);
+    const name = this.readSign(parser, inImpl) ?? parser.readIdent("a function name is expected after `fn`", isPub);
     const generics = this.readGenerics(parser);
     const params: Param[] = [];
     let hasDefault = false;
@@ -360,8 +415,8 @@ class Parser {
     return { name, type, markers, span: name.span };
   }
 
-  private readFn(line: Line): FnDecl | undefined {
-    const { head, body } = this.readOpener(line, () => this.readFnHead(line));
+  private readFn(line: Line, inImpl = false): FnDecl | undefined {
+    const { head, body } = this.readOpener(line, () => this.readFnHead(line, inImpl));
     return head && { ...head, body };
   }
 
@@ -447,13 +502,11 @@ class Parser {
 
   private readTrait(line: Line): TraitDecl | undefined {
     const head = this.attempt(() => this.readTypeHead(line, "trait"));
-    const methods = this.readMembers(line, "the contract has no functions", (child) => {
-      const [body] = child.children;
-      if (body) this.attempt(() => fail("E1101", body.span, "a function of a contract has no body: the body goes in `impl`, and shared code in an ordinary function with a bound, `fn show<T:Name> x(T)`"));
-      if (!isKw(child.tokens[0], "fn")) fail("E1101", child.span, "a contract holds only signatures: fn name self:ref");
-      return this.readFnHead(child);
+    const methods = this.readMembers(line, "the contract has no functions", (child): TraitDecl["methods"][number] | undefined => {
+      if (!isKw(child.tokens[0], "fn")) fail("E1101", child.span, "a contract holds only functions: fn name self:ref");
+      return child.children.length > 0 ? this.readFn(child) : this.readFnHead(child);
     });
-    return head && { kind: "trait", ...head, methods };
+    return head && { kind: "trait", ...head, methods: methods.filter((one) => one !== undefined) };
   }
 
   private readImpl(line: Line): ImplDecl | undefined {
@@ -469,7 +522,7 @@ class Parser {
     for (const child of line.children) {
       if (isKw(child.tokens[0], "pass") && child.tokens.length === 1) continue;
       if (isKw(child.tokens[0], "fn")) {
-        const method = this.readFn(child);
+        const method = this.readFn(child, true);
         if (method) methods.push(method);
       } else this.attempt(() => fail("E1101", child.span, "only functions go in `impl`"));
     }
@@ -529,6 +582,11 @@ class Parser {
   private readIdStmt(line: Line, first: Token): Stmt | undefined {
     if (isCli(line)) return readCli(line, this);
     if (this.hasUi && first.text === "draw_ui" && line.tokens[1]?.spaceBefore) return readDrawUi(line, this);
+    const count = repeated(line);
+    if (count) {
+      this.attempt(() => fail("E1101", first.span, `Syndrom has no \`repeat\`: a loop with a known number of rounds is \`for _ in 1..${count}\``));
+      return undefined;
+    }
     return this.readBlockCall(line, first) ?? this.readServer(line, first) ?? this.readNameStmt(line, first);
   }
 
@@ -632,7 +690,7 @@ class Parser {
   // `server 8080` with routes below; without them it is a name like any other.
   private readServer(line: Line, first: Token): Stmt | undefined {
     const { tokens, children, span } = line;
-    const isPart = (child: Line): boolean => ["route", "before"].includes(child.tokens[0]?.text ?? "");
+    const isPart = (child: Line): boolean => ["route", "before", "static"].includes(child.tokens[0]?.text ?? "");
     if (first.text !== "server" || !children.some(isPart)) return undefined;
     const { block, onFail } = this.readTail(children);
     const parts = block.flatMap((child) => this.attempt(() => this.readServerPart(child, isPart(child))) ?? []);
@@ -646,8 +704,9 @@ class Parser {
   private readServerPart(line: Line, isPart: boolean): ServerPart {
     const { tokens, span } = line;
     const [word] = tokens;
+    if (isPart && word?.text === "static") return this.readFolder(line, word);
     const { head, body } = this.readOpener(line, (): Omit<ServerPart, "body" | "span"> => {
-      if (!isPart || !word) fail("E1101", span, "only `route`, `before` and `on_fail` go in `server`");
+      if (!isPart || !word) fail("E1101", span, "only `route`, `before`, `static` and `on_fail` go in `server`");
       const parser = new ExprParser(tokens.slice(1), word.span);
       const readName = (): { name?: Ident } => (parser.atEnd() ? {} : { name: parser.readIdent(`a name for the request is expected after ${word.text}: \`req\``) });
       let part: Omit<ServerPart, "body" | "span">;
@@ -663,6 +722,18 @@ class Parser {
     });
     if (!head) throw new DiagError([]);
     return { ...head, body, span };
+  }
+
+  private readFolder({ tokens, children, span }: Line, word: Token): ServerPart {
+    const shape = 'a folder is served as `static "/assets" "public"`';
+    if (children.length > 0) fail("E1101", span, `${shape}: it has no block`);
+    const parser = new ExprParser(tokens.slice(1), word.span);
+    if (parser.atEnd()) fail("E1101", span, shape);
+    const address = parser.readAtomSlot();
+    if (parser.atEnd()) fail("E1101", span, shape);
+    const source = parser.readAtomSlot();
+    parser.expectEnd();
+    return { files: { address, source }, body: [], span };
   }
 
   private readProfile(line: Line): Stmt | undefined {
@@ -771,13 +842,17 @@ class Parser {
       case "select":
         return this.readSelect(line, first);
       case "ret":
+      case "yield":
         return this.withLambda(line, () => {
-          if (rest.length === 0) return { stmt: { kind: "ret", values: [], span } };
+          if (rest.length === 0) {
+            if (word === "yield") fail("E1101", span, "`yield` gives a value out: `yield n`");
+            return { stmt: { kind: word, values: [], span } };
+          }
           const parser = new ExprParser(rest, first.span);
           const values = [parser.readResult()];
           while (parser.takeOp(",")) values.push(parser.readWhole());
           parser.expectEnd();
-          return { stmt: { kind: "ret", values, span }, parser };
+          return { stmt: { kind: word, values, span }, parser };
         });
       case "fail":
       case "recover":
@@ -842,15 +917,9 @@ class Parser {
   private readForHead(tokens: Token[], word: Token): { bindings: Binding[]; iter: Expr; step?: Expr } {
     const shape = "a loop is written `for i in 0..10` or `for item in items`";
     const parser = new ExprParser(tokens, word.span);
-    const bindings: Binding[] = [];
     const [colon] = tokens;
     if (isOp(colon, ":")) fail("E1101", colon.span, "a loop variable is there only in the loop anyway, so it has no colon: `for i in 0..10`");
-    do {
-      const name = parser.readIdent(shape);
-      const [marker, extra] = parser.readMarkers();
-      if (extra) fail("E1101", extra.span, "a loop variable has one marker");
-      bindings.push({ name, ...(marker && { marker }) });
-    } while (bindings.length < 2 && parser.takeOp(","));
+    const bindings = parser.readBindings(shape);
     const link = parser.peek();
     if (!isKw(link, "in")) fail("E1101", link?.span ?? parser.lastSpan(), shape);
     parser.skip();
@@ -1052,9 +1121,7 @@ class Parser {
     if (!op) throw new Error("readAssign: no operator");
     const left = tokens.slice(0, at);
     if (left.length === 0) fail("E1101", op.span, `a name is needed to the left of \`${op.text}\``);
-    if (isOp(tokens[1], ",")) {
-      fail("E1101", op.span, "several names at once can only be declared, as in `w, h get_size`; change them one at a time, and swap them with `mem.swap a:mut b:mut`");
-    }
+    if (findOuter(left, (token) => isOp(token, ",")) >= 0) return this.readManyAssign(line, left, op, tokens.slice(at + 1));
     const value = source(tokens.slice(at + 1));
     const [first, colon, type] = left;
     if (first?.kind === "id" && isOp(colon, ":") && (!type || (type.spaceBefore && left.length === 3))) {
@@ -1068,8 +1135,6 @@ class Parser {
       fail("E1101", op.span, `a declaration has no \`=\`: \`${source(left)} ${value}\``);
     }
     const target = parseExpr(left, op.span);
-    const isPlace = (expr: Expr): boolean =>
-      expr.kind === "name" || ((expr.kind === "field" || expr.kind === "index" || expr.kind === "at") && isPlace(expr.base));
     if (!isPlace(target)) {
       if (target.kind === "seq" && target.head.kind === "name") {
         const [first, second] = target.args.map((arg) => (arg.value.kind === "name" ? arg.value.name : undefined));
@@ -1088,6 +1153,30 @@ class Parser {
     const stmt: StmtOf<"assign"> = { kind: "assign", target, op: op.text as AssignOp, value: parser.readRight(), span };
     parser.expectEnd();
     return { stmt, parser };
+  }
+
+  // `a, b = b, a` and `w, h = get_size`
+  private readManyAssign({ span }: Line, left: Token[], op: Token, right: Token[]): { stmt: StmtOf<"assign">; parser: ExprParser } {
+    if (op.text !== "=") fail("E1101", op.span, `\`${op.text}\` changes one variable at a time`);
+    const readAll = (parser: ExprParser): Expr[] => {
+      const items = [parser.readWhole()];
+      while (parser.takeOp(",")) items.push(parser.readWhole());
+      return items;
+    };
+    const names = new ExprParser(left, op.span);
+    const targets = readAll(names);
+    names.expectEnd();
+    const odd = targets.find((one) => !isPlace(one));
+    if (odd) fail("E1101", odd.span, "a name, a field or an element is needed to the left of `=`");
+    if (right.length === 0) fail("E1101", op.span, "a value is expected after `=`");
+    const parser = new ExprParser(right, op.span);
+    const values = readAll(parser);
+    parser.expectEnd();
+    const [first, second] = values;
+    if (!first) throw new Error("readManyAssign: no value");
+    if (second && values.length !== targets.length) fail("E1101", op.span, `the two sides of \`=\` differ: ${targets.length} on the left and ${values.length} on the right`);
+    const value: Expr = second ? { kind: "tuple", items: values, span: first.span } : first;
+    return { stmt: { kind: "assign", target: { kind: "tuple", items: targets, span }, op: "=", value, span }, parser };
   }
 
   // `w, h get_size`

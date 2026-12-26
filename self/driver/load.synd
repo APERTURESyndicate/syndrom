@@ -39,6 +39,8 @@ struct:pub Site
 	system(sys.System):pub
 	// Functions `:hot` may be replaced while the program runs.
 	isHot(bool):pub
+	// A library for programs in other languages is built.
+	lib(option<loaded.LibraryName>):pub none
 
 // The project or the package that a module belongs to; `prefix` is empty for the project itself. `isClosed`: a package of
 // the registry, whose files may name nothing outside its folder.
@@ -66,6 +68,8 @@ struct:pub Loader
 	isNoted(bool):pub
 	kept(map<int, Kept>)
 	system(sys.System)
+	// As in `Site`.
+	lib(option<loaded.LibraryName>)
 	// The files of the library for this system.
 	parts(map<str, str>)
 	// Modules by the file behind them, for one file may be named by several paths; those of the library by their paths.
@@ -205,7 +209,7 @@ fn words_in s(Loader) file(int) text(str) -> words.Words
 
 // The part of the core that knows JSON and SYNX: it is big, and most programs do without it.
 fn data_parts -> list<str>
-	names "_os_fs _os_io data _pattern _synx _synx_active _synx_write _deflate _synxb _synxl synx _derive _synx_static"
+	names "_os_fs _os_io data _pattern _synx _synx_active _synx_write _deflate _synxb _synxl synx _decimal _derive _synx_static"
 	parts(list<str>) []
 	for name:ref in names split " "
 		parts add "{CORE}{name}"
@@ -217,14 +221,17 @@ fn is_apart path(str) -> bool
 	match name
 		"_http" -> ret true
 		"_hot" -> ret true
+		"_lib" -> ret true
 		"_net" -> ret true
 		"_sha" -> ret true
 		"_aes" -> ret true
 		"_mix" -> ret true
 		"_vorbis" -> ret true
 		"_wav" -> ret true
+		"_gpu_window" -> ret true
 		"_sqlite" -> ret true
 		"_tries" -> ret true
+		"_bench" -> ret true
 		"_wasm" -> ret true
 		"_wasm_run" -> ret true
 		"_os_time" -> ret false
@@ -245,7 +252,7 @@ fn more_parts path(str) -> str
 		"std/crypto" -> ret "_sha _aes"
 		"std/zip" -> ret "_os_fs _os_plugin"
 		"std/audio" -> ret "_os_fs _mix _vorbis _wav"
-		"std/gpu" -> ret "_os_window _os_image _os_glyphs"
+		"std/gpu" -> ret "_gpu_window _os_window _os_wic _os_glyphs"
 		"std/plugin" -> ret "_os_fs _os_io _wasm _wasm_run"
 		"std/ui" -> ret "_ui_tree _ui_tags _ui_hook _ui_layout _ui_edit _ui_hear _ui_text _ui_paint"
 		_ -> ret ""
@@ -282,8 +289,21 @@ fn is_start before(option<tok.Token>) -> bool
 		some token -> ret token.kind == tok.TokenKind.Line or token.kind == tok.TokenKind.Indent or token.kind == tok.TokenKind.Dedent
 		none -> ret true
 
-// A page has one thread, and waiting on it would freeze everything. A `mutex` alone waits for nobody there.
-fn refuse_tasks code(tok.Code) from(int) to(int) -> result<unit, diag.Wrong>
+// Where the program has to do without tasks, as messages say it; empty when it has them.
+fn where_alone s(Loader) -> str
+	if s.system.family == sys.Family.Wasm
+		ret "WebAssembly"
+	if s.lib.is_some
+		ret "a library"
+	ret ""
+
+// The modules that have tasks of their own.
+fn has_tasks path(str) -> bool
+	ret path == "std/net" or path == "std/audio" or path == "std/db"
+
+// A page has one thread, and waiting on it would freeze everything; a library has no threads of its own. A `mutex` alone
+// waits for nobody there.
+fn refuse_tasks code(tok.Code) from(int) to(int) where(str) -> result<unit, diag.Wrong>
 	for at in from..(to - 1)
 		token table.at code.tokens at
 		before(option<tok.Token>) none
@@ -303,19 +323,20 @@ fn refuse_tasks code(tok.Code) from(int) to(int) -> result<unit, diag.Wrong>
 						isRefused = true
 				none -> pass
 		if isRefused
-			ret err (wrong "E6001" token.span "{tok.text_of code token}: tasks do not work in WebAssembly yet")
+			ret err (wrong "E6001" token.span "{tok.text_of code token}: tasks do not work in {where} yet")
 		if token.kind == tok.TokenKind.Str
 			for part:ref in (table.at code.strings token.value).parts
 				match part
-					tok.StrPart.Code start end _ -> refuse_tasks:pass code (code.count + start) (code.count + end)
+					tok.StrPart.Code start end _ -> refuse_tasks:pass code (code.count + start) (code.count + end) where
 					_ -> pass
 	ret ok unit
 
 fn parse s(Loader):mut file(int) text(str):own isOwn(bool) -> option<shared<ast.Program>>
 	match lexer.lex_file file text:own
 		ok code
-			if isOwn and s.system.family == sys.Family.Wasm
-				match keep s:mut (refuse_tasks code 0 code.count)
+			alone where_alone s
+			if isOwn and !alone.is_empty
+				match keep s:mut (refuse_tasks code 0 code.count alone)
 					some _ -> pass
 					none -> ret none
 			match parser.parse_program file (shared code:own)
@@ -344,11 +365,29 @@ fn:pub parts_by said(words.Words) isWasm(bool) -> list<str>
 		parts add "std/db"
 	if said.hasFormat
 		parts add "std/text"
+	if said.hasPower
+		parts add "std/math"
+	if said.hasDecimal
+		parts add "{CORE}_decimal"
 	if said.hasTries
 		parts add "{CORE}_tries"
+	if said.hasBenches
+		parts add "{CORE}_bench"
 	if said.hasExport and isWasm
 		parts add "{CORE}_os_export"
 	ret parts
+
+// What `embed_…` names by a text is asked for too: a file that is not there yet is waited for.
+fn ask_embedded s(Loader):mut file(str) text(str)
+	folder here_or (fs.parent file)
+	for at, piece:ref in text split "embed_"
+		if at == 0
+			next
+		for word in ["text \"", "file \"", "dir \""]
+			if piece starts word
+				rest piece cut word.bytes piece.bytes or ""
+				path (rest split "\"").0 or ""
+				s.asked add (shown (fs.tidy (fs.join [folder clone, path clone])))
 
 // A file of the program itself. `said` is what it speaks of.
 fn read_own s(Loader):mut path(str):own file(int) text(str):own said(words.Words) -> option<Draft>
@@ -366,8 +405,8 @@ fn read_own s(Loader):mut path(str):own file(int) text(str):own said(words.Words
 			for part:ref in (parts_by said isWasm)
 				_ load_std s:mut part
 			draft draft_of path:own file false tree
-			draft.module.usesTasks = said.hasTasks and !isWasm
-			draft.module.usesExit = said.hasExit
+			draft.module.usesTasks = said.hasTasks and (where_alone s).is_empty
+			draft.module.usesExit = said.hasExit and s.lib.is_none
 			draft.module.usesServer = said.hasServer and said.hasRoute
 			draft.module.rows = said.rows clone
 			ret some draft
@@ -390,7 +429,7 @@ fn read_std s(Loader):mut path(str) from(str) -> option<Draft>
 				for part:ref in data_parts
 					_ load_std s:mut part
 			draft draft_of (path clone) file true made
-			draft.module.usesTasks = s.system.family != sys.Family.Wasm and (path == "std/net" or path == "std/audio" or path == "std/db")
+			draft.module.usesTasks = (where_alone s).is_empty and (has_tasks path)
 			ret some draft
 		none -> ret none
 
@@ -547,6 +586,9 @@ fn find_package s(Loader):mut path(str) span(diag.Span) home(Home) -> result<opt
 			has "there are none"
 			if !names.is_empty
 				has = "it has: {names join ", "}"
+			advice habits.ready_advice name
+			if advice != ""
+				has = advice
 			ret err (wrong "E2001" span "package `{name}` is not in the `deps` of project.synx; {has}")
 
 // The statements of a script that another file uses would never run, and nobody would learn of it.
@@ -555,9 +597,15 @@ fn idle_in tree(ast.Program) -> option<diag.Span>
 		for stmt:ref in tree.start
 			if !(collect.is_const_decl stmt)
 				ret some stmt.span
-	ret none
+	ret tree.loose
 
 // `use render/mesh` for every other source file in the folder of this one.
+// The folder of a file alone may be written as nothing.
+fn folder_of root(str) -> str
+	if root.is_empty
+		ret "."
+	ret root clone
+
 fn beside_of file(str) home(Home) -> list<str>
 	names(list<str>) []
 	folder here_or (fs.parent file)
@@ -628,6 +676,7 @@ fn read_module s(Loader):mut path(str) span(diag.Span) home(Home) -> result<opti
 	match text_of s place file
 		ok text
 			said words_in s file text
+			ask_embedded s:mut place text
 			from fs.relative:safe place home.root or (place clone)
 			name "{home.prefix}{without (shown from) ".synd"}"
 			match read_own s:mut name:own file text:own said
@@ -639,6 +688,7 @@ fn read_module s(Loader):mut path(str) span(diag.Span) home(Home) -> result<opti
 						some at -> s.diags add (diag.Diag "E1101" at "code outside of functions only runs in the main file: move it into a function")
 						none -> pass
 					draft.module.beside = beside_of place home
+					draft.module.root = folder_of home.root
 					s.opening add (place clone)
 					follow s:mut draft:mut home
 					_ s.opening pop
@@ -663,7 +713,10 @@ fn find_std s(Loader):mut path(str) span(diag.Span) isInside(bool) -> result<opt
 		all names join ", "
 		if is_planned plain
 			ret err (wrong "E6001" span "the module {plain} is planned but not implemented yet; there are: {all}")
-		home habits.home_of (plain cut 4 plain.bytes or "")
+		short plain cut 4 plain.bytes or ""
+		home habits.ready_advice short
+		if home == ""
+			home = habits.home_of short
 		if home != ""
 			ret err (wrong "E2001" span "the standard library has no {plain}: {home}")
 		ret err (wrong "E2001" span "the standard library has no {plain}; there are: {all}")
@@ -676,6 +729,8 @@ fn find_std s(Loader):mut path(str) span(diag.Span) isInside(bool) -> result<opt
 			isLacking = true
 	if isLacking
 		ret err (wrong "E6001" span "the module {plain} does not work on {s.system.name} yet")
+	if s.lib.is_some and !isInside and (has_tasks plain)
+		ret err (wrong "E6001" span "the module {plain} needs tasks, and they do not work in a library yet")
 	ret ok (load_std s:mut plain)
 
 // Next to `use locales/ru.synx` lie the same messages in other languages.
@@ -706,11 +761,13 @@ fn add_locales s(Loader):mut
 		changed.data = some (shared (d.DataFile text:own [] d.DataState.Waiting (some locales:own)))
 
 fn:pub is_cli tree(ast.Program) -> bool
-	for one:ref in tree.start
-		match one.kind
-			ast.StmtKind.Cli _ -> ret true
-			_ -> pass
-	ret false
+	// A program without `main` has its lines among the constants.
+	ret (tree.start any (fn one(ast.Stmt):ref => is_cli_block one)) or (tree.consts any (fn one(ast.Stmt):ref => is_cli_block one))
+
+fn is_cli_block one(ast.Stmt) -> bool
+	match one.kind
+		ast.StmtKind.Cli _ -> ret true
+		_ -> ret false
 
 fn read_all s(Loader):mut entry(str) site(Site)
 	// The keys stay, the table of parts is not changed.
@@ -722,6 +779,8 @@ fn read_all s(Loader):mut entry(str) site(Site)
 	if site.isHot
 		_ load_std s:mut "{CORE}_os_hot"
 		_ load_std s:mut "{CORE}_hot"
+	if s.lib.is_some
+		_ load_std s:mut "{CORE}_lib"
 	name shown entry
 	s.known set (key_of entry) BUSY
 	file file_number s:mut name
@@ -732,11 +791,13 @@ fn read_all s(Loader):mut entry(str) site(Site)
 			s.diags add diags:own
 			ret
 	said words_in s file text
+	ask_embedded s:mut entry text
 	home Home (site.root clone) (site.packages clone) "" false
 	read read_own s:mut (without (last_name name) ".synd") file text:own said
 	match read:mut
 		some draft
 			draft.module.beside = beside_of entry home
+			draft.module.root = folder_of home.root
 			s.opening = [entry clone]
 			follow s:mut draft:mut home
 			add_log s:mut draft:mut said
@@ -754,6 +815,7 @@ fn read_all s(Loader):mut entry(str) site(Site)
 // The program that begins in the file `entry`, or all the mistakes on the way to it.
 fn:pub load s(Loader):mut entry(str) site(Site) -> result<loaded.Loaded, list<diag.Diag>>
 	s.system = site.system clone
+	s.lib = site.lib clone
 	s.parts = s.library.sets get_clone site.system.files or (s.parts clone)
 	s.known clear
 	s.ways clear
@@ -766,4 +828,4 @@ fn:pub load s(Loader):mut entry(str) site(Site) -> result<loaded.Loaded, list<di
 	defs mem.take s.defs:mut
 	if !s.diags.is_empty
 		ret err (diag.sort_diags (mem.take s.diags:mut))
-	ret ok (loaded.Loaded (s.files clone) modules:own defs:own (s.used clone) trees:own s.isNoted)
+	ret ok (loaded.Loaded (s.files clone) modules:own defs:own (s.used clone) trees:own s.isNoted (s.system.family == sys.Family.Wasm) (s.lib clone) (s.system.family != sys.Family.Windows))

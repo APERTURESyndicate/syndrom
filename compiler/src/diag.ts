@@ -1,3 +1,4 @@
+import type { Fix } from "./fix.ts";
 import { clean } from "./voice.ts";
 
 export type Span = { file: string; line: number; col: number; len: number };
@@ -12,10 +13,11 @@ export function renderDiag(d: Diag): string {
 }
 
 // One object a line, for editors and other programs.
-export function diagToJson({ code, span, message }: Diag): string {
+export function diagToJson({ code, span, message }: Diag, fixes: Fix[] = []): string {
   const severity = code.startsWith("W") ? "warning" : "error";
   const { file, line, col, len } = span;
-  return JSON.stringify({ severity, code, file, line, column: col, length: len, message });
+  const edits = fixes.map((fix) => ({ line: fix.line, column: fix.col, length: fix.len, text: fix.text }));
+  return JSON.stringify({ severity, code, file, line, column: col, length: len, message, ...(edits.length > 0 && { fixes: edits }) });
 }
 
 // By place inside a file; the files keep the order in which their first mistakes were found.

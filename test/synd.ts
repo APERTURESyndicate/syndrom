@@ -27,7 +27,7 @@ export const command: string[] = commandOf(process.env);
 
 type Found = { code: string; message: string; file: string; line: number; col: number; len: number };
 type What = "check" | "program" | "tests" | "profiled" | "hot";
-type Order = { what: What; system?: System; isRelease?: boolean; out?: string; ir?: string };
+type Order = { what: What; system?: System; isRelease?: boolean; isTraced?: boolean; isDebug?: boolean; out?: string; ir?: string };
 type Answer = {
   warnings: Diag[];
   tests: { title: string; isIsolated: boolean; line: number }[];
@@ -35,11 +35,11 @@ type Answer = {
   shapes: Record<string, string>;
 };
 
-const orderOf = (file: string, { what, system, isRelease = false, out = "", ir = "" }: Order): string[] => [
+const orderOf = (file: string, { what, system, isRelease = false, isTraced = false, isDebug = false, out = "", ir = "" }: Order): string[] => [
   exe,
   "debug",
   "compile",
-  JSON.stringify({ file, system: system?.name ?? "", what, isRelease, out, ir }),
+  JSON.stringify({ file, system: system?.name ?? "", what, isRelease, isTraced, isDebug, out, ir }),
 ];
 
 const diagOf = ({ code, message, file, line, col, len }: Found): Diag => ({ code, message, span: { file, line, col, len } });
@@ -91,14 +91,14 @@ export function compileProgram(file: string, target: Target = {}): string {
 }
 
 export async function buildExe(file: string, out: string, { release, ...target }: Target & { release: boolean }): Promise<void> {
-  if (isSelf) await ask(file, { ...target, what: "program", isRelease: release, out });
+  if (isSelf) await ask(file, { ...target, what: "program", isRelease: release, isTraced: !release, out });
   else await build.buildExe(file, out, { ...target, release });
 }
 
 // The program that does the test whose number stands in SYNDROM_TEST.
 export async function buildTests(file: string, out: string, { release, ...target }: Target & { release: boolean }): Promise<TestCase[]> {
-  if (isSelf) return (await ask(file, { ...target, what: "tests", isRelease: release, out })).tests;
-  const { output, tests } = compile.compileTests(file, target);
+  if (isSelf) return (await ask(file, { ...target, what: "tests", isRelease: release, isTraced: !release, out })).tests;
+  const { output, tests } = compile.compileTests(file, { ...target, isTraced: !release });
   await build.link(output, out, { ...target, release });
   return tests;
 }

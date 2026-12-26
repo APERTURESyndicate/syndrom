@@ -23,7 +23,7 @@ const foreignSigns: ReadonlyMap<string, string> = new Map([
   ["@", "markers after a word set its properties: `fn:safe name`"],
   ["`", "a string is written in double quotes, and values in it as `{x}`"],
   ["$", "`{x}` puts a value into a string"],
-  ["^", "a power is `math.pow`, bit operations are `bit_xor` and others in std/math"],
+  ["^", "a power is written `x pow y`, bit operations are `bit_xor` and others in std/math"],
   ["~", "bit operations are `bit_not` and others in std/math"],
 ]);
 const closers: Record<string, string> = { "(": ")", "[": "]" };
@@ -42,12 +42,12 @@ const numberForms = String.raw`(?:0x[0-9a-fA-F]+(?:_[0-9a-fA-F]+)*|0b[01]+(?:_[0
 const wholeNumber = new RegExp(`^${numberForms}$`);
 const unitNumber = new RegExp(`^(${numberForms})_([a-z]+)$`);
 
-// `500ms` and `24_h`.
+// `500ms` and `24_hours`.
 function unitAdvice(text: string): string {
   const [, digits, line, unit = ""] = /^(\d+(?:_\d+)*)(_?)([a-z]+)$/.exec(text) ?? [];
   if (line === "" && unitSuffixes.has(unit)) return `: a unit is separated with \`_\`, as in \`${digits}_${unit}\``;
   if (unit === "f" && line === "") return `: a float is written \`${digits}.0\`, and the digits after the point in a text are \`{x:.${digits}}\``;
-  return line ? ": the units are ns, us, ms, s, kb, mb, gb; an hour is 3600_s" : "";
+  return line ? ": the units are ns, us, ms, s, min, h, d and kb, mb, gb" : "";
 }
 const decimalNumber = /^[0-9]+(?:_[0-9]+)*(?:\.[0-9]+(?:_[0-9]+)*)?(?:[eE][+-]?[0-9]+(?:_[0-9]+)*)?$/;
 // The largest u64; whether a number fits its own type is for the checker.
@@ -405,7 +405,8 @@ class Lexer {
   }
 
   private failSign(sign: string): never {
-    const advice = foreignSigns.get(sign);
+    const isLoop = sign === ";" && this.tokens[this.lineHead]?.text === "for";
+    const advice = isLoop ? "a loop over numbers is `for i in 0..9`, and both ends are part of it" : foreignSigns.get(sign);
     const message = `invalid character \`${sign === "\r" ? "\\r" : sign}\`${advice ? `: ${advice}` : ""}`;
     this.fail("E1001", this.span(this.pos, this.pos + sign.length), message);
   }

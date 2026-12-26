@@ -4,6 +4,7 @@ import tables from "./core/_tables.synd" with { type: "text" };
 import intrinsics from "./core/_intrinsics.synd" with { type: "text" };
 import words from "./core/_words.synd" with { type: "text" };
 import tries from "./core/_tries.synd" with { type: "text" };
+import bench from "./core/_bench.synd" with { type: "text" };
 import traits from "./core/_traits.synd" with { type: "text" };
 import result from "./core/result.synd" with { type: "text" };
 import num from "./core/num.synd" with { type: "text" };
@@ -12,6 +13,7 @@ import str from "./core/str.synd" with { type: "text" };
 import list from "./core/list.synd" with { type: "text" };
 import map from "./core/map.synd" with { type: "text" };
 import array from "./core/array.synd" with { type: "text" };
+import gen from "./core/gen.synd" with { type: "text" };
 import sys from "./core/sys.synd" with { type: "text" };
 import line from "./core/_line.synd" with { type: "text" };
 import win64 from "./os/win64.synd" with { type: "text" };
@@ -34,9 +36,11 @@ import hot from "./core/_hot.synd" with { type: "text" };
 import osProfile from "./os/profile_win64.synd" with { type: "text" };
 import profile from "./core/_profile.synd" with { type: "text" };
 import share from "./core/_share.synd" with { type: "text" };
+import lib from "./core/_lib.synd" with { type: "text" };
 import task from "./core/_task.synd" with { type: "text" };
 import sync from "./sync.synd" with { type: "text" };
 import mem from "./mem.synd" with { type: "text" };
+import simd from "./simd.synd" with { type: "text" };
 import time from "./time.synd" with { type: "text" };
 import osFs from "./os/fs_win64.synd" with { type: "text" };
 import osWatch from "./os/watch_win64.synd" with { type: "text" };
@@ -46,6 +50,12 @@ import posixI18n from "./os/posix_i18n.synd" with { type: "text" };
 import posixProfile from "./os/posix_profile.synd" with { type: "text" };
 import posixFs from "./os/posix_fs.synd" with { type: "text" };
 import linuxWatch from "./os/linux_watch.synd" with { type: "text" };
+import linuxAudio from "./os/audio_linux.synd" with { type: "text" };
+import linuxGpu from "./os/gpu_linux.synd" with { type: "text" };
+import linuxWindow from "./os/window_linux.synd" with { type: "text" };
+import linuxWic from "./os/wic_linux.synd" with { type: "text" };
+import linuxGlyphs from "./os/glyphs_linux.synd" with { type: "text" };
+import linuxUi from "./os/ui_linux.synd" with { type: "text" };
 import fs from "./fs.synd" with { type: "text" };
 import osIo from "./os/io_win64.synd" with { type: "text" };
 import io from "./io.synd" with { type: "text" };
@@ -57,10 +67,13 @@ import unicode from "./core/_unicode.synd" with { type: "text" };
 import letters from "./_letters.synd" with { type: "text" };
 import text from "./text.synd" with { type: "text" };
 import categories from "./core/_categories.synd" with { type: "text" };
+import repl from "./repl.synd" with { type: "text" };
 import regex from "./regex.synd" with { type: "text" };
 import cli from "./cli.synd" with { type: "text" };
 import data from "./core/data.synd" with { type: "text" };
+import decimal from "./core/_decimal.synd" with { type: "text" };
 import derive from "./core/_derive.synd" with { type: "text" };
+import show from "./core/_show.synd" with { type: "text" };
 import synxStatic from "./core/_synx_static.synd" with { type: "text" };
 import json from "./json.synd" with { type: "text" };
 import pattern from "./core/_pattern.synd" with { type: "text" };
@@ -103,8 +116,6 @@ import wasmCrypto from "./os/wasm_crypto.synd" with { type: "text" };
 import wasmExport from "./os/wasm_export.synd" with { type: "text" };
 import wasmPort from "./os/wasm_port.synd" with { type: "text" };
 import wasmTask from "./os/wasm_task.synd" with { type: "text" };
-import pluginPort from "./os/plugin_port.synd" with { type: "text" };
-import pluginIo from "./os/plugin_io.synd" with { type: "text" };
 import osI18n from "./os/i18n_win64.synd" with { type: "text" };
 import i18nData from "./_i18n_data.synd" with { type: "text" };
 import i18n from "./i18n.synd" with { type: "text" };
@@ -115,8 +126,13 @@ import mix from "./core/_mix.synd" with { type: "text" };
 import audio from "./audio.synd" with { type: "text" };
 import osGpu from "./os/gpu_win64.synd" with { type: "text" };
 import osWindow from "./os/window_win64.synd" with { type: "text" };
-import osImage from "./os/image_win64.synd" with { type: "text" };
+import osImage from "./os/wic_win64.synd" with { type: "text" };
 import osGlyphs from "./os/glyphs_win64.synd" with { type: "text" };
+import png from "./_png.synd" with { type: "text" };
+import jpeg from "./_jpeg.synd" with { type: "text" };
+import bmp from "./_bmp.synd" with { type: "text" };
+import image from "./image.synd" with { type: "text" };
+import gpuWindow from "./core/_gpu_window.synd" with { type: "text" };
 import gpu from "./gpu.synd" with { type: "text" };
 import shader from "./_shader.synd" with { type: "text" };
 import wasmModule from "./core/_wasm.synd" with { type: "text" };
@@ -158,7 +174,7 @@ const windowsFiles: Record<string, string> = {
   "std/core/_os_audio": osAudio,
   "std/core/_os_gpu": osGpu,
   "std/core/_os_window": osWindow,
-  "std/core/_os_image": osImage,
+  "std/core/_os_wic": osImage,
   "std/core/_os_glyphs": osGlyphs,
   "std/core/_os_plugin": osPlugin,
   "std/core/_os_ui": osUi,
@@ -189,6 +205,12 @@ const linuxFiles: Record<string, string> = {
   ...posixFiles,
   "std/core/_os_watch": linuxWatch,
   "std/core/_os_hot": posixHot,
+  "std/core/_os_audio": linuxAudio,
+  "std/core/_os_gpu": linuxGpu,
+  "std/core/_os_window": linuxWindow,
+  "std/core/_os_wic": linuxWic,
+  "std/core/_os_glyphs": linuxGlyphs,
+  "std/core/_os_ui": linuxUi,
 };
 
 const macosFiles: Record<string, string> = {
@@ -211,12 +233,11 @@ const wasmFiles: Record<string, string> = {
   "std/core/_os_task": wasmTask,
 };
 
-const pluginFiles: Record<string, string> = { ...wasmFiles, "std/core/_os_port": pluginPort, "std/core/_os_io": pluginIo };
-
 // What is the same everywhere.
 const sharedFiles: Record<string, string> = {
   "std/core/_tables": tables,
   "std/core/_tries": tries,
+  "std/core/_bench": bench,
   "std/core/_intrinsics": intrinsics,
   "std/core/_words": words,
   "std/core/_traits": traits,
@@ -227,14 +248,18 @@ const sharedFiles: Record<string, string> = {
   "std/core/list": list,
   "std/core/map": map,
   "std/core/array": array,
+  "std/core/gen": gen,
   "std/core/sys": sys,
   "std/core/_line": line,
+  "std/core/_show": show,
   "std/core/_task": task,
   "std/core/_profile": profile,
   "std/core/_hot": hot,
   "std/core/_share": share,
+  "std/core/_lib": lib,
   "std/sync": sync,
   "std/mem": mem,
+  "std/simd": simd,
   "std/time": time,
   "std/fs": fs,
   "std/io": io,
@@ -246,6 +271,7 @@ const sharedFiles: Record<string, string> = {
   "std/_letters": letters,
   "std/_categories": categories,
   "std/regex": regex,
+  "std/repl": repl,
   "std/core/data": data,
   "std/json": json,
   "std/core/_pattern": pattern,
@@ -256,6 +282,7 @@ const sharedFiles: Record<string, string> = {
   "std/core/_synxb": synxb,
   "std/core/_synxl": synxl,
   "std/core/synx": coreSynx,
+  "std/core/_decimal": decimal,
   "std/core/_derive": derive,
   "std/core/_synx_static": synxStatic,
   "std/synx": synx,
@@ -279,6 +306,11 @@ const sharedFiles: Record<string, string> = {
   "std/core/_vorbis": vorbis,
   "std/core/_mix": mix,
   "std/audio": audio,
+  "std/_png": png,
+  "std/_jpeg": jpeg,
+  "std/_bmp": bmp,
+  "std/image": image,
+  "std/core/_gpu_window": gpuWindow,
   "std/gpu": gpu,
   "std/_shader": shader,
   "std/core/_wasm": wasmModule,
@@ -303,5 +335,5 @@ export const stdFiles: Record<FileSet, Record<string, string>> = {
   linux: { ...linuxFiles, ...sharedFiles },
   macos: { ...macosFiles, ...sharedFiles },
   wasm: { ...wasmFiles, ...sharedFiles },
-  plugin: { ...pluginFiles, ...sharedFiles },
+  plugin: { ...wasmFiles, ...sharedFiles },
 };

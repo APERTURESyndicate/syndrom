@@ -32,7 +32,7 @@ const statements: Table = [
   ["do", "a loop without a condition is `loop`, with a condition it is `while`"],
   ["elseif elsif", "it is written `elif`"],
   ["puts echo println printf", '`print` prints: `print "{a}"`'],
-  ["yield async", "a task is written `job task f x`, and its answer is `await job`"],
+  ["async", "a task is written `job task f x`, and its answer is `await job`"],
   ["del delete free", "a value is freed by itself at the end of its block"],
   ["type typedef alias", "a type has no second name: your own type is a `struct` with one field"],
   ["global", "there are no global variables: pass the value as a parameter"],
@@ -45,8 +45,13 @@ const ofNumbers = "abs ceil clamp floor max min round".split(" ");
 
 export const isOfNumber = (name: string): boolean => ofNumbers.includes(name);
 
+// `text.words line`: what a text does by itself.
+const ofText = "count index_of is_digit is_letter is_lower is_upper lines lower pad_center pad_left pad_right repeat replace split trim trim_end trim_start upper words".split(" ");
+
+export const isOfText = (name: string): boolean => ofText.includes(name);
+
 // `x.sqrt`: what std/math does with a number.
-const ofMath = "atan2 cos exp fract hypot ln log pow sin sqrt tan trunc".split(" ");
+const ofMath = "atan2 cos exp fract hypot ln log sin tan trunc".split(" ");
 
 export const isOfMath = (name: string): boolean => ofMath.includes(name);
 
@@ -62,24 +67,30 @@ const outer = "package namespace module mod type typedef alias".split(" ");
 export const isOuter = (name: string): boolean => outer.includes(name);
 
 // Words that nobody takes for the name of a variable: a line with one of them would do nothing at all.
-const actions = "throw raise puts echo println printf yield del delete free import include require wait".split(" ");
+const actions = "throw raise puts echo println printf del delete free import include require wait".split(" ");
 
 export const isAction = (name: string): boolean => actions.includes(name);
 
 const functions: Table = [
   ["len length size count", "the length is `x.len`"],
-  ["input readline gets scanf", 'input from the keyboard: `name:input "Name: "`'],
+  ["raw_input readline gets scanf", 'input from the keyboard: `name input "Name: "`'],
   ["puts echo println printf", "`print` prints"],
   ["format sprintf", 'values go right into the string: "{x}"'],
   ["sum", "on a list it is a method: `xs.sum`"],
-  ["sorted", "a method sorts a list: `xs.sort`"],
-  ["reversed", "a method reverses a list: `xs.reverse`"],
+  ["sorted", "a method gives a sorted copy, `xs.sorted`, and `xs.sort` sorts the list itself"],
+  ["reversed", "a method gives a reversed copy, `xs.reversed`, and `xs.reverse` turns the list itself"],
+  ["from", "a generator gives out the values of another one in a loop: `for x in xs`, and below it `yield x`"],
   ["open", "`io.open` from std/io opens a file, `read_file` reads it whole"],
   ["panic", "`exit` stops the program, `fail` returns an error, `assert` checks a condition"],
   ["typeof type_of", "`synd check --var name file` shows the type"],
-  ["random randint", "a random number is `rand (1..6)`"],
-  ["sqrt pow exp log ln sin cos tan atan2 hypot", "this is a function of std/math: `math."],
-  ["floor ceil round", "on a number it is a method: `x."],
+  ["random", "a random number is `rand_float`, from 0 to 1, or `rand (1..6)`"],
+  ["randint randrange", "a random number is `rand (1..6)`"],
+  ["shuffle", "a method shuffles a list: `xs.shuffle`"],
+  ["choice", "a method takes one of a list: `xs.pick`"],
+  ["zip", "a method joins two lists into pairs: `xs zip ys`"],
+  ["exp log ln sin cos tan atan2 hypot", "this is a function of std/math: `math."],
+  ["pow", "a power is written `x pow y`"],
+  ["floor ceil round sqrt", "on a number it is a method: `x."],
   ["lambda", "a lambda is written `fn x(int) => x * 2`"],
   ["new", 'the type name creates a value: `hero Hero "Ann"`'],
 ];
@@ -106,14 +117,27 @@ const methods: Table = [
   ["strip trimmed", "trim"],
   ["lstrip trim_left", "trim_start"],
   ["rstrip trim_right", "trim_end"],
+  ["split_lines splitlines", "lines"],
+  ["rjust zfill pad_start", "pad_left"],
+  ["ljust pad_end", "pad_right"],
+  ["center", "pad_center"],
+  ["isdigit isnumeric isdecimal is_numeric is_number", "is_digit"],
+  ["isalpha is_alpha is_alphabetic", "is_letter"],
+  ["isupper is_uppercase", "is_upper"],
+  ["islower is_lowercase", "is_lower"],
+  ["title_case to_title", "title"],
   ["substring substr sub", "slice"],
   ["starts_with startswith has_prefix", "starts"],
   ["ends_with endswith has_suffix", "ends"],
-  ["index position find_index search", "index_of"],
+  ["index position find find_index search index_of", "index_of position"],
   ["delete erase discard remove", "del remove_at remove"],
   ["reduce inject", "fold"],
-  ["sorted", "sort"],
-  ["reversed", "reverse"],
+  ["choice sample random", "pick"],
+  ["mean avg", "average"],
+  ["chunk batched in_groups_of", "chunks"],
+  ["flat", "flatten"],
+  ["groupby", "group_by"],
+  ["counter tally count_by value_counts", "counts"],
   ["distinct dedup uniq", "unique"],
   ["head front", "first"],
   ["tail back", "last"],
@@ -125,6 +149,8 @@ const methods: Table = [
   ["where select", "filter"],
   ["pop_back", "pop"],
   ["pop_front shift dequeue", "remove_at"],
+  ["next try_next resume", "pull"],
+  ["collect to_array", "to_list"],
   ["setdefault set_default get_or_insert get_or_set or_insert compute_if_absent", "get_or_add"],
   ["copy dup cloned to_owned", "clone"],
   ["is_nil is_null", "is_none"],
@@ -150,9 +176,8 @@ const loops: Table = [
   ["each for_each", "a loop is written `for one in xs`"],
   ["step step_by", "a step goes with a range: `for i in 0..100 step 10`"],
   ["enumerate with_index", "a loop gives the number and the element: `for at, one in xs`"],
-  ["zip", "to walk two lists side by side, loop with a number: `for at, one in xs`, and inside it `ys.(at)`"],
   ["is equals", "a comparison is written `==`"],
-  ["add_days add_hours add_minutes add_seconds plus_days", "an interval is added to a moment: `day add 3600_s`"],
+  ["add_days add_hours add_minutes add_seconds plus_days", "an interval is added to a moment: `day add 2_d`, `day add 90_min`"],
   ["to_string to_str string str", 'to make a string from a value, put it in braces: "{x}"'],
 ];
 
@@ -165,7 +190,7 @@ const chains: Table = [["map and_then flat_map map_or map_or_else filter then", 
 export const methodAdvice = (name: string, kind: string): string | undefined =>
   find(loops, inSnake(name)) ?? (kind === "task" ? find(endings, inSnake(name)) : kind === "option" || kind === "result" ? find(chains, inSnake(name)) : undefined);
 
-const modules = "audio cli crypto db fs gpu i18n io json log math mem net plugin proc regex sync synx tar text time ui zip".split(" ");
+const modules = "audio cli crypto db fs gpu i18n image io json log math mem net plugin proc regex simd sync synx tar text time ui zip".split(" ");
 
 export const isLibrary = (name: string): boolean => modules.includes(name);
 
@@ -190,3 +215,10 @@ const homes: Table = [
 
 // Where in the library to look for what others keep in a module of this name.
 export const homeOf = (module: string): string | undefined => find(homes, module);
+
+// The packages of docs/packages.md: what people look for in the library and find in the registry.
+const ready = "semver csv ini toml markdown colors table fuzzy noise easing telegram discord ai mail".split(" ");
+
+// What to type to have it; nothing when there is no such package.
+export const readyAdvice = (name: string): string | undefined =>
+  ready.includes(name) ? `add the ready package with \`synd add @syndrom/${name}\` and open it with \`use pkg/${name}\`` : undefined;

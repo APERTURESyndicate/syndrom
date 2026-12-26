@@ -1,0 +1,112 @@
+// What `synd bench` runs a `bench` block by: its passes are counted in batches that are long enough for the clock.
+// The test program of a bench calls `_bench_begin`, the body, then the body again while `_bench_more` says so.
+
+// A batch that is shorter says little: the clock and the loop would be a part of it.
+_BATCH_NS:const 10000000
+_MOST_SAMPLES:const 50
+_ENOUGH_NS:const 1000000000
+_TOO_LONG_NS:const 5000000000
+
+struct _Bench
+	// The passes left in the batch, and how many it has.
+	left(int)
+	batch(int)
+	from(int)
+	// The time of the samples that are taken, and their number.
+	spent(int)
+	count(int)
+	// The time of a pass in every sample, in picoseconds.
+	times(ptr<int>)
+
+fn _bench_state -> ptr<_Bench>
+	ret _bit_cast<ptr<_Bench>, u64> (_load (_at _globals _BENCH))
+
+fn _bench_begin
+	made _new (_Bench 1 1 0 0 0 (_alloc<int> _MOST_SAMPLES))
+	_store (_at _globals _BENCH) (_bit_cast<u64, ptr<_Bench>> made)
+	one _ref_mut made
+	one.from = _os_now
+
+fn:inline _bench_more -> bool
+	one _ref_mut _bench_state
+	one.left -= 1
+	if one.left > 0
+		ret true
+	ret _bench_batch one:mut
+
+// What the last expression of a `bench` gives: its address is told to the whole program, so it has to be made.
+fn _bench_keep<T> value(T)
+	_atomic_store (_word _BENCH_SINK) (_bit_cast<int, ptr<T>> (_addr value))
+
+// A batch is over: it is a sample, or it was too short to be one.
+fn _bench_batch one(_Bench):mut -> bool
+	took (_os_now - one.from) max 0
+	if one.count == 0 and took < _BATCH_NS and one.batch < 1000000000000
+		by 2
+		if took < _BATCH_NS / 10
+			by = 10
+		one.batch *= by
+	else
+		ps (took * 1000 / one.batch) max 1
+		_store (_at one.times one.count) ps
+		one.count += 1
+		one.spent += took
+		isEnough one.count == _MOST_SAMPLES or (one.spent >= _ENOUGH_NS and one.count >= 10)
+		if isEnough or (one.spent >= _TOO_LONG_NS and one.count >= 3)
+			_bench_report one
+			ret false
+	one.left = one.batch
+	one.from = _os_now
+	ret true
+
+fn _bench_sort times(ptr<int>) count(int)
+	for at in 1..(count - 1)
+		value _load (_at times at)
+		place at
+		while place > 0 and (_load (_at times (place - 1))) > value
+			_store (_at times place) (_load (_at times (place - 1)))
+			place -= 1
+		_store (_at times place) value
+
+fn _bench_median times(ptr<int>) count(int) -> int
+	_bench_sort times count
+	ret ((_load (_at times ((count - 1) / 2))) + (_load (_at times (count / 2)))) / 2
+
+// The median of the samples, how far half of them lie from it, and the passes in a second. It goes to stderr after a
+// sign of its own, so that what the body prints does not get into it.
+fn _bench_report one(_Bench)
+	median _bench_median one.times one.count
+	for at in 0..(one.count - 1)
+		_store (_at one.times at) (((_load (_at one.times at)) - median).abs)
+	spread ((_bench_median one.times one.count) * 1000 + median / 2) / median
+	perSecond (1000000000000 + median / 2) / median
+	line "\u{1e}{_bench_time median}  \u{b1}{spread / 10}.{spread % 10}%  {_bench_grouped perSecond}/s\n"
+	_stderr_put line.data line.len
+
+// Three digits that count, in the unit that suits them: `0.25 ns`, `12.3 µs`, `480 ms`.
+fn _bench_time ps(int) -> str
+	scale 1000
+	name "ns"
+	if ps >= 1000000000000
+		scale = 1000000000000
+		name = "s"
+	elif ps >= 1000000000
+		scale = 1000000000
+		name = "ms"
+	elif ps >= 1000000
+		scale = 1000000
+		name = "\u{b5}s"
+	hundredths (ps * 100 + scale / 2) / scale
+	if hundredths < 1000
+		ret "{hundredths / 100}.{hundredths / 10 % 10}{hundredths % 10} {name}"
+	if hundredths < 10000
+		tenths (hundredths + 5) / 10
+		ret "{tenths / 10}.{tenths % 10} {name}"
+	ret "{(hundredths + 50) / 100} {name}"
+
+// `81 300`.
+fn _bench_grouped number(int) -> str
+	if number < 1000
+		ret "{number}"
+	rest number % 1000
+	ret "{_bench_grouped (number / 1000)} {rest / 100}{rest / 10 % 10}{rest % 10}"

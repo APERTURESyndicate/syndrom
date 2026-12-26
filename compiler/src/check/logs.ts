@@ -10,7 +10,7 @@ import { blockOf, failQuietly, readLocal } from "./cx.ts";
 
 const severities = ["debug", "info", "warn", "err"];
 // What the log has in place of a value marked `:secret`.
-const mask = "***";
+export const mask = "***";
 
 // The calls `log.info "…" user name ms 12`. Pairs after the message are the fields of the record; the module that
 // the call stands in goes with it.
@@ -82,7 +82,7 @@ export abstract class Logs extends Calls {
     this.rejectWrapped(place, `\`${name}\` needs the value itself`);
     this.expectValue(place, `\`${name}\``);
     if (!this.solver.has(place.type, "display")) {
-      fail("E2101", value.span, `\`${name}\`: type \`${showType(place.type)}\` does not implement the Display contract: mark it \`:debug\` or log its fields one by one`);
+      fail("E2101", value.span, `\`${name}\`: type \`${showType(place.type)}\` does not implement the Display contract: log its parts one by one`);
     }
     return { ...arg, hir: isSecret(hir) ? this.text(mask, value.span) : hir };
   }

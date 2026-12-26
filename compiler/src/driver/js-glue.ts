@@ -107,6 +107,8 @@ export interface Options {
   stdout?: (text: string) => void;
   stderr?: (text: string) => void;
   stdin?: string | ((size: number) => Uint8Array);
+  /** What the program sees as files; what it writes gets there as bytes. */
+  files?: Record<string, string | Uint8Array>;
   /** Functions for \`extern "c" "module"\`. */
   imports?: Record<string, Record<string, Function>>;
   bigint?: boolean;

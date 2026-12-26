@@ -1,21 +1,35 @@
 import type { Adt, Def, FieldDef, Variant } from "./defs.ts";
-import { isAdt, showLimit, showType, type Limit } from "./types.ts";
+import { hasPart, isAdt, showLimit, showType, type Limit, type Type } from "./types.ts";
 
-// The code of `:json`, `:synx` and `:debug`: text of Syndrom, which goes the usual way from there on. The names
+// The code of `:json` and `:synx` and what `print` shows of a type without a `Display`: text of Syndrom, which goes the usual way from there on. The names
 // `_It0` (the type), `_T0_1_2` (the type of a field) and `_D0_1_2` (its default) are put into the scope of the text.
 export type Derived = { text: string; scope: Map<string, Def> };
 
 const quote = (text: string): string =>
   `"${text.replace(/[\\"]/g, "\\$&").replace(/[{}]/g, "$&$&").replace(/\n/g, "\\n")}"`;
 
-type Asked = { hasZero: (field: FieldDef) => boolean; hasDisplay: (adt: Adt) => boolean; isRow: (adt: Adt) => boolean };
+type Asked = {
+  hasZero: (field: FieldDef) => boolean;
+  hasDisplay: (adt: Adt) => boolean;
+  isRow: (adt: Adt) => boolean;
+  // Whether the program has a function of this name for the type itself.
+  hasOwn: (adt: Adt, name: string) => boolean;
+  // How a value inside of another one is shown: a function has nothing to show.
+  wayOf: (type: Type) => "_show" | "fmt" | undefined;
+};
 
-export function derive(adts: Adt[], { hasZero, hasDisplay, isRow }: Asked): Derived {
+export function derive(adts: Adt[], { hasZero, hasDisplay, isRow, hasOwn, wayOf }: Asked): Derived {
   const scope = new Map<string, Def>();
-  const parts = adts.map((adt, at) => new Writer(adt, String(at), scope, hasZero).write(hasDisplay(adt), isRow(adt)));
+  const parts = adts.map((adt, at) => {
+    const own = enumFns.filter((name) => hasOwn(adt, name));
+    return new Writer(adt, String(at), scope, hasZero, wayOf).write(hasDisplay(adt), isRow(adt), own);
+  });
   for (const [at, adt] of adts.entries()) scope.set(`_It${at}`, { kind: "adt", adt, span: adt.span, isPub: false });
   return { text: parts.join("\n"), scope };
 }
+
+// What an enumeration of plain names can do without a line of code.
+const enumFns = ["values", "name", "from_str"];
 
 class Writer {
   private readonly lines: string[] = [];
@@ -28,19 +42,21 @@ class Writer {
     private readonly key: string,
     private readonly scope: Map<string, Def>,
     private readonly hasZero: (field: FieldDef) => boolean,
+    private readonly wayOf: Asked["wayOf"],
   ) {
     this.it = `_It${key}`;
     this.args = adt.params.length > 0 ? `<${adt.params.map((param) => param.name).join(", ")}>` : "";
   }
 
-  write(hasDisplay: boolean, isRow: boolean): string {
+  write(hasDisplay: boolean, isRow: boolean, own: string[]): string {
     const { markers } = this.adt;
     if (isRow || markers.has("json") || markers.has("synx")) this.data();
     for (const [marker, trait] of [["json", "_Json"], ["synx", "_Synx"]] as const) {
       if (markers.has(marker)) this.impl(trait, () => this.line("pass"));
     }
     // Its own Display is what the author wants to see.
-    if (markers.has("debug")) this.debug(hasDisplay);
+    this.show(hasDisplay);
+    this.names(own);
     return this.lines.join("\n");
   }
 
@@ -56,12 +72,33 @@ class Writer {
   }
 
   private bounded(trait: string): string {
+    const { params } = this.adt;
     const bound = trait === "Display" ? "_Show" : trait;
-    return this.adt.params.length > 0 ? `<${this.adt.params.map((param) => `${param.name}:${bound}`).join(", ")}>` : "";
+    // The `N` of `array<T, N>` is a number and not a type.
+    return params.length > 0 ? `<${params.map(({ name, role }) => (role === "type" ? `${name}:${bound}` : name)).join(", ")}>` : "";
   }
 
   private impl(trait: string, body: () => void): void {
     this.block(`impl${this.bounded(trait)} ${trait} for ${this.it}${this.args}`, body);
+    this.line("");
+  }
+
+  // `Color.values`, `color.name` and `Color.from_str "Red"`.
+  private names(own: string[]): void {
+    const { adt, it } = this;
+    const { variants } = adt;
+    if (adt.kind !== "enum" || adt.params.length > 0 || variants.some(({ fields }) => fields.length > 0)) return;
+    const [hasValues, hasName, hasFrom] = enumFns.map((name) => own.includes(name));
+    if (hasValues && hasName && hasFrom) return;
+    this.block(`impl ${it}`, () => {
+      if (!hasValues) this.block(`fn:pub values -> list<${it}>`, () => this.line(`ret [${variants.map(({ name }) => `${it}.${name}`).join(", ")}]`));
+      if (!hasName) this.block("fn:pub name self -> str", () => this.each((variant) => this.line(`ret ${quote(variant.name)}`)));
+      if (hasFrom) return;
+      this.block(`fn:pub:safe from_str text(str) -> ${it}`, () => {
+        for (const { name } of variants) this.block(`if text == ${quote(name)} or text == ${quote(`${adt.name}.${name}`)}`, () => this.line(`ret ${it}.${name}`));
+        this.line(`fail _wrong_name text ${quote(adt.name)} ${quote(variants.map(({ name }) => name).join(", "))}`);
+      });
+    });
     this.line("");
   }
 
@@ -229,8 +266,8 @@ class Writer {
     });
   }
 
-  // `Settings(theme: "dark", size: 14)`; a secret has only its name.
-  private debug(hasDisplay: boolean): void {
+  // `Settings(theme: "dark", size: 14, on_close: …)`; a secret has only its name.
+  private show(hasDisplay: boolean): void {
     this.impl("_Show", () => this.block("fn _show self:ref out(str):mut", () => this.line("self.fmt out:mut")));
     if (hasDisplay) return;
     this.impl("Display", () =>
@@ -241,11 +278,9 @@ class Writer {
           if (isEnum && places.length === 0) return this.line(`out add ${quote(title)}`);
           variant.fields.forEach((field, index) => {
             const start = `${index === 0 ? `${title}(` : ", "}${field.name}: `;
-            this.line(`out add ${quote(field.isSecret ? `${start}***` : start)}`);
-            if (field.isSecret) return;
-            const { type } = field;
-            const isPlain = type.kind === "adt" && !type.def.module.isStd && !type.def.markers.has("debug");
-            this.line(`${places[index]}.${isPlain ? "fmt" : "_show"} out:mut`);
+            const way = field.isSecret ? undefined : this.wayOf(field.type);
+            this.line(`out add ${quote(way ? start : `${start}${field.isSecret ? "***" : "…"}`)}`);
+            if (way) this.line(`${places[index]}.${way} out:mut`);
           });
           this.line(`out add ${quote(places.length === 0 ? `${title}()` : ")")}`);
         }),

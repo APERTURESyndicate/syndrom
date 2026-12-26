@@ -1,0 +1,289 @@
+// Letters for std/gpu: fontconfig finds the file of a font by its name, FreeType draws the letters one by one, std/gpu
+// puts them into lines. Structures of FreeType are read by the places of their fields on x86-64 (freetype.h).
+extern "c" "libfreetype"
+	fn FT_Init_FreeType to(ptr<ptr<u8>>) -> i32
+	fn FT_New_Face library(ptr<u8>) path(ptr<u8>) at(int) to(ptr<ptr<u8>>) -> i32
+	fn FT_Done_Face face(ptr<u8>) -> i32
+	fn FT_Set_Pixel_Sizes face(ptr<u8>) width(u32) height(u32) -> i32
+	fn FT_Get_Char_Index face(ptr<u8>) code(u64) -> u32
+	fn FT_Get_Advance face(ptr<u8>) glyph(u32) flags(i32) to(ptr<int>) -> i32
+	fn FT_Set_Transform face(ptr<u8>) turn(ptr<int>) shift(ptr<int>)
+	fn FT_Load_Glyph face(ptr<u8>) glyph(u32) flags(i32) -> i32
+	fn FT_Render_Glyph slot(ptr<u8>) mode(i32) -> i32
+	fn FT_Outline_EmboldenXY outline(ptr<u8>) x(int) y(int) -> i32
+
+extern "c" "libfontconfig"
+	fn FcInit -> i32
+	fn FcNameParse text(ptr<u8>) -> ptr<u8>
+	fn FcPatternCreate -> ptr<u8>
+	fn FcPatternDestroy pattern(ptr<u8>)
+	fn FcPatternAddString pattern(ptr<u8>) what(ptr<u8>) value(ptr<u8>) -> i32
+	fn FcPatternAddInteger pattern(ptr<u8>) what(ptr<u8>) value(i32) -> i32
+	fn FcPatternAddBool pattern(ptr<u8>) what(ptr<u8>) value(i32) -> i32
+	fn FcPatternAddCharSet pattern(ptr<u8>) what(ptr<u8>) value(ptr<u8>) -> i32
+	fn FcPatternGetString pattern(ptr<u8>) what(ptr<u8>) at(i32) to(ptr<ptr<u8>>) -> i32
+	fn FcPatternGetInteger pattern(ptr<u8>) what(ptr<u8>) at(i32) to(ptr<i32>) -> i32
+	fn FcPatternGetCharSet pattern(ptr<u8>) what(ptr<u8>) at(i32) to(ptr<ptr<u8>>) -> i32
+	fn FcCharSetCreate -> ptr<u8>
+	fn FcCharSetDestroy set(ptr<u8>)
+	fn FcCharSetAddChar set(ptr<u8>) code(u32) -> i32
+	fn FcCharSetHasChar set(ptr<u8>) code(u32) -> i32
+	fn FcConfigSubstitute settings(ptr<u8>) pattern(ptr<u8>) kind(i32) -> i32
+	fn FcDefaultSubstitute pattern(ptr<u8>)
+	fn FcFontMatch settings(ptr<u8>) pattern(ptr<u8>) result(ptr<i32>) -> ptr<u8>
+
+_OS_LIBFREETYPE:const "libfreetype.so.6"
+_OS_LIBFONTCONFIG:const "libfontconfig.so.1"
+
+// The font of the interface: what the person has chosen for texts without serifs. After the colon stands how bold it is.
+_OS_FONT:const "sans-serif"
+_OS_SEMIBOLD_FONT:const "sans-serif:semibold"
+
+// Sizes are counted in parts of the font: so many of them make its full height.
+_OS_FACE_UNITS:const 2048
+
+_FC_BOLD(i32):const 200
+_FC_SEMIBOLD(i32):const 180
+
+// A font of one name, straight or bold.
+struct:racy _OsFace
+	name(str)
+	isBold(bool)
+	// Null when there is no font at all.
+	face(ptr<u8>)
+	// The family has no bold letters, so the usual ones are made thicker.
+	isFat(bool)
+	// Of the font itself in its full height.
+	units(int)
+	size(int)
+	// Up from the line, down from it, and what is left empty between two lines.
+	ascent(int)
+	descent(int)
+	gap(int)
+
+struct _OsGlyph
+	width(int)
+	height(int)
+	// From the point where the letter begins on the line to the upper left corner of the picture.
+	left(int)
+	top(int)
+	// One byte of opacity for every pixel.
+	pixels(buf<u8>)
+
+impl Drop for _OsFace
+	fn drop self:mut
+		if !(_is_null self.face)
+			FT_Done_Face self.face
+
+// The library that draws; null without it. std/gpu belongs to one thread, and so does this.
+fn _ft_library -> ptr<u8>
+	place _word _GPU_LETTERS
+	known _load place
+	if known == 0
+		made(array<int, 1>)
+		if (_os_has_library _OS_LIBFREETYPE) and (_os_has_library _OS_LIBFONTCONFIG) and FcInit != 0
+			drop (FT_Init_FreeType (_ptr_cast<ptr<u8>, int> made._first))
+		known = _load made._first
+		if known == 0
+			known = -1
+		_store place known
+	if known == -1
+		ret _null<u8>
+	ret _bit_cast<ptr<u8>, int> known
+
+// Why there are no letters, when there are none.
+fn _os_face_lack face(_OsFace):ref -> option<Error>
+	if !(_is_null face.face)
+		ret none
+	if !(_os_has_library _OS_LIBFREETYPE)
+		ret some (Error.IO "text needs the FreeType library: {_OS_LIBFREETYPE}")
+	if !(_os_has_library _OS_LIBFONTCONFIG)
+		ret some (Error.IO "text needs the fontconfig library: {_OS_LIBFONTCONFIG}")
+	ret some (Error.IO "text: the system has no font for `{face.name}`")
+
+fn _fc_put_number pattern(ptr<u8>) what(str):ref value(i32)
+	name _os_path what
+	FcPatternAddInteger pattern name.items.data value
+
+fn _fc_put_choice pattern(ptr<u8>) what(str):ref value(i32)
+	name _os_path what
+	FcPatternAddBool pattern name.items.data value
+
+fn _fc_number pattern(ptr<u8>) what(str):ref usual(i32) -> i32
+	name _os_path what
+	to(array<i32, 1>)
+	if (FcPatternGetInteger pattern name.items.data 0 to._first) != 0
+		ret usual
+	ret _load to._first
+
+fn _fc_text pattern(ptr<u8>) what(str):ref at(int) -> str
+	name _os_path what
+	to(array<int, 1>)
+	if (FcPatternGetString pattern name.items.data (_to_i32 at) (_ptr_cast<ptr<u8>, int> to._first)) != 0
+		ret ""
+	ret _os_text (_bit_cast<ptr<u8>, int> (_load to._first))
+
+// The nearest font to this name, and to this letter when there is one; null when the system has none. Whoever asks lets
+// it go.
+fn _fc_find name(str):ref isBold(bool) code(int) -> ptr<u8>
+	text _os_path name
+	pattern _null<u8>
+	if name has ":"
+		pattern = FcNameParse text.items.data
+	else
+		pattern = FcPatternCreate
+		family _os_path "family"
+		FcPatternAddString pattern family.items.data text.items.data
+	if _is_null pattern
+		ret pattern
+	if isBold
+		_fc_put_number pattern "weight" _FC_BOLD
+	// Letters are drawn from their outlines, in one color.
+	_fc_put_choice pattern "scalable" 1
+	_fc_put_choice pattern "variable" 0
+	_fc_put_choice pattern "color" 0
+	if code > 0
+		set_ FcCharSetCreate
+		FcCharSetAddChar set_ (_to_u32 code)
+		wanted _os_path "charset"
+		FcPatternAddCharSet pattern wanted.items.data set_
+		FcCharSetDestroy set_
+	FcConfigSubstitute (_null<u8>) pattern 0
+	FcDefaultSubstitute pattern
+	result(array<i32, 1>)
+	found FcFontMatch (_null<u8>) pattern result._first
+	FcPatternDestroy pattern
+	ret found
+
+// Where a letter that a font does not have is looked for: fontconfig knows which font has it.
+fn _os_spare_fonts code(int) -> list<str>
+	names(list<str>) []
+	if _is_null _ft_library
+		ret names
+	found _fc_find _OS_FONT false code
+	if _is_null found
+		ret names
+	what _os_path "charset"
+	to(array<int, 1>)
+	if (FcPatternGetCharSet found what.items.data 0 (_ptr_cast<ptr<u8>, int> to._first)) == 0
+		if (FcCharSetHasChar (_bit_cast<ptr<u8>, int> (_load to._first)) (_to_u32 code)) != 0
+			names add (_fc_text found "family" 0)
+	FcPatternDestroy found
+	ret names
+
+fn _os_face_new name(str):ref isBold(bool) -> _OsFace
+	made _OsFace (name clone) isBold (_null<u8>) false 1 0 0 0 0
+	library _ft_library
+	if _is_null library
+		ret made
+	found _fc_find name isBold 0
+	if _is_null found
+		ret made
+	path _os_path (_fc_text found "file" 0)
+	// Its upper half says which of the ready shapes of a variable font it is.
+	at _cast<int, i32> (_fc_number found "index" 0)
+	made.isFat = isBold and (_fc_number found "weight" _FC_BOLD) < _FC_SEMIBOLD
+	FcPatternDestroy found
+	to(array<int, 1>)
+	if (FT_New_Face library path.items.data at (_ptr_cast<ptr<u8>, int> to._first)) != 0
+		ret made
+	made.face = _bit_cast<ptr<u8>, int> (_load to._first)
+	parts _ptr_cast<i16, u8> made.face
+	made.units = (_cast<int, i16> (_load (_at parts 68))) max 1
+	up _cast<int, i16> (_load (_at parts 69))
+	down _cast<int, i16> (_load (_at parts 70))
+	line _cast<int, i16> (_load (_at parts 71))
+	made.ascent = up * _OS_FACE_UNITS / made.units
+	made.descent = -down * _OS_FACE_UNITS / made.units
+	made.gap = ((line - up + down) max 0) * _OS_FACE_UNITS / made.units
+	ret made
+
+// Whether there is a font of this name: for any other the system finds a substitute.
+fn _os_face_exists name(str):ref -> bool
+	if name == "" or (_is_null _ft_library)
+		ret false
+	found _fc_find name false 0
+	if _is_null found
+		ret false
+	isThere false
+	// A family may have several names, in several languages.
+	at 0
+	while at < 32
+		one _fc_text found "family" at
+		if one == ""
+			break
+		if (one lower) == (name lower)
+			isThere = true
+		at += 1
+	FcPatternDestroy found
+	ret isThere
+
+fn _ft_empty -> _OsGlyph
+	ret _OsGlyph 0 0 0 0 (_buf_new<u8> 0)
+
+impl _OsFace
+	// The number of the letter in the font; below zero when it has none.
+	fn _find self:ref code(int) -> int
+		if _is_null self.face
+			ret 0
+		glyph _cast<int, u32> (FT_Get_Char_Index self.face (_cast<u64, int> code))
+		if glyph == 0
+			ret -1
+		ret glyph
+
+	fn _width self:ref glyph(int) -> int
+		if _is_null self.face
+			ret 0
+		to(array<int, 1>)
+		// In the units of the font.
+		if (FT_Get_Advance self.face (_to_u32 glyph) 1 to._first) != 0
+			ret 0
+		wide (_load to._first) * _OS_FACE_UNITS / self.units
+		if self.isFat
+			wide += _OS_FACE_UNITS / 24
+		ret wide
+
+	// `fine` is how many times wider the letter is drawn, `most` is what a full pixel becomes; rows of the picture take
+	// `row` bytes each or a little more.
+	fn _picture self:mut glyph(int) size(int) flags(i32) fine(int) most(int) row(int) -> _OsGlyph
+		if _is_null self.face
+			ret _ft_empty
+		if self.size != size
+			FT_Set_Pixel_Sizes self.face 0 (_to_u32 size)
+			self.size = size
+		turn(array<int, 4>)
+		_store turn._first (fine * 0x10000)
+		_store (_at turn._first 3) 0x10000
+		FT_Set_Transform self.face turn._first (_null<int>)
+		if (FT_Load_Glyph self.face (_to_u32 glyph) flags) != 0
+			ret _ft_empty
+		slot _load (_ptr_cast<ptr<u8>, u8> (_at self.face 152))
+		if self.isFat
+			thick size * 64 / 24
+			FT_Outline_EmboldenXY (_at slot 200) (thick * fine) thick
+		if (FT_Render_Glyph slot 0) != 0
+			ret _ft_empty
+		about _ptr_cast<i32, u8> slot
+		height _cast<int, i32> (_load (_at about 38))
+		width _cast<int, i32> (_load (_at about 39))
+		pitch _cast<int, i32> (_load (_at about 40))
+		from _load (_ptr_cast<ptr<u8>, u8> (_at slot 168))
+		if width == 0 or height == 0 or (_is_null from)
+			ret _ft_empty
+		line (width + row - 1) / row * row
+		pixels _buf_new<u8> (line * height)
+		_zero_mem pixels.items.data (line * height)
+		y 0
+		while y < height
+			x 0
+			while x < width
+				gray _cast<int, u8> (_load (_at from (y * pitch + x)))
+				_store (_at pixels.items.data (y * line + x)) (_cast<u8, int> ((gray * most + 127) / 255))
+				x += 1
+			y += 1
+		pixels.items.len = line * height
+		ret _OsGlyph width height (_cast<int, i32> (_load (_at about 48))) (_cast<int, i32> (_load (_at about 49))) pixels
+
+	// As the font has drawn it: nothing is fitted to the pixels, no pictures of letters are taken.
+	fn _draw self:mut glyph(int) size(int) -> _OsGlyph
+		ret self._picture glyph size 0x0A 1 255 1

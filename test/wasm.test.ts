@@ -50,10 +50,9 @@ beforeAll(() => {
 });
 afterAll(() => process.chdir(previousCwd));
 
-// Files, tasks, the network, processes: a page has none of them. Whatever is missing here must not get lost unseen.
-const withoutTests = new Set(["core `a file is written and read`"]);
+// Folders, tasks, the network, processes: a page has none of them. Whatever is missing here must not get lost unseen.
 const without = {
-  std: "audio db db-fake db-pool derive fs fs-tasks fs-watch gpu gpu-buffer gpu-errors gpu-loop gpu-shader http https i18n-locale io log net proc proc-tasks server server-trap synx ui ui-draw ui-edge ui-keys ui-look ui-text websocket zip",
+  std: "append-file audio db db-fake db-pool derive fs fs-tasks fs-watch gpu gpu-buffer gpu-errors gpu-loop gpu-shader http https i18n-locale io log net proc proc-tasks server server-trap synx ui ui-draw ui-edge ui-keys ui-look ui-text websocket zip",
 };
 
 test(
@@ -254,6 +253,39 @@ describe.skipIf(part !== 0 || only !== undefined)("fn:export", () => {
     expect(await buildExe(file, join(out, "only.wasm"), { release: false, system }).then(() => "", explain)).toMatch(/^\S+: error\[E2001\]: unknown type `char`[^\n]*$/);
   });
 
+  test("a page gives the program its files and gets what it writes", async () => {
+    const file = join(out, "files.synd");
+    writeFileSync(
+      file,
+      `struct:synx Save
+	coins(int) 0
+	name(str):required
+
+main
+	match load_synx<Save>:safe "save.synx"
+		ok save -> print "{save.name}: {save.coins}"
+		err why -> print why
+	write_file:safe "log.txt" "one\\n" or exit 1
+	append_file:safe "./log.txt" "two\\n" or exit 2
+	print (read_file:safe "log.txt" or "nothing").len (read_file:safe "data/../notes.txt" or "nothing")
+	match read_file:safe "none.txt"
+		ok text -> print text
+		err why -> print why
+`,
+    );
+    await buildExe(file, join(out, "files.wasm"), { release: false, system });
+    const { load } = await import(pathToFileURL(join(out, "files.js")).href);
+    const said: string[] = [];
+    const files: Record<string, string | Uint8Array> = { "save.synx": "name Ann\ncoins 7\n", "notes.txt": new TextEncoder().encode("notes") };
+    (await load({ files, stdout: (text: string) => void said.push(text) })).main();
+    expect(said.join("")).toBe("Ann: 7\n8 notes\nnone.txt: there is no such file\n");
+    expect(new TextDecoder().decode(files["log.txt"] as Uint8Array)).toBe("one\ntwo\n");
+    said.length = 0;
+    const program = await load({ stdout: (text: string) => void said.push(text) });
+    expect(() => program.main()).toThrow("exit 1");
+    expect(said.join("")).toBe("save.synx: there are no files in WebAssembly but those that the page gives: `load({ files })`\n");
+  });
+
   test("tasks and files on wasm are a clear refusal", async () => {
     const codeOf = (source: string): string => {
       const file = join(out, "wrong.synd");
@@ -283,7 +315,7 @@ test(
         const tests = await buildTests(`conformance/std/${name}.synd`, join(out, `${id}.wasm`), { release, system });
         const runs = await run(join(out, `${id}.js`), tests.map((_, at) => at));
         runs.forEach((said, at) => {
-          if (said.exit !== 0 && !withoutTests.has(`${name} \`${tests[at]?.title}\``)) wrong.push(`${id} \`${tests[at]?.title}\`: exit ${said.exit}\n${said.stdout.slice(-1000)}\n${said.stderr.slice(0, 1000)}`);
+          if (said.exit !== 0) wrong.push(`${id} \`${tests[at]?.title}\`: exit ${said.exit}\n${said.stdout.slice(-1000)}\n${said.stderr.slice(0, 1000)}`);
         });
       } catch (error) {
         if (isNotHere(error)) missing.add(name);

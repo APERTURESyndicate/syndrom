@@ -1,0 +1,609 @@
+// The interactive mode: `synd` with nothing after it in a console. A session is one program that grows. It is built and
+// run again for every line, with the earlier lines in silence. A line that reads or writes outside of the program is not
+// run again: what its variables came to hold is written down in its place.
+use std/fs
+use std/io
+use std/proc
+use std/repl as session_io
+use std/text
+use diag
+use frame
+use table
+use voice
+use check/analyze
+use driver/library as lib
+use driver/link
+use driver/load
+use driver/temp
+use driver/trouble
+use interp/purity
+use parts
+use sema/defs as d
+use sir/sir as mid
+
+FILE:const "synd-repl.synd"
+// What errors call the lines that have just been typed.
+TYPED:const "input.synd"
+ONLY_CALL:const "only a call can stand on its own line"
+
+// The same text as in compiler/src/driver/repl.ts.
+HELP:const "a line with an expression prints its value\na variable, fn, struct, enum, trait, impl and use are remembered\na block goes on at the `. ` prompt and ends with an empty line\na line that reads or writes outside of the program is done once: of its values numbers, bools, texts and lists of them are kept\n:clear forgets everything, :quit or Ctrl+D leaves, Ctrl+C drops what is typed"
+
+SCALARS:const ["int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "float", "f32", "f64", "bool", "str"]
+ITEM_WORDS:const ["use", "fn", "struct", "enum", "trait", "impl", "extern"]
+BLOCK_WORDS:const ["fn", "struct", "enum", "trait", "impl", "extern", "if", "while", "for", "loop", "match", "unsafe", "defer", "every", "server", "undo", "select", "profile"]
+
+struct Session
+	items(list<str>)
+	history(list<str>)
+	// The types of the variables by their names, in the order in which they have appeared.
+	names(list<str>)
+	types(map<str, str>)
+
+struct Program
+	text(str)
+	from(int)
+	till(int)
+
+struct Variable
+	name(str)
+	type(str)
+
+// What the whole session builds with.
+struct Tools
+	all(parts.Parts)
+	loader(load.Loader)
+	site(load.Site)
+	folder(str)
+
+fn new_session -> Session
+	items(list<str>) []
+	history(list<str>) []
+	names(list<str>) []
+	types(map<str, str>)
+	ret Session items history names types
+
+// The first word of a line: up to a space or a `:`.
+fn first_word line(str) -> str
+	word (line split " ").0 or ""
+	ret ((word split ":").0 or "") clone
+
+fn is_name sign(str) -> bool
+	ret (sign >= "a" and sign <= "z") or (sign >= "A" and sign <= "Z") or (sign >= "0" and sign <= "9") or sign == "_"
+
+// The line without its strings and comments.
+fn code_of line(str) -> str
+	made(list<str>) []
+	signs line.chars
+	at 0
+	while at < signs.len
+		sign signs get_clone at or ""
+		if sign == "\""
+			at += 1
+			while at < signs.len and (signs get_clone at) != (some "\"")
+				if (signs get_clone at) == (some "\\")
+					at += 1
+				at += 1
+			made add "\"\""
+		elif sign == "/" and (signs get_clone (at + 1)) == (some "/")
+			break
+		else
+			made add sign:own
+		at += 1
+	ret (made join "").trim_end
+
+// A block is what goes on in the lines below.
+fn goes_on line(str) -> bool
+	code code_of line
+	depth 0
+	for sign in code.chars
+		if sign == "(" or sign == "[" or sign == "{{"
+			depth += 1
+		elif sign == ")" or sign == "]" or sign == "}}"
+			depth -= 1
+	if depth > 0 or code ends "=>" or code has " match "
+		ret true
+	words code split " "
+	if words.len > 2 and (words get_clone (words.len - 2)) == (some "on_fail")
+		ret true
+	word first_word code
+	if !(BLOCK_WORDS has word)
+		ret false
+	ret !((word == "if" or word == "while" or word == "for" or word == "defer") and code has " -> ")
+
+// The items go first, then the earlier lines in silence, then those of this time, then what has to be told.
+fn program_of items(ref list<str>) history(ref list<str>) chunk(ref list<str>) notes(ref list<str>) -> Program
+	lines(list<str>) ["use std/repl as synd_repl"]
+	for line:ref in items
+		if line starts "use "
+			lines add (line clone)
+	for line:ref in items
+		if !(line starts "use ")
+			lines add (line clone)
+	lines add "synd_repl.mute true"
+	for line:ref in history
+		lines add (line clone)
+	lines add "synd_repl.mute false"
+	from lines.len + 1
+	for line:ref in chunk
+		lines add (line clone)
+	till lines.len
+	for line:ref in notes
+		lines add (line clone)
+	ret Program "{lines join "\n"}\n" from till
+
+fn check tools(Tools):mut program(ref Program) -> result<parts.Checked, trouble.Trouble>
+	tools.loader.opened set (load.key_of FILE) (program.text clone)
+	site tools.site clone
+	match load.load tools.loader:mut FILE site
+		ok all
+			why analyze.Purpose true false false true
+			ret tools.all.check all:own site.system why
+		err diags -> ret err (trouble.Trouble.Mistakes diags:own (tools.loader.files clone))
+
+// The errors of the typed lines, with the numbers that those lines have.
+fn report why(trouble.Trouble) program(ref Program) chunk(ref list<str>)
+	match why
+		trouble.Trouble.Mistakes diags files
+			named files clone
+			typed -1
+			for at, name:ref in named.names
+				if name == FILE
+					typed = at
+			copies named.names.len
+			named.names add TYPED
+			for one:ref in diags
+				shown one clone
+				if shown.span.file == typed and shown.span.line >= program.from and shown.span.line <= program.till
+					shown.span.file = copies
+					shown.span.line -= program.from - 1
+				// The other lines have no numbers that the one who types could know.
+				shown.message = without_line shown.message
+				under ""
+				if shown.span.file == copies
+					page frame.page_of TYPED chunk
+					under = frame.under page:mut shown.span TYPED
+				else
+					page frame.blank
+					under = frame.under page:mut shown.span (named.names get_clone shown.span.file or "")
+				voice.complain "{diag.render shown named}{under}"
+		trouble.Trouble.Refused message _ -> voice.complain "synd: {message}"
+		trouble.Trouble.Interrupted -> pass
+
+// Without ` on line 12`.
+fn without_line message(str) -> str
+	parts_ message split " on line "
+	if parts_.len < 2
+		ret message clone
+	made (parts_.0 or "") clone
+	for at in 1..(parts_.len - 1)
+		rest (table.at parts_ at) clone
+		while (rest byte 0 or 0) >= 48 and (rest byte 0 or 0) <= 57
+			rest = (rest cut 1 rest.bytes or "") clone
+		made add rest
+	ret made
+
+fn is_kept type(str) -> bool
+	ret (SCALARS has type) or !(item_of type).is_empty
+
+// The type of the items of a list that is kept; empty for any other type.
+fn item_of type(str) -> str
+	if !(type starts "list<") or !(type ends ">")
+		ret ""
+	item type cut 5 (type.bytes - 1) or ""
+	if SCALARS has item
+		ret item clone
+	ret ""
+
+// What the typed lines declare for those below them.
+fn declared checked(ref parts.Checked) from(int) till(int) chunk(list<str>):own -> list<Variable>
+	made(list<Variable>) []
+	file -1
+	for at, name:ref in checked.state.files.names
+		if name == FILE
+			file = at
+	match checked.start
+		some sir
+			for local:ref in sir.locals
+				line local.span.line
+				if local.span.file != file or line < from or line > till or local.stands.is_some
+					next
+				match local.name
+					some name
+						written chunk get_clone (line - from) or ""
+						if !(written starts "\t") and !(BLOCK_WORDS has (first_word written)) and !(name starts "_")
+							made add (Variable (name clone) (d.show checked.state.defs local.type))
+					none -> pass
+		none -> pass
+	ret made
+
+fn notes_of it(ref Variable) -> list<str>
+	name it.name clone
+	if SCALARS has it.type
+		ret ["synd_repl.note \"{name}\" \"{{{name}}}\""]
+	ret ["synd_repl.note \"{name}\" \"\"", "for synd_item in {name}", "\tsynd_repl.note \"+{name}\" \"{{synd_item}}\""]
+
+fn hex number(int) -> str
+	if number < 16
+		digits ("0123456789abcdef").chars
+		ret digits get_clone number or ""
+	ret "{hex (number / 16)}{hex (number % 16)}"
+
+fn is_number value(str) isFloat(bool) -> bool
+	if value == ""
+		ret false
+	allowed "0123456789-"
+	if isFloat
+		allowed = "0123456789-+.e"
+	for sign in value.chars
+		if !(allowed has sign)
+			ret false
+	ret true
+
+fn literal value(str) type(str) -> option<str>
+	if type == "str"
+		made(list<str>) ["\""]
+		for sign in value.chars
+			code sign byte 0 or 0
+			if sign == "\\" or sign == "\""
+				made add "\\{sign}"
+			elif sign == "{{" or sign == "}}"
+				made add "{sign}{sign}"
+			elif sign == "\n"
+				made add "\\n"
+			elif sign == "\t"
+				made add "\\t"
+			elif sign == "\r"
+				made add "\\r"
+			elif code < 32 or code == 127
+				made add "\\u{{{hex (code.to_int)}}}"
+			else
+				made add (sign clone)
+		made add "\""
+		ret some (made join "")
+	if type == "bool"
+		ret some (value clone)
+	if type starts "f"
+		if !(is_number value true)
+			ret none
+		if value has "." or value has "e"
+			ret some (value clone)
+		ret some "{value}.0"
+	ret some (value clone)
+
+struct Ran
+	isOk(bool)
+	// The names and the values that the program has noted.
+	notes(list<tuple<str, str>>)
+
+// Builds the program and runs it with the console of the session. What it has noted is taken out of its errors.
+fn run tools(Tools):mut checked(parts.Checked):mut program(ref Program) -> result<Ran, trouble.Trouble>
+	system tools.site.system clone
+	trouble.kept:pass (lib.fill_runtime:safe tools.loader.library system:mut)
+	output tools.all.emit:pass checked:mut system
+	exe fs.join [tools.folder clone, "session{system.exe}"]
+	link.link:pass tools.loader.library output exe (link.plain_options system false)
+	// Ctrl+C ends the program of the line, and the session goes on.
+	child trouble.kept:pass (session_io.start:safe exe)
+	done trouble.kept:pass (child.result:safe)
+	notes(list<tuple<str, str>>) []
+	said(list<str>) []
+	for at, piece:ref in done.err split "\u{1e}"
+		parts_ piece split "\u{1f}"
+		if at % 2 == 1 and parts_.len == 2
+			notes add ((parts_.0 or "") clone, (parts_.1 or "") clone)
+		else
+			said add (piece clone)
+	errors renumbered (said join "") program.from
+	if !errors.is_empty
+		io.print_err errors.trim_end
+	// Ctrl+C has ended only the program.
+	proc.outlive_break false
+	proc.outlive_break true
+	ret ok (Ran (done.code == 0) notes:own)
+
+// The places of a trap are those of the typed lines.
+fn renumbered errors(str) from(int) -> str
+	mark "{FILE}:"
+	parts_ errors split mark
+	made (parts_.0 or "") clone
+	for at in 1..(parts_.len - 1)
+		rest (table.at parts_ at) clone
+		number 0
+		while (rest byte 0 or 0) >= 48 and (rest byte 0 or 0) <= 57
+			number = number * 10 + (rest byte 0 or 0).to_int - 48
+			rest = (rest cut 1 rest.bytes or "") clone
+		made add "{TYPED}:{number - from + 1}{rest}"
+	ret made
+
+fn is_use_of code(str) name(str) -> bool
+	parts_ code split name
+	for i in 0..(parts_.len - 2)
+		before (parts_ get_clone i or "").chars
+		after (parts_ get_clone (i + 1) or "").chars
+		last (before get_clone (before.len - 1)) or " "
+		next_ (after get_clone 0) or " "
+		if !(is_name last) and last != "." and !(is_name next_)
+			ret true
+	ret false
+
+fn evaluate_item tools(Tools):mut session(Session):mut chunk(ref list<str>)
+	items(list<str>) []
+	isUse (chunk.0 or "") starts "use "
+	if isUse
+		for line:ref in chunk
+			items add (line clone)
+	for line:ref in session.items
+		items add (line clone)
+	if !isUse
+		for line:ref in chunk
+			items add (line clone)
+	nothing(list<str>) []
+	whole program_of items nothing nothing nothing
+	got(result<parts.Checked, trouble.Trouble>) check tools:mut whole
+	match got:own
+		ok _ -> session.items = items:own
+		err why
+			// The item stands among the others: its errors are counted from its first line.
+			first (chunk.0 or "") clone
+			from 0
+			for at, line:ref in whole.text split "\n"
+				if from == 0 and line == first
+					from = at + 1
+			program Program (whole.text clone) from (from + chunk.len - 1)
+			report why:own program chunk
+
+fn evaluate tools(Tools):mut session(Session):mut chunk(ref list<str>)
+	first (chunk.0 or "") clone
+	if ITEM_WORDS has (first_word first)
+		evaluate_item tools:mut session:mut chunk
+		ret
+	// An expression is a line that `print` takes.
+	tries(list<list<str>>) []
+	if chunk.len == 1
+		tries add ["print ({first})"]
+	tries add (chunk clone)
+	lines(list<str>) []
+	nothing(list<str>) []
+	program program_of session.items session.history chunk nothing
+	found(option<parts.Checked>) none
+	refused(option<trouble.Trouble>) none
+	refusedIn program_of session.items session.history chunk nothing
+	for at, tried:ref in tries
+		if found.is_some
+			break
+		lines = tried clone
+		program = program_of session.items session.history lines nothing
+		got(result<parts.Checked, trouble.Trouble>) check tools:mut program
+		match got:own
+			ok checked -> found = some checked:own
+			err why
+				isCallWanted false
+				match why
+					trouble.Trouble.Mistakes diags _
+						for one:ref in diags
+							if one.message has ONLY_CALL
+								isCallWanted = true
+					_ -> pass
+				if at == 0 or !isCallWanted
+					refused = some why:own
+					refusedIn = program_of session.items session.history lines nothing
+	match found:own
+		some checked
+			typed chunk clone
+			again Program (program.text clone) program.from program.till
+			finish tools:mut session:mut typed:own (lines clone) again:own checked:own
+		none
+			match refused:own
+				some why -> report why:own refusedIn chunk
+				none -> pass
+
+fn file_of checked(ref parts.Checked) -> int
+	for at, name:ref in checked.state.files.names
+		if name == FILE
+			ret at
+	ret -1
+
+fn remember session(Session):mut name(str) type(str)
+	if !(session.types has name)
+		session.names add (name clone)
+	session.types set (name clone) (type clone)
+
+fn finish tools(Tools):mut session(Session):mut chunk(list<str>):own lines(list<str>):own program(Program):own checked(parts.Checked):own
+	made declared checked program.from program.till (lines clone)
+	isOutside false
+	match checked.start
+		some sir
+			match purity.reaches_outside:safe checked.state:mut (sir clone) (file_of checked) program.from program.till
+				ok answer -> isOutside = answer
+				err _ -> isOutside = true
+		none -> pass
+	if !isOutside
+		match run tools:mut checked:mut program
+			ok ran
+				if ran.isOk
+					for line:ref in lines
+						session.history add (line clone)
+					for one:ref in made
+						remember session:mut one.name one.type
+			err why -> report why program chunk
+		ret
+	finish_outside tools:mut session:mut chunk lines made
+
+// What the line may have changed and what it has made: each has to be written down, or it is gone.
+fn finish_outside tools(Tools):mut session(Session):mut chunk(ref list<str>) lines(ref list<str>) made(ref list<Variable>)
+	code chunk join "\n"
+	touched(list<Variable>) []
+	for name:ref in session.names
+		if is_use_of code name
+			touched add (Variable (name clone) (session.types get_clone name or ""))
+	wanted(list<Variable>) []
+	notes(list<str>) []
+	candidates(list<Variable>) []
+	for one:ref in made
+		candidates add (Variable (one.name clone) (one.type clone))
+	for one:ref in touched
+		candidates add (Variable (one.name clone) (one.type clone))
+	for one:ref in candidates
+		if !(is_kept one.type)
+			next
+		more notes clone
+		for line:own in notes_of one
+			more add line:own
+		trial program_of session.items session.history lines more
+		got(result<parts.Checked, trouble.Trouble>) check tools:mut trial
+		// One that the line has given away cannot be read any more.
+		match got:own
+			ok _
+				notes = more:own
+				wanted add (Variable (one.name clone) (one.type clone))
+			err _ -> pass
+	program program_of session.items session.history lines notes
+	got(result<parts.Checked, trouble.Trouble>) check tools:mut program
+	match got:own
+		ok checked
+			whole checked
+			match run tools:mut whole:mut program
+				ok ran
+					if ran.isOk
+						write_down tools:mut session:mut ran made wanted touched
+				err why -> report why program chunk
+		err why -> report why program chunk
+
+fn write_down tools(Tools):mut session(Session):mut ran(ref Ran) made(ref list<Variable>) wanted(ref list<Variable>) touched(ref list<Variable>)
+	lost(list<str>) []
+	for one:ref in made
+		isWanted false
+		for other:ref in wanted
+			if other.name == one.name
+				isWanted = true
+		if !isWanted
+			lost add (one.name clone)
+	for one:ref in wanted
+		item item_of one.type
+		of one.name clone
+		if !item.is_empty
+			of = "+{one.name}"
+		type one.type clone
+		if !item.is_empty
+			type = item clone
+		parts_(list<str>) []
+		isBroken false
+		isNoted false
+		for pair:ref in ran.notes
+			noted, value pair clone
+			if noted == one.name or noted == "+{one.name}"
+				isNoted = true
+			if noted != of
+				next
+			match literal value type
+				some written -> parts_ add written:own
+				none -> isBroken = true
+		value(option<str>) none
+		if !isBroken and isNoted
+			if !item.is_empty
+				value = some "[{parts_ join ", "}]"
+			else
+				match parts_.0
+					some first -> value = some (first clone)
+					none -> pass
+		isNew false
+		for other:ref in made
+			if other.name == one.name
+				isNew = true
+		isWritten false
+		match value:own
+			some written
+				line "{one.name} = {written}"
+				if isNew
+					line = "{one.name}({one.type}) {written}"
+				added [line clone]
+				nothing(list<str>) []
+				trial program_of session.items session.history added nothing
+				got(result<parts.Checked, trouble.Trouble>) check tools:mut trial
+				match got:own
+					ok _
+						session.history add line:own
+						remember session:mut one.name one.type
+						isWritten = true
+					err _ -> pass
+			none -> pass
+		if !isWritten and isNew
+			lost add (one.name clone)
+	changed(list<str>) []
+	for one:ref in touched
+		if !(is_kept one.type)
+			changed add (one.name clone)
+	if !lost.is_empty
+		voice.say "not kept: {lost join ", "}. Of a line that reads or writes outside only numbers, bools, texts and lists of them are kept"
+	if !changed.is_empty
+		voice.say "what this line has changed in {changed join ", "} is not kept"
+
+enum Typed
+	Line text(str)
+	// Ctrl+C has dropped it.
+	Dropped
+	End
+
+fn read_typed prompt(str) -> Typed
+	io.write prompt
+	got(option<str>) io.read_line:safe
+		on_fail _
+			recover none
+	match got:own
+		// Ctrl+D comes from a console of Windows as a sign in the line.
+		some line
+			if line has "\u{4}"
+				ret Typed.End
+			ret Typed.Line line:own
+		none
+			sleep 50
+			if !proc.had_break
+				ret Typed.End
+			proc.outlive_break false
+			proc.outlive_break true
+			print ""
+			ret Typed.Dropped
+
+// The session, from the greeting to the last line.
+fn:pub run_session all(parts.Parts):own loader(load.Loader):own site(load.Site):own version(str) -> result<int, trouble.Trouble>
+	proc.outlive_break true
+	folder trouble.kept:pass (temp.new_folder:safe "syndrom-repl-")
+	tools Tools all:own loader:own site:own (folder.path clone)
+	session new_session
+	print "{version}, :help shows the commands"
+	loop
+		typed read_typed "> "
+		line ""
+		match typed:own
+			Typed.End -> break
+			Typed.Dropped -> next
+			Typed.Line said -> line = said:own
+		if line.trim.is_empty
+			next
+		if line starts ":"
+			command line.trim
+			if command == ":quit"
+				break
+			if command == ":help"
+				print (voice.clean_lines HELP)
+			elif command == ":clear"
+				session = new_session
+			else
+				voice.say "there is no command {command}; there are :help, :clear and :quit"
+			next
+		chunk [line.trim_end]
+		isDropped false
+		while goes_on line
+			match read_typed ". "
+				Typed.Line more
+					if more.trim.is_empty
+						break
+					chunk add more.trim_end
+				Typed.Dropped
+					isDropped = true
+					break
+				Typed.End -> break
+		if !isDropped
+			evaluate tools:mut session:mut chunk
+	ret ok 0

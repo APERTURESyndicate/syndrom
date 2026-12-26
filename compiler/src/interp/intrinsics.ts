@@ -8,12 +8,16 @@ import { convertNumber, fusedAdd, roundEven, roundFloat, wrapInt } from "./numbe
 export const outsideIntrinsics: ReadonlyMap<string, string> = new Map([
   ["_stdout_put", "printing to the screen"],
   ["_stdout_flush", "printing to the screen"],
+  ["_stdout_mute", "printing to the screen"],
   ["_stderr_put", "printing to the screen"],
   ["_exit", "exiting the program"],
   ["_quit", "exiting the program"],
   ["_abort", "exiting the program"],
   ["_globals", "the state of the program"],
   ["_words", "working with tasks"],
+  ["_gen_start", "a function with `yield`"],
+  ["_yield", "a function with `yield`"],
+  ["_gen_ask", "a function with `yield`"],
   ["_run", "working with tasks"],
   ["_begin", "working with tasks"],
   ["_ask_proc", "calling a C library"],
@@ -98,6 +102,13 @@ export function compileIntrinsic(c: FnCompiler, name: string, typeArgs: Type[], 
       const value = full(a(fp), b(fp));
       if (isQuestion) return value < low || value > high;
       return value < low ? low : value > high ? high : value;
+    });
+  }
+  if (name === "_abs" && type.kind === "int") {
+    const a = big(0);
+    return give((fp) => {
+      const value = a(fp);
+      return value < 0n ? wrapInt(-value, type) : value;
     });
   }
   const float = ofFloats[name];
@@ -237,7 +248,7 @@ export function compileIntrinsic(c: FnCompiler, name: string, typeArgs: Type[], 
       return give((fp) => {
         const [from, till, bytes] = [a(fp), b(fp), items(fp)];
         machine.spend(bytes >> 6);
-        return BigInt(Buffer.compare(memory.bytes.subarray(from, from + bytes), memory.bytes.subarray(till, till + bytes)));
+        return memory.compare(from, till, bytes);
       });
     }
     case "_load64": {

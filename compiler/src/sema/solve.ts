@@ -368,8 +368,10 @@ export class Solver {
   hasZero(type: Type): boolean {
     if (type.kind === "int" || type.kind === "float" || type.kind === "bool" || type.kind === "unit") return true;
     if (isOption(type) || isAdt(type, "str") || this.has(type, "default")) return true;
+    if (type.kind === "array") return this.has(type.item, "clone") && this.hasZero(type.item);
     if (type.kind !== "adt" || type.def.kind !== "struct" || type.def.module.isStd) return false;
-    return (type.def.variants[0]?.fields ?? []).every((field) => !field.isRequired && (field.default || this.hasZero(field.type)));
+    const subst = substOf(type.def.params, type.args);
+    return (type.def.variants[0]?.fields ?? []).every((field) => !field.isRequired && (field.default || this.hasZero(substitute(field.type, subst))));
   }
 
   // Whether other tasks may change a part of the value while a reference to it is in use.

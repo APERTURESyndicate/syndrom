@@ -1,7 +1,8 @@
 import type { Span } from "../diag.ts";
 import type { Adt, Trait } from "./defs.ts";
 
-export type TypeParam = { id: number; name: string; bounds: TraitRef[] };
+// `role` is told by the use: `list<T>` makes `T` a type and `array<int, N>` makes `N` a number (`sizes.ts`).
+export type TypeParam = { id: number; name: string; bounds: TraitRef[]; role?: "size" | "type" };
 export type TraitRef = { trait: Trait; args: Type[] };
 
 type Shape =

@@ -1,0 +1,251 @@
+// What lies on this computer: `synd packages`, `open` and `clean`, and the list of the projects that use it.
+use std/crypto
+use std/fs
+use std/io
+use std/proc
+use driver/project
+use driver/systems
+use packages/home
+use packages/opener
+use packages/spec
+use packages/version as ver
+use system as sys
+use voice
+
+// One path of a project on a line, next to the token.
+fn:safe list_file -> str
+	ret fs.join [home.folder:pass, "projects"]
+
+fn:safe listed -> list<str>
+	file list_file:pass
+	found(list<str>) []
+	if !(fs.exists:pass:safe file)
+		ret found
+	for line:ref in (read_file:pass:safe file) split "\n"
+		if !line.is_empty
+			found add (line clone)
+	ret found
+
+// A line is added at the end and nothing is written anew, so commands that run together lose nothing of each other.
+fn:pub remember_project root(str)
+	match add_project:safe root
+		ok _ -> pass
+		// The list only serves `synd packages`: a build must not fail over it.
+		err _ -> pass
+
+fn:safe add_project root(str)
+	path fs.real:pass:safe root
+	if (listed:pass) has path
+		ret
+	fs.mkdir:pass:safe (home.folder:pass)
+	file io.append:pass:safe (list_file:pass)
+	file.write_text:pass:safe "{path}\n"
+	file.close:pass:safe
+
+// The projects that are still there. Those that are gone leave the list.
+fn:safe known_projects -> list<str>
+	all listed:pass
+	there(list<str>) []
+	for path:ref in all.unique
+		if fs.exists:pass:safe (fs.join [path clone, project.MANIFEST])
+			there add (path clone)
+	if there.len != all.len
+		text ""
+		for path:ref in there
+			text add "{path}\n"
+		file list_file:pass
+		fresh "{file}.{crypto.random_hex:pass:safe 8}"
+		write_file:pass:safe fresh text
+		fs.move:pass:safe fresh file true
+	ret there
+
+// How many projects use every version, and the locks that cannot be read.
+struct Uses
+	counts(map<str, int>)
+	unread(list<str>)
+
+fn:safe read_uses -> Uses
+	found Uses
+	for root:ref in known_projects:pass
+		match project.read_lock:safe root
+			ok lock
+				for _, one:ref in lock.fixed
+					key "{one.name} {one.version}"
+					count found.counts get_clone key or 0
+					found.counts set key:own (count + 1)
+			err _ -> found.unread add "{fs.join [root clone, project.LOCK]} cannot be read, so it is not known what that project uses"
+	ret found
+
+// Links are not folders here, so nothing behind them is ever looked at.
+fn:safe folders_in folder(str) -> list<str>
+	names(list<str>) []
+	if !(fs.exists:pass:safe folder)
+		ret names
+	for path:ref in fs.list:pass:safe folder
+		if (fs.is_dir:pass:safe path) and !(fs.is_link:pass:safe path)
+			names add (fs.file_name path)
+	names sort
+	ret names
+
+fn:safe size_of folder(str) -> int
+	sum 0
+	for path:ref in fs.list:pass:safe folder
+		if fs.is_link:pass:safe path
+			next
+		if fs.is_dir:pass:safe path
+			sum += size_of:pass path
+		else
+			sum += fs.size:pass:safe path
+	ret sum
+
+struct Shelved
+	name(str)
+	version(ver.Version)
+	folder(str)
+	bytes(int)
+
+fn title_of one(Shelved) -> str
+	ret "{one.name} {one.version.text}"
+
+// Only what `synd` has put there counts: a folder of a version with its mark.
+fn:safe shelved -> list<Shelved>
+	root home.packages_folder:pass
+	all(list<Shelved>) []
+	for scope:ref in folders_in:pass root
+		for short:ref in folders_in:pass (fs.join [root clone, scope clone])
+			name "{scope}/{short}"
+			if !(spec.is_package_name name)
+				next
+			versions(list<Shelved>) []
+			for text:ref in folders_in:pass (fs.join [root clone, scope clone, short clone])
+				folder fs.join [root clone, scope clone, short clone, text clone]
+				mark fs.join [folder clone, home.MARK]
+				if !(fs.exists:pass:safe mark) or (fs.is_dir:pass:safe mark) or (fs.is_link:pass:safe mark)
+					next
+				match ver.parse text
+					some version
+						bytes size_of:pass folder
+						versions add (Shelved (name clone) version:own folder:own bytes)
+					none -> pass
+			versions sort_by (fn one(ref Shelved) => ver.key_of one.version)
+			all add versions:own
+	ret all
+
+fn tenths bytes(int) per(int) -> int
+	ret (bytes * 10 + per / 2) / per
+
+fn:pub show_size bytes(int) -> str
+	if bytes == 1
+		ret "1 byte"
+	if bytes < 1024
+		ret "{bytes} bytes"
+	amount tenths bytes 1024
+	sign "KB"
+	if amount >= 10240
+		amount = tenths bytes 1048576
+		sign = "MB"
+	ret "{amount / 10}.{amount % 10} {sign}"
+
+fn counted count(int) word(str) -> str
+	if count == 1
+		ret "1 {word}"
+	ret "{count} {word}s"
+
+fn sum_of all(list<Shelved>) -> int
+	sum 0
+	for one:ref in all
+		sum += one.bytes
+	ret sum
+
+fn:pub:safe list_packages
+	all shelved:pass
+	uses read_uses:pass
+	names(set<str>)
+	titleWidth 0
+	sizeWidth 0
+	for one:ref in all
+		names add (one.name clone)
+		titleWidth = titleWidth max (title_of one).len
+		sizeWidth = sizeWidth max (show_size one.bytes).len
+	voice.say "{home.packages_folder:pass}: {counted names.len "package"}, {show_size (sum_of all)}"
+	isUnused false
+	for one:ref in all
+		title title_of one
+		used "no project uses it"
+		match uses.counts get title
+			some count -> used = "used by {counted count "project"}"
+			none -> isUnused = true
+		voice.say "  {title.pad_right titleWidth}  {(show_size one.bytes).pad_left sizeWidth}  {used}"
+	for line:ref in uses.unread
+		voice.complain "synd: {line}"
+	if !all.is_empty
+		voice.say "synd packages open shows the folder"
+	if isUnused
+		voice.say "synd packages clean removes what no project uses"
+
+// The folder leaves its place in one step, so no build finds half of a package there.
+fn:safe take_away folder(str) -> bool
+	rooms home.rooms_folder:pass
+	fs.mkdir:pass:safe rooms
+	room fs.join [rooms:own, crypto.random_hex:pass:safe 8]
+	match fs.move:safe folder room
+		ok _ -> pass
+		err _ -> ret false
+	// What is left there, a later download sweeps away.
+	fs.remove_all:safe room or unit
+	name fs.parent folder
+	scope fs.parent name
+	for above:ref in [name:own, scope:own]
+		match fs.remove:safe above
+			ok _ -> pass
+			err _ -> break
+	ret true
+
+// Whether everything that no project uses is gone.
+fn:pub:safe clean_packages isDryRun(bool) -> bool
+	all shelved:pass
+	uses read_uses:pass
+	match uses.unread.0
+		some first -> fail voice.wrong "{first}: correct or remove the file; nothing has been removed"
+		none -> pass
+	unused 0
+	count 0
+	bytes 0
+	for one:ref in all
+		title title_of one
+		if uses.counts has title
+			next
+		unused += 1
+		if !isDryRun and !(take_away:pass one.folder)
+			voice.complain "synd: cannot remove {title}: something holds its folder"
+			next
+		count += 1
+		bytes += one.bytes
+		did "removed"
+		if isDryRun
+			did = "would remove"
+		voice.say "{did} {title}, {show_size one.bytes}"
+	if unused == 0
+		voice.say "nothing to remove"
+	elif isDryRun
+		voice.say "{counted count "version"}, {show_size bytes} would be freed; this was a dry run"
+	else
+		voice.say "{counted count "version"} removed, {show_size bytes} freed"
+	ret count == unused
+
+fn:safe run_tool command(list<str>) -> int
+	child proc.attach:pass:safe (command.0 or "") (command skip 1)
+	ret child.wait:pass:safe
+
+fn:pub:safe open_packages
+	folder home.packages_folder:pass
+	fs.mkdir:pass:safe folder
+	voice.say folder
+	command opener.command_of systems.host.name folder (env "SystemRoot" or "C:\\Windows")
+	match run_tool:safe command
+		ok code
+			// Explorer ends with 1 when all is well.
+			if code == 0 or (code > 0 and systems.host.family == sys.Family.Windows)
+				ret
+		err _ -> pass
+	fail voice.wrong "cannot open the folder with {command.0 or ""}: open it yourself"

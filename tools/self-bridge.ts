@@ -5,7 +5,7 @@ import { DiagError, type Diag } from "../compiler/src/diag.ts";
 import { docPage } from "../compiler/src/doc/html.ts";
 import { documentFile, documentLibrary, documentProgram, documentStd } from "../compiler/src/doc/library.ts";
 import { showDoc, showModules } from "../compiler/src/doc/text.ts";
-import { checkProgram, compileHot, compileProfiled, compileProgram, compileTests } from "../compiler/src/driver/compile.ts";
+import { checkProgram, compileHot, compileProfiled, compileProgram, emitTests } from "../compiler/src/driver/compile.ts";
 import { inspect } from "../compiler/src/driver/inspect.ts";
 import type { Site } from "../compiler/src/driver/load.ts";
 import { findProjectRoot, readProject } from "../compiler/src/driver/project.ts";
@@ -21,7 +21,7 @@ type Request = { what: string; file: string; system: string; purpose: string; na
 
 const request = JSON.parse(await Bun.stdin.text()) as Request;
 const { what, file, name, source } = request;
-const [isTest, isProfiled, isHot] = request.purpose.split(" ").map((word) => word === "true");
+const [isTest, isProfiled, isHot, isTraced = false, isDebug = false] = request.purpose.split(" ").map((word) => word === "true");
 
 function siteOf(path: string): Site {
   const root = findProjectRoot(dirname(path));
@@ -35,17 +35,21 @@ const shapeOf = ({ code, message, span }: Diag): object => ({ code, message, fil
 function answer(): object {
   switch (what) {
     case "check": {
-      const { tests, warnings, program } = checkProgram(file, { ...siteOf(file), isTest, isProfiled, isHot });
+      const { tests, warnings, program } = checkProgram(file, { ...siteOf(file), isTest, isProfiled, isHot, isTraced, isDebug });
       return {
         warnings: warnings.map(shapeOf),
-        tests: tests.map(({ title, isIsolated, isTried, span }, at) => ({ title, isIsolated, isTried, file: span.file, line: span.line, at })),
+        tests: tests.map(({ title, isIsolated, isTried, isBench, span }, at) => ({ title, isIsolated, isTried, isBench, file: span.file, line: span.line, at })),
         places: program.profilePlaces.map(({ name, isFn, span }) => ({ name, isFn, file: span.file, line: span.line })),
       };
     }
     case "program":
-      return { output: shapeOfOutput(isProfiled ? compileProfiled(file, undefined, siteOf(file)).output : compileProgram(file, undefined, siteOf(file))) };
-    case "tests":
-      return { output: shapeOfOutput(compileTests(file, siteOf(file)).output) };
+      return { output: shapeOfOutput(isProfiled ? compileProfiled(file, undefined, siteOf(file)).output : compileProgram(file, undefined, { ...siteOf(file), isTraced, isDebug })) };
+    case "tests": {
+      const site = siteOf(file);
+      const checked = checkProgram(file, { ...site, isTest: true, isTraced, isDebug });
+      const isAsked = (_: unknown, at: number): boolean => request.line === null || request.line === at;
+      return { output: shapeOfOutput(emitTests({ ...checked, tests: checked.tests.filter(isAsked), testSirs: checked.testSirs.filter(isAsked) }, site)) };
+    }
     case "hot": {
       const { program, module, shapes, shared } = compileHot(file, undefined, siteOf(file));
       return { build: { program: shapeOfOutput(program), module: shapeOfOutput(module), shapes: Object.fromEntries(shapes), shared_: shared } };

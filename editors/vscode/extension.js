@@ -1,9 +1,12 @@
 // Joins the editor to `synd lsp`: a small client of the protocol, without any packages.
 "use strict";
 const { spawn } = require("node:child_process");
+const { dirname } = require("node:path");
 const vscode = require("vscode");
+const { Debugging } = require("./debugging.js");
 
 const LANGUAGE = "syndrom";
+const DOWNLOAD = "https://syndrom.aperturesyndicate.com/versions/";
 // A server that keeps ending is not started again and again.
 const RESTARTS = 4;
 const RESTART_WINDOW_MS = 180_000;
@@ -165,6 +168,74 @@ function toWorkspaceEdit({ changes }) {
   return made;
 }
 
+function toAction({ title, kind, edit }) {
+  const made = new vscode.CodeAction(title, vscode.CodeActionKind.QuickFix.append(kind.replace(/^quickfix\.?/, "")));
+  made.edit = toWorkspaceEdit(edit);
+  return made;
+}
+
+function toHint({ position, label, kind }) {
+  return new vscode.InlayHint(new vscode.Position(position.line, position.character), label, kind);
+}
+
+const toLens = ({ range, command }) => new vscode.CodeLens(toRange(range), command);
+
+// ---- Running ----
+
+// A task in a terminal of the editor. The arguments go to the program as they are, so no shell reads them.
+async function runInTerminal(name, args, document) {
+  if (document.isDirty && !(await document.save())) return;
+  const scope = vscode.workspace.getWorkspaceFolder(document.uri);
+  const task = new vscode.Task(
+    { type: LANGUAGE, args },
+    scope ?? vscode.TaskScope.Workspace,
+    name,
+    "Syndrom",
+    new vscode.ProcessExecution(client.path, args, { cwd: dirname(document.uri.fsPath) }),
+    [],
+  );
+  task.presentationOptions = { clear: true, focus: true };
+  await vscode.tasks.executeTask(task);
+}
+
+// A command from a lens names its file, one from a menu or a key means the file that is in front.
+async function documentFor(address) {
+  if (!vscode.workspace.isTrusted) return undefined;
+  const document = typeof address === "string" ? await vscode.workspace.openTextDocument(vscode.Uri.parse(address)) : vscode.window.activeTextEditor?.document;
+  if (document?.languageId === LANGUAGE && document.uri.scheme === "file") return document;
+  void vscode.window.showInformationMessage("Syndrom: open a saved .synd file first.");
+  return undefined;
+}
+
+async function run(address) {
+  const document = await documentFor(address);
+  if (document) await runInTerminal("run", ["run", document.uri.fsPath], document);
+}
+
+// Without a name every test of the file and of what it uses is run.
+async function test(address, title) {
+  const document = await documentFor(address);
+  if (!document) return;
+  const args = ["test", document.uri.fsPath];
+  if (typeof title === "string") args.push("--filter", title);
+  await runInTerminal("test", args, document);
+}
+
+async function debug(address) {
+  const document = await documentFor(address);
+  if (document && (!document.isDirty || (await document.save()))) await debugging.start(document);
+}
+
+async function debugTest(address, title) {
+  const document = await documentFor(address);
+  if (document && (!document.isDirty || (await document.save()))) await debugging.start(document, { test: title });
+}
+
+async function fix(address) {
+  const document = await documentFor(address);
+  if (document) await runInTerminal("fix", ["fix", document.uri.fsPath], document);
+}
+
 // ---- The server and what the editor asks it ----
 
 class Client {
@@ -173,6 +244,8 @@ class Client {
     this.diagnostics = vscode.languages.createDiagnosticCollection(LANGUAGE);
     this.connection = undefined;
     this.features = [];
+    // Tells the editor to ask for the types again.
+    this.hintsChanged = new vscode.EventEmitter();
     this.starts = [];
     this.isStopped = false;
   }
@@ -238,22 +311,22 @@ class Client {
     this.forget();
     if (error) {
       this.log(`${path}: ${error.message}`);
-      this.complain(`Syndrom: \`${path}\` does not start. Set the path to the built compiler in the syndrom.path setting.`, "Settings", () =>
-        vscode.commands.executeCommand("workbench.action.openSettings", "syndrom.path"),
-      );
+      // An editor that was open during the installation still has the old PATH.
+      this.complain(`Syndrom: \`${path}\` does not start. Install Syndrom and open the editor again, or set the path to the compiler in syndrom.path.`, {
+        Download: () => vscode.env.openExternal(vscode.Uri.parse(DOWNLOAD)),
+        Settings: () => vscode.commands.executeCommand("workbench.action.openSettings", "syndrom.path"),
+      });
       return;
     }
     this.log(`the server has exited, code ${code}`);
     const recent = this.starts.filter((time) => Date.now() - time < RESTART_WINDOW_MS);
     this.starts = recent;
     if (recent.length < RESTARTS) void this.start();
-    else this.complain("Syndrom: the server keeps exiting. Details are in Output → Syndrom.", "Restart", () => this.restart());
+    else this.complain("Syndrom: the server keeps exiting. Details are in Output → Syndrom.", { Restart: () => this.restart() });
   }
 
-  complain(text, button, act) {
-    void vscode.window.showErrorMessage(text, button).then((chosen) => {
-      if (chosen === button) void act();
-    });
+  complain(text, buttons) {
+    void vscode.window.showErrorMessage(text, ...Object.keys(buttons)).then((chosen) => void buttons[chosen]?.());
   }
 
   hear(method, params) {
@@ -348,6 +421,21 @@ class Client {
         provideDocumentFormattingEdits: (document, format, token) =>
           this.ask("formatting", { textDocument: nameOf(document), options: options(format) }, token, list(toEdit)),
       }),
+      languages.registerCodeActionsProvider(
+        LANGUAGE,
+        { provideCodeActions: (document, range, context, token) => this.ask("codeAction", { textDocument: nameOf(document), range: fromRange(range), context: { diagnostics: [] } }, token, list(toAction)) },
+        { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] },
+      ),
+      languages.registerInlayHintsProvider(LANGUAGE, {
+        onDidChangeInlayHints: this.hintsChanged.event,
+        provideInlayHints: (document, range, token) =>
+          vscode.workspace.getConfiguration(LANGUAGE).get("inlayHints") === false
+            ? []
+            : this.ask("inlayHint", { textDocument: nameOf(document), range: fromRange(range) }, token, list(toHint)),
+      }),
+      languages.registerCodeLensProvider(LANGUAGE, {
+        provideCodeLenses: (document, token) => this.ask("codeLens", { textDocument: nameOf(document) }, token, list(toLens)),
+      }),
     );
     const { legend } = capabilities.semanticTokensProvider ?? {};
     if (!legend) return;
@@ -365,10 +453,12 @@ class Client {
 }
 
 let client;
+let debugging;
 
 async function activate(context) {
   const output = vscode.window.createOutputChannel("Syndrom");
   client = new Client(output);
+  debugging = new Debugging(output, () => client.path);
   const { workspace } = vscode;
   const watcher = workspace.createFileSystemWatcher("**/*.{synd,synx}");
   context.subscriptions.push(
@@ -383,12 +473,20 @@ async function activate(context) {
     workspace.onDidCloseTextDocument((document) => client.closed(document)),
     workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration("syndrom.path")) void client.restart();
+      if (event.affectsConfiguration("syndrom.inlayHints")) client.hintsChanged.fire();
     }),
+    client.hintsChanged,
+    vscode.commands.registerCommand("syndrom.run", run),
+    vscode.commands.registerCommand("syndrom.test", test),
+    vscode.commands.registerCommand("syndrom.debug", debug),
+    vscode.commands.registerCommand("syndrom.debugTest", debugTest),
+    ...debugging.register(),
+    vscode.commands.registerCommand("syndrom.fix", fix),
     vscode.commands.registerCommand("syndrom.restart", () => client.restart()),
   );
   await client.start();
 }
 
-const deactivate = () => client?.stop();
+const deactivate = () => Promise.all([client?.stop(), debugging?.dispose()]);
 
 module.exports = { activate, deactivate };

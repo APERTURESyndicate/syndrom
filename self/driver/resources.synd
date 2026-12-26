@@ -1,0 +1,226 @@
+// The icon and the version of a program for Windows: a `.res` file that the linker turns into the resources of the exe.
+use std/fs
+use std/io
+use std/text
+use voice
+use driver/project
+
+RT_ICON(int):const 3
+RT_GROUP_ICON(int):const 14
+RT_VERSION(int):const 16
+// English of the United States, and Unicode for the strings.
+LANGUAGE(int):const 1033
+CODE_PAGE(int):const 1200
+MOST_SIDE(int):const 256
+
+struct Image
+	width(int)
+	height(int)
+	colors(int)
+	planes(int)
+	bits(int)
+	data(list<u8>)
+
+fn byte_of value(int) -> u8
+	ret ((value % 256).to_u8 or 0)
+
+fn u16 out(list<u8>):mut value(int)
+	out add (byte_of value)
+	out add (byte_of (value / 256))
+
+fn u32 out(list<u8>):mut value(int)
+	u16 out:mut (value % 65536)
+	u16 out:mut (value / 65536)
+
+// UTF-16 with the zero at the end.
+fn wide out(list<u8>):mut value(str):ref
+	for sign in value
+		code sign.code 0 or 0
+		if code < 65536
+			u16 out:mut code
+		else
+			u16 out:mut (55296 + (code - 65536) / 1024)
+			u16 out:mut (56320 + (code - 65536) % 1024)
+	u16 out:mut 0
+
+fn wide_len value(str):ref -> int
+	units 1
+	for sign in value
+		units += 1
+		if (sign.code 0 or 0) >= 65536
+			units += 1
+	ret units
+
+fn pad out(list<u8>):mut
+	while out.len % 4 != 0
+		out add 0
+
+fn append out(list<u8>):mut more(list<u8>):ref
+	for byte in more
+		out add byte
+
+fn resource out(list<u8>):mut kind(int) name(int) data(list<u8>):ref
+	u32 out:mut data.len
+	u32 out:mut 32
+	for id in [kind, name]
+		u16 out:mut 65535
+		u16 out:mut id
+	u32 out:mut 0
+	u16 out:mut 4144
+	u16 out:mut LANGUAGE
+	u32 out:mut 0
+	u32 out:mut 0
+	append out:mut data
+	pad out:mut
+
+// A number of the file, the low byte first; with `isBig` the high one, as PNG writes.
+fn number data(buf<u8>):ref from(int) size(int) isBig(bool) -> int
+	value 0
+	for at in 0..(size - 1)
+		place from + size - 1 - at
+		if isBig
+			place = from + at
+		value = value * 256 + ((data.get place or 0).to_int or 0)
+	ret value
+
+fn bytes_of data(buf<u8>):ref from(int) size(int) -> list<u8>
+	out(list<u8>) []
+	for at in from..(from + size - 1)
+		out add (data.get at or 0)
+	ret out
+
+// The images of an `.ico` file; none when the file is broken.
+fn ico_images file(buf<u8>):ref -> list<Image>
+	images(list<Image>) []
+	if file.len < 6 or (number file 0 2 false) != 0 or (number file 2 2 false) != 1
+		ret []
+	count number file 4 2 false
+	if file.len < 6 + count * 16
+		ret []
+	for at in 0..(count - 1)
+		entry 6 + at * 16
+		size number file (entry + 8) 4 false
+		from number file (entry + 12) 4 false
+		if from + size > file.len or size == 0
+			ret []
+		images add (Image (number file entry 1 false) (number file (entry + 1) 1 false) (number file (entry + 2) 1 false) (number file (entry + 4) 2 false) (number file (entry + 6) 2 false) (bytes_of file from size))
+	ret images
+
+// An icon may hold a PNG as it is; the side 256 is written as 0.
+fn:safe icon_images path(str) shown(str) -> list<Image>
+	wrong "project.synx: build.icon: "
+	if !(fs.exists:pass:safe path) or (fs.is_dir:pass:safe path)
+		fail voice.wrong "{wrong}there is no file {shown}"
+	opened io.open:pass path
+	file opened.read_all:pass
+	isPng file.len >= 33
+	signature [137, 80, 78, 71, 13, 10, 26, 10]
+	for at, byte in signature
+		if ((file.get at or 0).to_int or 0) != byte
+			isPng = false
+	if isPng
+		width number file 16 4 true
+		height number file 20 4 true
+		if width < 1 or height < 1 or width > MOST_SIDE or height > MOST_SIDE
+			fail voice.wrong "{wrong}a PNG of at most {MOST_SIDE} by {MOST_SIDE} pixels, this one is {width} by {height}"
+		ret [(Image (width % MOST_SIDE) (height % MOST_SIDE) 0 1 32 (bytes_of file 0 file.len))]
+	images ico_images file
+	if images.is_empty
+		fail voice.wrong "{wrong}{shown} is not a .ico or a .png file"
+	ret images
+
+// One block of the version: its length, the length of its value, whether that is text, its name, the value, the blocks
+// inside of it.
+fn block key(str) value(list<u8>):ref valueLen(int) isText(bool) children(list<list<u8>>):ref -> list<u8>
+	out(list<u8>) []
+	u16 out:mut 0
+	u16 out:mut valueLen
+	kind 0
+	if isText
+		kind = 1
+	u16 out:mut kind
+	wide out:mut key
+	pad out:mut
+	append out:mut value
+	for child:ref in children
+		pad out:mut
+		append out:mut child
+	out.set_at:safe 0 (byte_of out.len) or unit
+	out.set_at:safe 1 (byte_of (out.len / 256)) or unit
+	ret out
+
+fn version_info numbers(list<int>):ref strings(list<tuple<str, str>>):ref -> list<u8>
+	high (numbers.0 or 0) * 65536 + (numbers.1 or 0)
+	low (numbers.2 or 0) * 65536
+	// Signature, structure version, file and product version, flags, system (NT), type (application).
+	fixed(list<u8>) []
+	for value in [4277077181, 65536, high, low, high, low, 63, 0, 262148, 1, 0, 0, 0]
+		u32 fixed:mut value
+	entries(list<list<u8>>) []
+	for said:ref in strings
+		data(list<u8>) []
+		wide data:mut said.1
+		entries add (block (said.0 clone) data (wide_len said.1) true [])
+	table block "040904B0" [] 0 true entries
+	pair(list<u8>) []
+	u16 pair:mut LANGUAGE
+	u16 pair:mut CODE_PAGE
+	translation block "Translation" pair 4 false []
+	ret block "VS_VERSION_INFO" fixed fixed.len false [(block "StringFileInfo" [] 0 true [table]), (block "VarFileInfo" [] 0 true [translation])]
+
+// `file` is the name of the program that is built.
+fn:pub:safe windows_resources found(project.Project):ref file(str) -> list<u8>
+	stamp(ref project.Stamp) found.stamp
+	numbers(list<int>) []
+	core ((found.version split "+").0 or "") split "-"
+	for part:ref in (core.0 or "") split "."
+		value part.to_int or 65536
+		if value > 65535 and numbers.len < 4
+			fail voice.wrong "project.synx: project.version: Windows holds numbers up to 65535 in a version, not `{found.version}`"
+		numbers add value
+
+	shown (stamp.title clone) or (found.name clone)
+	strings(list<tuple<str, str>>) [
+		("FileDescription", shown clone),
+		("FileVersion", found.version clone),
+		("InternalName", found.name clone),
+		("OriginalFilename", file clone),
+		("ProductName", shown clone),
+		("ProductVersion", found.version clone),
+	]
+	match stamp.company
+		some company -> strings add ("CompanyName", company clone)
+		none -> pass
+	match stamp.copyright
+		some copyright -> strings add ("LegalCopyright", copyright clone)
+		none -> pass
+
+	// A `.res` file begins with an empty resource.
+	out(list<u8>) []
+	u32 out:mut 0
+	u32 out:mut 32
+	for id in [65535, 0, 65535, 0]
+		u16 out:mut id
+	for _ in 1..16
+		out add 0
+	match stamp.icon
+		some icon
+			images icon_images:pass (fs.tidy (fs.join [found.root clone, icon clone])) (icon clone)
+			group(list<u8>) []
+			u16 group:mut 0
+			u16 group:mut 1
+			u16 group:mut images.len
+			for at, image:ref in images
+				resource out:mut RT_ICON (at + 1) image.data
+				group add (byte_of image.width)
+				group add (byte_of image.height)
+				group add (byte_of image.colors)
+				group add 0
+				u16 group:mut image.planes
+				u16 group:mut image.bits
+				u32 group:mut image.data.len
+				u16 group:mut (at + 1)
+			resource out:mut RT_GROUP_ICON 1 group
+		none -> pass
+	resource out:mut RT_VERSION 1 (version_info numbers strings)
+	ret out

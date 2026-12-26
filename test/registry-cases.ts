@@ -1,10 +1,11 @@
 // What the commands of packages do, told once for both compilers: test/registry.test.ts runs it with the one that
 // `test/synd.ts` names, test/self-registry.test.ts with both and compares every file that they leave.
 import { expect } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
+import { showSize } from "../compiler/src/packages/shelf.ts";
 import { packTar } from "../compiler/src/packages/tar.ts";
 import { archiveOf, asFiles, FakeRegistry, goodToken, manifestOf, type Release } from "./fake-registry.ts";
 import { ownVersion } from "../compiler/src/packages/version.ts";
@@ -17,6 +18,8 @@ export class Bench {
   readonly registry = new FakeRegistry();
   readonly runs: Run[] = [];
   home = "home";
+  // Without `SYND_HOME`: the folders that the system would name are those of the bench.
+  isUsualHome = false;
   address = this.registry.address;
 
   constructor(private readonly command: string[]) {}
@@ -43,7 +46,7 @@ export class Bench {
 
   async synd(line: string, { input = "", cwd = "app" }: { input?: string; cwd?: string } = {}): Promise<Run> {
     const args = line.split(" ");
-    const env = { ...process.env, SYND_HOME: join(this.root, this.home), SYND_REGISTRY: this.address };
+    const env = this.environment();
     const child = Bun.spawn([...this.command, ...args], { cwd: join(this.root, cwd), env, stdin: new Blob([input]), stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     const run = { args: line, exit, stdout: this.plain(stdout), stderr: this.plain(stderr) };
@@ -51,6 +54,18 @@ export class Bench {
     expect(run.stdout + run.stderr).not.toMatch(/[\0-\x09\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/);
     this.runs.push(run);
     return run;
+  }
+
+  private environment(): Record<string, string | undefined> {
+    const user = join(this.root, "user");
+    const own: Record<string, string> = this.isUsualHome
+      ? // Bun, which runs the first compiler, would keep its cache in these folders too.
+        { USERPROFILE: user, HOME: user, LOCALAPPDATA: join(this.root, "local"), BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" }
+      : { SYND_HOME: join(this.root, this.home) };
+    // Windows takes no notice of the case of a name, so the old value must not stay beside the new one.
+    const replaced = new Set(["SYND_HOME", ...Object.keys(own)]);
+    const kept = Object.entries(process.env).filter(([name]) => !replaced.has(name.toUpperCase()));
+    return { ...Object.fromEntries(kept), ...own, SYND_REGISTRY: this.address };
   }
 
   // The same words for every run: ports, folders and what gzip makes are different each time.
@@ -70,9 +85,13 @@ export class Bench {
     const visit = (dir: string): void => {
       for (const name of readdirSync(join(this.root, dir)).sort()) {
         const path = `${dir}/${name}`;
-        if (path === "./home/objects" || path === "./other/objects") continue;
+        if (path === "./home/objects" || path === "./other/objects" || path === "./user/.synd/objects") continue;
         if (statSync(join(this.root, path)).isDirectory()) visit(path);
-        else all[path] = this.plain(readFileSync(join(this.root, path), "latin1"));
+        else {
+          const text = this.plain(readFileSync(join(this.root, path), "latin1"));
+          // Commands that run together add their projects in any order.
+          all[path] = name === "projects" ? text.split("\n").sort().join("\n") : text;
+        }
       }
     };
     visit(folder);
@@ -91,6 +110,15 @@ async function refused(bench: Bench, line: string, message: string, input = ""):
   const run = await bench.synd(line, { input });
   expect(run.stderr).toContain(message);
   expect(run.exit).toBe(1);
+}
+
+const usualPackages = process.platform === "win32" ? "local/APERTURESyndicate/Syndrom Packages" : "user/.synd/packages";
+
+function bytesIn(folder: string): number {
+  return readdirSync(folder).reduce((sum, name) => {
+    const found = lstatSync(join(folder, name));
+    return sum + (found.isDirectory() ? bytesIn(join(folder, name)) : found.isFile() ? found.size : 0);
+  }, 0);
 }
 
 // A good archive in which the head of the last file is written anew.
@@ -144,7 +172,7 @@ export const cases: Record<string, (bench: Bench) => Promise<void>> = {
     registry.add("@bob/old", { language: "0.3" });
     registry.add("@bob/exact", { language: "1.0.1" });
     registry.add("@bob/later", { language: "1.0" });
-    registry.add("@bob/later", { version: "1.2.0", language: "1.999" });
+    registry.add("@bob/later", { version: "1.2.0", language: "3.999" });
     registry.add("@bob/gone").yanked = true;
     registry.add("@bob/raw", { version: "0.1.0-alpha" });
     bench.project("build\n  optimize debug\n# the end\n", ["pkg/text_width"]);
@@ -441,7 +469,8 @@ export const cases: Record<string, (bench: Bench) => Promise<void>> = {
     const quoted = await bench.synd("check", { cwd: "sent" });
     expect(quoted.stderr).toStartWith("main.synd:5:11: error[E2201]: ");
     expect(quoted.stderr).toContain(`x ${line}`);
-    expect(quoted.stderr.trimEnd().split("\n")).toHaveLength(1);
+    // The message, and under it the line of the code with its mark.
+    expect(quoted.stderr.trimEnd().split("\n")).toHaveLength(3);
 
     const doc = await bench.synd("doc ../lib/a.synd");
     expect(doc.stdout).toContain("One [2K");
@@ -497,7 +526,7 @@ export const cases: Record<string, (bench: Bench) => Promise<void>> = {
     bench.put("app/main.synd", "use pkg/nosy\nmain\n\tprint nosy.name\n");
     expect(await bench.synd("check")).toMatchObject({
       exit: 1,
-      stderr: "<root>/home/packages/@ann/nosy/1.0.0/src/lib.synd:1:1: error[E2001]: a package of the registry cannot use what lies outside its folder: ../../../../../secret\n",
+      stderr: "<root>/home/packages/@ann/nosy/1.0.0/src/lib.synd:1:1: error[E2001]: a package of the registry cannot use what lies outside its folder: ../../../../../secret\n  1 | use ../../../../../secret\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^\n",
     });
   },
 
@@ -614,6 +643,167 @@ export const cases: Record<string, (bench: Bench) => Promise<void>> = {
     bench.put("app/README.md", "# x\n");
     bench.put("app/src/lib.synd", "fn:pub one -> int\n\tret word\n");
     await refused(bench, "publish --dry-run", "src/lib.synd:2:");
+  },
+
+  "where packages lie: the old folder moves once, when packages are first asked for": async (bench) => {
+    const { registry } = bench;
+    registry.add("@ann/colors");
+    for (let at = 0; at < 4; at++) bench.project(deps('colors "@ann/colors ^1.0.0"'), ["pkg/colors"], `app${at}`);
+    bench.home = "user/.synd";
+    for (let at = 0; at < 4; at++) expect((await bench.synd("install", { cwd: `app${at}` })).exit).toBe(0);
+    rmSync(join(bench.root, "user/.synd/projects"));
+    bench.runs.length = 0;
+    bench.isUsualHome = true;
+    const runs = await Promise.all(Array.from({ length: 4 }, (_, at) => bench.synd("run", { cwd: `app${at}` })));
+    bench.runs.length = 0;
+    for (const run of runs) expect(run).toMatchObject({ exit: 0, stdout: "@ann/colors 1.0.0\n", stderr: "" });
+    const isWindows = process.platform === "win32";
+    expect(bench.has(`${usualPackages}/@ann/colors/1.0.0/src/lib.synd`)).toBe(true);
+    expect(bench.has("user/.synd/packages")).toBe(!isWindows);
+    expect(bench.has("user/.synd/projects")).toBe(true);
+    const listed = await bench.synd("packages", { cwd: "." });
+    expect(listed.stdout.split("\n")[0]).toStartWith(`${join("<root>", usualPackages)}: 1 package, `);
+    expect(listed.stdout).toContain("used by 4 projects");
+
+    // With nothing old to move, the unpacking happens beside the packages and leaves nothing behind.
+    rmSync(join(bench.root, "local"), { recursive: true, force: true });
+    rmSync(join(bench.root, "user"), { recursive: true, force: true });
+    expect((await bench.synd("run", { cwd: "app0" })).stderr).toBe("downloading @ann/colors 1.0.0\n");
+    expect(readdirSync(join(bench.root, usualPackages)).sort()).toEqual(isWindows ? [".tmp", "@ann"] : ["@ann"]);
+    expect(bench.has("user/.synd/packages")).toBe(!isWindows);
+  },
+
+  "where packages lie: a folder that cannot be moved stays, and the lock brings the packages again": async (bench) => {
+    bench.registry.add("@ann/colors");
+    bench.project(deps('colors "@ann/colors ^1.0.0"'), ["pkg/colors"]);
+    bench.home = "user/.synd";
+    expect((await bench.synd("install")).exit).toBe(0);
+    bench.isUsualHome = true;
+    // Windows does not rename a folder while a file in it is open.
+    const held = openSync(join(bench.root, "user/.synd/packages/@ann/colors/1.0.0/src/lib.synd"), "r");
+    try {
+      const stderr = process.platform === "win32" ? "downloading @ann/colors 1.0.0\n" : "";
+      expect(await bench.synd("run")).toMatchObject({ exit: 0, stdout: "@ann/colors 1.0.0\n", stderr });
+      expect(bench.has("user/.synd/packages/@ann/colors/1.0.0/src/lib.synd")).toBe(true);
+    } finally {
+      closeSync(held);
+    }
+  },
+
+  "packages: what lies here, who uses it, and clean takes only what nobody does": async (bench) => {
+    const { registry } = bench;
+    const link = process.platform === "win32" ? "junction" : "dir";
+    expect((await bench.synd("packages", { cwd: "." })).stdout).toBe(`${join("<root>", "home/packages")}: 0 packages, 0 bytes\n`);
+    expect((await bench.synd("packages clean", { cwd: "." })).stdout).toBe("nothing to remove\n");
+    for (const version of ["1.0.0", "1.2.0"]) registry.add("@ann/colors", { version });
+    registry.add("@bob/big", { files: { "data.txt": "x".repeat(3000) } });
+    bench.project(deps('colors "@ann/colors 1.0.0"'), ["pkg/colors"], "old");
+    bench.project(deps('colors "@ann/colors ^1.0.0"', 'big "@bob/big ^1.0.0"'), ["pkg/colors"]);
+    expect((await bench.synd("install", { cwd: "old" })).exit).toBe(0);
+    expect((await bench.synd("install")).exit).toBe(0);
+    expect((await bench.synd("run")).exit).toBe(0);
+    expect(bench.read("home/projects").trim().split("\n")).toHaveLength(2);
+
+    const size = (folder: string): string => showSize(bytesIn(join(bench.root, "home/packages", folder)));
+    const [first, second, big] = ["@ann/colors/1.0.0", "@ann/colors/1.2.0", "@bob/big/1.0.0"].map(size);
+    const total = (...folders: string[]): string => showSize(folders.reduce((sum, folder) => sum + bytesIn(join(bench.root, "home/packages", folder)), 0));
+    const all = total("@ann/colors/1.0.0", "@ann/colors/1.2.0", "@bob/big/1.0.0");
+    const width = Math.max(first?.length ?? 0, second?.length ?? 0, big?.length ?? 0);
+    const line = (title: string, bytes: string | undefined, used: string): string => `  ${title.padEnd(17)}  ${bytes?.padStart(width)}  ${used}\n`;
+    const head = `${join("<root>", "home/packages")}: 2 packages, ${all}\n`;
+    expect((await bench.synd("packages", { cwd: "." })).stdout).toBe(
+      `${head}${line("@ann/colors 1.0.0", first, "used by 1 project")}${line("@ann/colors 1.2.0", second, "used by 1 project")}${line("@bob/big 1.0.0", big, "used by 1 project")}synd packages open shows the folder\n`,
+    );
+
+    // A project that is gone leaves the list, and what only it used has nobody left.
+    rmSync(join(bench.root, "old"), { recursive: true });
+    const freed = total("@ann/colors/1.0.0");
+    expect((await bench.synd("packages", { cwd: "." })).stdout).toContain(`${line("@ann/colors 1.0.0", first, "no project uses it")}`);
+    expect((await bench.synd("packages", { cwd: "." })).stdout).toEndWith("synd packages open shows the folder\nsynd packages clean removes what no project uses\n");
+    expect(bench.read("home/projects").trim().split("\n")).toHaveLength(1);
+
+    // What `synd` has not put there, and what lies behind a link, is left alone.
+    bench.put("outside/1.0.0/.synd-integrity", "sha256-0\n");
+    bench.put("outside/keep.txt", "mine\n");
+    bench.put("home/packages/@ann/colors/3.0.0/note.txt", "no mark\n");
+    bench.put("home/packages/notes.txt", "mine\n");
+    symlinkSync(join(bench.root, "outside/1.0.0"), join(bench.root, "home/packages/@ann/colors/2.0.0"), link);
+    symlinkSync(join(bench.root, "outside"), join(bench.root, "home/packages/@ann/linked"), link);
+    symlinkSync(join(bench.root, "outside"), join(bench.root, "home/packages/@ann/colors/1.0.0/inside"), link);
+    expect((await bench.synd("packages clean --dry-run", { cwd: "." })).stdout).toBe(`would remove @ann/colors 1.0.0, ${freed}\n1 version, ${freed} would be freed; this was a dry run\n`);
+    expect(bench.has("home/packages/@ann/colors/1.0.0/project.synx")).toBe(true);
+    expect((await bench.synd("packages clean", { cwd: "." })).stdout).toBe(`removed @ann/colors 1.0.0, ${freed}\n1 version removed, ${freed} freed\n`);
+    expect(bench.has("home/packages/@ann/colors/1.0.0")).toBe(false);
+    for (const path of ["outside/keep.txt", "outside/1.0.0/.synd-integrity", "home/packages/@ann/colors/3.0.0/note.txt", "home/packages/notes.txt"]) expect(bench.has(path)).toBe(true);
+    expect((await bench.synd("packages clean", { cwd: "." })).stdout).toBe("nothing to remove\n");
+    expect((await bench.synd("run")).stdout).toBe("@ann/colors 1.2.0\n");
+
+    // A lock that cannot be read says nothing about what is used, so nothing goes.
+    const lock = bench.read("app/synd.lock.synx");
+    bench.put("app/synd.lock.synx", "packages\n  @ann/colors\n    integrity broken\n");
+    await refused(bench, "packages clean", "synd.lock.synx cannot be read, so it is not known what that project uses: correct or remove the file; nothing has been removed");
+    expect(bench.has("home/packages/@bob/big/1.0.0")).toBe(true);
+    bench.put("app/synd.lock.synx", lock);
+
+    // Without a project nothing is used, and the folders over the versions go with them.
+    rmSync(join(bench.root, "app"), { recursive: true });
+    const last = await bench.synd("packages clean", { cwd: "." });
+    expect(last.stdout).toContain("2 versions removed, ");
+    expect(bench.has("home/packages/@bob")).toBe(false);
+    expect(bench.has("home/packages/@ann/colors/3.0.0/note.txt")).toBe(true);
+    expect(readdirSync(join(bench.root, "home/tmp"))).toEqual([]);
+    for (const wrong of ["packages list", "packages open now", "packages --dry-run", "packages open --dry-run", "update a b", "update --force"]) {
+      expect((await bench.synd(wrong, { cwd: "." })).exit).toBe(2);
+    }
+  },
+
+  "update: the newest that deps allows, and what it does not": async (bench) => {
+    const { registry } = bench;
+    bench.project("", []);
+    expect((await bench.synd("update")).stdout).toBe("the project uses no packages of the registry\n");
+    registry.add("@z/core");
+    registry.add("@ann/colors", { deps: { "@z/core": "^1.0.0" } });
+    registry.add("@bob/table");
+    bench.project(deps('paint "@ann/colors ^1.0.0"', 'table "@bob/table 1.0.0"'), ["pkg/paint"]);
+    expect((await bench.synd("install")).exit).toBe(0);
+    expect((await bench.synd("update")).stdout).toBe("nothing to update: deps allows no newer version\n");
+    registry.add("@z/core", { version: "1.1.0" });
+    registry.add("@ann/colors", { version: "1.5.0", deps: { "@z/core": "^1.0.0" } });
+    registry.add("@ann/colors", { version: "2.0.0" });
+    registry.add("@ann/colors", { version: "3.0.0-beta.1" });
+    registry.add("@bob/table", { version: "1.0.1" });
+    const newer = "@ann/colors 2.0.0 is out, and deps allows ^1.0.0: synd add @ann/colors\n@bob/table 1.0.1 is out, and deps allows 1.0.0: synd add @bob/table\n";
+    const before = [bench.read("app/project.synx"), bench.read("app/synd.lock.synx")];
+    expect(await bench.synd("update --dry-run")).toMatchObject({ exit: 0, stdout: `~ @ann/colors 1.0.0 -> 1.5.0\n~ @z/core 1.0.0 -> 1.1.0\na dry run: nothing has been changed\n${newer}`, stderr: "" });
+    expect([bench.read("app/project.synx"), bench.read("app/synd.lock.synx")]).toEqual(before);
+    // One package by its name in the code or in the registry: the others stay.
+    expect((await bench.synd("update @z/core")).stdout).toBe("~ @z/core 1.0.0 -> 1.1.0\n");
+    expect((await bench.synd("update paint")).stdout).toBe(`~ @ann/colors 1.0.0 -> 1.5.0\n${newer.split("\n")[0]}\n`);
+    expect((await bench.synd("update")).stdout).toBe(`nothing to update: deps allows no newer version\n${newer}`);
+    expect(bench.read("app/project.synx")).toBe(before[0] ?? "");
+    expect((await bench.synd("run")).stdout).toBe("@ann/colors 1.5.0\n");
+    await refused(bench, "update colors", "the project uses no colors from the registry; it uses @ann/colors, @bob/table, @z/core");
+    // What has been yanked may stay, but gives way to what has not been.
+    const table = registry.packages.get("@bob/table")?.[0];
+    if (table) table.yanked = true;
+    expect((await bench.synd("update table --dry-run")).stdout).toStartWith("nothing to update");
+    const core = registry.packages.get("@z/core")?.[1];
+    if (core) core.yanked = true;
+    expect((await bench.synd("update @z/core")).stdout).toBe("~ @z/core 1.1.0 -> 1.0.0\n");
+  },
+
+  "a module that the registry has: the message says how to get it": async (bench) => {
+    bench.project("", []);
+    for (const [use, message] of [
+      ["std/csv", "the standard library has no std/csv: add the ready package with `synd add @syndrom/csv` and open it with `use pkg/csv`"],
+      ["std/toml", "the standard library has no std/toml: add the ready package with `synd add @syndrom/toml` and open it with `use pkg/toml`"],
+      ["pkg/csv", "package `csv` is not in the `deps` of project.synx; add the ready package with `synd add @syndrom/csv` and open it with `use pkg/csv`"],
+      ["pkg/xml", "package `xml` is not in the `deps` of project.synx; there are none"],
+    ] as const) {
+      bench.put("app/main.synd", `use ${use}\nmain\n\tprint 1\n`);
+      await refused(bench, "check", message);
+    }
+    expect(bench.registry.seen).toEqual([]);
   },
 };
 

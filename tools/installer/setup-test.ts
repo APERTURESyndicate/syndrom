@@ -37,11 +37,18 @@ const install = (line = "/S"): Promise<number> => start(setup, `${line} /D=${fol
 
 try {
   Bun.spawnSync(["reg", "delete", key, "/f"]);
+  Bun.spawnSync(["reg", "add", `${key}\\Classes\\.synxl`, "/ve", "/d", "Other.Lines", "/f"]);
   Bun.spawnSync(["reg", "add", key, "/v", "Path", "/t", "REG_EXPAND_SZ", "/d", "%USERPROFILE%\\bin", "/f"]);
 
   expect("installs", (await install()) === 0);
   expect("PATH has the folder", valueOf("Path") === `%USERPROFILE%\\bin;${folder}`, String(valueOf("Path")));
   expect("the version is written down", Boolean(valueOf("DisplayVersion", `${key}\\Product`)));
+  const classes = `${key}\\Classes`;
+  const icon = valueOf("", `${classes}\\Syndrom.Source\\DefaultIcon`);
+  expect("files .synd have their type", valueOf("", `${classes}\\.synd`) === "Syndrom.Source" && valueOf("", `${classes}\\.synx`) === "Syndrom.Synx");
+  expect("the icon is there", icon === `"${join(folder, "icons", "synd-file.ico")}"` && existsSync(icon.slice(1, -1)), String(icon));
+  expect("they open in an editor", /\.exe" "%1"$/.test(valueOf("", `${classes}\\Syndrom.Source\\shell\\open\\command`) ?? ""), String(valueOf("", `${classes}\\Syndrom.Source\\shell\\open\\command`)));
+  expect("an extension of another program stays with it", valueOf("", `${classes}\\.synxl`) === "Other.Lines");
   const work = join(place, "work");
   mkdirSync(work);
   writeFileSync(join(work, "hello.synd"), 'main\n\tprint "hello"\n');
@@ -78,6 +85,7 @@ try {
   await Bun.sleep(300);
   const left = existsSync(folder) ? readdirSync(folder, { recursive: true }).map(String) : [];
   expect("leaves only what the user put there", left.sort().join() === ["docs", join("docs", "old.md")].join(), left.slice(0, 5).join());
+  expect("the types of files are gone, those of others are not", valueOf("", `${classes}\\.synd`) === null && valueOf("", `${classes}\\Syndrom.Source`) === null && valueOf("", `${classes}\\.synxl`) === "Other.Lines");
   expect("is not in the list of programs", valueOf("DisplayVersion", `${key}\\Product`) === null);
 } finally {
   Bun.spawnSync(["reg", "delete", key, "/f"]);

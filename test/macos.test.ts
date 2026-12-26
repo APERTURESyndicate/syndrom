@@ -19,7 +19,7 @@ const sqlite = "/usr/lib/libsqlite3.dylib";
 const systemNames = new Set(
   (
     "_NSGetEnviron _NSGetExecutablePath __error _exit _tlv_bootstrap accept access bind bzero clock_gettime clock_gettime_nsec_np close closedir connect dirfd " +
-    "dlopen dlsym fchmod fchmodat fchown fcntl fdopendir fflush flock fmod fmodf free freeaddrinfo fstat fstatat fsync ftruncate futimens " +
+    "dlopen dlsym dup fchmod fchmodat fchown fcntl fdopendir fflush flock fmod fmodf free freeaddrinfo fstat fstatat fsync ftruncate futimens " +
     "gai_strerror getaddrinfo getcwd getentropy getenv getrlimit getsockname getsockopt isatty kevent kill kqueue listen localtime_r lseek " +
     "malloc memcmp memcpy memmove memset memset_pattern16 memset_pattern4 memset_pattern8 memset_s mkdir mmap mprotect munmap nanosleep " +
     "open openat os_unfair_lock_lock os_unfair_lock_trylock os_unfair_lock_unlock pipe poll posix_spawn " +

@@ -15,7 +15,7 @@ export function isSecret(hir: Hir): boolean {
     case "item":
       return isSecret(hir.base);
     case "call":
-      // `:debug` hides such fields, JSON has them all.
+      // `print` hides such fields, JSON has them all.
       if (hir.fn.name === "to_json" && hir.fn.module.isStd && hir.typeArgs.some((type) => holdsSecret(type))) return true;
       return hir.type !== boolType && childrenOf(hir).some(isSecret);
     case "invoke":

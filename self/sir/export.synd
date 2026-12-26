@@ -2,6 +2,7 @@
 // std/os/wasm_export.synd, what stands in JavaScript is runtime/wasm/glue.js.
 use diag
 use table
+use check/library
 use parse/ast
 use sema/defs as d
 use sema/program as p
@@ -79,6 +80,24 @@ fn is_plain_adt defs(d.Defs) type(t.Type) -> bool
 		some adt -> ret !adt.isStd and !(adt.markers has "json")
 		none -> ret false
 
+// What does not depend on who is going to call the function.
+fn:pub check_exported s(p.Program) it(d.Fn) known(map<str, int>):mut -> result<unit, diag.Wrong>
+	match known.(it.name)
+		some id
+			place (d.fn_at s.defs id).span
+			ret err (diag.wrong "E2001" it.span "another function is already exported as `{it.name}`: {place_name s place}")
+		none -> known set (it.name clone) it.id
+	if it.owner != d.Owner.None or !it.typeParams.is_empty
+		ret err (diag.wrong "E1101" it.span "only an ordinary function can be exported: without `<T>` and not from an `impl`")
+	for param:ref in it.params
+		if param.passing == d.Passing.Mut
+			ret err (diag.wrong "E1101" param.span "whoever calls from outside gives copies of values and has nothing to change: return the new value instead of `:mut`")
+	ret ok unit
+
+fn:pub place_name s(p.Program) place(diag.Span) -> str
+	ret "{s.files.names get_clone place.file or ""}:{place.line}"
+
+// A program that is not built for WebAssembly may be meant for it, or for a library: its functions have to suit one of them.
 fn:pub check_exports s(p.Program):mut
 	defs s.defs clone
 	known(map<str, int>)
@@ -88,21 +107,14 @@ fn:pub check_exports s(p.Program):mut
 			err why -> p.report s:mut why:own
 
 fn check_one s(p.Program):mut it(d.Fn) known(map<str, int>):mut -> result<unit, diag.Wrong>
-	match known.(it.name)
-		some id
-			place (d.fn_at s.defs id).span
-			file(str) s.files.names get_clone place.file or ""
-			ret err (diag.wrong "E2001" it.span "another function is already exported as `{it.name}`: {file}:{place.line}")
-		none -> known set (it.name clone) it.id
+	check_exported:pass s it known:mut
+	if !s.isWasm and (library.fits_c s.defs it)
+		ret ok unit
 	if it.name == "memory"
 		ret err (diag.wrong "E1101" it.span "the name `memory` is taken by the memory of the program: name the function differently")
 	if it.name == "then"
 		ret err (diag.wrong "E1101" it.span "JavaScript would take a module with a `then` function for a Promise: name it differently")
-	if it.owner != d.Owner.None or !it.typeParams.is_empty
-		ret err (diag.wrong "E1101" it.span "only an ordinary function can be exported: without `<T>` and not from an `impl`")
 	for param:ref in it.params
-		if param.passing == d.Passing.Mut
-			ret err (diag.wrong "E1101" param.span "JavaScript gets copies of values and has nothing to change: return the new value instead of `:mut`")
 		if (t.is_unit param.type) or (kind_of s:mut param.type).is_none
 			ret err (does_not_go s param.span "the parameter `{param.name}`" param.type)
 	if (kind_of s:mut it.okType).is_none
@@ -110,8 +122,10 @@ fn check_one s(p.Program):mut it(d.Fn) known(map<str, int>):mut -> result<unit, 
 	ret ok unit
 
 fn does_not_go s(p.Program) span(diag.Span) what(str) type(t.Type) -> diag.Wrong
-	fit "numbers, bool, str, buf<u8>, lists and `:json` structs work"
-	ret diag.wrong "E2101" span "{what} of type `{d.show s.defs type}` cannot be passed to JavaScript: {fit}"
+	lack "cannot be passed outside: numbers, bool, str, buf<u8> and lists of numbers work, and also `:json` structs for JavaScript and `:repr_c` structs for C"
+	if s.isWasm
+		lack = "cannot be passed to JavaScript: numbers, bool, str, buf<u8>, lists and `:json` structs work"
+	ret diag.wrong "E2101" span "{what} of type `{d.show s.defs type}` {lack}"
 
 fn:pub describe_export s(p.Program):mut callee(int) -> Exported
 	it d.fn_of s.defs callee
@@ -228,7 +242,7 @@ fn:pub make_export s(p.Program):mut callee(int) -> mid.SirFn
 	g.end b:mut (mid.TermKind.Goto last) last
 	ret g.done b:own
 
-fn release b(g.Builder):mut s(p.Program):mut places(list<mid.Place>)
+fn:pub release b(g.Builder):mut s(p.Program):mut places(list<mid.Place>)
 	for place:ref in places
 		if (solve.needs_drop s.facts:mut s.defs place.type)
 			g.push b:mut (mid.StmtKind.Drop (place clone) none)
@@ -243,10 +257,10 @@ fn variant_of s(p.Program) place(mid.Place) name(str) -> int
 	ret -1
 
 // What a variant of an option or a result holds.
-fn part_of s(p.Program) place(mid.Place) name(str) type(t.Type) -> mid.Place
+fn:pub part_of s(p.Program) place(mid.Place) name(str) type(t.Type) -> mid.Place
 	ret mid.field_place place (variant_of s place name) 0 (type clone)
 
-fn is_variant b(g.Builder):mut s(p.Program) place(mid.Place) name(str) -> mid.Operand
+fn:pub is_variant b(g.Builder):mut s(p.Program) place(mid.Place) name(str) -> mid.Operand
 	tag g.add_local b:mut mid.tag_type
 	answer g.add_local b:mut t.Type.Bool
 	g.set b:mut tag (mid.Rvalue.Tag (place clone))

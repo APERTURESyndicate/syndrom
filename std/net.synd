@@ -3,6 +3,8 @@ use std/zip
 use std/time
 use std/log
 use std/crypto
+use std/fs
+use std/io
 
 // A connection: bytes go both ways. Dropping it closes it.
 struct:pub Conn
@@ -637,6 +639,10 @@ struct:pub Response
 	data(buf<u8>)
 	// The address the answer has come from at last.
 	url(str):pub
+	// A file of a `static` folder: its bytes are read while the answer goes out, so that a long one takes no memory.
+	file(str) ""
+	fileFrom(int) 0
+	fileSize(int) 0
 
 impl Response
 	fn:pub is_ok self:ref -> bool
@@ -1061,7 +1067,19 @@ fn:pub:safe:cut:track request<T:_Data+_Json> method(str):ref url(str):ref body(T
 
 // The answer piece by piece; the time counts anew for every reading.
 fn:pub:safe:cut:track stream method(str):ref url(str):ref options(RequestOptions):ref RequestOptions.default -> Stream
-	ask _net_ask:pass method url none options false
+	ret _net_flow:pass:safe method url none options
+
+fn:pub:safe:cut:track stream method(str):ref url(str):ref body(str):ref options(RequestOptions):ref RequestOptions.default -> Stream
+	ret _net_flow:pass:safe method url (some (_net_text_payload body)) options
+
+fn:pub:safe:cut:track stream method(str):ref url(str):ref body(buf<u8>):ref options(RequestOptions):ref RequestOptions.default -> Stream
+	ret _net_flow:pass:safe method url (some (_net_bytes_payload body)) options
+
+fn:pub:safe:cut:track stream<T:_Data+_Json> method(str):ref url(str):ref body(T):ref options(RequestOptions):ref RequestOptions.default -> Stream
+	ret _net_flow:pass:safe method url (some (_net_json_payload:pass body)) options
+
+fn:safe:cut _net_flow method(str):ref url(str):ref payload(option<_net_Payload>):take options(RequestOptions):ref -> Stream
+	ask _net_ask:pass method url payload options false
 	made _net_run:pass:safe _net_nobody ask options (_net_deadline options)
 	made.timeoutNs = _time_to_ns options.timeout
 	ret made
@@ -1355,12 +1373,13 @@ struct _ServerPlan
 	identity(Identity)
 	before(list<func<mut Request, result<option<Response>, Error>>>)
 	routes(list<_ServerRoute>)
+	mounts(list<_ServerMount>)
 
 fn:safe:track _server_plan port(int) host(str):ref "127.0.0.1" timeout(duration) (duration 30000000000) idle(duration) (duration 60000000000) max_body(int) 8388608 max_head(int) 65536 max_connections(int) 10000 shutdown(duration) (duration 10000000000) origins(list<str>):ref [] identity(Identity):ref Identity._nobody -> _ServerPlan
 	rules _ServerRules (max_body max 0) (max_head max 256) ((_time_to_ns timeout) max 1) ((_time_to_ns idle) max 1) (max_connections max 1) (_time_to_ns shutdown)
 	listener listen:pass port host
 	core _new (_ServerCore 1 listener.port 0 (_null<_Task>) (_null<_ServerCore>) [])
-	ret _ServerPlan (Server core) listener rules (origins clone) (identity clone) [] []
+	ret _ServerPlan (Server core) listener rules (origins clone) (identity clone) [] [] []
 
 fn:cold:track _server_cannot wrong(Error):take -> never
 	_trap "server: {wrong}"
@@ -1644,6 +1663,20 @@ fn:cut _server_find plan(_ServerPlan):ref asked(_ServerAsked):mut -> _ServerFoun
 				match found:own
 					some made -> ret _ServerFound.Answer made:own
 					none -> pass
+	// The routes of the program come before the folders.
+	if chosen < 0 and chat < 0
+		match _server_static_find plan asked
+			some found
+				method asked.request.method clone
+				if method == "GET" or method == "HEAD"
+					ret _ServerFound.Answer found:own
+				if allowed.is_empty
+					made _reply 405
+					if method == "OPTIONS"
+						made = _reply 204
+					made.headers set "allow" "GET, HEAD, OPTIONS"
+					ret _ServerFound.Answer made:own
+			none -> pass
 	if chat >= 0
 		ret _server_may_chat plan asked.request chat
 	if chosen >= 0
@@ -1735,13 +1768,20 @@ fn:safe:cut _server_send conn(Conn):mut made(Response):ref isHead(bool) bond(str
 			fail _http_wrong_head "stray characters in set-cookie"
 		out add "set-cookie: {cookie}\r\n"
 	isBare made.status == 204 or made.status == 304
+	isFile !made.file.is_empty
+	length data.len
+	if isFile
+		length = made.fileSize
 	if !isBare
-		out add "content-length: {data.len}\r\n"
+		out add "content-length: {length}\r\n"
 	if bond.len > 0
 		out add "connection: {bond}\r\n"
 	out add "\r\n"
 	if isHead or isBare
 		conn._send:pass:safe out.data out.len until
+	elif isFile
+		conn._send:pass:safe out.data out.len until
+		_server_send_file:pass:safe conn:mut made until
 	elif data.len <= 65536
 		out._put data.data data.len
 		conn._send:pass:safe out.data out.len until
@@ -1749,9 +1789,306 @@ fn:safe:cut _server_send conn(Conn):mut made(Response):ref isHead(bool) bond(str
 		conn._send:pass:safe out.data out.len until
 		conn._send:pass:safe data.data data.len until
 
+// A long file may take longer than one answer may: every piece has the time of a whole answer.
+fn:safe:cut _server_send_file conn(Conn):mut made(Response):ref until(int)
+	window (until - _os_now) max 1000000000
+	source io.open:pass:safe made.file
+	_ source.seek:pass:safe made.fileFrom
+	left made.fileSize
+	while left > 0
+		piece source.read:pass:safe (left min 65536)
+		if piece.items.len == 0
+			fail Error.IO "{made.file}: the file has become shorter"
+		conn._send:pass:safe piece.items.data piece.items.len (_net_until window)
+		left -= piece.items.len
+
+// ---- Folders: `static "/assets" "public"` in a `server` block ----
+
+// What one `static` line serves: a folder of the disk, or what `embed_dir` has put into the program.
+struct _ServerMount
+	// The parts of the address, none for `/`.
+	address(list<str>)
+	folder(str)
+	files(map<str, buf<u8>>)
+	// The tags of `files`, made once.
+	tags(map<str, str>)
+	isBuiltIn(bool)
+
+fn _server_static plan(_ServerPlan):mut address(str):ref folder(str):ref
+	if !(fs.is_dir:safe folder or false)
+		log.warn "static {address}: there is no folder {folder}"
+	files(map<str, buf<u8>>)
+	tags(map<str, str>)
+	_server_mount plan:mut (_ServerMount (_server_address address) (folder clone) files:own tags:own false)
+
+fn _server_static plan(_ServerPlan):mut address(str):ref files(map<str, buf<u8>>):ref
+	tags(map<str, str>)
+	for name, data:ref in files
+		tags set (name clone) "\"{(crypto.sha256 data) cut 0 16 or ""}\""
+	_server_mount plan:mut (_ServerMount (_server_address address) "" (files clone) tags:own true)
+
+fn _server_address address(str):ref -> list<str>
+	parts(list<str>) []
+	for part:ref in address split "/"
+		if !part.is_empty
+			parts add (part clone)
+	ret parts
+
+// The longer address is asked first: `/assets` before `/`.
+fn _server_mount plan(_ServerPlan):mut mount(_ServerMount):own
+	at 0
+	while at < plan.mounts.len and (_ref (_at plan.mounts.data at)).address.len >= mount.address.len
+		at += 1
+	drop (plan.mounts insert:safe at mount:own)
+
+// Whether a part of the address may name a file: nothing hidden, no way up or to another folder, none of the names that
+// Windows keeps for devices and no spelling of a name that it would understand as another one.
+fn _static_is_plain part(str):ref -> bool
+	if part.is_empty or part starts "." or part ends "." or part ends " "
+		ret false
+	at 0
+	while at < part.len
+		byte part._byte at
+		if byte < 32 or byte == 47 or byte == 92 or byte == 58
+			ret false
+		at += 1
+	name ((part split ".").0 or "").trim_end.upper
+	if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"] has name
+		ret false
+	ret !((name.len == 4) and (name starts "COM" or name starts "LPT") and (name.byte 3 or 0) >= 48 and (name.byte 3 or 0) <= 57)
+
+fn _static_type name(str):ref -> str
+	kind (fs.extension name).lower
+	ret match kind
+		"html", "htm" -> "text/html; charset=utf-8"
+		"css" -> "text/css; charset=utf-8"
+		"js", "mjs" -> "text/javascript; charset=utf-8"
+		"json", "map" -> "application/json"
+		"webmanifest" -> "application/manifest+json"
+		"txt", "md" -> "text/plain; charset=utf-8"
+		"csv" -> "text/csv; charset=utf-8"
+		"xml" -> "application/xml"
+		"svg" -> "image/svg+xml"
+		"png" -> "image/png"
+		"jpg", "jpeg" -> "image/jpeg"
+		"gif" -> "image/gif"
+		"webp" -> "image/webp"
+		"avif" -> "image/avif"
+		"ico" -> "image/x-icon"
+		"woff" -> "font/woff"
+		"woff2" -> "font/woff2"
+		"ttf" -> "font/ttf"
+		"otf" -> "font/otf"
+		"wasm" -> "application/wasm"
+		"mp4" -> "video/mp4"
+		"webm" -> "video/webm"
+		"ogv" -> "video/ogg"
+		"mp3" -> "audio/mpeg"
+		"ogg" -> "audio/ogg"
+		"wav" -> "audio/wav"
+		"m4a" -> "audio/mp4"
+		"flac" -> "audio/flac"
+		"pdf" -> "application/pdf"
+		"zip" -> "application/zip"
+		"gz" -> "application/gzip"
+		_ -> "application/octet-stream"
+
+// The answer of the first `static` that has the file; none when no folder has it.
+fn:cut _server_static_find plan(_ServerPlan):ref asked(_ServerAsked):ref -> option<Response>
+	for mount:ref in plan.mounts
+		if asked.parts.len < mount.address.len
+			next
+		isUnder true
+		at 0
+		while at < mount.address.len
+			if (_ref (_at asked.parts.data at)) != (_ref (_at mount.address.data at))
+				isUnder = false
+			at += 1
+		if !isUnder
+			next
+		rest(list<str>) []
+		while at < asked.parts.len
+			rest add ((_ref (_at asked.parts.data at)) clone)
+			at += 1
+		found _server_static_in mount asked rest
+		if found.is_some
+			ret found
+	ret none
+
+// `rest` is what follows the address of the folder; an empty last part is a `/` at the end.
+fn:cut _server_static_in mount(_ServerMount):ref asked(_ServerAsked):ref rest(list<str>):ref -> option<Response>
+	names(list<str>) []
+	at 0
+	while at < rest.len
+		part _ref (_at rest.data at)
+		if !(part.is_empty and at == rest.len - 1)
+			if !(_static_is_plain part)
+				ret none
+			names add (part clone)
+		at += 1
+	isFolder rest.len == 0 or (_ref (_at rest.data (rest.len - 1))).is_empty
+	if mount.isBuiltIn
+		ret _static_built mount asked names:own isFolder
+	ret _static_disk mount asked names:own isFolder
+
+fn _static_moved asked(_ServerAsked):ref -> Response
+	ret redirect_response "{asked.request.path}/" 301
+
+fn:cut _static_built mount(_ServerMount):ref asked(_ServerAsked):ref names(list<str>):own isFolder(bool) -> option<Response>
+	key names join "/"
+	if isFolder or !(mount.files has key)
+		index "index.html"
+		if !key.is_empty
+			index = "{key}/index.html"
+		if !(mount.files has index)
+			ret none
+		if !isFolder or !(asked.request.path ends "/")
+			ret some (_static_moved asked)
+		key = index
+	tag mount.tags get_clone key or ""
+	made _net_response 200 (_static_type key) (_buf_new<u8> 0)
+	made.headers set "etag" (tag clone)
+	match mount.files get key
+		some data -> ret some (_static_send asked made:own data.len tag "" (some data))
+		none -> ret none
+
+// Where the path leads with its links followed, when that is still inside of the folder and nothing on the way is hidden.
+fn:cut _static_real root(str):ref path(str):ref -> option<str>
+	real fs.real:safe path
+		on_fail _
+			ret none
+	way fs.relative:safe real root
+		on_fail _
+			ret none
+	if way == "."
+		ret some real
+	if fs.is_absolute way
+		ret none
+	for part:ref in (way replace "\\" "/") split "/"
+		if part.is_empty or part starts "."
+			ret none
+	ret some real
+
+fn:cut _static_disk mount(_ServerMount):ref asked(_ServerAsked):ref names(list<str>):own isFolder(bool) -> option<Response>
+	root fs.real:safe mount.folder
+		on_fail _
+			ret none
+	place mount.folder clone
+	for name:ref in names
+		place = fs.join [place:own, name clone]
+	real _static_real root place or ret none
+	if (fs.is_dir:safe real or false)
+		index fs.join [real clone, "index.html"]
+		real = _static_real root index or ret none
+		if (fs.is_dir:safe real or true)
+			ret none
+		if !isFolder or !(asked.request.path ends "/")
+			ret some (_static_moved asked)
+	elif isFolder
+		ret none
+	size fs.size:safe real
+		on_fail _
+			ret none
+	changed fs.modified:safe real
+		on_fail _
+			ret none
+	tag "\"{size}-{changed.unix_ms}\""
+	written _net_date_of changed
+	made _net_response 200 (_static_type real) (_buf_new<u8> 0)
+	made.headers set "etag" (tag clone)
+	made.headers set "last-modified" (written clone)
+	made.file = real
+	ret some (_static_send asked made:own size tag written (none))
+
+fn _static_is_known list_(str):ref tag(str):ref -> bool
+	for one:ref in list_ split ","
+		given one.trim
+		if given starts "W/"
+			given = _http_cut given 2 given.len
+		if given == "*" or given == tag
+			ret true
+	ret false
+
+// The first and the last byte that `Range` asks for; none when it is not one range of bytes, `-1` in the first when no
+// byte of the file is in it.
+fn _static_range text(str):ref size(int) -> option<list<int>>
+	if !(text starts "bytes=") or text has ","
+		ret none
+	spec_ _http_cut text 6 text.len
+	ends spec_ split "-"
+	if ends.len != 2
+		ret none
+	first (ends.0 or "").trim
+	last (ends.1 or "").trim
+	from 0
+	to size - 1
+	if first.is_empty
+		count last.to_int or ret none
+		if count <= 0
+			ret some [-1, 0]
+		from = (size - count) max 0
+	else
+		from = first.to_int or ret none
+		if !last.is_empty
+			asked_ last.to_int or ret none
+			if asked_ < from
+				ret none
+			to = asked_ min (size - 1)
+	if from < 0
+		ret none
+	if from >= size
+		ret some [-1, 0]
+	ret some [from, to]
+
+// Puts into the answer what the request asks of a file of `size` bytes: all of it, a part, or nothing because the one who
+// asks has it already. `data` holds the bytes of a file that is built in.
+fn _static_send asked(_ServerAsked):ref made(Response):own size(int) tag(str):ref written(str):ref data(option<ref buf<u8>>) -> Response
+	made.headers set "accept-ranges" "bytes"
+	made.headers set "cache-control" "no-cache"
+	made.headers set "x-content-type-options" "nosniff"
+	none_ asked.request.headers get_clone "if-none-match" or ""
+	since asked.request.headers get_clone "if-modified-since" or ""
+	isKept false
+	if !none_.is_empty
+		isKept = _static_is_known none_ tag
+	elif !written.is_empty
+		isKept = since == written
+	if isKept
+		made.status = 304
+		made.file = ""
+		ret made
+	from 0
+	count size
+	wanted asked.request.headers get_clone "range" or ""
+	if_ asked.request.headers get_clone "if-range" or ""
+	if !asked.isHead and !wanted.is_empty and (if_.is_empty or if_ == tag or if_ == written)
+		match _static_range wanted size
+			some range
+				from = range.0 or 0
+				if from < 0
+					made.status = 416
+					made.headers set "content-range" "bytes */{size}"
+					made.file = ""
+					ret made
+				count = (range.1 or 0) - from + 1
+				made.status = 206
+				made.headers set "content-range" "bytes {from}-{from + count - 1}/{size}"
+			none -> pass
+	match data
+		some bytes
+			match bytes.slice from count
+				some part -> made.data = part:own
+				none -> pass
+		none
+			made.fileFrom = from
+			made.fileSize = count
+	ret made
+
 // The moment as HTTP writes it: `Tue, 15 Nov 1994 08:12:31 GMT`.
 fn _net_date -> str
-	now time.now
+	ret _net_date_of time.now
+
+fn _net_date_of now(time.DateTime) -> str
 	days "Mon Tue Wed Thu Fri Sat Sun"
 	months "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec"
 	day _http_cut days (now.weekday * 4 - 4) (now.weekday * 4 - 1)

@@ -1,6 +1,7 @@
-// The code of `:json`, `:synx` and `:debug`: text of Syndrom, which goes the usual way from there on. The names
+// The code of `:json` and `:synx` and what `print` shows of a type without a `Display`: text of Syndrom, which goes the usual way from there on. The names
 // `_It0` (the type), `_T0_1_2` (the type of a field) and `_D0_1_2` (its default) are put into the scope of the text.
 use sema/defs as d
+use sema/sizes
 use sema/solve
 use sema/types as t
 use wide
@@ -26,6 +27,8 @@ struct Writer
 	key(str)
 	it(str)
 	args(str)
+	// The parameters of the type that are types; the `N` of `array<T, N>` is a number.
+	types(set<int>)
 	names(list<Named>)
 
 fn quote text(str) -> str
@@ -36,13 +39,15 @@ fn quote text(str) -> str
 	made = made replace "\n" "\\n"
 	ret "\"{made}\""
 
-fn:pub derive facts(solve.Facts):mut defs(d.Defs) adts(list<Asked>) -> Derived
-	w Writer "" false 0 0 "" "" "" []
+fn:pub derive facts(solve.Facts):mut defs(d.Defs) known(sizes.Sizes) adts(list<Asked>) -> Derived
+	w Writer "" false 0 0 "" "" "" [] []
 	for at, asked in adts
 		adt d.adt_at defs asked.adt
 		params(list<str>) []
 		for param in adt.params
 			params add ((d.param_at defs param).name clone)
+			if (sizes.is_known_type known param)
+				w.types add param
 		w.adt = asked.adt
 		w.key = "{at}"
 		w.it = "_It{at}"
@@ -70,8 +75,9 @@ fn write w(Writer):mut facts(solve.Facts):mut defs(d.Defs) adt(d.Adt) isRow(bool
 	if isSynx
 		mark w:mut defs adt "_Synx"
 	// Its own Display is what the author wants to see.
-	if adt.markers has "debug"
-		debug w:mut defs adt (solve.has_lang facts:mut defs (d.self_type adt) "display")
+	hasDisplay solve.has_lang facts:mut defs (d.self_type adt) "display"
+	show w:mut facts:mut defs adt hasDisplay
+	names_of w:mut facts:mut defs adt
 
 fn mark w(Writer):mut defs(d.Defs) adt(d.Adt) contract(str)
 	open_impl w:mut defs adt contract
@@ -95,7 +101,7 @@ fn open w(Writer):mut head(str)
 fn close w(Writer):mut
 	w.depth -= 1
 
-fn bounded defs(d.Defs) adt(d.Adt) contract(str) -> str
+fn bounded w(Writer) defs(d.Defs) adt(d.Adt) contract(str) -> str
 	if adt.params.len == 0
 		ret ""
 	bound contract
@@ -103,11 +109,15 @@ fn bounded defs(d.Defs) adt(d.Adt) contract(str) -> str
 		bound = "_Show"
 	parts(list<str>) []
 	for param in adt.params
-		parts add "{(d.param_at defs param).name}:{bound}"
+		name (d.param_at defs param).name clone
+		if w.types has param
+			parts add "{name}:{bound}"
+		else
+			parts add name:own
 	ret "<{parts join ", "}>"
 
 fn open_impl w(Writer):mut defs(d.Defs) adt(d.Adt) contract(str)
-	open w:mut "impl{bounded defs adt contract} {contract} for {w.it}{w.args}"
+	open w:mut "impl{bounded w defs adt contract} {contract} for {w.it}{w.args}"
 
 fn close_impl w(Writer):mut
 	close w:mut
@@ -144,7 +154,7 @@ fn maker w(Writer):mut facts(solve.Facts):mut defs(d.Defs) adt(d.Adt) variant(d.
 	title adt.name clone
 	if adt.isEnum
 		title = "{adt.name}.{variant.name}"
-	open w:mut "fn:safe _make{w.key}_{at}{bounded defs adt "_Data"} value(SynxValue):take -> {w.it}{w.args}"
+	open w:mut "fn:safe _make{w.key}_{at}{bounded w defs adt "_Data"} value(SynxValue):take -> {w.it}{w.args}"
 	line w:mut "left _open_record:pass value"
 	values(list<str>) []
 	for index, field:ref in variant.fields
@@ -357,8 +367,52 @@ fn to_json w(Writer):mut adt(d.Adt)
 		close_one w:mut adt
 	close_all w:mut adt
 
-// `Settings(theme: "dark", size: 14)`; a secret has only its name.
-fn debug w(Writer):mut defs(d.Defs) adt(d.Adt) hasDisplay(bool)
+// `Settings(theme: "dark", size: 14, on_close: …)`; a secret has only its name.
+fn has_own facts(solve.Facts):mut defs(d.Defs) adt(d.Adt) name(str) -> bool
+	ret !(solve.methods_of facts:mut defs (d.self_type adt) name).is_empty
+
+// What an enumeration of plain names can do without a line of code: `Color.values`, `color.name` and
+// `Color.from_str "Red"`. A function of the program with such a name takes the place of ours.
+fn names_of w(Writer):mut facts(solve.Facts):mut defs(d.Defs) adt(d.Adt)
+	if !adt.isEnum or !adt.params.is_empty or (adt.variants any (fn one(d.Variant):ref => !one.fields.is_empty))
+		ret
+	hasValues has_own facts:mut defs adt "values"
+	hasName has_own facts:mut defs adt "name"
+	hasFrom has_own facts:mut defs adt "from_str"
+	if hasValues and hasName and hasFrom
+		ret
+	names(list<str>) []
+	made(list<str>) []
+	for variant:ref in adt.variants
+		names add (variant.name clone)
+		made add "{w.it}.{variant.name}"
+	it w.it clone
+	open w:mut "impl {it}"
+	if !hasValues
+		open w:mut "fn:pub values -> list<{it}>"
+		line w:mut "ret [{made join ", "}]"
+		close w:mut
+	if !hasName
+		open w:mut "fn:pub name self -> str"
+		open_all w:mut adt
+		for variant:ref in adt.variants
+			drop (open_one w:mut adt variant)
+			line w:mut "ret {quote variant.name}"
+			close_one w:mut adt
+		close_all w:mut adt
+		close w:mut
+	if !hasFrom
+		open w:mut "fn:pub:safe from_str text(str) -> {it}"
+		for name:ref in names
+			open w:mut "if text == {quote name} or text == {quote "{adt.name}.{name}"}"
+			line w:mut "ret {it}.{name}"
+			close w:mut
+		line w:mut "fail _wrong_name text {quote adt.name} {quote (names join ", ")}"
+		close w:mut
+	close w:mut
+	line w:mut ""
+
+fn show w(Writer):mut facts(solve.Facts):mut defs(d.Defs) adt(d.Adt) hasDisplay(bool)
 	open_impl w:mut defs adt "_Show"
 	open w:mut "fn _show self:ref out(str):mut"
 	line w:mut "self.fmt out:mut"
@@ -385,15 +439,13 @@ fn debug w(Writer):mut defs(d.Defs) adt(d.Adt) hasDisplay(bool)
 			if field.isSecret
 				line w:mut "out add {quote "{start}***"}"
 				next
+			way way_of facts:mut defs field.type
+			if way.is_empty
+				line w:mut "out add {quote "{start}…"}"
+				next
 			line w:mut "out add {quote start}"
-			how "_show"
-			match (d.adt_of defs field.type)
-				some part
-					if !part.isStd and !(part.markers has "debug")
-						how = "fmt"
-				none -> pass
 			place(str) places get_clone index or ""
-			line w:mut "{place}.{how} out:mut"
+			line w:mut "{place}.{way} out:mut"
 		end ")"
 		if places.len == 0
 			end = "{title}()"
@@ -402,6 +454,51 @@ fn debug w(Writer):mut defs(d.Defs) adt(d.Adt) hasDisplay(bool)
 	close_all w:mut adt
 	close w:mut
 	close_impl w:mut
+
+// So many values a tuple may have to be shown: std/core/_show.synd.
+MOST_SHOWN:const 6
+
+// How `print` shows a value that lies in another one; empty for a function, which has nothing to show. The types of the
+// program get their code right now, so in the types of the library a number stands in for what they hold.
+fn way_of facts(solve.Facts):mut defs(d.Defs) type(t.Type) -> str
+	match type
+		t.Type.Ref to _ -> ret way_of facts:mut defs to
+		t.Type.Tuple items
+			if items.len > MOST_SHOWN
+				ret ""
+			for item:ref in items
+				if !(can_show facts:mut defs item)
+					ret ""
+			ret "_show"
+		t.Type.Array item _
+			if (can_show facts:mut defs item)
+				ret "_show"
+			ret ""
+		t.Type.Adt id _ args
+			plain(list<t.Type>) []
+			for arg:ref in args
+				if !(can_show facts:mut defs arg)
+					ret ""
+				match arg
+					t.Type.Count _ -> plain add (arg clone)
+					_ -> plain add t.int_type
+			adt d.adt_at defs id
+			if !adt.isStd or (solve.has_lang facts:mut defs (d.adt_type adt plain:own) "_show")
+				ret "_show"
+			if (solve.has_lang facts:mut defs type "display")
+				ret "fmt"
+			ret ""
+		t.Type.Int _ _ -> ret "_show"
+		t.Type.Float _ -> ret "_show"
+		t.Type.Bool -> ret "_show"
+		t.Type.Param _ -> ret "_show"
+		t.Type.Error -> ret "_show"
+		_ -> ret ""
+
+fn can_show facts(solve.Facts):mut defs(d.Defs) type(t.Type) -> bool
+	match type
+		t.Type.Count _ -> ret true
+		_ -> ret (way_of facts:mut defs type) == "_show"
 
 // The test for a value that the limit does not let in; `:clamp` and `:wrap` are left to the constructor. NaN is neither
 // above nor below anything, so what is asked is whether the value lies inside.

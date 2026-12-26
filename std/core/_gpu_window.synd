@@ -1,0 +1,164 @@
+// The window of std/gpu as every system has it: what is known of it and what has happened to it. How it is made and how
+// the messages of the system come to it is in std/os/window_win64.synd and window_linux.synd.
+// What has happened to a window. `code` is a key, a button or a character.
+struct:copy _GpuEvent
+	kind(int)
+	code(int)
+	x(f32)
+	y(f32)
+
+// Kinds of events; compiler/src/check/frames.ts knows them by these numbers.
+_GPU_KEY_PRESS:const 1
+_GPU_KEY_REPEAT:const 2
+_GPU_KEY_RELEASE:const 3
+_GPU_MOUSE_CLICK:const 4
+_GPU_MOUSE_RELEASE:const 5
+_GPU_MOUSE_MOVE:const 6
+_GPU_MOUSE_WHEEL:const 7
+_GPU_TEXT:const 8
+_GPU_RESIZE:const 9
+_GPU_CLOSE:const 10
+
+// What the window needs to know of itself while the system calls it.
+struct:racy _GpuWindow
+	handle(ptr<u8>)
+	width(int)
+	height(int)
+	isHidden(bool)
+	isVsync(bool)
+	isResizable(bool)
+	isFullscreen(bool)
+	isMinimized(bool)
+	// Somebody has asked to close it.
+	isLeaving(bool)
+	// By the codes of keys and by the numbers of buttons.
+	keys(array<bool, 256>)
+	buttons(array<bool, 8>)
+	mouseX(f32)
+	mouseY(f32)
+	// Where the mouse was at the last event that has been handled.
+	heardX(f32)
+	heardY(f32)
+	// Windows: the first half of a character that comes in two messages.
+	half(int)
+	events(list<_GpuEvent>)
+	// How many of the events have been handled.
+	seen(int)
+	// Where the window was before it took the whole screen.
+	place(array<i32, 4>)
+
+struct:copy _GpuWindowLook
+	width(int)
+	height(int)
+	isResizable(bool)
+	isFullscreen(bool)
+	isVsync(bool)
+	isHidden(bool)
+
+fn:inline _to_f32 value(int) -> f32
+	ret _cast<f32, int> value
+
+fn _gpu_window_new handle(ptr<u8>) look(_GpuWindowLook) -> _GpuWindow
+	keys(array<bool, 256>)
+	buttons(array<bool, 8>)
+	place(array<i32, 4>)
+	ret _GpuWindow handle look.width look.height look.isHidden look.isVsync look.isResizable false false false keys buttons 0.0 0.0 0.0 0.0 0 [] 0 place
+
+impl _GpuWindow
+	fn _is_open self:ref -> bool
+		ret !(_is_null self.handle)
+
+	fn _tell self:mut kind(int) code(int) x(f32) y(f32)
+		last self.events.len - 1
+		event _GpuEvent kind code x y
+		// Only where the mouse and the borders are now matters.
+		if last >= self.seen and (kind == _GPU_MOUSE_MOVE or kind == _GPU_RESIZE)
+			place _at self.events.data last
+			if (_ref place).kind == kind
+				_store place event
+				ret
+		self.events._push event
+
+	fn _next_event self:mut -> option<_GpuEvent>
+		if self.seen >= self.events.len
+			self.events clear
+			self.seen = 0
+			ret none
+		event _load (_at self.events.data self.seen)
+		self.seen += 1
+		if event.kind == _GPU_MOUSE_CLICK or event.kind == _GPU_MOUSE_RELEASE or event.kind == _GPU_MOUSE_MOVE
+			self.heardX = event.x
+			self.heardY = event.y
+		ret some event
+
+	// Whether an event is being handled after which more has already happened.
+	fn _is_behind self:ref -> bool
+		ret self.seen > 0 and self.seen < self.events.len
+
+	// Whether a key or a button was held at the moment of the event that is being handled: the first thing that is still
+	// to be heard of it says how it was before. `press` is the kind of the event that begins the holding.
+	fn _was_held self:ref code(int) press(int) release(int) isHeld(bool) -> bool
+		if !self._is_behind
+			ret isHeld
+		at self.seen
+		while at < self.events.len
+			event _load (_at self.events.data at)
+			if event.code == code and event.kind >= press and event.kind <= release
+				ret event.kind != press
+			at += 1
+		ret isHeld
+
+	fn _key self:mut code(int) isDown(bool)
+		place _at self.keys._first (_and<int> code 255)
+		wasDown _load place
+		_store place isDown
+		if !isDown
+			if wasDown
+				self._tell _GPU_KEY_RELEASE code 0.0 0.0
+		elif wasDown
+			self._tell _GPU_KEY_REPEAT code 0.0 0.0
+		else
+			self._tell _GPU_KEY_PRESS code 0.0 0.0
+
+	fn _press self:mut code(int) isDown(bool)
+		_store (_at self.buttons._first code) isDown
+		kind _GPU_MOUSE_RELEASE
+		if isDown
+			kind = _GPU_MOUSE_CLICK
+		self._tell kind code self.mouseX self.mouseY
+
+	fn _holds_mouse self:ref -> bool
+		at 0
+		while at < 8
+			if _load (_at self.buttons._first at)
+				ret true
+			at += 1
+		ret false
+
+	// Nobody will say when the keys are released once the window has lost the keyboard.
+	fn _let_all_go self:mut
+		at 0
+		while at < 256
+			if _load (_at self.keys._first at)
+				self._key at false
+			at += 1
+		at = 0
+		while at < 8
+			place _at self.buttons._first at
+			if _load place
+				_store place false
+				self._tell _GPU_MOUSE_RELEASE at self.mouseX self.mouseY
+			at += 1
+
+	// Enter, Backspace and their like are keys, not text.
+	fn _letter self:mut code(int)
+		if code >= 32 and code != 127
+			self._tell _GPU_TEXT code 0.0 0.0
+
+	fn _sized self:mut width(int) height(int)
+		wide width max 1
+		high height max 1
+		if wide != self.width or high != self.height
+			self.width = wide
+			self.height = high
+			self._tell _GPU_RESIZE 0 (_to_f32 wide) (_to_f32 high)

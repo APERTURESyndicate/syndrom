@@ -21,6 +21,10 @@ export type Module = {
   usesExit: boolean;
   // Whether it has the word `server` in it.
   usesServer?: boolean;
+  // Where the files that `embed_…` takes must lie, and who is told of them.
+  home?: { root: string; onFile: (file: string) => void };
+  // What `embed_…` of this file has taken, files and folders.
+  embedded?: Set<string>;
   // The file for whose types this one was written by the compiler: it sees their closed fields.
   writtenFor?: Module;
   // A `.synx` file or a record in it: the text of the file, the keys on the way to the record and whether the names are
@@ -166,6 +170,8 @@ export type Fn = {
   body?: Body;
   // The same of `fn:shader`: it goes to the card and never becomes code of the processor.
   shader?: Body;
+  // It has `yield`: a call only makes a `gen`, and the body runs when somebody asks for a value.
+  isGen?: boolean;
   state?: "busy" | "done" | "failed";
   span: Span;
 };

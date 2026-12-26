@@ -133,7 +133,7 @@ describe("words, numbers, operators", () => {
   });
 
   test("units", () => {
-    const measured = tokens("200_ms 64_mb 1_000_us 0x10_kb 5_s 1_ns 2_gb").slice(0, 7);
+    const measured = tokens("200_ms 64_mb 1_000_us 0x10_kb 5_s 1_ns 2_gb 5_min 24_h 7_d").slice(0, 10);
     expect(measured.map((t) => [t.kind, t.value, t.unit])).toEqual([
       ["int", 200n, "ms"],
       ["int", 64n, "mb"],
@@ -142,9 +142,12 @@ describe("words, numbers, operators", () => {
       ["int", 5n, "s"],
       ["int", 1n, "ns"],
       ["int", 2n, "gb"],
+      ["int", 5n, "min"],
+      ["int", 24n, "h"],
+      ["int", 7n, "d"],
     ]);
     expect(measured[0]?.text).toBe("200_ms");
-    for (const bad of ["5_min", "10px", "1.5_ms", "5_MS"]) expect([bad, codes(bad)]).toEqual([bad, ["E1001"]]);
+    for (const bad of ["5_mins", "10px", "1.5_ms", "5_MS"]) expect([bad, codes(bad)]).toEqual([bad, ["E1001"]]);
   });
 
   test("scientific notation", () => {

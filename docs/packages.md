@@ -26,6 +26,10 @@ main
 | `synd add @ann/text-width --as width` | gives the package another name in your code |
 | `synd remove colors` | takes the line out of `deps`, and out of the lock what nobody needs any more; `@ann/colors` works too |
 | `synd install` | downloads what the lock names; without a lock, or with changed `deps`, chooses versions first |
+| `synd update [name] [--dry-run]` | takes the newest versions that `deps` allows, of everything or of one package, and writes the lock anew |
+| `synd packages` | shows what lies on this computer and which of it your projects use |
+| `synd packages open` | opens that folder |
+| `synd packages clean [--dry-run]` | removes the versions that no project uses |
 | `synd publish [--dry-run]` | sends your project to the registry; with `--dry-run` only shows what would go |
 | `synd login`, `synd logout` | keep the token for `publish`, and forget it |
 
@@ -61,9 +65,32 @@ Packages cannot use each other in a circle.
 
 A version that its author has yanked is not chosen for a project any more, but a lock that names it goes on working.
 
+## Updating
+
+`synd update` chooses anew and says what has changed, such as `~ @ann/colors 1.0.0 -> 1.5.0`. `synd update colors` or `synd update @ann/colors` does it for one package and keeps the others where they are, as far as they suit. It never touches `deps`: when the registry has a newer version than `deps` allows, it says so and names the `synd add` that takes it. With `--dry-run` nothing is downloaded or written.
+
 ## Where packages lie
 
-Once for the whole computer, in `~/.synd/packages/@scope/name/<version>/`. `SYND_HOME` names another folder instead of `~/.synd`. The hash of an archive is compared before it is unpacked, and archives that would write outside of their folder are refused. Files in this folder are not for editing: a build stops when they have been changed. To get a package anew, remove its folder.
+Once for the whole computer, one folder for every version:
+
+| System | Folder |
+|---|---|
+| Windows | `%LOCALAPPDATA%\APERTURESyndicate\Syndrom Packages\@scope\name\<version>\` |
+| Linux and macOS | `~/.synd/packages/@scope/name/<version>/` |
+
+When `SYND_HOME` names a folder, they lie in its `packages/` on every system. On Windows they used to lie in `~/.synd/packages`: the first command that needs them moves that folder to the new place. If it cannot be moved, the locks bring the packages again. The token stays in `~/.synd`.
+
+The hash of an archive is compared before it is unpacked, and archives that would write outside of their folder are refused. Files in this folder are not for editing: a build stops when they have been changed. To get a package anew, remove its folder.
+
+`synd packages` names the folder, the size and every version in it:
+
+```text
+/home/ann/.synd/packages: 1 package, 2.6 KB
+  @ann/colors 1.0.0  1.3 KB  no project uses it
+  @ann/colors 1.2.0  1.3 KB  used by 2 projects
+```
+
+For this `synd` keeps a list of the projects that it has installed or built with packages, in `~/.synd/projects`, and reads their locks. A project whose folder is gone leaves the list. `synd packages clean` removes the versions that no lock of these projects names; `--dry-run` only shows them. It removes nothing that `synd` has not put there and does not follow links. A project that has not been built since Syndrom 3.0 is not in the list yet, so what only it uses counts as unused: its next build downloads it again.
 
 `SYND_REGISTRY` names another registry. Its address begins with `https://`; `http://` is only for `localhost`.
 
@@ -83,7 +110,7 @@ project
     - colour
 ```
 
-`language` is the oldest Syndrom that the package works with: `"1.0"`, or `"1.0.1"` when it needs something of that version. Every later 1.x builds it too.
+`language` is the oldest Syndrom that the package works with: `"1.0"`, or `"1.0.1"` when it needs something of that version. Every later version builds it too: 3.x takes everything that was written for 1.x.
 
 What the entry marks with `:pub` is what others see. The first part of the name is your name on the site, the second is up to you: small letters, digits and `-`. `README.md` becomes the page of the package.
 
@@ -94,6 +121,8 @@ synd publish
 ```
 
 Before anything is sent, the program is checked. These files stay at home: `out/`, `node_modules/`, everything that begins with a dot (`.git`, `.env`), `*.env`, `*.lock`, `synd.lock.synx` and files of keys, such as `*.pem` and `id_rsa`. Look at the list all the same: what has been published can be downloaded by everybody. A published version never changes; for a correction raise the number.
+
+A file that `embed_text`, `embed_file` or `embed_dir` puts into the program travels with the package, as every file that is not left out. When an embedded file is one of those that stay at home, `publish` refuses and names it.
 
 A package may use other packages of the registry, but not folders on your disk. Its tests and warnings are for you: those who use the package do not see them.
 
@@ -113,5 +142,9 @@ The token lies in `~/.synd/token`, and only you can read that file. It is sent t
 | [`@syndrom/fuzzy`](../packages/fuzzy/README.md) | similar words and search by a few letters |
 | [`@syndrom/noise`](../packages/noise/README.md) | noise in layers for worlds of games |
 | [`@syndrom/easing`](../packages/easing/README.md) | curves for animations |
+| [`@syndrom/telegram`](../packages/telegram/README.md) | Telegram bots |
+| [`@syndrom/discord`](../packages/discord/README.md) | Discord bots |
+| [`@syndrom/ai`](../packages/ai/README.md) | Claude and OpenAI-compatible models |
+| [`@syndrom/mail`](../packages/mail/README.md) | sending mail by SMTP |
 
-They live in `packages/` of this repository. `bun tools/packages.ts` puts their archives into `out/packages/`, installs each from a registry on this computer, runs its tests and compares the examples of its README with what they print.
+They live in `packages/` of this repository. `bun tools/packages.ts` puts their archives into `out/packages/`, installs each from a registry on this computer, runs its tests and compares the examples of its README with what they print. `bun tools/published.ts` takes everything that is in the registry now, whoever wrote it, and runs its tests with this compiler: a new Syndrom does not come out while a published package fails.

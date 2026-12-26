@@ -1,0 +1,390 @@
+// Numbers as they are written, for money and the like: `price(decimal) 19.99`. A `float` keeps 0.1 only nearly, and
+// this one exactly. Such a number has 18 digits at most: what a multiplication or a division gives beyond them is
+// rounded, halves away from zero, and a number with a longer whole part stops the program.
+
+// `units` with the point `places` digits from the right: 19.90 is 1990 and 2.
+struct:pub:copy decimal
+	units(int)
+	places(int)
+
+_MOST:const 18
+// One more than the greatest `units`.
+_TOP:const 1000000000000000000
+
+// Twice as wide as `units`, for what is made on the way.
+struct:copy _Units
+	high(u64)
+	low(u64)
+
+fn _ten power(int) -> int
+	made 1
+	for _ in 1..power
+		made *= 10
+	ret made
+
+fn:inline _size_of_units units(int) -> u64
+	ret _cast<u64, int> units.abs
+
+fn _wide_of a(u64) b(u64) -> _Units
+	ret _Units (_mul_high a b) (_wrap_mul a b)
+
+fn _wide_add a(_Units) b(_Units) -> _Units
+	low _wrap_add a.low b.low
+	high _wrap_add a.high b.high
+	if low < a.low
+		high += 1
+	ret _Units high low
+
+// `a` is not less than `b`.
+fn _wide_sub a(_Units) b(_Units) -> _Units
+	high _wrap_sub a.high b.high
+	if a.low < b.low
+		high -= 1
+	ret _Units high (_wrap_sub a.low b.low)
+
+fn _wide_cmp a(_Units) b(_Units) -> int
+	if a.high != b.high
+		ret a.high.cmp b.high
+	ret a.low.cmp b.low
+
+// Takes the last digit off and gives it.
+fn _last_digit it(_Units):mut -> u64
+	mask(u64) 0xFFFFFFFF
+	rest(u64) 0
+	made(array<u64, 4>) [(_shr it.high 32), (_and it.high mask), (_shr it.low 32), (_and it.low mask)]
+	for at in 0..3
+		part (_shl rest 32) + made.(at)
+		made.(at) = part / 10
+		rest = part % 10
+	it.high = (_shl made.0 32) + made.1
+	it.low = (_shl made.2 32) + made.3
+	ret rest
+
+fn:cold:track _too_long -> never
+	_trap "a decimal has at most 18 digits"
+
+// The number that is left when what does not fit is rounded off.
+fn:track _fitted isBelow(bool) size(_Units) places(int) -> decimal
+	it size
+	left places
+	top(u64) _TOP
+	last(u64) 0
+	while it.high != 0 or it.low >= top or left > _MOST
+		last = _last_digit it:mut
+		left -= 1
+	units _cast<int, u64> it.low
+	if last >= 5
+		units += 1
+	if units == _TOP
+		units /= 10
+		left -= 1
+	if left < 0
+		_too_long
+	if isBelow
+		units = -units
+	ret decimal units left
+
+// Both with the same number of places.
+fn _aligned units(int) by(int) -> _Units
+	ret _wide_of (_size_of_units units) (_size_of_units (_ten by))
+
+fn:track _decimal_add a(decimal) b(decimal) -> decimal
+	if a.places == b.places
+		units a.units + b.units
+		if units.abs < _TOP
+			ret decimal units a.places
+	places a.places max b.places
+	x _aligned a.units (places - a.places)
+	y _aligned b.units (places - b.places)
+	if (a.units < 0) == (b.units < 0)
+		ret _fitted (a.units < 0) (_wide_add x y) places
+	if (_wide_cmp x y) < 0
+		ret _fitted (b.units < 0) (_wide_sub y x) places
+	ret _fitted (a.units < 0) (_wide_sub x y) places
+
+fn:track _decimal_mul a(decimal) b(decimal) -> decimal
+	places a.places + b.places
+	if places <= _MOST and a.units.abs < 1000000000 and b.units.abs < 1000000000
+		ret decimal (a.units * b.units) places
+	ret _fitted ((a.units < 0) != (b.units < 0)) (_wide_of (_size_of_units a.units) (_size_of_units b.units)) places
+
+fn:track _decimal_div a(decimal) b(decimal) -> decimal
+	if b.units == 0
+		_trap "division by zero"
+	by b.units.abs
+	units a.units.abs / by
+	rest a.units.abs % by
+	places a.places - b.places
+	// One digit after another, as on paper.
+	while places < 0 or (rest != 0 and places < _MOST)
+		if units >= _TOP / 10
+			break
+		// With the tens of a number that may have 18 digits an `int` would be too narrow.
+		more (_cast<u64, int> rest) * 10
+		size _cast<u64, int> by
+		units = units * 10 + (_cast<int, u64> (more / size))
+		rest = _cast<int, u64> (more % size)
+		places += 1
+	if places < 0
+		_too_long
+	if rest != 0 and rest >= by - rest
+		units += 1
+	if (a.units < 0) != (b.units < 0)
+		units = -units
+	ret _fitted (units < 0) (_Units 0 (_size_of_units units)) places
+
+// What is left of the division into whole parts; it has the sign of `a`, as with integers.
+fn:track _decimal_rem a(decimal) b(decimal) -> decimal
+	if b.units == 0
+		_trap "division by zero"
+	places a.places max b.places
+	by _aligned b.units (places - b.places)
+	if by.high != 0
+		// More than any `a` with so many digits.
+		ret a
+	rest (_size_of_units a.units) % by.low
+	if places > a.places
+		by.low = _size_of_units b.units
+		rest = (_size_of_units a.units) % by.low
+		for _ in 1..(places - a.places)
+			rest = rest * 10 % by.low
+	ret _fitted (a.units < 0) (_Units 0 rest) places
+
+impl decimal
+	// `price decimal 19.99`.
+	fn:pub new value(decimal) -> decimal
+		ret value
+
+	fn:pub:track + self other(decimal) -> decimal
+		ret _decimal_add self other
+
+	fn:pub:track - self other(decimal) -> decimal
+		ret _decimal_add self (-other)
+
+	fn:pub:track * self other(decimal) -> decimal
+		ret _decimal_mul self other
+
+	fn:pub:track / self other(decimal) -> decimal
+		ret _decimal_div self other
+
+	fn:pub:track % self other(decimal) -> decimal
+		ret _decimal_rem self other
+
+	fn:pub - self -> decimal
+		ret decimal (-self.units) self.places
+
+	fn:pub abs self -> decimal
+		ret decimal self.units.abs self.places
+
+	fn:pub min self other(decimal) -> decimal
+		if other < self
+			ret other
+		ret self
+
+	fn:pub max self other(decimal) -> decimal
+		if other > self
+			ret other
+		ret self
+
+	fn:pub:track clamp self low(decimal) high(decimal) -> decimal
+		if low > high
+			_trap "clamp: lower bound above the upper one"
+		ret (self max low) min high
+
+	// With exactly so many digits after the point, halves away from zero: 2.345 gives 2.35, and 5 gives 5.00.
+	fn:pub:track round self places(int) 0 -> decimal
+		if places < 0 or places > _MOST
+			_trap "round: from 0 to 18 digits after the point"
+		if places >= self.places
+			size _aligned self.units (places - self.places)
+			if size.high == 0 and size.low < (_cast<u64, int> _TOP)
+				ret _fitted (self.units < 0) size places
+			ret self
+		by _ten (self.places - places)
+		units self.units.abs / by
+		rest self.units.abs % by
+		if rest >= by - rest
+			units += 1
+		if self.units < 0
+			units = -units
+		ret decimal units places
+
+	fn:pub floor self -> decimal
+		by _ten self.places
+		whole self.units / by
+		if self.units % by < 0
+			whole -= 1
+		ret decimal whole 0
+
+	fn:pub ceil self -> decimal
+		by _ten self.places
+		whole self.units / by
+		if self.units % by > 0
+			whole += 1
+		ret decimal whole 0
+
+	// Refuses a number that is not whole, so the rounding is chosen first: `x.round.to_int:pass`.
+	fn:pub:safe to_int self -> int
+		by _ten self.places
+		if self.units % by != 0
+			fail Error.Convert "{self} is not a whole number: `round`, `floor` or `ceil` makes one"
+		ret self.units / by
+
+	fn:pub to_float self -> float
+		text self.to_str
+		ret text.to_float:safe or 0.0
+
+impl<T:_Int> T
+	fn:pub:track to_decimal self -> decimal
+		units _cast<int, T> self
+		// A great `u64` turns negative here.
+		if (units < 0) != (self < 0) or units >= _TOP or units <= -_TOP
+			_too_long
+		ret decimal units 0
+
+impl float
+	// The number as `print` shows it: 0.1 gives 0.1.
+	fn:pub:safe to_decimal self -> decimal
+		if !self.is_finite
+			fail _no_number self.to_str "decimal"
+		ret _parse_decimal:pass self.to_str true
+
+impl str
+	fn:pub:safe to_decimal self -> decimal
+		ret _parse_decimal:pass self false
+
+// `isNear`: what does not fit may be rounded.
+fn:safe _parse_decimal text(str) isNear(bool) -> decimal
+	at 0
+	isBelow false
+	if text.len > 0 and ((text._byte 0) == 45 or (text._byte 0) == 43)
+		isBelow = (text._byte 0) == 45
+		at = 1
+	units 0
+	places 0
+	seen 0
+	isAfter false
+	while at < text.len
+		sign _cast<int, u8> (text._byte at)
+		if sign == 46 and !isAfter and seen > 0 and at + 1 < text.len
+			isAfter = true
+		elif sign >= 48 and sign <= 57
+			seen += 1
+			if units >= _TOP / 10
+				// A zero at the end says nothing.
+				if !isAfter or sign != 48
+					fail _no_room text "decimal"
+			else
+				units = units * 10 + (sign - 48)
+				if isAfter
+					places += 1
+		else
+			break
+		at += 1
+	if seen == 0
+		fail _no_number text "decimal"
+	if at < text.len
+		sign _cast<int, u8> (text._byte at)
+		if sign != 101 and sign != 69
+			fail _no_number text "decimal"
+		power _parse_int<int>:safe (_str_of (_at text.data (at + 1)) (text.len - at - 1)) "int"
+			on_fail _
+				fail _no_number text "decimal"
+		if power > 100 or power < -100
+			fail _no_room text "decimal"
+		places -= power
+	while places < 0 and units < _TOP / 10
+		units *= 10
+		places += 1
+	while places > _MOST and units % 10 == 0 and units != 0
+		units /= 10
+		places -= 1
+	if units == 0
+		places = (places max 0) min _MOST
+	if places < 0 or (places > _MOST and !isNear)
+		fail _no_room text "decimal"
+	ret _fitted isBelow (_Units 0 (_size_of_units units)) places
+
+impl Eq for decimal
+	fn eq self:ref other(decimal):ref -> bool
+		ret (self.cmp other) == 0
+
+impl Ord for decimal
+	fn cmp self:ref other(decimal):ref -> int
+		if self.places == other.places or (self.units < 0) != (other.units < 0)
+			ret self.units.cmp other.units
+		places self.places max other.places
+		sizes _wide_cmp (_aligned self.units (places - self.places)) (_aligned other.units (places - other.places))
+		if self.units < 0
+			ret -sizes
+		ret sizes
+
+// 1.5 and 1.50 are equal, so they are one key.
+impl Hash for decimal
+	fn hash self:ref state(Hasher):mut
+		units self.units
+		places self.places
+		while places > 0 and units % 10 == 0
+			units /= 10
+			places -= 1
+		units.hash state:mut
+		places.hash state:mut
+
+impl Default for decimal
+	fn default -> decimal
+		ret decimal 0 0
+
+impl Parse for decimal
+	fn:safe parse text(str):ref -> decimal
+		ret text.to_decimal:pass
+
+impl Display for decimal
+	fn fmt self:ref out(str):mut
+		if self.units < 0
+			out._put_byte 45
+		by _ten self.places
+		(self.units.abs / by).fmt out:mut
+		if self.places == 0
+			ret
+		out._put_byte 46
+		rest self.units.abs % by
+		left by / 10
+		while left > 0
+			out._put_byte (_cast<u8, int> (48 + rest / left % 10))
+			left /= 10
+
+impl _Show for decimal
+	fn _show self:ref out(str):mut
+		self.fmt out:mut
+
+// `{price:.2}`: `digits` of them after the point.
+fn _put_decimal out(str):mut value(decimal) digits(int)
+	shown value
+	if digits < value.places
+		shown = value round digits
+	shown.fmt out:mut
+	if digits > shown.places
+		if shown.places == 0
+			out._put_byte 46
+		for _ in 1..(digits - shown.places)
+			out._put_byte 48
+
+impl _Sum for decimal
+	fn _nothing -> decimal
+		ret decimal 0 0
+
+	fn:track _plus self other(decimal) -> decimal
+		ret _decimal_add self other
+
+impl list<decimal>
+	fn:pub:track sum self:ref -> decimal
+		total decimal 0 0
+		for one in self
+			total = _decimal_add total one
+		ret total
+
+	// The mean value; none when there are no items.
+	fn:pub average self:ref -> option<decimal>
+		if self.len == 0
+			ret none
+		ret some (_decimal_div self.sum self.len.to_decimal)

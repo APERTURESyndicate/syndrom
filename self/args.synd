@@ -1,20 +1,31 @@
 // What the command line says.
 use std/text
+use driver/new
 use driver/paths
 use driver/systems
 use packages/commands
 use packages/spec
 use packages/version as ver
 use sema/closest
+use sema/loaded
 use system as sys
 use std/fs
 
 fn:pub usage -> str
 	lines(list<str>) [
 		"usage:",
+		"  synd                                          in a console: try lines of code one by one",
+		"  synd new <name> [--template console|game|server|window|library]",
+		"                                                start a project in a new folder; `.` is this empty one",
 		"  synd build [file] [--release] [--out <file>] [--target windows-x64|linux-x64|macos-arm64|wasm|wasm-plugin]",
 		"                                                build the program (out/<name>.exe by default)",
+		"  synd build --lib [--python] [file] [--out <file>] [--target windows-x64|linux-x64|macos-arm64]",
+		"                                                a library of the functions :export for C, C++, C# and, with --python, Python",
+		"  synd build --debug [--test <name>] [file]     build it, or one test of it, for a debugger: with lines, variables and types",
 		"  synd build --emit ir [file]                   print the LLVM IR",
+		"  synd bind <header.h> --lib <library> [--out <file>] [--include <dir>]... [--define <name[=value]>]...",
+		"      [--prefix <start of names>] [--target windows-x64|linux-x64|macos-arm64|wasm] [--force]",
+		"                                                a module of `extern \"c\"` for a C library by its header (src/<name>.synd)",
 		"  synd run [file] [--release] [-- arguments]    build and run",
 		"  synd run --hot [file]                         and replace :hot functions on the fly, after every edit",
 		"  synd build --hot | --plugin [file]            the same in parts: a program that waits for replacements, and the replacement itself",
@@ -22,8 +33,11 @@ fn:pub usage -> str
 		"  synd check --var <name> [file]                what is known about a variable before the program runs",
 		"  synd check --watch [file]                     check after every change",
 		"  synd test [file] [--filter <part of a name>] [--seed <number>] [--release]",
+		"  synd test --coverage[=lcov] [file]            which lines the tests have run; lcov writes out/coverage.lcov",
+		"  synd bench [file] [--filter <part of a name>]  measure the time of the bench blocks, built as with --release",
 		"  synd profile [--json <file>] [file] [program arguments]",
 		"                                                build, run and show where the time went",
+		"  synd fix [--dry-run] [files and folders]      apply the edits that the errors name",
 		"  synd fmt [--check] [files and folders]        bring the code to one style",
 		"  synd lint [files and folders]                 find suspicious places",
 		"  synd doc [--out <folder>]                     the documentation of the project as one page (out/doc by default)",
@@ -33,10 +47,16 @@ fn:pub usage -> str
 		"                                                add a package of the registry to deps and download it",
 		"  synd remove <name>                            take a package out of deps",
 		"  synd install                                  download the packages of the project and write down their versions",
+		"  synd update [name] [--dry-run]                take the newest versions that deps allows",
+		"  synd packages                                 show the packages on this computer and which of them projects use",
+		"  synd packages open                            open the folder of the packages",
+		"  synd packages clean [--dry-run]               remove the versions that no project uses",
 		"  synd publish [--dry-run]                      send the project to the registry as a package",
 		"  synd login                                    keep a token of the registry on this computer",
 		"  synd logout                                   forget it",
 		"  synd lsp                                      a server for editors: errors, hints and navigation (LSP over stdin and stdout)",
+		"  synd completions <powershell|bash|zsh>        print a script that completes synd on Tab",
+		"                                                in the PowerShell profile: synd completions powershell | Out-String | Invoke-Expression; in .bashrc: eval \"$(synd completions bash)\"",
 		"without a file, the project is used: the nearest folder with project.synx",
 		"for all commands: --deny-warnings, --diagnostic-format text|json",
 	]
@@ -55,9 +75,15 @@ enum:pub Hot
 struct:pub Build
 	file(option<str>):pub
 	isRelease(bool):pub
+	isDebug(bool):pub
+	// The name of the only test in it.
+	test_(option<str>):pub
 	out(option<str>):pub
 	system(option<sys.System>):pub
 	hot(Hot):pub
+	// A library for programs in other languages, and a module for Python beside it.
+	isLib(bool):pub
+	isForPython(bool):pub
 
 struct:pub Run
 	file(option<str>):pub
@@ -76,19 +102,39 @@ struct:pub Tests
 	isRelease(bool):pub
 	filter(option<str>):pub
 	seed(option<int>):pub
+	// `lines` or `lcov` with `--coverage`.
+	coverage(option<str>):pub
+
+struct:pub Bench
+	file(option<str>):pub
+	filter(option<str>):pub
 
 struct:pub Profile
 	file(option<str>):pub
 	json(option<str>):pub
 	args(list<str>):pub
 
+struct:pub Bind
+	header(str):pub
+	library(str):pub
+	out(option<str>):pub
+	system(option<sys.System>):pub
+	includes(list<str>):pub
+	defines(list<str>):pub
+	prefix(str):pub
+	isForced(bool):pub
+
 enum:pub Work
+	New name(str) template(str)
 	Check it(Check)
 	Ir file(option<str>) system(option<sys.System>)
+	Bind it(Bind)
 	Build it(Build)
 	Run it(Run)
 	Test it(Tests)
+	Bench it(Bench)
 	Profile it(Profile)
+	Fix paths(list<str>) isDryRun(bool)
 	Fmt paths(list<str>) isCheck(bool)
 	Lint paths(list<str>)
 	Doc subject(option<str>) out(option<str>)
@@ -96,10 +142,14 @@ enum:pub Work
 	Add it(commands.Addition)
 	Remove name(str)
 	Install
+	Update name(option<str>) isDryRun(bool)
+	// `list`, `open` or `clean`.
+	Packages action(str) isDryRun(bool)
 	Publish isDryRun(bool)
 	Login
 	Logout
 	Lsp
+	Completions shell(str)
 
 struct:pub Command
 	common(Common):pub
@@ -107,15 +157,22 @@ struct:pub Command
 
 VERSION:const:pub "synd {ver.OWN}"
 
+COMMANDS:const:pub "new build run bind check test bench profile fix fmt lint doc lock add remove install update packages publish login logout lsp completions"
+
+SHELLS:const:pub "powershell bash zsh"
+
 // The lines about one command; nothing when there is no such command.
 fn usage_of command(str) -> str
+	if command.is_empty
+		ret ""
 	own ["usage:"]
-	isBefore false
+	isOwn false
 	for line in ((usage) split "\n")
-		isOwn line starts "  synd {command} "
-		if isOwn or (isBefore and (line starts "      "))
+		// What is indented deeper goes on with the line above.
+		if !(line starts "      ")
+			isOwn = line starts "  synd {command} "
+		if isOwn
 			own add (line clone)
-		isBefore = isOwn
 	if own.len == 1
 		ret ""
 	ret own join "\n"
@@ -148,18 +205,18 @@ fn:pub complaint why(str) args(list<str>) -> str
 		own = "\n{own}\n"
 	ret "synd: {why}\n{own}run synd help to see all commands"
 
-// A planned command that is not here yet must not look like a mistake of the user.
-fn:pub is_planned name(str) -> bool
-	ret name == "update"
-
 // The options of a command: those that stand alone and those that are followed by a value.
 fn flags_of kind(str) -> option<tuple<str, str>>
 	match kind
-		"build" -> ret some ("--release --hot --plugin", "--out --emit --target")
+		"new" -> ret some ("", "--template")
+		"build" -> ret some ("--release --debug --hot --plugin --lib --python", "--out --emit --target --test")
 		"run" -> ret some ("--release --hot", "")
+		"bind" -> ret some ("--force", "--lib --out --include --define --prefix --target")
 		"check" -> ret some ("--watch", "--var")
-		"test" -> ret some ("--release", "--filter --seed")
+		"test" -> ret some ("--release --coverage --coverage=lcov", "--filter --seed")
+		"bench" -> ret some ("", "--filter")
 		"profile" -> ret some ("", "--json")
+		"fix" -> ret some ("--dry-run", "")
 		"fmt" -> ret some ("--check", "")
 		"lint" -> ret some ("", "")
 		"doc" -> ret some ("", "--out")
@@ -167,11 +224,14 @@ fn flags_of kind(str) -> option<tuple<str, str>>
 		"add" -> ret some ("", "--as")
 		"remove" -> ret some ("", "")
 		"install" -> ret some ("", "")
+		"update" -> ret some ("--dry-run", "")
+		"packages" -> ret some ("--dry-run", "")
 		"publish" -> ret some ("--dry-run", "")
 		"login" -> ret some ("", "")
 		"logout" -> ret some ("", "")
 		// Editors like to say which way they are going to speak; there is only one here.
 		"lsp" -> ret some ("--stdio", "")
+		"completions" -> ret some ("", "")
 		_ -> ret none
 
 struct Options
@@ -194,10 +254,20 @@ fn no_command name(str) -> Refused
 	if name ends ".synd"
 		ret refused "`{name}` is a file, but the command comes first: synd run {name}"
 	hint ""
-	match (closest.closest_name name.lower ("build run check test profile fmt lint doc lock add remove install publish login logout lsp update" split " "))
+	match (closest.closest_name name.lower (COMMANDS split " "))
 		some near -> hint = "; did you mean `{near}`?"
 		none -> pass
 	ret refused "there is no command `{name}`{hint}"
+
+// The flags of a command and those that every command has.
+fn:pub flags_of_command kind(str) -> str
+	known flags_of kind or ("", "")
+	words(list<str>) []
+	for part in ["{known.0} {known.1}", "--deny-warnings --diagnostic-format"]
+		for word in part split " "
+			if !word.is_empty
+				words add (word clone)
+	ret words join " "
 
 fn no_flag kind(str) name(str) known(tuple<str, str>) -> Refused
 	all(list<str>) []
@@ -243,7 +313,13 @@ fn read_options kind(str) args(list<str>) -> result<Options, Refused>
 			at += 1
 			if value starts "--"
 				ret err (refused "a value is expected after `{arg}`")
-			made.values set arg:own value:own
+			// These may be said again and again: the values stand line by line.
+			said value:own
+			if arg == "--include" or arg == "--define"
+				match made.values get arg
+					some before -> said = "{before}\n{said}"
+					none -> pass
+			made.values set arg:own said:own
 		elif arg starts "-"
 			ret err (no_flag kind arg known)
 		else
@@ -291,11 +367,56 @@ fn added options(Options) -> result<Work, Refused>
 		ret err (refused "\"{file}\" is not a package of the registry: write @scope/name or @scope/name@1.0.0")
 	ret ok (Work.Add (commands.Addition name:own range:own (options.values get_clone "--as")))
 
+fn new_work files(list<str>) said(str) -> result<Work, Refused>
+	if files.len != 1
+		ret err (refused "synd new takes one name: synd new hello")
+	templates new.TEMPLATES split " "
+	if !(templates has said)
+		hint ""
+		match (closest.closest_name said.lower templates)
+			some near -> hint = "; did you mean `{near}`?"
+			none -> pass
+		ret err (refused "there is no template `{said}`; there are: {templates join ", "}{hint}")
+	ret ok (Work.New (files get_clone 0 or "") (said clone))
+
+fn many options(Options) name(str) -> list<str>
+	match options.values get name
+		some said -> ret said split "\n"
+		none -> ret []
+
+fn bind_work options(Options) -> result<Work, Refused>
+	if options.files.len != 1
+		ret err (refused "synd bind takes one header: synd bind sqlite3.h --lib sqlite3.dll")
+	library ""
+	match options.values get "--lib"
+		some said -> library = said clone
+		none -> ret err (refused "synd bind needs the file of the library: --lib sqlite3.dll")
+	system(option<sys.System>) none
+	match options.values get "--target"
+		some target
+			match systems.find_system target
+				ok found -> system = some found
+				err why -> ret err (Refused why:own false)
+		none -> pass
+	header options.files get_clone 0 or ""
+	ret ok (Work.Bind (Bind header:own library:own (options.values get_clone "--out") system:own (many options "--include") (many options "--define") (options.values get_clone "--prefix" or "") (options.flags has "--force")))
+
 fn work_of kind(str) options(Options):mut -> result<Work, Refused>
+	if kind == "fix"
+		ret ok (Work.Fix (options.files clone) (options.flags has "--dry-run"))
 	if kind == "fmt"
 		ret ok (Work.Fmt (options.files clone) (options.flags has "--check"))
 	if kind == "lint"
 		ret ok (Work.Lint (options.files clone))
+	if kind == "bind"
+		ret bind_work options
+	if kind == "new"
+		ret new_work options.files (options.values get_clone "--template" or "console")
+	if kind == "completions"
+		shell options.files get_clone 0 or ""
+		if options.files.len != 1 or !((SHELLS split " ") has shell)
+			ret err (refused "synd completions takes one shell: powershell, bash or zsh")
+		ret ok (Work.Completions shell:own)
 	// What stands after `login` may be the token itself, and it must not come back in a message.
 	if kind == "login" and !options.files.is_empty
 		ret err (refused "synd login takes nothing after it: the token is read from the input")
@@ -305,6 +426,18 @@ fn work_of kind(str) options(Options):mut -> result<Work, Refused>
 		if options.files.len != 1
 			ret err (refused "synd remove takes one name from deps")
 		ret ok (Work.Remove (options.files get_clone 0 or ""))
+	if kind == "update"
+		if options.files.len > 1
+			ret err (refused "synd update takes one name from deps, or nothing")
+		ret ok (Work.Update (options.files get_clone 0) (options.flags has "--dry-run"))
+	if kind == "packages"
+		word options.files get_clone 0 or "list"
+		if options.files.len > 1 or !(word == "open" or word == "clean" or options.files.is_empty)
+			ret err (refused "synd packages takes open, clean or nothing after it")
+		isDry options.flags has "--dry-run"
+		if isDry and word != "clean"
+			ret err (refused "--dry-run goes with synd packages clean")
+		ret ok (Work.Packages word:own isDry)
 	name options.values get_clone "--var"
 	// `synd check balance main.synd` is a short form of `--var`.
 	if kind == "check" and options.files.len == 2 and name.is_none
@@ -335,7 +468,13 @@ fn work_of kind(str) options(Options):mut -> result<Work, Refused>
 					if seed.is_none
 						ret err (refused "--seed is an integer of up to 15 digits, not {said}")
 				none -> pass
-			ret ok (Work.Test (Tests file:own isRelease (options.values get_clone "--filter") seed))
+			coverage(option<str>) none
+			if options.flags has "--coverage=lcov"
+				coverage = some "lcov"
+			elif options.flags has "--coverage"
+				coverage = some "lines"
+			ret ok (Work.Test (Tests file:own isRelease (options.values get_clone "--filter") seed coverage:own))
+		"bench" -> ret ok (Work.Bench (Bench file:own (options.values get_clone "--filter")))
 		"profile" -> ret ok (Work.Profile (Profile file:own (options.values get_clone "--json") (options.rest clone)))
 		"doc" -> ret ok (Work.Doc file:own (options.values get_clone "--out"))
 		"lock"
@@ -360,6 +499,12 @@ fn work_of kind(str) options(Options):mut -> result<Work, Refused>
 	isModule options.flags has "--plugin"
 	if isHot and isModule
 		ret err (refused "--hot builds the program and --plugin builds its replacement: use only one of them")
+	isLib options.flags has "--lib"
+	isForPython options.flags has "--python"
+	if isForPython and !isLib
+		ret err (refused "--python writes a module beside a library: it goes with --lib")
+	if isLib and (isHot or isModule or options.values has "--emit")
+		ret err (refused "--lib builds a library for other languages: --hot, --plugin and --emit do not work with it")
 	hot Hot.Nothing
 	if isHot
 		hot = Hot.Program
@@ -373,16 +518,64 @@ fn work_of kind(str) options(Options):mut -> result<Work, Refused>
 				err why -> ret err (Refused why:own false)
 		none -> pass
 	out options.values get_clone "--out"
+	isDebug options.flags has "--debug"
+	if isDebug and (isRelease or isHot or isModule or isLib)
+		ret err (refused "--debug is for a program as it was written, without --release, --hot, --plugin and --lib")
+	test_ options.values get_clone "--test"
+	if test_.is_some and !isDebug
+		ret err (refused "--test builds one test for a debugger, together with --debug: to run tests, there is synd test --filter")
 	match options.values get "--emit"
 		some emit
 			if emit != "ir"
 				ret err (refused "--emit can only be ir, not {emit}")
 			// The IR is the same in both modes and goes to the output: the other flags would be silently ignored.
-			if isRelease or isHot or isModule or out.is_some
-				ret err (refused "--emit ir prints the code and builds nothing: --release, --hot, --plugin and --out do not work with it")
+			if isRelease or isDebug or isHot or isModule or out.is_some
+				ret err (refused "--emit ir prints the code and builds nothing: --release, --debug, --hot, --plugin and --out do not work with it")
 			ret ok (Work.Ir file:own system:own)
 		none -> pass
-	ret ok (Work.Build (Build file:own isRelease out:own system:own hot))
+	ret ok (Work.Build (Build file:own isRelease isDebug test_:own out:own system:own hot isLib isForPython))
 
 fn:pub usual_out name(str) system(sys.System) -> str
 	ret fs.tidy (fs.join ["out", "{paths.stem name}{system.exe}"])
+
+struct:pub LibraryOut
+	out(str):pub
+	lib(loaded.LibraryName):pub
+
+// A sign that C does not know in a name becomes `_`.
+fn name_in_c path(str) -> str
+	name ""
+	for sign in paths.stem path
+		if sign.bytes == 1 and ((sign is_letter) or (sign is_digit))
+			name add sign
+		else
+			name add "_"
+	ret name
+
+// Where a library goes and what it is called in C: `libshapes.so` is the library shapes.
+fn:pub library_out source(str) given(option<str>) system(sys.System) isForPython(bool) -> result<LibraryOut, str>
+	ending ""
+	start "lib"
+	match system.family
+		sys.Family.Windows
+			ending = ".dll"
+			start = ""
+		sys.Family.Linux -> ending = ".so"
+		sys.Family.Macos -> ending = ".dylib"
+		sys.Family.Wasm -> ret err "--lib works with windows-x64, linux-x64 and macos-arm64, not with {system.name}"
+	usual name_in_c source
+	name usual clone
+	out ""
+	match given
+		some said
+			out = said clone
+			called name_in_c said
+			if called != usual
+				name = called clone
+				if name starts start and name.bytes > start.bytes
+					name = name cut start.bytes name.bytes or ""
+		none -> out = fs.tidy (fs.join ["out", "{start}{usual}{ending}"])
+	if !((name get 0 or "") is_letter)
+		ret err "the functions of the library would begin with `{name}`, and a name in C begins with a letter: give another file in --out"
+	file fs.file_name out
+	ret ok (LibraryOut out:own (loaded.LibraryName name:own file:own system.family isForPython))

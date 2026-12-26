@@ -1,0 +1,573 @@
+// Telegram bots over the Bot API. The updates come by long polling (`getUpdates`), so no public address is needed.
+//
+// The token stands in the address of every call. It is cut out of every error text before the text leaves this file.
+use std/net
+use std/json
+use std/io
+use std/fs
+use std/crypto
+use std/time
+
+struct:pub User
+	id(int):pub
+	first_name(str):pub
+	// Empty for a person who has none.
+	username(str):pub
+	is_bot(bool):pub
+
+// A button under a message: it either sends `data` back to the bot or opens `url`.
+struct:pub Button
+	text(str):pub
+	data(str):pub
+	url(str):pub
+
+fn:pub button text(str):ref data(str):ref -> Button
+	ret Button (text clone) (data clone) ""
+
+fn:pub link text(str):ref url(str):ref -> Button
+	ret Button (text clone) "" (url clone)
+
+// What all the answers of one bot go through.
+struct Api
+	base(str)
+	token(str):secret
+	root(str)
+	web(net.Client)
+	isStopping(atomic<int>)
+
+struct:pub Message
+	id(int):pub
+	chat_id(int):pub
+	from(User):pub
+	// The text of the message, or the caption of a picture.
+	text(str):pub
+	// What stands after the command: "/add milk" gives "milk".
+	args(str):pub
+	// The `file_id` of the largest size of the picture; empty when there is none.
+	photo(str):pub
+	api(shared<Api>)
+
+// A press of a button that was made with `button`.
+struct:pub Press
+	id(str):pub
+	data(str):pub
+	from(User):pub
+	// The message under which the button stands.
+	chat_id(int):pub
+	message_id(int):pub
+	api(shared<Api>)
+
+struct Command
+	name(str)
+	run(func<Message, result<unit, Error>>)
+
+struct:pub Bot
+	token(str):pub:secret
+	// Another address is for a Bot API server of your own, or a fake one in tests.
+	base(str):pub "https://api.telegram.org"
+	// The only certificate to trust, as a PEM text; empty for those of the system.
+	root(str):pub ""
+	// How long one `getUpdates` waits for something to come.
+	poll_sec(int)<0..600>:pub 50
+	// The first update that has not been taken yet.
+	offset(int):pub 0
+	// The username of the bot, learnt by `run`; commands for other bots of a group are left alone.
+	username(str):pub ""
+	commands(list<Command>) []
+	texts(list<func<Message, result<unit, Error>>>) []
+	photos(list<func<Message, result<unit, Error>>>) []
+	presses(list<func<Press, result<unit, Error>>>) []
+	link_(option<shared<Api>>) none
+
+impl Bot
+	// `on_command "start" start` answers "/start", with or without words after it.
+	fn:pub on_command self:mut name(str):ref run(func<Message, result<unit, Error>>):own
+		self.commands add (Command (name clone) run:own)
+
+	// Every text that is not a command with a handler of its own.
+	fn:pub on_text self:mut run(func<Message, result<unit, Error>>):own
+		self.texts add run:own
+
+	fn:pub on_photo self:mut run(func<Message, result<unit, Error>>):own
+		self.photos add run:own
+
+	fn:pub on_press self:mut run(func<Press, result<unit, Error>>):own
+		self.presses add run:own
+
+	fn:safe link self:mut -> shared<Api>
+		match self.link_
+			some api -> ret api clone
+			none -> pass
+		options net.RequestOptions.default
+		// The answer of a long poll comes late on purpose.
+		options.timeout = 1_s * (self.poll_sec + 20)
+		options.root = self.root clone
+		api shared.new (Api (self.base clone) (self.token clone) (self.root clone) (net.Client.new options:own) (atomic<int>.new 0))
+		self.link_ = some (api clone)
+		ret api
+
+	// Writes to a chat outside of the handlers; gives the number of the message.
+	fn:pub:safe send self:mut chat_id(int) text(str):ref buttons(list<list<Button>>):ref [] -> int
+		api self.link:pass
+		ret send_text:pass:safe api chat_id text buttons 0
+
+	// The file is a picture: it is shown, not offered for saving.
+	fn:pub:safe send_photo self:mut chat_id(int) path(str):ref caption(str):ref "" -> int
+		api self.link:pass
+		ret send_file:pass:safe api "sendPhoto" "photo" chat_id path caption
+
+	fn:pub:safe send_document self:mut chat_id(int) path(str):ref caption(str):ref "" -> int
+		api self.link:pass
+		ret send_file:pass:safe api "sendDocument" "document" chat_id path caption
+
+	// Asks `run` to return after the update it is at.
+	fn:pub:safe stop self:mut
+		api self.link:pass
+		api.isStopping.store 1
+
+	// One `getUpdates` and the handlers of what has come; gives how many updates there were.
+	fn:pub:safe poll self:mut -> int
+		ret self.take_updates:pass:safe self.poll_sec
+
+	// Takes updates and handles them until `stop`. A broken connection and "too many requests" are waited out; a wrong
+	// token is an error.
+	fn:pub:safe run self:mut
+		api self.link:pass
+		waitSec 1
+		while api.isStopping.load == 0
+			match self.turn:safe
+				ok _ -> waitSec = 1
+				err why
+					if why.code == "401" or why.code == "403" or why.code == "404"
+						fail why
+					log.warn "telegram: {why.message}; again in {waitSec} s"
+					sleep (waitSec * 1000)
+					waitSec = (waitSec * 2) min 30
+		// Without this the updates of the last answer would come again after a restart.
+		if self.offset > 0
+			_ self.ask_updates:safe 0 1 or JsonValue.Null
+
+	fn:safe turn self:mut
+		if self.username.is_empty
+			api self.link:pass
+			me call:pass:safe api "getMe" (object)
+			self.username = text_at me "username"
+		_ self.take_updates:pass:safe self.poll_sec
+
+	fn:safe ask_updates self:mut waitSec(int) most(int) -> JsonValue
+		api self.link:pass
+		body object
+		body.set "offset" (JsonValue.Integer self.offset)
+		body.set "timeout" (JsonValue.Integer waitSec)
+		body.set "limit" (JsonValue.Integer most)
+		body.set "allowed_updates" (JsonValue.Array [(value "message"), (value "callback_query")])
+		ret call:pass:safe api "getUpdates" body
+
+	fn:safe take_updates self:mut waitSec(int) -> int
+		updates self.ask_updates:pass:safe waitSec 100
+		count 0
+		while :update updates.get count
+			count += 1
+			// The number moves on before the handler runs: an update that breaks a handler must not come back for ever.
+			self.offset = (int_at update "update_id") + 1
+			self.handle:pass update
+			api self.link:pass
+			if api.isStopping.load != 0
+				break
+		ret count
+
+	fn:safe handle self:mut update(JsonValue):ref
+		api self.link:pass
+		if :message update.get "message"
+			made read_message message api
+			self.dispatch made:own
+		elif :query update.get "callback_query"
+			press Press (text_at query "id") (text_at query "data") (read_user query) (int_at query "message.chat.id") (int_at query "message.message_id") api
+			for run:ref in self.presses
+				(run) (press clone)
+					on_fail why
+						log.warn "telegram: the handler of a button failed: {why}"
+
+	fn dispatch self:mut message(Message):own
+		if message.text starts "/"
+			word (message.text split " ").first or ""
+			// A line break may follow a command as well as a space.
+			pieces word split "\n"
+			head pieces.get_clone 0 or ""
+			parts head split "@"
+			name (parts.first or "") trim "/"
+			to parts.get_clone 1 or ""
+			if !to.is_empty and !self.username.is_empty and to.lower != self.username.lower
+				ret
+			for one:ref in self.commands
+				if one.name == name
+					message.args = (message.text.slice head.len (message.text.len - head.len) or "").trim
+					one.run (message clone)
+						on_fail why
+							log.warn "telegram: the handler of /{name} failed: {why}"
+					ret
+		if !message.photo.is_empty
+			for run:ref in self.photos
+				(run) (message clone)
+					on_fail why
+						log.warn "telegram: the handler of a picture failed: {why}"
+		elif !message.text.is_empty
+			for run:ref in self.texts
+				(run) (message clone)
+					on_fail why
+						log.warn "telegram: the handler of a text failed: {why}"
+
+impl Message
+	// Answers in the same chat; gives the number of the new message.
+	fn:pub:safe reply self:ref text(str):ref buttons(list<list<Button>>):ref [] -> int
+		ret send_text:pass:safe self.api self.chat_id text buttons 0
+
+	// The same, shown as an answer to this very message.
+	fn:pub:safe quote self:ref text(str):ref -> int
+		ret send_text:pass:safe self.api self.chat_id text [] self.id
+
+	fn:pub:safe reply_photo self:ref path(str):ref caption(str):ref "" -> int
+		ret send_file:pass:safe self.api "sendPhoto" "photo" self.chat_id path caption
+
+	fn:pub:safe reply_document self:ref path(str):ref caption(str):ref "" -> int
+		ret send_file:pass:safe self.api "sendDocument" "document" self.chat_id path caption
+
+	// The bytes of the picture of this message.
+	fn:pub:safe photo_bytes self:ref -> buf<u8>
+		if self.photo.is_empty
+			fail Error.Missing "telegram: the message has no picture"
+		ret download:pass:safe self.api self.photo
+
+	fn:pub stop_bot self:ref
+		self.api.isStopping.store 1
+
+impl Press
+	// Writes to the chat of the button.
+	fn:pub:safe reply self:ref text(str):ref buttons(list<list<Button>>):ref [] -> int
+		ret send_text:pass:safe self.api self.chat_id text buttons 0
+
+	// Ends the spinning of the button; a text is shown to the person for a moment.
+	fn:pub:safe answer self:ref text(str):ref ""
+		body object
+		body.set "callback_query_id" (value self.id)
+		if !text.is_empty
+			body.set "text" (value text)
+		_ call:pass:safe self.api "answerCallbackQuery" body
+
+	fn:pub stop_bot self:ref
+		self.api.isStopping.store 1
+
+// ---- Calls ----
+
+fn object -> JsonValue
+	ret JsonValue.Object (fields.new)
+
+fn value text(str):ref -> JsonValue
+	ret JsonValue.Text (text clone)
+
+fn text_at from(JsonValue):ref path(str):ref -> str
+	if :found from.at path
+		if :text found.as_text
+			ret text clone
+	ret ""
+
+fn int_at from(JsonValue):ref path(str):ref -> int
+	if :found from.at path
+		ret found.as_int or 0
+	ret 0
+
+fn read_user of(JsonValue):ref -> User
+	isBot false
+	if :flag of.at "from.is_bot"
+		isBot = flag.as_bool or false
+	ret User (int_at of "from.id") (text_at of "from.first_name") (text_at of "from.username") isBot
+
+fn read_message from(JsonValue):ref api(shared<Api>):ref -> Message
+	text text_at from "text"
+	if text.is_empty
+		text = text_at from "caption"
+	photo(str) ""
+	if :sizes from.get "photo"
+		// The sizes go from the smallest to the largest.
+		at sizes.len - 1
+		if :largest sizes.get at
+			photo = text_at largest "file_id"
+	ret Message (int_at from "message_id") (int_at from "chat.id") (read_user from) text "" photo (api clone)
+
+impl Clone for User
+	fn clone self:ref -> User
+		ret User self.id (self.first_name clone) (self.username clone) self.is_bot
+
+impl Clone for Message
+	fn clone self:ref -> Message
+		ret Message self.id self.chat_id (self.from clone) (self.text clone) (self.args clone) (self.photo clone) (self.api clone)
+
+impl Clone for Press
+	fn clone self:ref -> Press
+		ret Press (self.id clone) (self.data clone) (self.from clone) self.chat_id self.message_id (self.api clone)
+
+// The error of the network names the address, and the address holds the token.
+fn hidden why(Error):ref token(str):ref -> Error
+	message why.message clone
+	if !token.is_empty
+		message = message replace token "***"
+	ret Error (why.code clone) message
+
+// Reads `{"ok": true, "result": …}`; a refusal becomes an error whose code is the number Telegram gives. When it asks to
+// wait, the seconds come back in `waitSec`.
+fn:safe read_answer body(str):ref status(int) waitSec(int):mut -> JsonValue
+	parsed json.parse:safe body
+		on_fail _
+			fail Error "{status}" "telegram: status {status}, and the answer is not JSON"
+	if :flag parsed.get "ok"
+		if flag.as_bool or false
+			if :result parsed.get "result"
+				ret result clone
+			ret JsonValue.Null
+	code int_at parsed "error_code"
+	if code == 0
+		code = status
+	waitSec = int_at parsed "parameters.retry_after"
+	fail Error "{code}" "telegram: {code} {text_at parsed "description"}"
+
+// Sends a JSON body to one method; waits and sends again when Telegram says "too many requests".
+fn:safe call api(shared<Api>):ref method(str):ref body(JsonValue):ref -> JsonValue
+	tries 0
+	loop
+		made api.web.post:safe "{api.base}/bot{api.token}/{method}" body
+			on_fail why
+				fail (hidden why api.token)
+		waitSec 0
+		match read_answer:safe made.body made.status waitSec:mut
+			ok result -> ret result:own
+			err why
+				tries += 1
+				if waitSec <= 0 or tries >= 4 or waitSec > 300
+					fail why
+				sleep (waitSec * 1000)
+
+fn keyboard rows(list<list<Button>>):ref -> JsonValue
+	lines(list<JsonValue>) []
+	for row:ref in rows
+		line(list<JsonValue>) []
+		for one:ref in row
+			made object
+			made.set "text" (value one.text)
+			if one.url.is_empty
+				made.set "callback_data" (value one.data)
+			else
+				made.set "url" (value one.url)
+			line add made:own
+		lines add (JsonValue.Array line:own)
+	made object
+	made.set "inline_keyboard" (JsonValue.Array lines:own)
+	ret made
+
+fn:safe send_text api(shared<Api>):ref chat_id(int) text(str):ref buttons(list<list<Button>>):ref quoted(int) -> int
+	body object
+	body.set "chat_id" (JsonValue.Integer chat_id)
+	body.set "text" (value text)
+	if !buttons.is_empty
+		body.set "reply_markup" (keyboard buttons)
+	if quoted != 0
+		parameters object
+		parameters.set "message_id" (JsonValue.Integer quoted)
+		body.set "reply_parameters" parameters:own
+	sent call:pass:safe api "sendMessage" body
+	ret int_at sent "message_id"
+
+fn form_part out(buf<u8>):mut boundary(str):ref head(str):ref data(buf<u8>):ref
+	out add ("--{boundary}\r\nContent-Disposition: form-data; {head}\r\n\r\n").to_buf
+	out add data
+	out add ("\r\n").to_buf
+
+// A name inside quotes in a header: a quote or an end of a line would break out of it.
+fn plain_name name(str):ref -> str
+	ret ((name replace "\"" "_") replace "\r" "_") replace "\n" "_"
+
+fn:safe send_file api(shared<Api>):ref method(str):ref field(str):ref chat_id(int) path(str):ref caption(str):ref -> int
+	file io.open:pass path
+	data file.read_all:pass
+	boundary "synd{crypto.random_hex:pass 16}"
+	body(buf<u8>) []
+	form_part body:mut boundary "name=\"chat_id\"" ("{chat_id}").to_buf
+	if !caption.is_empty
+		form_part body:mut boundary "name=\"caption\"" caption.to_buf
+	form_part body:mut boundary "name=\"{field}\"; filename=\"{plain_name (fs.file_name path)}\"\r\nContent-Type: application/octet-stream" data
+	body add ("--{boundary}--\r\n").to_buf
+	options net.RequestOptions.default
+	options.headers set "content-type" "multipart/form-data; boundary={boundary}"
+	options.timeout = 5_min
+	options.root = api.root clone
+	tries 0
+	loop
+		made net.post:safe "{api.base}/bot{api.token}/{method}" body options
+			on_fail why
+				fail (hidden why api.token)
+		waitSec 0
+		match read_answer:safe made.body made.status waitSec:mut
+			ok result -> ret int_at result "message_id"
+			err why
+				tries += 1
+				if waitSec <= 0 or tries >= 4 or waitSec > 300
+					fail why
+				sleep (waitSec * 1000)
+
+fn:safe download api(shared<Api>):ref file_id(str):ref -> buf<u8>
+	body object
+	body.set "file_id" (value file_id)
+	found call:pass:safe api "getFile" body
+	path text_at found "file_path"
+	if path.is_empty
+		fail Error.Decode "telegram: the answer of getFile has no path"
+	options net.RequestOptions.default
+	options.root = api.root clone
+	made net.get:safe "{api.base}/file/bot{api.token}/{path}" options
+		on_fail why
+			fail (hidden why api.token)
+	if !made.is_ok
+		fail Error "{made.status}" "telegram: status {made.status} while the file was downloaded"
+	ret made.bytes
+
+// ---- Tests: a Bot API of our own on this computer ----
+
+fn:safe wait_for port(int)
+	loop
+		match net.connect:safe "127.0.0.1" port
+			ok _ -> ret
+			err _ -> sleep 10
+
+fn:safe said asks(chan<str>):ref -> str
+	ret asks.recv:pass
+
+fn:safe start_hears message(Message)
+	_ message.reply:pass "Hi, {message.from.first_name}!" [[(button "Yes" "yes"), (link "Site" "https://example.com")]]
+
+fn:safe add_hears message(Message)
+	_ message.quote:pass "added {message.args}"
+
+fn:safe echo message(Message)
+	_ message.reply:pass "you said {message.text}"
+
+fn:safe quit message(Message)
+	message.stop_bot
+
+fn:safe pressed press(Press)
+	press.answer:pass "ok"
+	_ press.reply:pass "pressed {press.data}"
+
+fn:safe breaks _message(Message)
+	fail Error.Custom "boom"
+
+fn message_update id(int) text(str):ref -> str
+	ret "{{\"update_id\":{id},\"message\":{{\"message_id\":{id},\"new_field\":{{}},\"chat\":{{\"id\":7}},\"from\":{{\"id\":1,\"first_name\":\"Ада\",\"is_bot\":false}},\"text\":\"{text}\"}}}}"
+
+fn good result(str):ref -> str
+	ret "{{\"ok\":true,\"result\":{result}}}"
+
+test "commands, texts, buttons and the number of the next update"
+	port 27911
+	asks chan<str> 100
+	task
+		server port
+			route post "/{{bot}}/{{method}}" req
+				asks send:pass "{req.params.("method") or "-"} {req.body}"
+				match req.params.("method") or ""
+					"getMe" -> ret "{good "{{\"username\":\"my_bot\"}}"}"
+					"getUpdates"
+						if req.body has "\"offset\":0"
+							press "{{\"update_id\":15,\"callback_query\":{{\"id\":\"q1\",\"data\":\"yes\",\"from\":{{\"id\":1,\"first_name\":\"Ада\"}},\"message\":{{\"message_id\":3,\"chat\":{{\"id\":7}}}}}}}}"
+							all [(message_update 10 "/start"), (message_update 11 "/add@My_Bot  oat milk "), (message_update 12 "/add@other_bot tea"), (message_update 13 "/broken"), (message_update 14 "hello"), press, (message_update 16 "/quit"), (message_update 17 "never")]
+							ret "{good "[{all join ","}]"}"
+						ret "{good "[]"}"
+					_ -> ret "{good "{{\"message_id\":99}}"}"
+	wait_for:pass port
+	bot Bot "1:secret" base: "http://127.0.0.1:{port}" poll_sec: 0
+	bot:mut.on_command "start" start_hears
+	bot:mut.on_command "add" add_hears
+	bot:mut.on_command "broken" breaks
+	bot:mut.on_command "quit" quit
+	bot:mut.on_text echo
+	bot:mut.on_press pressed
+	bot:mut.run:pass
+	assert bot.offset == 17
+	assert bot.username == "my_bot"
+	assert (said:pass asks) starts "getMe "
+	assert (said:pass asks) has "\"offset\":0"
+	first said:pass asks
+	assert first starts "sendMessage "
+	assert first has "\"chat_id\":7" and first has "Hi, Ада!"
+	assert first has "\"callback_data\":\"yes\"" and first has "\"url\":\"https://example.com\""
+	added said:pass asks
+	assert added has "added oat milk\"" and added has "\"reply_parameters\":{{\"message_id\":11}}"
+	assert (said:pass asks) has "you said hello"
+	assert (said:pass asks) has "answerCallbackQuery {{\"callback_query_id\":\"q1\",\"text\":\"ok\"}}"
+	assert (said:pass asks) has "pressed yes"
+	// `stop` confirms what has been taken, and nothing after the update of "/quit" has run.
+	assert (said:pass asks) has "\"offset\":17,\"timeout\":0"
+
+test "too many requests are waited out"
+	port 27912
+	asks chan<str> 100
+	times:atomic 0
+	task
+		server port
+			route post "/{{bot}}/{{method}}" req
+				times += 1
+				asks send:pass (req.body clone)
+				if times == 1
+					ret 429 "{{\"ok\":false,\"error_code\":429,\"description\":\"Too Many Requests\",\"parameters\":{{\"retry_after\":1}}}}"
+				ret "{good "{{\"message_id\":5}}"}"
+	wait_for:pass port
+	bot Bot "1:secret" base: "http://127.0.0.1:{port}"
+	watch time.start
+	assert (bot:mut.send:pass 7 "one") == 5
+	assert watch.elapsed_ms >= 900
+	assert (said:pass asks) == (said:pass asks)
+
+test "a wrong token ends the program with a reason and without the token"
+	port 27913
+	task
+		server port
+			route post "/{{bot}}/{{method}}"
+				ret 401 "{{\"ok\":false,\"error_code\":401,\"description\":\"Unauthorized\"}}"
+	wait_for:pass port
+	bot Bot "1:secret" base: "http://127.0.0.1:{port}"
+	match bot:mut.run:safe
+		ok _ -> assert false
+		err why
+			assert why.code == "401" and why.message == "telegram: 401 Unauthorized"
+	assert !("{bot}" has "secret")
+	// A server that cannot be reached: the address with the token must not show.
+	lost Bot "1:secret" base: "http://127.0.0.1:9"
+	match lost:mut.send:safe 1 "x"
+		ok _ -> assert false
+		err why -> assert !(why.message has "secret"), why.message clone
+
+test "a picture goes as a file and comes back as bytes"
+	port 27914
+	asks chan<str> 100
+	task
+		server port
+			route post "/{{bot}}/{{method}}" req
+				asks send:pass "{req.headers get_clone "content-type" or "-"} {req.bytes.len} {req.body}"
+				if (req.params.("method") or "") == "getFile"
+					ret "{good "{{\"file_path\":\"photos/a.png\"}}"}"
+				ret "{good "{{\"message_id\":6}}"}"
+			route get "/file/{{bot}}/photos/a.png"
+				data(buf<u8>) [1, 2, 3]
+				ret data
+	wait_for:pass port
+	path fs.join [(fs.temp_dir:pass), "synd-telegram-{crypto.random_hex:pass 8}.txt"]
+	write_file:pass path "not really a picture"
+	defer fs.remove:safe path or unit
+	bot Bot "1:secret" base: "http://127.0.0.1:{port}"
+	assert (bot:mut.send_photo:pass 7 path "a \"cat\"") == 6
+	sent said:pass asks
+	assert sent starts "multipart/form-data; boundary=synd"
+	assert sent has "name=\"chat_id\"\r\n\r\n7\r\n"
+	assert sent has "name=\"photo\"; filename=\"synd-telegram-"
+	assert sent has "not really a picture\r\n--synd" and sent has "a \"cat\""
+	api bot:mut.link:pass
+	message Message 1 7 (User 1 "A" "" false) "" "" "file-1" api
+	assert (message.photo_bytes:pass).len == 3

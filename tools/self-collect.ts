@@ -19,7 +19,7 @@ type Tables = Record<"modules" | "defs" | "overloads" | "adts" | "traits" | "imp
 
 // What the loader gives, with the texts of the files.
 export function sourceOf(modules: Module[]): string {
-  const world = new World({ modules, fns: [], adts: [], solver: { traits: [], impls: [] }, prelude: new Map(), hasTasks: false, canQuit: false, hasGaps: false, isProfiled: false } as unknown as Program);
+  const world = new World({ modules, fns: [], adts: [], solver: { traits: [], impls: [] }, prelude: new Map(), hasTasks: false, canQuit: false, hasGaps: false, isProfiled: false, isTraced: false, isDebug: false, isCovered: false } as unknown as Program);
   const used = world.usedImports();
   const { modules: shapes, defs } = world.tables() as unknown as { modules: unknown; defs: unknown };
   const std = stdFiles[hostSystem.files];

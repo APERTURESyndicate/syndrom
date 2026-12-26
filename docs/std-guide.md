@@ -13,8 +13,9 @@ The library is written in Syndrom itself and is built into the compiler (`std/in
 - A hidden module for large tables and helpers is `std/_<name>`: a program does not see it, and modules connect it with `use`.
 - Words that live as long as the program (locks, shared lists) are written only in `std/core/_words.synd`: take the next free number there.
 - The blocks of the language over the library (`server`, `cli`, `on`, `fs.watch`) are turned by the compiler into calls of its functions that start with `_`: `_server_…`, `_cli_…`, `_on_<event>`, `_gpu_…` (the window loop and shader parameters), `_ui_…` (interface elements).
-- COM objects are `extern "com"`: `fn:slot<8> name self(ptr<u8>) …`, the number is the place of the operation in the object's table. `extern "hlsl"` (`std/_shader.synd`) declares functions that exist only in `fn:shader`; how they are written in HLSL is in `compiler/src/shader/builtins.ts`.
-- `std/gpu` is described for programs in `docs/std-gpu.md`, `std/ui` in `docs/std-ui.md`.
+- COM objects are `extern "com"`: `fn:slot<8> name self(ptr<u8>) …`, the number is the place of the operation in the object's table. `extern "hlsl"` (`std/_shader.synd`) declares functions that exist only in `fn:shader`; how they are written in HLSL and in GLSL is in `compiler/src/shader/builtins.ts`.
+- `std/gpu`, `std/ui` and `std/audio` have two sets of parts for the system: `std/os/{gpu,window,wic,glyphs,ui,audio}_win64.synd` and the same names with `_linux`. What both need of a window is in `std/core/_gpu_window.synd`.
+- `std/gpu` is described for programs in `docs/std-gpu.md`, `std/ui` in `docs/std-ui.md`, `std/image` in `docs/std-image.md`. The codecs of `std/image` are the hidden modules `std/_png`, `std/_jpeg` and `std/_bmp`.
 - `ui`: the elements, their tags and events are the table `compiler/src/parse/elements.ts`, the number of an element is its place in it, and the same numbers are in `std/core/_ui_tree.synd`. A line of the tree becomes calls of `_ui_begin…`, `_ui_tag_<tag>` and functions with an answer (`_ui_clicked`, `_ui_toggle`…), which record the tree; `_ui_draw_end` lays it out and draws it.
 - Tests are `conformance/std/<name>.synd` with `test "…"` blocks; `bun run test std-modules` runs them. One file by hand: `bun compiler/src/cli.ts test conformance/std/<name>.synd`.
 - PostgreSQL: `bun run test db-postgres` starts a temporary server on 127.0.0.1 by itself (`test/postgres.ts`) from the newest `initdb` on the computer, and is skipped without one; `SYNDROM_POSTGRES=folder with initdb` names another. The tests are `conformance/postgres` and `conformance/std/db-pool.synd`; the hostile server is `conformance/std/db-fake.synd`.
@@ -62,13 +63,14 @@ The library is written in Syndrom itself and is built into the compiler (`std/in
 - A line loses neither an error nor an option (`E2301`): an unwanted answer is discarded explicitly, `_ xs pop`.
 - `match` sees what lies in `box`, `shared` and under a lock, as a field or a function does; the value itself is taken out of a `box` by `take`: `(name:own take)`.
 - A `.synx` file taken through `use` is written into the program: a repeated key in it is E5001, and `:env` and `:secret` do not go there, `load_synx:safe` reads them.
-- There is `x += 1` but no `%=`; a loop is left with `break`.
+- A loop is left with `break`.
 - There is no `else if`, there is `elif`; `ret` and `next` instead of `return` and `continue`.
 - In a string `{` is an interpolation, literal braces are `{{` and `}}`; the escapes are `\n`, `\t`, `\"`, `\\`, `\u{1F600}`; without interpolations, `raw "…"`.
 - A structure is taken apart with `match value` with the fields in order. A value that is not Copy cannot be taken out of a field of `self` (`E3001`): you need `option.take`, `_load (_addr …)` with `_forget`, or an `:own` parameter and `match self:own`.
 - An empty container keeps a nonzero address: `_alloc<T> 0`, not `_null<T>` (the zero address is `none`).
 - `n(u64) 5` is the type after the name; a conversion without a check is `_cast<To, From> x`, with a check it is `to_int`, `to_u8` and others.
-- Empty collections: `xs(list<int>) []`, `m(map<str, int>)`. A map with contents is `m:map` and `"key" -> value` lines as a block.
+- Empty collections: `xs(list<int>) []`, `m(map<str, int>)`. A map with contents is `["key" -> value]`, or `m:map` and `"key" -> value` lines as a block.
+- `xs.(i) = v` builds only where the compiler proves the index (`compiler/src/check/bounds.ts`, `self/check/bounds.synd`); inside the library write `_store (_at xs.data i) v` after a check of your own.
 
 - A local variable cannot be named like a function of its own module (`E2001`); the name of an unused one begins with `_`.
 - A marker stands at the name of the function, before the arguments: `parse:pass text`, `parse<int>:safe text`. A dot with a method cannot follow a string or a `[…]` in quotes: put it in a variable first.

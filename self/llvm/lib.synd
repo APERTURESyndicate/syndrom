@@ -1,0 +1,158 @@
+// A function of a library as C calls it: it takes and gives back structures by the rules of C for the system, holds the
+// lock of the library, and leaves the rest to the wrapper of sir/lib.synd, whose arguments are numbers and addresses.
+use check/library
+use llvm/abi
+use llvm/layout as lay
+use sema/defs as d
+use sema/types as t
+use sir/lib as outside
+use system as sys
+
+// The caller may count on the whole register.
+fn widened type(t.Type) -> str
+	match type
+		t.Type.Bool -> ret "zeroext "
+		t.Type.Int bits isSigned
+			if bits >= 32
+				ret ""
+			if isSigned
+				ret "signext "
+			ret "zeroext "
+		_ -> ret ""
+
+fn visible family(sys.Family) -> str
+	if family == sys.Family.Windows
+		ret "dllexport "
+	ret ""
+
+// What the thunk is made of: its parameters, its lines and the arguments of the call in it.
+struct Draft
+	registers(abi.Registers)
+	heads(list<str>)
+	lines(list<str>)
+	given(list<str>)
+
+fn add_scalar s(Draft):mut ll(str) name(str)
+	abi.take_scalar s.registers:mut ll
+	s.heads add "{ll} {name}"
+	s.given add "{ll} {name}"
+
+// How well a place is aligned that lies so far from an aligned one.
+fn align_at align(int) offset(int) -> int
+	if offset == 0
+		ret align
+	own 1
+	while offset % (own * 2) == 0
+		own *= 2
+	ret align min own
+
+fn add_struct s(Draft):mut layouts(lay.Layouts):mut defs(d.Defs) type(t.Type) name(str)
+	own lay.of layouts:mut defs type
+	passing abi.argument s.registers:mut layouts:mut defs type
+	room own.align max 8
+	s.given add "ptr {name}"
+	size own.size
+	pieces(list<lay.Piece>) []
+	match passing
+		abi.Passing.Address
+			s.heads add "ptr {name}"
+			ret unit
+		abi.Passing.Stack
+			s.heads add "ptr byval([{own.size} x i8]) align {room} {name}"
+			ret unit
+		abi.Passing.Whole ll bytes
+			size = bytes
+			pieces add (lay.Piece 0 (ll clone) bytes)
+		abi.Passing.Pieces all -> pieces = all clone
+	s.lines add "{name} = alloca [{size} x i8], align {room}"
+	for number, piece:ref in pieces
+		part "{name}.{number}"
+		s.heads add "{piece.ll} {part}"
+		s.lines add "{part}.at = getelementptr inbounds i8, ptr {name}, i64 {piece.offset}"
+		s.lines add "store {piece.ll} {part}, ptr {part}.at, align {align_at room piece.offset}"
+
+// The structure that the wrapper has left in `%made`, in the registers where C looks for it. The answer is the type.
+fn give_pieces s(Draft):mut pieces(list<lay.Piece>) align(int) -> str
+	types(list<str>) []
+	for piece:ref in pieces
+		types add (piece.ll clone)
+	shown "{{ {types join ", "} }}"
+	if pieces.len == 1
+		shown = types join ""
+	last "%r0"
+	for at, piece:ref in pieces
+		s.lines add "%r{at}.at = getelementptr inbounds i8, ptr %made, i64 {piece.offset}"
+		s.lines add "%r{at} = load {piece.ll}, ptr %r{at}.at, align {align_at (align max 8) piece.offset}"
+		if pieces.len > 1
+			before "poison"
+			if at > 0
+				before = last clone
+			s.lines add "%all{at} = insertvalue {shown} {before}, {piece.ll} %r{at}, {at}"
+			last = "%all{at}"
+	s.lines add "ret {shown} {last}"
+	ret shown
+
+fn scalar_of layouts(lay.Layouts):mut defs(d.Defs) type(t.Type) other(str) -> str
+	match (lay.of layouts:mut defs type).scalar
+		some ll -> ret ll clone
+		none -> ret other clone
+
+fn:pub thunk layouts(lay.Layouts):mut defs(d.Defs) it(outside.LibFn) inner(str) system(sys.System) -> str
+	s Draft (abi.registers_of system.abi) [] [] []
+	isWhole it.kind == library.LibKind.Struct and !it.isSafe
+	own lay.of layouts:mut defs it.type
+	made(option<list<lay.Piece>>) none
+	if isWhole
+		match (abi.result s.registers:mut layouts:mut defs it.type)
+			abi.Passing.Pieces pieces
+				made = some (pieces clone)
+				s.lines add "%made = alloca [{own.size} x i8], align {own.align max 8}"
+			_ -> s.heads add "ptr sret([{own.size} x i8]) align {own.align} %made"
+	for at, param:ref in it.params
+		name "%a{at}"
+		if (library.is_row param.kind)
+			add_scalar s:mut "ptr" name
+			add_scalar s:mut "i64" "{name}.len"
+		elif param.kind == library.LibKind.Struct
+			add_struct s:mut layouts:mut defs param.type name
+		else
+			add_scalar s:mut (scalar_of layouts:mut defs param.type "i8") name
+	// Where the results go that do not come back by themselves.
+	isRow library.is_row it.kind
+	if it.isSafe and it.kind != library.LibKind.Unit
+		add_scalar s:mut "ptr" "%to"
+	if isRow
+		add_scalar s:mut "ptr" "%len"
+	if isWhole
+		s.given add "ptr %made"
+	type "void"
+	if it.isSafe
+		type = "i8"
+	elif isRow
+		type = "ptr"
+	elif it.kind != library.LibKind.Unit and !isWhole
+		type = scalar_of layouts:mut defs it.type "void"
+	start ""
+	if type != "void"
+		start = "%given = "
+	s.lines add "call void @syn_lib_in()"
+	s.lines add "{start}call {type} {inner}({s.given join ", "})"
+	s.lines add "call void @syn_lib_out()"
+	shown "{widened it.type}{type}"
+	if it.isSafe
+		shown = "zeroext {type}"
+	match made
+		some pieces -> shown = give_pieces s:mut pieces own.align
+		none
+			if type == "void"
+				s.lines add "ret void"
+			else
+				s.lines add "ret {type} %given"
+	ret "define {visible system.family}{shown} @{it.name}({s.heads join ", "}) #0 {{\n  {s.lines join "\n  "}\n}}"
+
+// What every library has besides its own functions. The text of an error belongs to the thread, so nobody waits for it.
+fn:pub own_fns name(str) free(str) lastError(str) family(sys.Family) -> list<str>
+	mark visible family
+	give "  call void @syn_lib_in()\n  call void {free}(ptr %block)\n  call void @syn_lib_out()\n  ret void\n"
+	tell "  %text = call ptr {lastError}()\n  ret ptr %text\n"
+	ret ["define {mark}void @{name}_free(ptr %block) #0 {{\n{give}}}", "define {mark}ptr @{name}_last_error() #0 {{\n{tell}}}"]

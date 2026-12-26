@@ -128,11 +128,12 @@ class Lowerer {
       // `main` without `ret` ends with the code 0.
       this.effect(value);
       this.assign(localPlace(0, ret), { kind: "use", arg: { kind: "const", value: 0n, type: ret } }, span);
-    } else this.into(value, localPlace(0, ret));
+    } else if (this.source.fn?.isGen) this.effect(value);
+    else this.into(value, localPlace(0, ret));
     this.exitTo(0, span);
     this.end({ kind: "ret", span });
     pruneBlocks(this.sir);
-    dropUselessDeaths(this.sir);
+    dropUselessDeaths(this.sir, this.program.isDebug);
     return this.sir;
   }
 
@@ -455,7 +456,8 @@ class Lowerer {
         return;
       }
       case "ret":
-        this.into(hir.value, localPlace(0, this.source.ret));
+        if (this.source.fn?.isGen) this.scoped(true, span, () => this.effect(hir.value));
+        else this.into(hir.value, localPlace(0, this.source.ret));
         this.exitTo(0, span);
         this.end({ kind: "ret", span });
         return;
@@ -650,6 +652,7 @@ class Lowerer {
   private builtWith(intrinsic: string | undefined): boolean | undefined {
     if (intrinsic === "_has_tasks") return this.program.hasTasks;
     if (intrinsic === "_has_guard") return this.program.hasGuard;
+    if (intrinsic === "_is_traced") return this.program.isTraced;
     return intrinsic === "_is_profiled" ? this.program.isProfiled : undefined;
   }
 
@@ -785,6 +788,7 @@ class Lowerer {
     const to = refOf(type, true);
     const id = this.newLocal(to, span);
     this.sir.paramCount++;
+    this.sir.captures = captures.map(titleOf);
     const env = derefPlace(localPlace(id, to), type);
     captures.forEach(({ inner, path, type }, index) => {
       const place: Place = { ...env, proj: [...env.proj, { kind: "field", variant: 0, index, type }], type };
@@ -1125,11 +1129,30 @@ function hasEffects(hir: Hir): boolean {
   }
 }
 
-// The end of a variable matters only when something may still point to it.
-function dropUselessDeaths(sir: SirFn): void {
+// What a debugger calls something captured: a variable, or `hero.hp` when only that part is looked at.
+function titleOf({ outer, inner, path }: Taken): string {
+  if (!isNamed(outer)) return "";
+  let title = inner.name;
+  let from = derefType(inner.type);
+  for (const { variant, index, type } of path) {
+    title += `.${from.kind === "adt" ? (from.def.variants[variant]?.fields[index]?.name ?? "") : index}`;
+    from = type;
+  }
+  return title;
+}
+
+// Whether the variable stands in the source: a copy in a function that has captured it is hidden, but has its name.
+function isNamed(local: Local): boolean {
+  if (!local.isHidden) return true;
+  const from = local.frame.captures.find(({ inner }) => inner === local);
+  return from !== undefined && isNamed(from.outer);
+}
+
+// The end of a variable matters only when something may still point to it, and to a debugger, which goes by the names.
+function dropUselessDeaths(sir: SirFn, isDebug: boolean): void {
   const borrowed = new Set<number>();
   for (const { stmts } of sir.blocks) {
     for (const stmt of stmts) if (stmt.kind === "assign" && stmt.value.kind === "ref") borrowed.add(stmt.value.place.local);
   }
-  for (const block of sir.blocks) block.stmts = block.stmts.filter((stmt) => stmt.kind !== "dead" || borrowed.has(stmt.local));
+  for (const block of sir.blocks) block.stmts = block.stmts.filter((stmt) => stmt.kind !== "dead" || borrowed.has(stmt.local) || (isDebug && sir.locals[stmt.local]?.name !== undefined));
 }

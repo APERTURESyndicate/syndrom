@@ -53,12 +53,12 @@ describe.concurrent("project", () => {
     "E2002: methods of a module that only another file brings in, told once for a file",
     async () => {
       put("lines/main.synd", "use words", "use std/text", "main", '\tprint (words.first "one two")', '\tprint ("ab" pad_left 4)');
-      put("lines/words.synd", "fn:pub first s(str) -> int", "\tgap (s index_of \" \") or 0", "\tret gap + s.words.len");
+      put("lines/words.synd", "fn:pub first s(str) -> int", "\tgap (s byte 0) or 0", "\tret (gap to_int) + s.graphemes.len");
       const { exit, stdout, stderr } = await synd("lines", "run", "main.synd");
       expect({ exit, stdout, errors: stderr.match(/\S+: error\[E\d+\]: `\w+` comes from the module \S+,/g) }).toEqual({
         exit: 1,
         stdout: "",
-        errors: ["words.synd:2:9: error[E2002]: `index_of` comes from the module std/text,"],
+        errors: ["words.synd:2:9: error[E2002]: `byte` comes from the module std/text,"],
       });
     },
     caseTimeoutMs,
@@ -95,7 +95,7 @@ describe.concurrent("project", () => {
       put("twice/b.synd", "use c");
       put("twice/c.synd", "fn f", "\tx 1 1 1 =");
       const run = await synd("twice", "check", "a.synd");
-      expect(run.stderr.trimEnd().split("\n").map((line) => line.split(":")[0])).toEqual(["c.synd"]);
+      expect(run.stderr.match(/^\S+?(?=:\d+:)/gm)).toEqual(["c.synd"]);
     },
     caseTimeoutMs,
   );
@@ -107,7 +107,7 @@ describe.concurrent("project", () => {
       const run = await synd("bad", "test", "a.synd");
       expect(run.exit).toBe(1);
       expect(run.stdout.replace(/ \(\d+ ms\)/g, "")).toBe(
-        "FAIL sum\n     a.synd:1\n     before\n     trap: assertion failed at a.synd:3:2\nok   folder\nFAIL error\n     a.synd:8\n     trap: error: `x` is not int at a.synd:9:4\n\npassed: 1, failed: 2\n",
+        "FAIL sum\n     a.synd:1\n     before\n     trap: assertion failed: 2 == 3 at a.synd:3:2\n       3 | assert 1 + 1 == 3\n         | ^\nok   folder\nFAIL error\n     a.synd:8\n     trap: error: `x` is not int at a.synd:9:4\n       9 | n int.parse:pass:safe \"x\"\n         |   ^\n\npassed: 1, failed: 2\n",
       );
       expect(await Bun.file(join(dir, "bad/x.txt")).exists()).toBe(false);
     },
@@ -122,8 +122,8 @@ describe.concurrent("project", () => {
       const shown = async (...more: string[]): Promise<string> => (await synd("tries", "test", "a.synd", ...more)).stdout.replace(/ \(\d+ ms\)/g, "");
       const wanted = [
         "ok   small",
-        "FAIL sum\n     a.synd:3\n     with a: 100, b: 50\n     100 50\n     trap: assertion failed at a.synd:5:2",
-        'FAIL text\n     a.synd:6\n     with of: "\\n", kind: "one"\n     trap: assertion failed at a.synd:8:2',
+        "FAIL sum\n     a.synd:3\n     with a: 100, b: 50\n     100 50\n     trap: assertion failed: 150 < 150 at a.synd:5:2\n       5 | assert a + b < 150\n         | ^",
+        'FAIL text\n     a.synd:6\n     with of: "\\n", kind: "one"\n     trap: assertion failed: "\\n" != "\\n" at a.synd:8:2\n       8 | assert of != "\\n"\n         | ^',
         "\npassed: 1, failed: 2\n",
       ].join("\n");
       // The same values every time, whatever the build is.
@@ -154,8 +154,9 @@ describe.concurrent("project", () => {
     const at = (path: string): string => readFileSync(join(import.meta.dir, "..", path), "utf8");
     expect(JSON.parse(at("package.json")).version).toBe(ownVersion);
     expect(at("self/packages/version.synd")).toContain(`OWN:const:pub "${ownVersion}"`);
-    expect(["1", "1.0", "1.0.0", "1.0.1", "1.1", ownVersion].filter((one) => !isKnownLanguage(one))).toEqual([]);
-    expect(["", "0.3", "2", "2.0", "1.999", "1.1.999", "one", "1.0.0.0", "^1.0", " 1.0"].filter(isKnownLanguage)).toEqual([]);
+    expect(at("self/project.synx")).toContain(`version "${ownVersion}"`);
+    expect(["1", "1.0", "1.0.0", "1.0.1", "1.1", "3", "3.0", ownVersion].filter((one) => !isKnownLanguage(one))).toEqual([]);
+    expect(["", "0.3", "2", "2.0", "3.999", "3.0.999", "4.0", "one", "1.0.0.0", "^1.0", " 1.0"].filter(isKnownLanguage)).toEqual([]);
   });
 
   test(
@@ -173,7 +174,7 @@ describe.concurrent("project", () => {
         [["project", '  name "x"', '  version "three"'], "project.version is numbers separated by dots"],
         [["project", '  name "x"', '  version "1.0.0-"'], "project.version is numbers separated by dots"],
         [["project", '  name "x"', '  language "0.4"'], "written in Syndrom 0.4, but this compiler is"],
-        [["project", '  name "x"', '  language "1.999"'], "written in Syndrom 1.999"],
+        [["project", '  name "x"', '  language "3.999"'], "written in Syndrom 3.999"],
         [["project", '  name "x"', '  language "2.0"'], "written in Syndrom 2.0"],
         [["project", '  name "x"', '  language "one"'], "written in Syndrom one"],
         [["project", '  name "x"', "deps", '  gpu "1.4.2"'], `deps.gpu: write "@scope/name ^1.0.0" for a package of the registry or "path:../gpu" for a folder, not "1.4.2"`],

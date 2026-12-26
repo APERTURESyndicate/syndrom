@@ -11,9 +11,11 @@ use sema/defs as d
 use sema/hir
 use sema/notes
 use sema/program as p
+use sema/sizes
 use sema/solve
 use sema/types as t
 use shader/types as shapes
+use check/bounds
 use check/cx
 use check/inputs
 use check/limits
@@ -51,6 +53,8 @@ struct:pub CallSite
 	contract(option<int>):pub
 	// Where the name of the function stands, when the source has it.
 	nameSpan(option<diag.Span>):pub
+	// `hero.hit` and not `hero hit`.
+	isDotted(bool):pub false
 
 // A parameter and its argument, by their numbers.
 struct:copy Bound
@@ -95,6 +99,27 @@ fn mark_of arg(CallArg) -> str
 		some mark -> ret mark.name clone
 		none -> ret ""
 
+// `hurt heroes.(i):mut 5`: for a change an element is a place when its index is proved, as on the left of `=`.
+fn:pub lendable s(p.Program):mut value(shared<ast.Expr>) mark(str) want(option<t.Type>) -> result<hir.Hir, diag.Wrong>
+	if mark != "mut" or !(is_in_element value)
+		ret p.expr s:mut value want
+	before s.cx.written clone
+	// It is not written itself, somebody else will change it.
+	span value.span
+	whole span with len: 0
+	s.cx.written = some (shared (ast.Expr whole (ast.ExprKind.Field (value clone) (ast.Ident "" span)) false))
+	got(result<hir.Hir, diag.Wrong>) p.expr s:mut value want
+	s.cx.written = before:own
+	ret got
+
+// `heroes.(i)` and `heroes.(i).hp`.
+fn is_in_element it(ast.Expr) -> bool
+	match it.kind
+		ast.ExprKind.Index _ _ -> ret true
+		ast.ExprKind.At _ _ -> ret true
+		ast.ExprKind.Field base _ -> ret is_in_element base
+		_ -> ret false
+
 // Literals and lambdas take their type from the parameter, so they are typed after everything else.
 fn:pub is_flexible s(p.Program) it(ast.Expr) -> bool
 	match it.kind
@@ -104,7 +129,7 @@ fn:pub is_flexible s(p.Program) it(ast.Expr) -> bool
 		ast.ExprKind.Lambda _ -> ret true
 		ast.ExprKind.Angle _ -> ret true
 		ast.ExprKind.Member _ -> ret true
-		ast.ExprKind.List items -> ret are_flexible s items
+		ast.ExprKind.List items _ -> ret are_flexible s items
 		ast.ExprKind.Tuple items -> ret are_flexible s items
 		ast.ExprKind.Unary _ arg -> ret is_flexible s arg
 		ast.ExprKind.Binary _ left right -> ret (is_flexible s left) and (is_flexible s right)
@@ -245,6 +270,11 @@ fn call_chosen s(p.Program):mut one(shared<d.Fn>) site(CallSite):own receiver(op
 	inputs.check_slow s:mut one span
 	if (d.has_marker one "shader") and !(cx.is_shader s)
 		ret err (wrong "E2101" span "`{name}` only works inside `fn:shader`: it is something the GPU does")
+	match site.explicit
+		some explicit
+			for at, param in ((named_params s one explicit.len) or [])
+				cx.link:pass s:mut param (table.at explicit at) name span
+		none -> pass
 	types(list<t.Type>) []
 	for param in one.typeParams
 		match (solve.guessed found.guess param)
@@ -273,13 +303,17 @@ fn call_chosen s(p.Program):mut one(shared<d.Fn>) site(CallSite):own receiver(op
 			if (is_own self.passing)
 				from = cx.strip from:own
 			slot.limit = none
-			self_ hand_over:pass s:mut from:own slot "`{name}`" rechecks:mut
+			wasCalm s.cx.bounds.isCalm
+			s.cx.bounds.isCalm = wasCalm or ((d.module_at s.defs one.module).isStd and (bounds.keeps_length slot.type one.name))
+			lent(result<hir.Hir, diag.Wrong>) hand_over s:mut from:own slot "`{name}`" rechecks:mut
+			s.cx.bounds.isCalm = wasCalm
+			self_ lent:pass
 			all [self_:own]
 			all add args:own
 			args = all:own
 		_ -> pass
 	type t.substitute one.gives subst
-	if s.notes.isOn and !one.typeParams.is_empty
+	if s.notes.isOn and one.id >= 0 and !one.typeParams.is_empty
 		match site.nameSpan
 			some place -> notes.add_typed s.notes:mut place (notes.What.Fn one.id) type
 			none -> pass
@@ -306,6 +340,15 @@ fn note_names s(p.Program):mut one(d.Fn) bound(list<Bound>) site(CallSite)
 				notes.add_typed s.notes:mut tag.span what:own param.type
 			none -> pass
 
+NO_KEYBOARD:const:pub "there is no keyboard input at build time, and everything here is computed at build time"
+
+// The functions that ask the user. A line that begins with one of them and a text in quotes is a question, not a variable.
+fn is_asking name(str) -> bool
+	ret name == "input" or name == "confirm" or name == "choose"
+
+fn:pub is_question s(p.Program) name(str) def(int) -> bool
+	ret (is_asking name) and (s.defs.prelude get_clone name) == (some def)
+
 fn is_mut passing(d.Passing) -> bool
 	ret passing == d.Passing.Mut
 
@@ -316,6 +359,8 @@ fn is_own passing(d.Passing) -> bool
 fn recheck s(p.Program):mut one(d.Fn) made(Made):own -> result<hir.Hir, diag.Wrong>
 	match made:own
 		Made typeArgs args rechecks type span
+			if (cx.is_build_time s) and (is_asking one.name) and (d.module_at s.defs one.module).path == "std/core/sys"
+				ret err (wrong "E4001" span "`{one.name}`: {NO_KEYBOARD}")
 			made_ hir.make (hir.HirKind.Call one.id typeArgs:own args:own) type:own span
 			call checked_after:pass s:mut made_:own rechecks:own
 			if (d.has_marker one "comptime") and !(cx.is_build_time s)
@@ -354,27 +399,6 @@ fn:pub bound_advice s(p.Program) type(t.Type) contract(str) -> str
 	if !(t.is_param type)
 		ret ""
 	ret ": it needs the bound <{cx.show s type}:{contract}>"
-
-// How a value of a type of the program becomes a text without writing `Display`; in `list<Token>` it is `Token` that
-// lacks it.
-fn:pub debug_advice s(p.Program):mut type(t.Type) -> str
-	match type
-		t.Type.Adt id _ args
-			if (d.adt_at s.defs id).isStd
-				for arg:ref in args
-					if !(cx.has s:mut arg "display")
-						own debug_advice s:mut arg
-						if own != ""
-							ret own
-				ret ""
-		_ -> pass
-	match (d.adt_of s.defs type)
-		some adt
-			word "struct"
-			if adt.isEnum
-				word = "enum"
-			ret ": mark it `{word}:debug {adt.name}` or implement Display"
-		none -> ret ""
 
 // The type of the program that keeps `list<User>` out of a format: the mark is missing on `User`.
 fn unmarked defs(d.Defs) type(t.Type) marker(str) -> str
@@ -417,14 +441,13 @@ fn unbound s(p.Program):mut type(t.Type) contract(str) site(CallSite) -> diag.Wr
 		ret wrong "E2101" span "`{name}`: type `{shown}` cannot be turned into {marker.upper}{advice}"
 	match contract
 		"_Num" -> ret wrong "E2101" span "`{name}` works with numbers, but this is `{shown}`"
+		"_Sum" -> ret wrong "E2101" span "`{name}` works with numbers, but this is `{shown}`"
 		"_Int" -> ret wrong "E2101" span "`{name}` works with integers, but this is `{shown}`"
 		"_Float" -> ret wrong "E2101" span "`{name}` works with floats, but this is `{shown}`"
 		_ -> pass
 	how bound_advice s type contract
 	if contract == "Display" and how.is_empty
-		how = debug_advice s:mut type
-		if how.is_empty
-			how = ": implement Display or print the fields one by one"
+		how = ": implement Display or print the fields one by one"
 	ret wrong "E2101" span "`{name}`: type `{shown}` does not implement the contract `{contract}`{how}"
 
 fn uninferred s(p.Program) one(d.Fn) param(int) site(CallSite) -> diag.Wrong
@@ -434,10 +457,15 @@ fn uninferred s(p.Program) one(d.Fn) param(int) site(CallSite) -> diag.Wrong
 				if (t.is_error it.type)
 					ret diag.quiet site.span
 			none -> pass
+	what "type"
+	sample "int"
+	if (sizes.is_number s.sizes param)
+		what = "number"
+		sample = "16"
 	example "name(type) value"
 	if one.ownParams > 0 or (contract_of s one).is_some
-		example = "{site.name}<int>"
-	ret wrong "E2101" site.span "`{site.name}`: the type `{(d.param_at s.defs param).name}` cannot be inferred, write it explicitly: {example}"
+		example = "{site.name}<{sample}>"
+	ret wrong "E2101" site.span "`{site.name}`: the {what} `{(d.param_at s.defs param).name}` cannot be inferred, write it explicitly: {example}"
 
 // The parameters with their arguments; nothing when the number of arguments does not fit.
 fn bind one(d.Fn) site(CallSite) -> option<list<Bound>>
@@ -625,7 +653,7 @@ fn choose s(p.Program):mut all(list<shared<d.Fn>>) site(CallSite):mut -> result<
 			put_fn site:mut at
 		else
 			wanted wanted_fn byCount site at
-			it p.expr:pass s:mut value wanted
+			it lendable:pass s:mut value (mark_of arg) wanted
 			put_typed site:mut at it:own
 	lack(option<diag.Wrong>) none
 	for one:ref in byCount
@@ -738,11 +766,6 @@ fn missing_in one(d.Fn) site(CallSite) from(int) -> str
 fn nested s(p.Program):mut site(CallSite) max(int) -> str
 	if site.args.len <= max
 		ret ""
-	match site.receiver
-		some receiver
-			if site.name == "trim" and (t.is_str (t.deref_type receiver.it.type))
-				ret "; `trim` from std/text cuts off characters of your choice: add `use std/text`"
-		none -> pass
 	if max == 0 and (table.at site.args 0).tag.is_none
 		match (paths.begins_call s:mut (table.at site.args 0).value)
 			some word
@@ -806,12 +829,45 @@ fn miscounted s(p.Program):mut one(d.Fn) site(CallSite) -> diag.Wrong
 	missing missing_in one site from
 	if missing != "" and (tags > 0 or site.args.len >= min)
 		ret wrong "E2101" site.span "`{site.name}`: `{missing}` is missing{shape}"
-	chain nested s:mut site max
+	chain bare_name s one site from
+	if chain == ""
+		chain = on_answer s:mut one site max
 	if chain == ""
 		chain = method_inside s:mut site
+	if chain == ""
+		chain = nested s:mut site max
 	if chain == "" and (is_chain s:mut site)
 		chain = "; `|` chains calls one after another: xs | map … | join …"
 	ret wrong "E2101" site.span "wrong number of arguments for `{site.name}`: expected {wanted}, found {site.args.len}{shape}{chain}"
+
+// `Color.values map .name`: the method is meant for what the function returns.
+// `print hero.hit 4`: the number went to `print`. `name input "Name: "` in a program that has a function `name`.
+fn bare_name s(p.Program) one(d.Fn) site(CallSite) from(int) -> str
+	if site.args.len > 0 or one.params.len == from
+		ret ""
+	if site.isDotted
+		names(list<str>) []
+		for at in from..(one.params.len - 1)
+			names add ((table.at one.params at).name clone)
+		ret "; inside of a line the call goes in parentheses with its arguments: `(… {site.name} {names join " "})`"
+	if site.receiver.is_some or one.module != s.cx.types.module or one.makes.is_some
+		ret ""
+	match one.decl
+		some decl -> ret "; if a variable is meant, it needs another name: `{site.name}` is the function from line {decl.name.span.line}"
+		none -> ret ""
+
+fn on_answer s(p.Program):mut one(d.Fn) site(CallSite) max(int) -> str
+	if max > 0 or site.receiver.is_some or site.args.is_empty
+		ret ""
+	first(ref CallArg) table.at site.args 0
+	if first.tag.is_some
+		ret ""
+	match first.value.kind
+		ast.ExprKind.Name method
+			if (methods_named s:mut (t.deref_type one.okType) method).len > 0
+				ret "; for what it returns the call goes in parentheses: `({site.name}) {method} …`"
+		_ -> pass
+	ret ""
 
 // `points add a with x: 5`: the copy is an argument, and `with` got into the ones of `add`.
 fn changed_inside s(p.Program) site(CallSite) -> option<diag.Wrong>
@@ -993,11 +1049,11 @@ fn fits_bare s(p.Program):mut value(ast.Expr) type(t.Type) -> bool
 				_ -> ret false
 		_ -> pass
 	match value.kind
-		ast.ExprKind.Float _ _ -> ret t.is_float type
+		ast.ExprKind.Float _ _ -> ret (t.is_float type) or (t.is_decimal type)
 		ast.ExprKind.None -> ret t.is_option type
-		ast.ExprKind.List _ -> ret (t.is_array type) or (t.is_adt type t.Lang.List) or (t.is_adt type t.Lang.Set) or (t.is_adt type t.Lang.Buf)
+		ast.ExprKind.List _ _ -> ret (t.is_array type) or (t.is_adt type t.Lang.List) or (t.is_adt type t.Lang.Set) or (t.is_adt type t.Lang.Buf)
 		ast.ExprKind.Tuple _ -> ret t.is_tuple type
-		_ -> ret t.is_number type
+		_ -> ret (t.is_number type) or (t.is_decimal type)
 
 fn may_be s(p.Program):mut type(t.Type) param(int) -> bool
 	for bound:ref in (d.param_at s.defs param).bounds
@@ -1121,7 +1177,7 @@ fn learn s(p.Program):mut one(d.Fn) item(Bound) site(CallSite):mut guess(solve.G
 			args add ((solve.guessed guess one_) or t.Type.Error)
 		wish t.substitute param.type (t.Subst (guess.params clone) args:own)
 		value (table.at site.args at).value clone
-		it p.expr:pass s:mut value (some wish:own)
+		it lendable:pass s:mut value (mark_of (table.at site.args at)) (some wish:own)
 		put_typed site:mut at it:own
 	arg(ref CallArg) table.at site.args at
 	mark mark_of arg
@@ -1190,7 +1246,7 @@ fn pass_arg s(p.Program):mut one(d.Fn) item(Bound) at(int) subst(t.Subst) site(C
 	it(hir.Hir) cx.unit_at site.span
 	match (mem.take arg.it:mut)
 		some known -> it = known:own
-		none -> it = p.expr:pass s:mut arg.value (some (slot.type clone))
+		none -> it = lendable:pass s:mut arg.value slot.mark (some (slot.type clone))
 	match slot.type
 		t.Type.Ref _ isMut
 			if (is_own param.passing) and ((isMut and slot.mark == "mut") or (!isMut and slot.mark == "ref"))
@@ -1231,6 +1287,9 @@ fn hand_over s(p.Program):mut it(hir.Hir):own slot(Slot) what(str) rechecks(list
 				how "pass a copy"
 				if (cx.is_choice place)
 					ret err (wrong "E3001" span "{what} takes the value: write the `:own` marker inside the choice, `a:own if ready else b:own`")
+				// A generator has no copy.
+				if (t.is_adt slot.type t.Lang.Gen)
+					ret err (wrong "E3001" span "{what} takes the value: write the `:own` marker")
 				match place.kind
 					hir.HirKind.Local id
 						if !(cx.local_at s id).isTemp
@@ -1315,11 +1374,103 @@ fn:pub call_method s(p.Program):mut site(CallSite):own nameSpan(diag.Span) -> re
 		mark receiver.mark clone
 		site.receiver = some (Receiver (hir.copy receiver.it) (mark clone))
 		one choose:pass s:mut found site:mut
+		expect_shared:pass s one nameSpan
 		expect_only:pass s:mut one found site nameSpan
 		expect_use s:mut one place.type name nameSpan
 		site.receiver = some (Receiver place:own mark:own)
+		isSafe site.isSafe
 		made call_chosen:pass s:mut one site:own (some receiver:own)
-		ret recheck s:mut one made:own
+		whole recheck:pass s:mut one made:own
+		if one.isStd and one.name ends "_parallel"
+			expect_threads:pass s:mut whole
+		if isSafe
+			ret ok whole:own
+		ret ok (surely s one whole:own)
+
+// `map_parallel` and `each_parallel` call the function from many threads at once.
+fn expect_threads s(p.Program):mut made(hir.Hir) -> result<unit, diag.Wrong>
+	args(list<hir.Hir>) []
+	match made.kind
+		hir.HirKind.Call _ _ given_ -> args = given_ clone
+		_ -> pass
+	for at, given_:ref in args
+		if at == 0
+			next
+		arg hir.copy given_
+		match given_.kind
+			hir.HirKind.Ref place _ _ -> arg = hir.copy place
+			_ -> pass
+		inner(option<hir.Hir>) none
+		match arg.kind
+			hir.HirKind.Temp value -> inner = some (hir.copy value)
+			_ -> pass
+		match inner:own
+			some value -> arg = value:own
+			none -> pass
+		match arg.kind
+			hir.HirKind.FnValue _ _ -> pass
+			hir.HirKind.Closure frame _ _
+				captures (table.at s.cx.frames frame).captures clone
+				for one in captures
+					type t.deref_type (cx.local_type s one.outer)
+					name (cx.local_at s one.outer).name clone
+					if one.mode == hir.CaptureMode.Mut
+						ret err (wrong "E3101" one.span "`{name}` would be changed by several threads at once: return what each item gives and put it together after the call, or keep it in an `atomic` or a `mutex`")
+					if !(cx.has s:mut type "sync")
+						ret err (wrong "E3101" one.span "`{name}` (`{cx.show s type}`) cannot be read from two threads at once")
+			_ -> ret err (wrong "E3101" arg.span "a function from a variable may share what it holds with other threads: write its name or a lambda right in the call")
+	ret ok
+
+// `byte.to_int` of a `u8` always fits, so it is the number itself and not a result.
+fn surely s(p.Program) one(d.Fn) made(hir.Hir):own -> hir.Hir
+	if !one.isStd or !(t.is_result made.type) or !((one.name starts "to_i") or (one.name starts "to_u"))
+		ret made:own
+	to t.arg_at made.type 0
+	value(option<hir.Hir>) none
+	from(option<t.Type>) none
+	match made.kind
+		hir.HirKind.Call _ typeArgs args
+			if typeArgs.len == 1 and args.len == 1 and (table.at args 0).type == (table.at typeArgs 0)
+				from = typeArgs get_clone 0
+				value = some (hir.copy (table.at args 0))
+		_ -> pass
+	match (from, value):own
+		(some has_, some it)
+			if (always_fits has_ to)
+				ret hir.make (hir.HirKind.Call (d.lang_fn s.defs "_cast") [(to clone), has_:own] [it:own]) to:own made.span
+		_ -> pass
+	ret made:own
+
+fn always_fits from(t.Type) to(t.Type) -> bool
+	match (from, to)
+		(t.Type.Int bits isSigned, t.Type.Int wide_ isWideSigned)
+			has_ t.int_range bits isSigned
+			wants t.int_range wide_ isWideSigned
+			ret !(wide.less has_.min wants.min) and !(wide.less wants.max has_.max)
+		_ -> ret false
+
+// A function in `impl Hero` is its module's own until it is marked `:pub`.
+fn:pub expect_shared s(p.Program) one(d.Fn) span(diag.Span) -> result<unit, diag.Wrong>
+	if one.isStd or one.markers has "pub" or (d.sees_inside s.defs s.cx.types.module one.module)
+		ret ok
+	match one.owner
+		d.Owner.Impl id
+			if (d.impl_at s.defs id).contract.is_some
+				ret ok
+		_ -> ret ok
+	ret err (wrong "E2001" span "`{one.name}` is private to the module {(d.module_at s.defs one.module).path}: open it with the `:pub` marker")
+
+// How a type of the program gets a sign that it lacks.
+fn:pub sign_advice s(p.Program) type(t.Type) sign(str) isAlone(bool) false -> str
+	match (d.adt_of s.defs type)
+		some adt
+			if adt.isStd
+				ret ""
+			other " other({adt.name})"
+			if isAlone
+				other = ""
+			ret ": give the type its own, `fn {sign} self{other} -> {adt.name}` in `impl {adt.name}`"
+		none -> ret ""
 
 // A module adds its methods for the whole program: a file without its `use` works only thanks to another file.
 fn expect_use s(p.Program):mut one(d.Fn) type(t.Type) name(str) span(diag.Span)
@@ -1482,6 +1633,24 @@ fn hides_module s(p.Program) name(str) member(str) -> bool
 				_ -> ret false
 		none -> ret false
 
+// Whether the file has an ordinary function by this name whose first parameter is such a value.
+fn is_plain_of s(p.Program) name(str) type(t.Type) -> bool
+	if (t.adt_id type).is_none
+		ret false
+	match (cx.module_of s).scope.(name)
+		some id
+			match (d.def_at s.defs id).kind
+				d.DefKind.Fns set_
+					for one:ref in (fns_of s set_)
+						match one.params.0
+							some first
+								if (t.deref_type first.type) == type
+									ret true
+							none -> pass
+				_ -> pass
+		none -> pass
+	ret false
+
 fn no_method s(p.Program):mut receiver(hir.Hir) name(str) span(diag.Span) -> diag.Wrong
 	type t.deref_type receiver.type
 	if (is_inside s:mut type name)
@@ -1532,6 +1701,14 @@ fn no_method s(p.Program):mut receiver(hir.Hir) name(str) span(diag.Span) -> dia
 			if (hides_module s local.name name)
 				ret wrong "E2001" span "type `{cx.show s type}` has no `{name}`: `{local.name}` is the variable from line {local.span.line} here and hides the module `{local.name}`, so give it another name"
 		_ -> pass
+	value "x"
+	match receiver.kind
+		hir.HirKind.Local id -> value = (cx.local_at s id).name clone
+		_ -> pass
+	if name == "to_json" or name == "to_synx"
+		ret wrong "E2001" span "type `{cx.show s type}` has no `{name}`: this function goes first, `{name} {value}`"
+	if (is_plain_of s name type)
+		ret wrong "E2001" span "type `{cx.show s type}` has no `{name}`: it is an ordinary function, `{name} {value}`; what goes after the value stands in `impl`"
 	habit habit_of kind name names
 	if habit != ""
 		ret wrong "E2001" span "type `{cx.show s type}` has no `{name}`: {habit}"
@@ -1636,6 +1813,13 @@ fn:pub zero s(p.Program):mut type(t.Type) limit(option<shared<t.Limit>>) what(st
 	if (cx.has s:mut type "default")
 		made d.lang_method s.defs "default" "default"
 		ret ok (hir.make (hir.HirKind.Call made [(type clone)] []) (type clone) span)
+	match type
+		t.Type.Array item size
+			if (has_zero s:mut type)
+				one zero:pass s:mut item none what span
+				made d.lang_fn s.defs "_array_filled"
+				ret ok (hir.make (hir.HirKind.Call made [(t.copy item), (t.copy size)] [one:own]) (type clone) span)
+		_ -> pass
 	if (t.is_error type)
 		ret err (diag.quiet span)
 	id (t.adt_id type) or -1
@@ -1659,7 +1843,7 @@ fn:pub construct s(p.Program):mut adt_(int) variant(int) site(CallSite):own -> r
 	if (d.adt_at s.defs adt_).lang == "range" and !(cx.module_of s).isStd
 		ret err (wrong "E1101" span "a range is written with two numbers, and both are included: 0..9")
 	expect_fields:pass s adt_ variant site
-	maker maker_of s:mut adt_ variant
+	maker maker_of s:mut adt_ variant site.explicit
 	one choose:pass s:mut [maker:own] site:mut
 	made call_chosen:pass s:mut one site:own none
 	match made:own
@@ -1712,17 +1896,23 @@ fn field_named fields(list<d.FieldDef>) name(str) -> int
 	ret -1
 
 // A constructor is checked like a function whose parameters are the fields.
-fn maker_of s(p.Program):mut adt_(int) variant(int) -> shared<d.Fn>
+fn maker_of s(p.Program):mut adt_(int) variant(int) explicit(option<list<t.Type>>) -> shared<d.Fn>
 	key p.MakerKey adt_ variant
-	match (s.makers get_clone key)
-		some known -> ret known:own
-		none -> pass
 	defs s.defs clone
 	adt d.adt_at defs adt_
+	// `(Grid<int, 64, 64>)`: whether its fields may be left out depends on what is in them.
+	types (explicit clone) or []
+	isOwn adt.params.len > 0 and types.len == adt.params.len
+	if !isOwn
+		types = []
+		match (s.makers get_clone key)
+			some known -> ret known:own
+			none -> pass
+	subst t.subst_of adt.params types
 	shape(ref d.Variant) table.at adt.variants variant
 	params(list<d.ParamDef>) []
 	for field:ref in shape.fields
-		hasZero !adt.isEnum and !field.isRequired and field.default.is_none and (has_zero s:mut field.type)
+		hasZero !adt.isEnum and !field.isRequired and field.default.is_none and (has_zero s:mut (t.substitute field.type subst))
 		params add (d.ParamDef (field.name clone) (field.type clone) (field.type clone) d.Passing.Own false (field.limit clone) (field.default clone) hasZero field.span)
 	type d.self_type adt
 	made d.no_fn (shape.name clone) adt.module shape.span
@@ -1734,5 +1924,6 @@ fn maker_of s(p.Program):mut adt_(int) variant(int) -> shared<d.Fn>
 	made.okType = type:own
 	made.makes = some (d.Maker adt_ variant)
 	kept shared made:own
-	s.makers set key (kept clone)
+	if !isOwn
+		s.makers set key (kept clone)
 	ret kept

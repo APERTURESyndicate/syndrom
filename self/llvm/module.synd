@@ -5,15 +5,18 @@ use std/text as texts
 use diag
 use table
 use llvm/cuts
+use llvm/debug
 use llvm/deep
 use llvm/hash
 use llvm/layout as lay
+use llvm/quote
 use sema/defs as d
 use sema/program as p
 use sema/types as t
 use sir/clean
 use sir/glue as g
 use sir/resolve
+use sir/scopes
 use sir/sir as mid
 use sir/stops
 use system as sys
@@ -129,6 +132,29 @@ struct:pub Code
 	passing(stops.Passing):pub
 	// The numbers that need no place in memory, by the names that their places would have.
 	values(map<str, str>):pub
+	// Whether it keeps a record of the call that it is making, for the path to a trap; where that call stands, and what the
+	// record says by now.
+	isTraced(bool):pub false
+	spot(option<diag.Span>):pub none
+	marked(str):pub ""
+	// Whether it is code of the program and not of the library.
+	isOwn(bool):pub false
+	// A function with `yield` is a coroutine for LLVM: its variables lie in a frame of their own on the heap. And how the
+	// path to a trap calls the function.
+	isGen(bool):pub false
+	named_call(str):pub ""
+	// For a debugger: what it knows of the function, empty for one that it steps over, and the line of its head; what an
+	// instruction says of its line, and the last line in this block.
+	info(str):pub ""
+	line(int):pub 0
+	place(str):pub ""
+	reached(int):pub 0
+	// What stands in the line of the head has a scope of its own; the variables that can be seen here, and what a
+	// debugger knows of their scopes.
+	body(str):pub ""
+	named(scopes.Scopes):pub (scopes.no_scopes)
+	seen(list<int>):pub []
+	opened(map<int, str>):pub []
 
 struct:pub Emitter
 	system(sys.System):pub
@@ -162,13 +188,31 @@ struct:pub Emitter
 	texts(map<str, str>)
 	strs(map<str, str>)
 	statics(map<int, str>)
+	blobs(list<Blob>):pub
+	blobNames(set<str>)
 	declared(set<str>)
 	// The functions that the runtime already defines or declares.
 	known(set<str>)
 	// Libraries that need not be there, by the functions that are taken from them.
 	late(map<str, str>)
+	// The program around a library belongs to somebody else.
+	isLib(bool):pub false
+	hasGens(bool):pub false
+	// Only with `--debug`.
+	debug(option<debug.DebugInfo>):pub
+
+// Large data that is not written into the text of the program: the assembler reads it from a file.
+struct:pub Blob
+	name(str):pub
+	bytes(list<u8>):pub
+
+// From so many bytes on, data is read from a file by the assembler.
+LARGE_DATA:const 65536
 
 fn:pub new_emitter s(p.Program) system(sys.System):own runtime(str) -> Emitter
+	info(option<debug.DebugInfo>) none
+	if s.defs.isDebug
+		info = some (debug.new_info (system.family == sys.Family.Windows) s.files (d.module_at s.defs (d.entry_of s.defs)).file)
 	made Emitter
 		system system:own
 		layouts lay.no_layouts
@@ -176,6 +220,7 @@ fn:pub new_emitter s(p.Program) system(sys.System):own runtime(str) -> Emitter
 		cuts cuts.no_cuts
 		code (empty_code)
 		known (names_in runtime)
+		debug info:own
 	ret made
 
 fn empty_code -> Code
@@ -227,7 +272,7 @@ fn:pub new_target e(Emitter):mut defs(d.Defs) name(str) typeArgs(list<t.Type>) s
 		of = "<{d.show_all defs typeArgs}>"
 	whole "{name}{of}"
 	count e.given.(whole) or 0
-	symbol "@\"{escape "{whole}#{count}"}\""
+	symbol "@\"{quote.escape "{whole}#{count}"}\""
 	e.given set (whole clone) (count + 1)
 	ret shared (Target symbol whole:own (cuts.add_node e.cuts:mut) signature:own)
 
@@ -277,8 +322,36 @@ fn foreign_symbol e(Emitter):mut defs(d.Defs) it(d.Fn) library(str) -> str
 		why "a plugin has no external functions, but this is `{it.name}`: the host only gives it what is in the standard library"
 		stop e:mut (diag.wrong "E1101" it.span why:own)
 	if e.system.family == sys.Family.Wasm and library != "runtime"
-		ret "@\"{escape "{library}.{it.name}"}\""
+		ret "@\"{quote.escape "{library}.{it.name}"}\""
 	ret "@{it.name}"
+
+// The program around a library is not ours to end.
+fn:pub expect_no_exit e(Emitter):mut defs(d.Defs) callee(int) span(diag.Span)
+	if !e.isLib
+		ret unit
+	it d.fn_at defs callee
+	if it.name == "exit" and (d.module_at defs it.module).path == "std/core/sys"
+		stop e:mut (diag.wrong "E6001" span "`exit` would end the program that uses the library: return a `result` with an error instead")
+
+// What the runtime calls like a function of the library gives the name up; what comes from the system cannot.
+fn:pub free_name e(Emitter):mut runtime(str) it(d.Fn) -> str
+	isForeign e.declared has it.name
+	for one:ref in e.imports
+		isForeign = isForeign or (one.names has it.name)
+	for line:ref in runtime split "\n"
+		if line starts "declare " and line has "@{it.name}("
+			isForeign = true
+	if isForeign
+		stop e:mut (diag.wrong "E1101" it.span "the library itself calls a function `{it.name}` of the system: name this one differently")
+	left ""
+	for at, piece:ref in runtime split "@{it.name}"
+		if at > 0
+			if is_name_byte (piece byte 0 or 0)
+				left add "@{it.name}"
+			else
+				left add "@\"own {it.name}\""
+		left add piece
+	ret left
 
 fn stop e(Emitter):mut why(diag.Wrong):own
 	if e.wrong.is_none
@@ -331,7 +404,8 @@ fn:pub instance e(Emitter):mut s(p.Program):mut callee(int) typeArgs(list<t.Type
 	match e.slots.(callee)
 		some slot -> ret slot_of e:mut s.defs it slot
 		none -> pass
-	isSoft wantsSoft and (can_be_soft e:mut s:mut callee)
+	// The body of a generator runs later, and nobody knows for whom.
+	isSoft (wantsSoft or (it.isGen and s.defs.hasGuard)) and (can_be_soft e:mut s:mut callee)
 	key Wanted.Fn callee (typeArgs clone) isSoft
 	match e.symbols.(key)
 		some known -> ret known clone
@@ -339,6 +413,7 @@ fn:pub instance e(Emitter):mut s(p.Program):mut callee(int) typeArgs(list<t.Type
 	owner ""
 	match it.owner
 		d.Owner.Impl id -> owner = "{d.show s.defs (d.impl_at s.defs id).type}."
+		d.Owner.Trait id -> owner = "{(d.trait_at s.defs id).name}."
 		_ -> pass
 	made new_target e:mut s.defs "{owner}{it.name}" typeArgs (signature_of_fn s.defs it typeArgs)
 	e.symbols set key:own (made clone)
@@ -388,6 +463,7 @@ fn:pub shim e(Emitter):mut s(p.Program):mut callee(int) typeArgs(list<t.Type>) t
 			params = t.list_of takes
 			gives = t.copy to
 		_ -> pass
+	expect_no_exit e:mut s.defs callee span
 	sir g.make_shim s:mut callee typeArgs params gives span
 	made new_target e:mut s.defs "{(d.fn_at s.defs callee).name}.value" typeArgs (signature_of s.defs sir [])
 	e.symbols set key:own (made clone)
@@ -509,10 +585,17 @@ fn:pub text_of e(Emitter):mut text(str) -> str
 	match e.texts.(text)
 		some known -> ret known clone
 		none -> pass
-	bytes text
-	if text.is_empty
-		bytes = "\u{0}"
-	name constant e:mut "text" (bytes_in bytes)
+	name ""
+	if (is_large e text.bytes)
+		data(list<u8>) []
+		for byte in text.to_buf
+			data add byte
+		name = blob e:mut data:own
+	else
+		bytes text
+		if text.is_empty
+			bytes = "\u{0}"
+		name = constant e:mut "text" (bytes_in bytes)
 	e.texts set (text clone) (name clone)
 	ret name
 
@@ -529,7 +612,26 @@ fn:pub str_of e(Emitter):mut text(str) -> str
 // `file:line:col` with its length in front, for the messages of traps.
 fn:pub spot_of e(Emitter):mut files(diag.Files) span(diag.Span) -> str
 	text show_place files span
-	ret named_constant e:mut "@\"at {escape text}\"" (sized text)
+	ret named_constant e:mut "@\"at {quote.escape text}\"" (sized text)
+
+// How a person calls a function.
+fn:pub title_of sir(mid.SirFn) to(Target) -> str
+	if !sir.isClosure
+		// The symbols of `main` and of a test are no names for people.
+		if to.title starts "@"
+			ret sir.name clone
+		ret to.title clone
+	around sir.name clone
+	while around ends ".fn"
+		around = around cut 0 (around.bytes - 3) or ""
+	ret "a function in {around}"
+
+// The same in the path to a trap: nothing for `main` and for a test, where every path begins.
+fn:pub call_name e(Emitter):mut sir(mid.SirFn) -> str
+	if sir.decl.is_none and !sir.isClosure
+		ret "null"
+	text title_of sir e.code.to
+	ret named_constant e:mut "@\"in {quote.escape text}\"" (sized text)
 
 fn:pub show_place files(diag.Files) span(diag.Span) -> str
 	ret "{files.names get_clone span.file or ""}:{span.line}:{span.col}"
@@ -538,12 +640,52 @@ fn:pub show_place files(diag.Files) span(diag.Span) -> str
 fn sized text(str) -> str
 	ret "{{ i64, [{text.bytes} x i8] }} {{ i64 {text.bytes}, {bytes_in text} }}"
 
+// LLVM takes long to read megabytes of `\XX`. A module for WebAssembly has no assembler for that, so it gets the text.
+fn is_large e(Emitter) size(int) -> bool
+	ret size >= LARGE_DATA and e.system.family != sys.Family.Wasm
+
+// Data that the assembler copies out of a file. The same bytes are in the program once.
+fn blob e(Emitter):mut data(list<u8>):own -> str
+	name "blob.{(crypto.sha256 data) cut 0 32 or ""}"
+	if e.blobNames add (name clone)
+		declare e:mut "@{name}" "@{name} = external hidden constant [{data.len} x i8]"
+		e.blobs add (Blob (name clone) data:own)
+	ret "@{name}"
+
+// The symbol and the bytes of a blob. The linking writes the file and tells the assembler where to look.
+fn blob_assembly family(sys.Family) name(str) size(int) -> str
+	symbol name.clone
+	section ""
+	hidden(list<str>) []
+	match family
+		sys.Family.Windows -> section = ".section .rdata,\"dr\""
+		sys.Family.Linux
+			section = ".section .rodata.{name},\"a\",@progbits"
+			hidden = [".hidden {symbol}", ".type {symbol},@object", ".size {symbol}, {size}"]
+		sys.Family.Macos
+			symbol = "_{name}"
+			section = ".section __TEXT,__const"
+			hidden = [".private_extern {symbol}"]
+		sys.Family.Wasm -> pass
+	lines(list<str>) [section:own, ".globl {symbol}"]
+	lines add hidden:own
+	lines add [".balign 16", "{symbol}:", ".incbin \"{name}\""]
+	written(list<str>) []
+	for line:ref in lines
+		written add "module asm \"{line replace "\"" "\\22"}\""
+	ret written join "\n"
+
 // A value that was computed at build time.
 fn:pub static_of e(Emitter):mut statics(list<p.StaticData>) id(int) -> str
 	match e.statics.(id)
 		some known -> ret known clone
 		none -> pass
 	data table.at statics id
+	if data.links.is_empty and (is_large e data.bytes.len)
+		copy data.bytes clone
+		large blob e:mut copy:own
+		e.statics set id (large clone)
+		ret large
 	types(list<str>) []
 	values(list<str>) []
 	from 0
@@ -565,7 +707,7 @@ fn add_plain types(list<str>):mut values(list<str>):mut bytes(list<u8>) from(int
 	for at in from..(to - 1)
 		byte table.at bytes at
 		isZero = isZero and byte == 0
-		value add (escaped byte)
+		value add (quote.escaped byte)
 	value add "\""
 	if isZero
 		value = "{type} zeroinitializer"
@@ -681,44 +823,7 @@ fn:pub is_name_byte byte(u8) -> bool
 // Texts in the form of LLVM.
 
 fn bytes_in text(str) -> str
-	ret "[{text.bytes} x i8] c\"{escape text}\""
-
-// How every byte is written: printable ASCII as it is, but for the quote and the backslash, and all the others as `\XX`.
-ESCAPED:const (escape_bytes)
-
-fn escape_bytes -> list<str>
-	all(list<str>) []
-	digits "0123456789abcdef"
-	for byte in 0..255
-		if byte >= 32 and byte <= 126 and byte != 34 and byte != 92
-			all add (texts.from_code:safe byte or "")
-		else
-			high digits get (byte / 16) or ""
-			low digits get (byte % 16) or ""
-			all add "\\{high}{low}"
-	ret all
-
-fn escaped byte(u8) -> str
-	ret (table.at ESCAPED (byte.to_int or 0)) clone
-
-fn is_plain byte(u8) -> bool
-	ret byte >= 32 and byte <= 126 and byte != 34 and byte != 92
-
-fn:pub escape text(str) -> str
-	out ""
-	from 0
-	for at in 0..(text.bytes - 1)
-		byte text byte at or 0
-		if (is_plain byte)
-			next
-		if at > from
-			out add (text cut from at or "")
-		out add (escaped byte)
-		from = at + 1
-	if from == 0
-		ret text clone
-	out add (text cut from text.bytes or "")
-	ret out
+	ret "[{text.bytes} x i8] c\"{quote.escape text}\""
 
 // The whole text.
 
@@ -726,13 +831,13 @@ fn:pub escape text(str) -> str
 DEEP_MARK:const 7381234906521773099
 
 // Functions that can use up the stack lie together, each behind a mark and the hash of its name in the table: see
-// runtime/deep.ll. A program without them has nothing of that, nor has one that is replaced while it runs. By parts, the
-// hashes of such functions.
+// runtime/deep.ll. A program without them has nothing of that, nor has one that is replaced while it runs, nor a library: the
+// stack there belongs to somebody else. By parts, the hashes of such functions.
 fn mark_deep e(Emitter):mut isHot(bool) -> list<option<int>>
 	rows(list<str>) []
 	told(set<str>)
 	numbers(list<option<int>>) []
-	if isHot or e.system.family == sys.Family.Wasm
+	if isHot or e.isLib or e.system.family == sys.Family.Wasm
 		ret numbers
 	isDeep deep.find_deep e.cuts.calls
 	for at in 0..(e.parts.len - 1)
@@ -744,7 +849,7 @@ fn mark_deep e(Emitter):mut isHot(bool) -> list<option<int>>
 		number hash.hash64 title
 		numbers add (some number)
 		if (told add (title clone))
-			name named_constant e:mut "@\"deep {escape title}\"" (sized title)
+			name named_constant e:mut "@\"deep {quote.escape title}\"" (sized title)
 			rows add "{{ i64, ptr }} {{ i64 {number}, ptr {name} }}"
 	if rows.is_empty
 		ret []
@@ -753,15 +858,20 @@ fn mark_deep e(Emitter):mut isHot(bool) -> list<option<int>>
 	ret numbers
 
 DEEP:const:pub ";deep"
+GEN:const:pub ";gen"
 
-// The lines `;deep…` of the runtime are for programs with such functions.
-fn deep_lines runtime(str) isDeep(bool) -> str
+// The lines `;deep…` of the runtime are for programs with such functions, the lines `;gen…` for those with generators.
+fn late_lines runtime(str) isDeep(bool) hasGens(bool) -> str
 	lines(list<str>) []
 	for line:own in runtime split "\n"
-		if !(line starts DEEP)
+		if line starts DEEP
+			if isDeep
+				lines add (line cut DEEP.bytes line.bytes or "")
+		elif line starts GEN
+			if hasGens
+				lines add (line cut GEN.bytes line.bytes or "")
+		else
 			lines add line:own
-		elif isDeep
-			lines add (line cut DEEP.bytes line.bytes or "")
 	ret lines join "\n"
 
 fn:pub finish e(Emitter):mut runtime(str) isHot(bool) false -> str
@@ -769,7 +879,10 @@ fn:pub finish e(Emitter):mut runtime(str) isHot(bool) false -> str
 	section sys.deep_section e.system.family
 	// Otherwise the object would hold the name of the file with the text, and a part that has got another number would differ.
 	out "target triple = \"{e.system.triple}\"\nsource_filename = \"program\"\n\n"
-	out add (deep_lines runtime !numbers.is_empty)
+	for one:ref in e.blobs
+		out add (blob_assembly e.system.family one.name one.bytes.len)
+		out add "\n\n"
+	out add (late_lines runtime !numbers.is_empty e.hasGens)
 	out add "\n\n"
 	out add e.declarations
 	out add "\n\n"
@@ -787,10 +900,20 @@ fn:pub finish e(Emitter):mut runtime(str) isHot(bool) false -> str
 			none -> pass
 		add_part out:mut e.cuts part from
 	out add "\n"
+	common ""
+	if e.debug.is_some
+		// Without the tables for unwinding a debugger on Windows does not find the callers.
+		common = "uwtable "
 	for at, kind in ["nounwind", "nounwind inlinehint", "nounwind cold noinline"]
 		// Endless recursion ends in a trap with --release as well, not in an endless loop.
-		out add "\nattributes #{at} = {{ {kind} \"disable-tail-calls\"=\"true\" {e.system.attributes} }}"
+		out add "\nattributes #{at} = {{ {kind} {common}\"disable-tail-calls\"=\"true\" {e.system.attributes} }}"
 	out add "\n"
+	match e.debug
+		some info
+			out add "\n"
+			out add (debug.finish info)
+			out add "\n"
+		none -> pass
 	ret out
 
 // Puts code in the place of the marks.

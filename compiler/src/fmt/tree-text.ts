@@ -25,7 +25,7 @@ function normalizeWords(words: Word[]): Word[] {
 // The tree without places, so that two writings of one program compare as equal.
 export function treeText(program: Program): string {
   return JSON.stringify(program, (key, value: unknown) => {
-    if (key === "span" || key === "mainSpan") return undefined;
+    if (key === "span" || key === "mainSpan" || key === "loose") return undefined;
     if (typeof value === "bigint") return `${value}n`;
     if (typeof value === "string") return value.replaceAll("\r\n", "\n");
     if (value instanceof Set) return [...value];

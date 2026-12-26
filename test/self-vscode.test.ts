@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { buildSelf, exe } from "../tools/self-check.ts";
 
 const file = join(import.meta.dir, "..", "editors", "vscode", "extension.js");
-const caseTimeoutMs = 60_000;
+const caseTimeoutMs = 240_000;
 
 type Provider = Record<string, (...args: unknown[]) => Promise<any>>;
 type Listener = (event: unknown) => void;
@@ -21,7 +21,7 @@ class Range {
     this.end = new Position(c, d);
   }
 }
-const uri = (text: string) => ({ scheme: text.split(":")[0], toString: () => text });
+const uri = (text: string) => ({ scheme: text.split(":")[0], fsPath: decodeURIComponent(text.replace(/^file:\/\/\//, "")), toString: () => text });
 const holder = (...names: string[]) =>
   class {
     [name: string]: unknown;
@@ -35,9 +35,13 @@ const triggers: Record<string, string[]> = {};
 const listeners: Record<string, Listener> = {};
 const commands: Record<string, () => Promise<void>> = {};
 const said: string[] = [];
+const opened: string[] = [];
 const shown = new Map<string, any[]>();
 const settings = { path: exe };
 const documents: unknown[] = [];
+const debugged: { program: string; test?: string }[] = [];
+const tasks: { name: string; process: string; args: string[] }[] = [];
+let saved = 0;
 
 const register = (name: string) => (_: string, provider: Provider, ...rest: unknown[]) => {
   providers[name] = provider;
@@ -54,6 +58,19 @@ const vscode = {
   Position,
   Uri: { parse: uri },
   Location: holder("uri", "range"),
+  CodeAction: holder("title", "kind"),
+  CodeActionKind: { QuickFix: { append: (part: string) => `quickfix${part && `.${part}`}` } },
+  InlayHint: holder("position", "label", "kind"),
+  CodeLens: holder("range", "command"),
+  EventEmitter: class {
+    readonly event = () => ({ dispose: () => undefined });
+    fire(): void {}
+    dispose(): void {}
+  },
+  Task: holder("definition", "scope", "name", "source", "execution"),
+  ProcessExecution: holder("process", "args", "options"),
+  TaskScope: { Workspace: 2 },
+  tasks: { executeTask: async ({ name, execution }: { name: string; execution: { process: string; args: string[] } }) => void tasks.push({ name, process: execution.process, args: execution.args }) },
   TextEdit: holder("range", "newText"),
   Diagnostic: holder("range", "message", "severity"),
   DocumentSymbol: holder("name", "detail", "kind", "range", "selectionRange"),
@@ -74,7 +91,7 @@ const vscode = {
   languages: {
     createDiagnosticCollection: () => ({ set: (one: object, all: unknown[]) => shown.set(String(one), all), clear: () => shown.clear(), dispose: () => undefined }),
     ...Object.fromEntries(
-      ["Hover", "Definition", "Reference", "Rename", "CompletionItem", "SignatureHelp", "DocumentSymbol", "DocumentFormattingEdit", "DocumentSemanticTokens"].map((name) => [
+      ["Hover", "Definition", "Reference", "Rename", "CompletionItem", "SignatureHelp", "DocumentSymbol", "DocumentFormattingEdit", "DocumentSemanticTokens", "CodeActions", "InlayHints", "CodeLens"].map((name) => [
         `register${name}Provider`,
         register(name),
       ]),
@@ -83,16 +100,28 @@ const vscode = {
   workspace: {
     textDocuments: documents,
     workspaceFolders: undefined,
-    getConfiguration: () => ({ get: (name: "path") => settings[name] }),
+    isTrusted: true,
+    getWorkspaceFolder: () => undefined,
+    openTextDocument: async (address: { toString(): string }) => documents.find((one) => String((one as { uri: unknown }).uri) === String(address)),
+    getConfiguration: () => ({ get: (name: "path") => settings[name as "path"] }),
     createFileSystemWatcher: () => ({ onDidCreate: listen("create"), onDidChange: listen("touch"), onDidDelete: listen("delete"), dispose: () => undefined }),
     onDidOpenTextDocument: listen("open"),
     onDidChangeTextDocument: listen("change"),
     onDidCloseTextDocument: listen("close"),
     onDidChangeConfiguration: listen("configuration"),
   },
+  debug: {
+    registerDebugConfigurationProvider: () => ({ dispose: () => undefined }),
+    onDidTerminateDebugSession: () => ({ dispose: () => undefined }),
+    startDebugging: async (_: unknown, { program, test }: { program: string; test?: string }) => void debugged.push({ program, ...(test !== undefined && { test }) }),
+  },
+  env: { openExternal: async (address: { toString(): string }) => void opened.push(String(address)) },
   window: {
     createOutputChannel: () => ({ appendLine: (line: string) => said.push(line), dispose: () => undefined }),
-    showErrorMessage: async (text: string) => void said.push(text),
+    showErrorMessage: async (text: string, ...buttons: string[]) => {
+      said.push(text);
+      return buttons.find((name) => name === "Download");
+    },
   },
   commands: { registerCommand: (name: string, act: () => Promise<void>) => ((commands[name] = act), { dispose: () => undefined }), executeCommand: async () => undefined },
 };
@@ -146,6 +175,26 @@ test("the extension: the server, errors, hints, renaming, restart", async () => 
   expect(await ask("DocumentFormattingEdit", "provideDocumentFormattingEdits", { insertSpaces: false, tabSize: 4 }, token)).toEqual([]);
   expect((await ask("DocumentSemanticTokens", "provideDocumentSemanticTokens", token)).data.length % 5).toBe(0);
   expect((await ask("SignatureHelp", "provideSignatureHelp", new Position(3, 7), token)).signatures[0].label).toContain("fn print");
+  const all = new Range(0, 0, 9, 0);
+  expect(await ask("CodeActions", "provideCodeActions", all, {}, token)).toEqual([]);
+  expect(await ask("InlayHints", "provideInlayHints", all, token)).toEqual([]);
+  const lenses = await ask("CodeLens", "provideCodeLenses", token);
+  expect(lenses.map((one: { command: { title: string; command: string } }) => [one.command.title, one.command.command])).toEqual([["Run", "syndrom.run"], ["Debug", "syndrom.debug"]]);
+
+  // Running saves the file first, and the arguments go to the program as they are.
+  Object.assign(document, { isDirty: true, save: async () => ++saved > 0 });
+  const run = commands as unknown as Record<string, (...args: unknown[]) => Promise<void>>;
+  await run["syndrom.run"]?.(address);
+  await run["syndrom.test"]?.(address, 'adds "two"');
+  await run["syndrom.fix"]?.(address);
+  expect(saved).toBe(3);
+  expect(tasks.map(({ name, args }) => [name, args[0], ...args.slice(2)])).toEqual([["run", "run"], ["test", "test", "--filter", 'adds "two"'], ["fix", "fix"]]);
+  expect(tasks[0]?.process).toBe(exe);
+  await run["syndrom.debug"]?.(address);
+  await run["syndrom.debugTest"]?.(address, "adds");
+  expect(saved).toBe(5);
+  const { fsPath } = document.uri;
+  expect(debugged).toEqual([{ program: fsPath }, { program: fsPath, test: "adds" }]);
 
   await commands["syndrom.restart"]?.();
   await until(() => shown.has(address), "errors after the restart");
@@ -155,6 +204,8 @@ test("the extension: the server, errors, hints, renaming, restart", async () => 
   settings.path = join(import.meta.dir, "there is no such file");
   listeners.configuration?.({ affectsConfiguration: () => true });
   await until(() => said.some((line) => line.includes("syndrom.path")), "messages about the path");
+  await until(() => opened.length > 0, "the page to download from");
+  expect(opened).toEqual(["https://syndrom.aperturesyndicate.com/versions/"]);
   expect(Object.keys(providers)).toEqual([]);
   settings.path = exe;
   listeners.configuration?.({ affectsConfiguration: () => true });

@@ -21,6 +21,7 @@ export class ProgramExit extends Error {
  * options.env      what `env` gives, an object
  * options.stdout   gets the text that the program prints; so does options.stderr
  * options.stdin    text or a function (size) => Uint8Array
+ * options.files    what the program sees as files, an object with texts or bytes; what it writes gets there as bytes
  * options.imports  functions for `extern "c" "name"`: { name: { function } }
  * options.bigint   true: numbers of 64 bits come as bigint, not as number
  */
@@ -50,6 +51,99 @@ async function start(given, imports) {
   return WebAssembly.instantiate(source, imports);
 }
 
+// The files of a program by the numbers under which it has opened them.
+class Files {
+  constructor(files) {
+    this.files = files;
+    this.known = new Map();
+    this.open = new Map();
+    this.last = 0;
+    // Why the last call has failed.
+    this.why = "";
+  }
+
+  // How: 0 - to read, 1 - a new empty file, 2 - every write goes to the end.
+  start(path, how) {
+    if (this.files === undefined) this.why = "there are no files in WebAssembly but those that the page gives: `load({ files })`";
+    const name = plainPath(path);
+    if (this.files === undefined || !this.find(name, how)) return 0;
+    this.open.set(++this.last, { name, at: 0, how });
+    return this.last;
+  }
+
+  find(name, how) {
+    const given = Object.hasOwn(this.files, name) ? this.files[name] : undefined;
+    this.why = name === "" ? "this is a folder" : "there is no such file";
+    if (name === "" || (how === 0 && given === undefined)) return false;
+    // The page may have put something else there since.
+    if (how === 1 || given !== this.known.get(name)?.given) {
+      const bytes = how === 1 || given === undefined ? new Uint8Array() : typeof given === "string" ? encoder.encode(given) : new Uint8Array(given);
+      this.known.set(name, { bytes, size: bytes.length, given });
+      if (how !== 0) this.show(name);
+    }
+    return true;
+  }
+
+  // The page sees the file as it is now.
+  show(name) {
+    const one = this.known.get(name);
+    one.given = this.files[name] = one.bytes.subarray(0, one.size);
+  }
+
+  read(file, to) {
+    const one = this.open.get(file);
+    const { bytes, size } = this.known.get(one.name);
+    const part = bytes.subarray(one.at, Math.min(one.at + to.length, size));
+    to.set(part);
+    one.at += part.length;
+    return part.length;
+  }
+
+  write(file, from) {
+    const one = this.open.get(file);
+    const kept = this.known.get(one.name);
+    const at = one.how === 2 ? kept.size : one.at;
+    one.at = at + from.length;
+    if (one.at > kept.bytes.length) {
+      const wider = new Uint8Array(Math.max(one.at, kept.bytes.length * 2));
+      wider.set(kept.bytes.subarray(0, kept.size));
+      kept.bytes = wider;
+    }
+    kept.bytes.set(from, at);
+    kept.size = Math.max(kept.size, one.at);
+    this.show(one.name);
+    return from.length;
+  }
+
+  // From: 0 - the beginning, 1 - the place now, 2 - the end.
+  seek(file, distance, from) {
+    const one = this.open.get(file);
+    const place = distance + (from === 0 ? 0 : from === 1 ? one.at : this.size(file));
+    this.why = "a place before the beginning of the file";
+    if (place < 0) return -1;
+    one.at = place;
+    return place;
+  }
+
+  size(file) {
+    return this.known.get(this.open.get(file).name).size;
+  }
+
+  close(file) {
+    this.open.delete(file);
+    return 0;
+  }
+}
+
+function plainPath(path) {
+  const parts = [];
+  for (const part of path.split(/[\\/]/)) {
+    if (part === "..") parts.pop();
+    else if (part !== "" && part !== ".") parts.push(part);
+  }
+  return parts.join("/");
+}
+
 class Host {
   constructor(options) {
     this.options = options;
@@ -58,6 +152,7 @@ class Host {
     this.stdin = typeof options.stdin === "string" ? encoder.encode(options.stdin) : options.stdin;
     this.trap = "";
     this.streams = [new Stream(options.stdout, "stdout"), new Stream(options.stderr, "stderr")];
+    this.files = new Files(options.files);
   }
 
   attach(exports) {
@@ -98,6 +193,13 @@ class Host {
         const minutes = new Date(seconds * 1000).getTimezoneOffset();
         return Number.isNaN(minutes) ? 0 : -minutes * 60;
       },
+      file_open: (at, size, how) => this.files.start(this.text(at, size), how),
+      file_read: (file, at, size) => this.files.read(file, this.bytes(at, size)),
+      file_write: (file, at, size) => this.files.write(file, this.bytes(at, size)),
+      file_seek: (file, distance, from) => BigInt(this.files.seek(file, Number(distance), from)),
+      file_size: (file) => BigInt(this.files.size(file)),
+      file_flush: () => 0,
+      file_close: (file) => this.files.close(file),
       rest: (a, b) => a % b,
       fma: (a, b, c) => joined(a, b, c, 53, -1074),
       fmaf: (a, b, c) => joined(a, b, c, 24, -149),
@@ -127,7 +229,7 @@ class Host {
   ask(what, name) {
     const { args = [], env = globalThis.process?.env ?? {} } = this.options;
     const locale = () => globalThis.navigator?.language ?? Intl.DateTimeFormat().resolvedOptions().locale;
-    const answers = [() => args.map((arg) => `${arg}\0`).join(""), () => (Object.hasOwn(env, name) ? env[name] : undefined), locale];
+    const answers = [() => args.map((arg) => `${arg}\0`).join(""), () => (Object.hasOwn(env, name) ? env[name] : undefined), locale, () => this.files.why];
     const answer = answers[what]?.();
     if (answer === undefined) return -1;
     this.kept = encoder.encode(answer);

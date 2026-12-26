@@ -36,7 +36,7 @@ function renderDiags(diags: Diag[]): string {
 
 function diagsOf(src: string): Diag[] {
   try {
-    // Some modules are only for Windows so far.
+    // Some modules do not work everywhere.
     checkProgram(src, worksHere(readLf(src)) ? {} : { system: systems["windows-x64"] });
     return [];
   } catch (error) {

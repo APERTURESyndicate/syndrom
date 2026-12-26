@@ -4,6 +4,7 @@ use std/json
 use std/text as letters
 use std/time
 use driver/library as lib
+use lsp/assist
 use lsp/complete
 use lsp/desk
 use lsp/meaning
@@ -40,7 +41,7 @@ struct Server
 	isOver(bool)
 
 // JSON with ' in place of ".
-ABILITIES:const "'textDocumentSync':{{'openClose':true,'change':2}},'hoverProvider':true,'definitionProvider':true,'referencesProvider':true,'renameProvider':{{'prepareProvider':true}},'documentSymbolProvider':true,'documentFormattingProvider':true,'completionProvider':{{'triggerCharacters':['.',' ',':']}},'signatureHelpProvider':{{'triggerCharacters':[' ','(']}}"
+ABILITIES:const "'textDocumentSync':{{'openClose':true,'change':2}},'hoverProvider':true,'definitionProvider':true,'referencesProvider':true,'renameProvider':{{'prepareProvider':true}},'documentSymbolProvider':true,'documentFormattingProvider':true,'completionProvider':{{'triggerCharacters':['.',' ',':']}},'signatureHelpProvider':{{'triggerCharacters':[' ','(']}},'codeActionProvider':{{'codeActionKinds':['quickfix']}},'inlayHintProvider':true,'codeLensProvider':{{}}"
 
 fn text_in it(JsonValue) path(str) -> option<str>
 	match it at path
@@ -62,6 +63,11 @@ fn place_in it(JsonValue) path(str) -> option<positions.Place>
 	if line < 0 or character < 0
 		ret none
 	ret some (positions.Place line character)
+
+fn range_in params(JsonValue) -> option<positions.Range>
+	match (place_in params "range.start")
+		some start -> ret some (positions.Range start (place_in params "range.end" or start))
+		none -> ret none
 
 // The first counting of columns that both sides know, as the editor prefers them.
 fn choose_encoding params(JsonValue) -> positions.Encoding
@@ -141,7 +147,7 @@ fn hear s(Server):mut method(str) params(JsonValue)
 		_ -> pass
 
 fn is_known method(str) -> bool
-	names "hover definition references rename prepareRename completion signatureHelp documentSymbol formatting semanticTokens/full"
+	names "hover definition references rename prepareRename completion signatureHelp documentSymbol formatting semanticTokens/full codeAction inlayHint codeLens"
 	if !(method starts "textDocument/")
 		ret false
 	ret (names split " ") has (method replace "textDocument/" "")
@@ -168,6 +174,10 @@ fn ask_program s(Server):mut method(str) doc(desk.Document) params(JsonValue) ->
 fn answer_with s(Server):mut method(str) doc(desk.Document) params(JsonValue) entry(str) isBroken(bool) good(desk.Good):mut -> result<str, rename.Refusal>
 	if method == "semanticTokens/full"
 		ret ok (tokens.tokens good:mut doc s.desk.encoding)
+	if method == "inlayHint"
+		match (range_in params)
+			some range -> ret ok (assist.hints s.desk good:mut doc range)
+			none -> ret err (rename.Refusal "the request has no range")
 	offset 0
 	match (place_in params "position")
 		some place -> offset = positions.offset_at doc.text place s.desk.encoding
@@ -213,6 +223,13 @@ fn answer s(Server):mut method(str) id(str) params(JsonValue)
 			match short
 				"documentSymbol" -> wire.answer id (texts.symbols doc s.desk.encoding)
 				"formatting" -> wire.answer id (texts.formatted doc s.desk.encoding)
+				"codeLens" -> wire.answer id (assist.lenses doc s.desk.encoding)
+				// What has been said of the file is enough, so a text that cannot be read has its cures too.
+				"codeAction"
+					desk.settle s.desk:mut
+					match (range_in params)
+						some range -> wire.answer id (assist.actions s.desk doc range)
+						none -> wire.refuse id NO_PARAMS "the request has no range"
 				_
 					match (ask_program s:mut short doc params)
 						ok result_ -> wire.answer id result_

@@ -10,6 +10,7 @@ use sema/types as t
 use check/calls
 use check/cx
 use check/limits
+use check/results
 use check/values
 
 fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
@@ -70,13 +71,15 @@ fn owner_of name(str) gives(t.Type) -> p.Owner
 struct Inside
 	params(list<int>)
 	body(hir.Hir)
+	// What the lambda gives when only its `ret` has said so.
+	said(option<t.Type>)
 
 fn closure s(p.Program) frame(int) inside(Inside):own gives(t.Type):own span(diag.Span) -> hir.Hir
 	types(list<t.Type>) []
 	for id in inside.params
 		types add (cx.local_type s id)
 	match inside:own
-		Inside params body -> ret hir.make (hir.HirKind.Closure frame params:own (shared body:own)) (t.fn_type types:own gives:own) span
+		Inside params body _ -> ret hir.make (hir.HirKind.Closure frame params:own (shared body:own)) (t.fn_type types:own gives:own) span
 
 // A named function where a value of a function type is wanted.
 fn:pub fn_value s(p.Program):mut all(list<shared<d.Fn>>) want(t.Type) name(str) span(diag.Span) -> result<hir.Hir, diag.Wrong>
@@ -127,7 +130,7 @@ fn called_with s(p.Program):mut all(list<shared<d.Fn>>) types(list<t.Type>) give
 	call calls.call_fns:pass s:mut all (calls.plain_site name given:own span)
 	if !(t.is_error gives)
 		call = cx.fit:pass s:mut call:own gives "the result of `{name}`"
-	ret ok (Inside params:own call:own)
+	ret ok (Inside params:own call:own none)
 
 fn is_mode name(str) -> bool
 	ret name == "ref" or name == "mut" or name == "own"
@@ -175,28 +178,56 @@ fn:pub lambda s(p.Program):mut it(ast.Lambda) want(option<t.Type>) span(diag.Spa
 				_ -> pass
 		none -> pass
 	asked asked_of:pass s:mut it.captures
-	match it.gives
-		some written -> gives = some (cx.type_of:pass s:mut written.type)
-		none
-			match it.body
-				ast.LambdaBody.Code _
-					if gives.is_none
-						gives = some t.Type.Unit
-				_ -> pass
-	owner owner_of "lambda" ((gives clone) or t.Type.Unit)
+	isBlock false
 	match it.body
-		ast.LambdaBody.Code _ -> owner.isValue = false
+		ast.LambdaBody.Code _ -> isBlock = true
 		_ -> pass
+	written(option<t.Type>) none
+	match it.gives
+		some one -> written = some (cx.type_of:pass s:mut one.type)
+		none -> pass
+	okType(t.Type) t.Type.Unit
+	if it.isSafe
+		whole safe_ret:pass s written gives isBlock span
+		okType = t.arg_at whole 0
+		gives = some whole:own
+	else
+		if written.is_some
+			gives = written:own
+		okType = (gives clone) or t.Type.Unit
+	owner owner_of "lambda" ((gives clone) or t.Type.Unit)
+	owner.okType = okType:own
+	owner.isSafe = it.isSafe
+	if isBlock
+		owner.isValue = false
+		owner.isOpen = gives.is_none
 	aside cx.enter_frame s:mut owner:own (asked clone) none
 	got(result<Inside, diag.Wrong>) lambda_inside s:mut it asked wishes gives span
 	frame cx.leave_frame s:mut aside:own
 	inside got:pass
+	if gives.is_none
+		gives = inside.said clone
 	result_ (gives clone) or (inside.body.type clone)
 	if gives.is_none and (t.is_never result_)
 		result_ = t.Type.Unit
 	if (t.is_ref result_)
 		ret err (wrong "E3002" span "the lambda returns a reference: return a copy with `… clone`")
 	ret ok (closure s frame inside:own result_:own span)
+
+// What `fn:safe` gives: whoever takes it has to expect a `result`, or the lambda says itself what it gives.
+fn safe_ret s(p.Program) written(option<t.Type>) known(option<t.Type>) isBlock(bool) span(diag.Span) -> result<t.Type, diag.Wrong>
+	match written
+		some type -> ret ok (results.result_of s type)
+		none -> pass
+	match known
+		some type
+			if (t.is_result type) and (t.arg_at type 1) == (cx.lang_type s "error" [])
+				ret ok (type clone)
+			ret err (wrong "E2101" span "the function expected here gives `{cx.show s type}` and cannot fail: write `fn` without `:safe` and handle the error inside")
+		none -> pass
+	if !isBlock
+		ret err (wrong "E2101" span "nothing here tells what `fn:safe` gives: write it before `=>`, as in `fn:safe line -> int => line.to_int:pass`")
+	ret ok (results.result_of s t.Type.Unit)
 
 fn lambda_inside s(p.Program):mut it(ast.Lambda) asked(list<p.Asked>) wishes(option<list<t.Type>>) gives(option<t.Type>) span(diag.Span) -> result<Inside, diag.Wrong>
 	// What is written in `capture` goes into the closure even if the body does not name it.
@@ -213,7 +244,13 @@ fn lambda_inside s(p.Program):mut it(ast.Lambda) asked(list<p.Asked>) wishes(opt
 	body lambda_body:pass s:mut it.body gives span
 	if prologue.len > 0
 		body = cx.block_of prologue:own (some body:own) span
-	ret ok (Inside params:own body:own)
+	said(option<t.Type>) none
+	match it.body
+		ast.LambdaBody.Code _
+			if gives.is_none
+				said = some (s.cx.owner.gives clone)
+		_ -> pass
+	ret ok (Inside params:own body:own said:own)
 
 fn lambda_body s(p.Program):mut body(ast.LambdaBody) gives(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	match body
@@ -224,10 +261,18 @@ fn lambda_body s(p.Program):mut body(ast.LambdaBody) gives(option<t.Type>) span(
 		ast.LambdaBody.Value it
 			match gives
 				some type
-					if (t.is_unit type)
+					isSafe s.cx.owner.isSafe
+					okType s.cx.owner.okType clone
+					if (t.is_unit okType)
 						found p.expr:pass s:mut it none
 						cx.reject_wrapped:pass s found "the error of the lambda gets lost"
-						ret ok (cx.block_of [found:own] none span)
+						good(option<hir.Hir>) none
+						if isSafe
+							good = some (hir.make (hir.HirKind.Make 0 [(cx.unit_at span)]) (type clone) span)
+						ret ok (cx.block_of [found:own] good:own span)
+					if isSafe
+						found calls.value_for:pass s:mut it okType "the result of the lambda" none
+						ret ok (hir.make (hir.HirKind.Make 0 [found:own]) (type clone) span)
 					ret calls.value_for s:mut it type "the result of the lambda" none
 				none
 					found p.expr:pass s:mut it none
@@ -241,6 +286,8 @@ fn statements_at s(p.Program) token(int) -> shared<list<ast.Stmt>>
 		none -> ret shared []
 
 fn lambda_param s(p.Program):mut param(ast.Param) want(option<t.Type>) prologue(list<hir.Hir>):mut -> result<int, diag.Wrong>
+	if ast.is_bare param.type
+		ret bare_param s:mut param want prologue:mut
 	type cx.type_of:pass s:mut param.type
 	mark ""
 	for marker:ref in param.markers
@@ -278,6 +325,28 @@ fn lambda_param s(p.Program):mut param(ast.Param) want(option<t.Type>) prologue(
 	inner cx.declare:pass s:mut param.name type:own cx.plain
 	prologue add (cx.let_of inner init:own param.span)
 	ret ok outer
+
+// `fn n => n * 2`: the parameter is what the function that takes the lambda says; what is copied by itself comes as a value.
+fn bare_param s(p.Program):mut param(ast.Param) want(option<t.Type>) prologue(list<hir.Hir>):mut -> result<int, diag.Wrong>
+	wanted (want clone) or t.Type.Error
+	if want.is_none or (values.is_unclear wanted)
+		ret err (wrong "E2101" param.span "nothing here tells what `{param.name.name}` is, so the lambda needs its type: `{param.name.name}(int)`")
+	inside(option<t.Type>) none
+	match wanted
+		t.Type.Ref to isMut
+			if !isMut
+				type t.copy to
+				if cx.is_copy s:mut type
+					inside = some type:own
+		_ -> pass
+	match inside
+		some type
+			outer cx.hidden s:mut param.name.name wanted:own param.span
+			init cx.take:pass s:mut (cx.strip (cx.read_local s:mut outer param.span))
+			inner cx.declare:pass s:mut param.name (type clone) cx.plain
+			prologue add (cx.let_of inner init:own param.span)
+			ret ok outer
+		none -> ret cx.declare s:mut param.name wanted:own cx.plain
 
 // `<x.age >= 18>`: a function of the element `x`, whose fields are visible by their names.
 fn:pub angle s(p.Program):mut inside(ast.Expr) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
@@ -344,11 +413,11 @@ fn part_of s(p.Program):mut it(ast.Expr) type(t.Type):own known(option<t.Type>) 
 			else
 				body = cx.fit:pass s:mut body:own gives "`{text}`"
 		none -> body = cx.settle:pass s:mut body:own
-	ret ok (Inside [element] body:own)
+	ret ok (Inside [element] body:own none)
 
 fn condition_of s(p.Program):mut it(ast.Expr) type(t.Type):own what(str) span(diag.Span) -> result<Inside, diag.Wrong>
 	element cx.hidden s:mut "x" type:own span
 	cx.put_name s:mut "x" element
 	s.cx.element = some element
 	body values.condition:pass s:mut it what
-	ret ok (Inside [element] body:own)
+	ret ok (Inside [element] body:own none)

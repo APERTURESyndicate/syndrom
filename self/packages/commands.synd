@@ -5,6 +5,7 @@ use packages/edit
 use packages/home
 use packages/registry
 use packages/resolve
+use packages/shelf
 use packages/spec
 use packages/store
 use packages/version as ver
@@ -23,11 +24,12 @@ fn:pub:safe fetch_locked root(str)
 	for _, one:ref in locked.fixed
 		if !(store.is_here:pass:safe one.name one.version one.integrity)
 			missing add (one clone)
-	if missing.is_empty
-		ret
-	from registry.open_registry:pass:safe
-	for one:ref in missing
-		bring:pass from one
+	if !missing.is_empty
+		from registry.open_registry:pass:safe
+		for one:ref in missing
+			bring:pass from one
+	if !locked.fixed.is_empty
+		shelf.remember_project root
 
 // The manifest in the archive has the last word about a package, so it must say what the registry says.
 fn:safe bring from(registry.Registry) one(spec.Fixed)
@@ -150,21 +152,28 @@ fn:safe settle root(str) manifest(project.Manifest) s(resolve.Search):mut -> Set
 	folders project.folders_of:pass:safe made
 	ret Settled before:own (made.fixed clone) folders:own
 
+// Writes the lock and remembers who uses the packages.
+fn:safe keep_lock root(str) fixed(list<spec.Fixed>) folders(map<str, project.Folder>) -> str
+	file project.write_lock:pass:safe root fixed folders
+	if !fixed.is_empty
+		shelf.remember_project root
+	ret file
+
 fn:safe new_search -> resolve.Search
 	nothing(map<str, str>)
 	ret resolve.new_search (registry.open_registry:pass:safe) nothing:own
 
-fn show_changes it(Settled)
+fn show_changes before(project.Lock) fixed(list<spec.Fixed>)
 	now(map<str, str>)
-	names it.before.fixed.keys
-	for one:ref in it.fixed
+	names before.fixed.keys
+	for one:ref in fixed
 		now set (one.name clone) (one.version clone)
 		names add (one.name clone)
 	names = names.unique
 	names sort
 	for name:ref in names
 		old ""
-		match it.before.fixed get name
+		match before.fixed get name
 			some one -> old = one.version clone
 			none -> pass
 		fresh now get_clone name or ""
@@ -181,7 +190,7 @@ fn:pub:safe lock root(str)
 	manifest project.read_manifest:pass:safe root
 	search new_search:pass
 	settled settle:pass root manifest search:mut
-	voice.say (project.write_lock:pass:safe root settled.fixed settled.folders)
+	voice.say (keep_lock:pass root settled.fixed settled.folders)
 
 // The packages on the disk stay in the lock as they were: only `synd lock` agrees to a change there.
 fn:pub:safe install root(str)
@@ -190,12 +199,97 @@ fn:pub:safe install root(str)
 	settled settle:pass root manifest search:mut
 	count settled.fixed.len
 	if settled.before.isThere or count > 0
-		drop (project.write_lock:pass:safe root settled.fixed settled.before.folders)
-	show_changes settled
+		drop (keep_lock:pass root settled.fixed settled.before.folders)
+	show_changes settled.before settled.fixed
 	match count
 		0 -> voice.say "the project uses no packages of the registry"
 		1 -> voice.say "1 package is in place"
 		_ -> voice.say "{count} packages are in place"
+
+// Takes the newest versions that `deps` allows, of everything or of one package.
+fn:pub:safe update root(str) name(option<str>) isDryRun(bool)
+	manifest project.read_manifest:pass:safe root
+	asked(list<resolve.Asked>) []
+	seen(set<str>)
+	add_asked:pass asked:mut manifest seen:mut
+	if asked.is_empty
+		voice.say "the project uses no packages of the registry"
+		ret
+	before project.read_lock:pass:safe root
+	only ""
+	match name
+		some said
+			for dep:ref in manifest.deps
+				match dep.need
+					some need
+						if only.is_empty and (dep.alias == said or need.name == said)
+							only = need.name clone
+					none -> pass
+			if only.is_empty and before.fixed has said
+				only = said clone
+			if only.is_empty
+				names(list<str>) []
+				for one:ref in asked
+					names add (one.need.name clone)
+				for key in before.fixed.keys
+					names add (key clone)
+				names = names.unique
+				names sort
+				fail voice.wrong "the project uses no {said} from the registry; it uses {names join ", "}"
+		none -> pass
+	search new_search:pass
+	for key, one:ref in before.fixed
+		search.held set (key clone) (one.version clone)
+		if !only.is_empty and key != only
+			search.kept set (key clone) (one.version clone)
+	choice resolve.choose:pass:safe search:mut asked
+	fixed(list<spec.Fixed>) []
+	// Nothing is downloaded for a dry run: the registry says enough to choose.
+	if isDryRun
+		names choice.keys
+		names sort
+		for key:ref in names
+			match choice get key
+				some release -> fixed add (spec.Fixed (key clone) (release.version.text clone) "" "")
+				none -> pass
+	else
+		chosen bring_chosen:pass choice before search.from
+		made project.link:pass:safe manifest chosen
+		fixed = made.fixed clone
+		drop (keep_lock:pass root fixed before.folders)
+	show_changes before fixed
+	isSame fixed.len == before.fixed.len
+	for one:ref in fixed
+		match before.fixed get one.name
+			some old
+				if old.version != one.version
+					isSame = false
+			none -> isSame = false
+	if isSame
+		voice.say "nothing to update: deps allows no newer version"
+	elif isDryRun
+		voice.say "a dry run: nothing has been changed"
+	for dep:ref in manifest.deps
+		match dep.need
+			some need
+				if only.is_empty or need.name == only
+					tell_newer:pass search:mut need fixed
+			none -> pass
+
+// A version that `deps` keeps the project from.
+fn:safe tell_newer s(resolve.Search):mut need(spec.Need) fixed(list<spec.Fixed>)
+	for one:ref in resolve.releases_of:pass:safe s:mut need.name
+		if !one.version.tag.is_empty or !(ver.is_known_language one.language) or one.isYanked
+			next
+		for now:ref in fixed
+			if now.name != need.name
+				next
+			match ver.parse now.version
+				some have
+					if !(ver.is_in_range one.version need.range) and (ver.key_of one.version) > (ver.key_of have)
+						voice.say "{need.name} {one.version.text} is out, and deps allows {need.range.text}: synd add {need.name}"
+				none -> pass
+		ret
 
 fn values_of from(project.Manifest) -> map<str, str>
 	values(map<str, str>)
@@ -263,8 +357,8 @@ fn:pub:safe add root(str) wanted(Addition)
 	values set (own clone) (value clone)
 	settled settle:pass root (read_edited:pass root source values) search:mut
 	write_file:pass:safe (fs.join [root clone, project.MANIFEST]) source
-	drop (project.write_lock:pass:safe root settled.fixed settled.before.folders)
-	show_changes settled
+	drop (keep_lock:pass root settled.fixed settled.before.folders)
+	show_changes settled.before settled.fixed
 	voice.say "added {value}: use pkg/{own}"
 
 // Unfinished versions are taken only when there is nothing else.
@@ -303,6 +397,6 @@ fn:pub:safe remove root(str) name(str)
 		for key, one:ref in settled.before.folders
 			if key != gone and !(key starts "{gone}/")
 				folders set (key clone) (one clone)
-		drop (project.write_lock:pass:safe root settled.fixed folders)
-	show_changes settled
+		drop (keep_lock:pass root settled.fixed folders)
+	show_changes settled.before settled.fixed
 	voice.say "removed {gone} from deps"

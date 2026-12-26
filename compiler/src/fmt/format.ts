@@ -4,12 +4,11 @@ import { arrangeBlanks } from "./blank-lines.ts";
 import { orderMarkers, printLine, splitLines } from "./layout.ts";
 import { parseSource, treeText } from "./tree-text.ts";
 
-function print(file: string, source: string): string {
+function print(file: string, source: string, isScript: boolean): string {
   // CRLF inside a multi-line string reads as `\n` as well, so the meaning stays.
   const text = source.replace(/^\uFEFF/, "").replaceAll("\r\n", "\n");
   const lines = splitLines(text, lexFile(file, text).tokens);
   orderMarkers(lines);
-  const isScript = lines.some((line) => line.kind === "code" && line.words.some((word) => word.text === "!script"));
   return arrangeBlanks(lines, isScript)
     .map((line) => `${printLine(line)}\n`)
     .join("");
@@ -17,8 +16,10 @@ function print(file: string, source: string): string {
 
 // Throws the diagnostics of a source that does not parse, and `fmt: …` instead of damaging a file.
 export function formatSource(file: string, source: string): string {
-  const before = treeText(parseSource(file, source));
-  const result = print(file, source);
+  const program = parseSource(file, source);
+  const before = treeText(program);
+  // Without `main` the lines at the top run one after another, as those of a script do.
+  const result = print(file, source, program.isScript || program.loose !== undefined);
   let after: string;
   try {
     after = treeText(parseSource(file, result));

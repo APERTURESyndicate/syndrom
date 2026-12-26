@@ -1,0 +1,808 @@
+// One way to ask a language model: Claude by its Messages API, and every service that speaks as OpenAI's chat
+// completions do. The model is always named by the caller: names of models grow old quickly.
+//
+// The key goes in a header. It is cut out of every error text, since a service may repeat it in a refusal.
+use std/net
+use std/json
+use std/io
+use std/fs
+use std/crypto
+
+_CLAUDE:const 1
+_OPENAI:const 2
+
+// A picture that goes with a question.
+struct:pub Image
+	media(str):pub
+	// Base64, or empty when the picture is given by its address.
+	data(str):pub
+	url(str):pub
+
+// The type by the name of the file: png, jpg, gif or webp.
+fn:pub:safe image path(str):ref -> Image
+	media match (fs.extension path).lower
+		"png" -> "image/png"
+		"jpg", "jpeg" -> "image/jpeg"
+		"gif" -> "image/gif"
+		"webp" -> "image/webp"
+		_ -> ""
+	if media.is_empty
+		fail Error.Range "ai: a picture is a png, jpg, gif or webp file"
+	file io.open:pass path
+	ret image_bytes (file.read_all:pass) media
+
+fn:pub image_bytes data(buf<u8>):ref media(str):ref -> Image
+	ret Image (media clone) (crypto.base64 data) ""
+
+// The service fetches the picture itself.
+fn:pub image_url url(str):ref -> Image
+	ret Image "" "" (url clone)
+
+// Something the model may ask the program to do.
+struct:pub Tool
+	name(str):pub
+	description(str):pub
+	// JSON Schema of the arguments.
+	schema(JsonValue):pub
+	run(func<JsonValue, result<str, Error>>)
+
+fn:pub:safe tool name(str):ref description(str):ref schema(str):ref run(func<JsonValue, result<str, Error>>):own -> Tool
+	parsed json.parse:safe schema
+		on_fail why
+			fail Error.Decode "ai: the schema of the tool `{name}`: {why.message}"
+	ret Tool (name clone) (description clone) parsed:own run:own
+
+struct:pub Client
+	kind(int)
+	key(str):secret
+	model(str):pub
+	base(str):pub
+	// What the model is told about its task, in every chat.
+	system(str):pub ""
+	// The longest answer, in tokens. Claude demands a bound; for the others 0 leaves it to the service.
+	max_tokens(int):pub 0
+	// The name under which the bound goes to a compatible service; older ones know `max_tokens`.
+	limit_field(str):pub "max_completion_tokens"
+	// More headers, such as `anthropic-beta`.
+	headers(map<str, str>):pub []
+	// The only certificate to trust, as a PEM text; empty for those of the system.
+	root(str):pub ""
+	timeout_sec(int)<1..3600>:pub 600
+	// How many times a busy service is asked again.
+	retries(int)<0..10>:pub 2
+	// More fields of every request, as a JSON object: "{{\"temperature\": 0}}".
+	extra(str):pub ""
+
+// Claude. `base` is for a proxy or a fake service in tests.
+fn:pub claude key(str):ref model(str):ref base(str):ref "https://api.anthropic.com" -> Client
+	ret Client _CLAUDE (key clone) (model clone) (base trim_end "/") max_tokens: 16000
+
+// OpenAI and whoever speaks the same way: the address ends before "/chat/completions".
+fn:pub openai key(str):ref model(str):ref base(str):ref "https://api.openai.com/v1" -> Client
+	ret Client _OPENAI (key clone) (model clone) (base trim_end "/")
+
+impl Clone for Client
+	fn clone self:ref -> Client
+		ret Client self.kind (self.key clone) (self.model clone) (self.base clone) (self.system clone) self.max_tokens (self.limit_field clone) (self.headers clone) (self.root clone) self.timeout_sec self.retries (self.extra clone)
+
+fn ignore _piece(str)
+	pass
+
+struct Call
+	id(str)
+	name(str)
+	input(JsonValue)
+	// The arguments were not JSON.
+	isBroken(bool)
+
+struct Turn
+	text(str) ""
+	calls(list<Call>) []
+	// Why the model stopped, in the words of the service.
+	stop(str) ""
+	// The turn as the next request has to repeat it.
+	message(JsonValue)
+	input_tokens(int) 0
+	output_tokens(int) 0
+
+// A talk that remembers what was said.
+struct:pub Chat
+	client(Client):pub
+	// What goes to the service again with every question.
+	history(list<JsonValue>)
+	tools(list<Tool>)
+	// How many times in one answer the model may use tools.
+	max_rounds(int):pub 10
+	// Why the last answer ended: "end_turn", "stop", "max_tokens" or "length".
+	stop_reason(str):pub ""
+	input_tokens(int):pub 0
+	output_tokens(int):pub 0
+
+impl Client
+	fn:pub chat self:ref system(str):ref "" -> Chat
+		client self clone
+		if !system.is_empty
+			client.system = system clone
+		ret Chat client:own [] []
+
+	// One question, one answer.
+	fn:pub:safe ask self:ref question(str):ref images(list<Image>):ref [] -> str
+		chat self.chat
+		ret chat:mut.say:pass question images
+
+	// The same, with every piece of the answer as it comes.
+	fn:pub:safe stream self:ref question(str):ref on_piece(func<str, unit>):ref images(list<Image>):ref [] -> str
+		chat self.chat
+		ret chat:mut.stream:pass question on_piece images
+
+impl Chat
+	fn:pub add_tool self:mut one(Tool):own
+		self.tools add one:own
+
+	// A turn of an earlier talk, for a chat that goes on after a restart.
+	fn:pub remember self:mut question(str):ref answer(str):ref
+		self.history add (message_of "user" (value question))
+		self.history add (message_of "assistant" (value answer))
+
+	fn:pub:safe say self:mut question(str):ref images(list<Image>):ref [] -> str
+		ret self.converse:pass question images false ignore
+
+	// Calls `on_piece` with every part of the answer and gives the whole answer at the end.
+	fn:pub:safe stream self:mut question(str):ref on_piece(func<str, unit>):ref images(list<Image>):ref [] -> str
+		ret self.converse:pass question images true on_piece
+
+	// A failed question leaves no trace, so the chat can go on.
+	fn:safe converse self:mut question(str):ref images(list<Image>):ref isStream(bool) on_piece(func<str, unit>):ref -> str
+		kept self.history.len
+		self.history add (asked self.client.kind question images)
+		match self.rounds:safe isStream on_piece
+			ok text -> ret text:own
+			err why
+				while self.history.len > kept
+					_ self.history.pop
+				fail why
+
+	fn:safe rounds self:mut isStream(bool) on_piece(func<str, unit>):ref -> str
+		answer(str) ""
+		for _ in 1..(self.max_rounds + 1)
+			body self.request:pass isStream
+			turn Turn message: JsonValue.Null
+			if isStream
+				turn = self.receive:pass body on_piece
+			else
+				turn = self.fetch:pass body
+			self.stop_reason = turn.stop clone
+			self.input_tokens += turn.input_tokens
+			self.output_tokens += turn.output_tokens
+			if turn.stop == "refusal" or turn.stop == "content_filter"
+				fail Error "refusal" "ai: the service declined to answer"
+			answer add turn.text
+			isCut turn.stop == "max_tokens" or turn.stop == "length" or turn.stop == "model_context_window_exceeded"
+			if isCut and !turn.calls.is_empty
+				fail Error "truncated" "ai: the answer was cut off in the middle of a tool call; raise `max_tokens`"
+			if !turn.message.is_null
+				self.history add (turn.message clone)
+			// A long turn of Claude is paused and goes on with the next request.
+			if turn.stop == "pause_turn"
+				next
+			if turn.calls.is_empty
+				ret answer
+			self.use_tools turn.calls
+		fail Error "rounds" "ai: the model used tools more than {self.max_rounds} times in one answer"
+
+	// Runs what the model asked for. A tool that fails tells the model why, and the model decides what next.
+	fn use_tools self:mut calls(list<Call>):ref
+		results(list<JsonValue>) []
+		for call:ref in calls
+			content(str) ""
+			isError true
+			if call.isBroken
+				content = "the arguments are not valid JSON"
+			else
+				content = "there is no tool `{call.name}`"
+				for one:ref in self.tools
+					if one.name == call.name
+						made(result<str, Error>) one.run (call.input clone)
+						match made:own
+							ok text
+								content = text:own
+								isError = false
+							err why -> content = why.message clone
+						break
+			result object
+			if self.client.kind == _CLAUDE
+				result.set "type" (value "tool_result")
+				result.set "tool_use_id" (value call.id)
+				result.set "content" (value content)
+				if isError
+					result.set "is_error" (JsonValue.Bool true)
+				results add result:own
+			else
+				result.set "role" (value "tool")
+				result.set "tool_call_id" (value call.id)
+				result.set "content" (value content)
+				self.history add result:own
+		// Claude wants the results of one turn together in one message.
+		if !results.is_empty
+			self.history add (message_of "user" (JsonValue.Array results:own))
+
+	fn:safe request self:ref isStream(bool) -> str
+		isClaude self.client.kind == _CLAUDE
+		body object
+		body.set "model" (value self.client.model)
+		messages(list<JsonValue>) []
+		if !self.client.system.is_empty
+			if isClaude
+				body.set "system" (value self.client.system)
+			else
+				messages add (message_of "system" (value self.client.system))
+		for one:ref in self.history
+			messages add (one clone)
+		body.set "messages" (JsonValue.Array messages:own)
+		if self.client.max_tokens > 0
+			field "max_tokens" if isClaude else (self.client.limit_field clone)
+			body.set field:own (JsonValue.Integer self.client.max_tokens)
+		if !self.tools.is_empty
+			tools(list<JsonValue>) []
+			for one:ref in self.tools
+				made object
+				made.set "name" (value one.name)
+				made.set "description" (value one.description)
+				if isClaude
+					made.set "input_schema" (one.schema clone)
+					tools add made:own
+				else
+					made.set "parameters" (one.schema clone)
+					wrapper object
+					wrapper.set "type" (value "function")
+					wrapper.set "function" made:own
+					tools add wrapper:own
+			body.set "tools" (JsonValue.Array tools:own)
+		if isStream
+			body.set "stream" (JsonValue.Bool true)
+		if !self.client.extra.is_empty
+			extra json.parse:safe self.client.extra or JsonValue.Null
+			match extra
+				JsonValue.Object more
+					for name:ref in more.keys
+						if :field more.get name
+							body.set (name clone) (field clone)
+				_ -> fail Error.Decode "ai: `extra` is not a JSON object"
+		ret json.to_text:pass body
+
+	fn url self:ref -> str
+		if self.client.kind == _CLAUDE
+			ret "{self.client.base}/v1/messages"
+		ret "{self.client.base}/chat/completions"
+
+	fn request_headers self:ref -> map<str, str>
+		headers(map<str, str>)
+		headers set "content-type" "application/json"
+		if self.client.kind == _CLAUDE
+			headers set "x-api-key" (self.client.key clone)
+			headers set "anthropic-version" "2026-10-21"
+		elif !self.client.key.is_empty
+			headers set "authorization" "Bearer {self.client.key}"
+		for name, text:ref in self.client.headers
+			if !name.is_empty
+				headers set name.lower (text clone)
+		ret headers
+
+	fn:safe fetch self:ref body(str):ref -> Turn
+		options net.RequestOptions.default
+		options.headers = self.request_headers
+		options.root = self.client.root clone
+		options.timeout = 1_s * self.client.timeout_sec
+		tries 0
+		loop
+			made net.post:pass self.url body options
+			if made.is_ok
+				parsed json.parse:safe made.body
+					on_fail _
+						fail Error.Decode "ai: the answer of the service is not JSON"
+				if self.client.kind == _CLAUDE
+					ret read_claude parsed
+				ret read_openai parsed
+			retryAfter made.header "retry-after" or ""
+			if tries < self.client.retries and is_busy made.status
+				tries += 1
+				wait retryAfter tries
+				next
+			fail (refused made.status made.body self.client.key)
+
+	fn:safe receive self:ref body(str):ref on_piece(func<str, unit>):ref -> Turn
+		tries 0
+		loop
+			options net.RequestOptions.default
+			options.headers = self.request_headers
+			options.headers set "accept" "text/event-stream"
+			options.root = self.client.root clone
+			options.timeout = 1_s * self.client.timeout_sec
+			feed net.stream:pass "POST" self.url body options
+			if feed.status >= 200 and feed.status < 300
+				if self.client.kind == _CLAUDE
+					ret hear_claude:pass feed:mut on_piece self.client.key
+				ret hear_openai:pass feed:mut on_piece self.client.key
+			said_why rest:safe feed:mut or ""
+			retryAfter feed.headers.get_clone "retry-after" or ""
+			if tries < self.client.retries and is_busy feed.status
+				tries += 1
+				wait retryAfter tries
+				next
+			fail (refused feed.status said_why self.client.key)
+
+// ---- What a service says ----
+
+// Too many requests, or a trouble that passes. An answer that has begun is never asked for again.
+fn is_busy status(int) -> bool
+	ret status == 429 or status == 500 or status == 502 or status == 503 or status == 504 or status == 529
+
+fn wait retryAfter(str):ref tries(int)
+	// Without a word from the service the pause doubles: 1, 2, 4 seconds.
+	seconds 1
+	for _ in 2..tries
+		seconds *= 2
+	seconds = retryAfter.to_int:safe or seconds
+	sleep (((seconds max 0) min 60) * 1000)
+
+fn refused status(int) body(str):ref key(str):ref -> Error
+	message(str) ""
+	parsed json.parse:safe body or JsonValue.Null
+	message = text_at parsed "error.message"
+	if message.is_empty
+		message = text_at parsed "error"
+	if message.is_empty
+		message = body.slice 0 200 or body clone
+	if !key.is_empty
+		message = message replace key "***"
+	ret Error "{status}" "ai: {status} {message}"
+
+fn object -> JsonValue
+	ret JsonValue.Object (fields.new)
+
+fn value text(str):ref -> JsonValue
+	ret JsonValue.Text (text clone)
+
+fn text_at from(JsonValue):ref path(str):ref -> str
+	if :found from.at path
+		if :text found.as_text
+			ret text clone
+	ret ""
+
+fn int_at from(JsonValue):ref path(str):ref -> int
+	if :found from.at path
+		ret found.as_int or 0
+	ret 0
+
+fn message_of role(str):ref content(JsonValue):own -> JsonValue
+	made object
+	made.set "role" (value role)
+	made.set "content" content:own
+	ret made
+
+fn asked kind(int) question(str):ref images(list<Image>):ref -> JsonValue
+	if images.is_empty
+		ret message_of "user" (value question)
+	parts(list<JsonValue>) []
+	for one:ref in images
+		part object
+		source object
+		if kind == _CLAUDE
+			part.set "type" (value "image")
+			if one.url.is_empty
+				source.set "type" (value "base64")
+				source.set "media_type" (value one.media)
+				source.set "data" (value one.data)
+			else
+				source.set "type" (value "url")
+				source.set "url" (value one.url)
+			part.set "source" source:own
+		else
+			part.set "type" (value "image_url")
+			if one.url.is_empty
+				source.set "url" (JsonValue.Text "data:{one.media};base64,{one.data}")
+			else
+				source.set "url" (value one.url)
+			part.set "image_url" source:own
+		parts add part:own
+	words object
+	words.set "type" (value "text")
+	words.set "text" (value question)
+	parts add words:own
+	ret message_of "user" (JsonValue.Array parts:own)
+
+// The answer of Claude is a list of blocks. The next request repeats all of them as they came, with the blocks of
+// thinking and those this library does not know.
+fn claude_turn blocks(list<JsonValue>):own broken(list<str>):ref -> Turn
+	turn Turn message: JsonValue.Null
+	for block:ref in blocks
+		kind text_at block "type"
+		if kind == "text"
+			turn.text add (text_at block "text")
+		elif kind == "tool_use"
+			id text_at block "id"
+			input object
+			if :found block.get "input"
+				input = found clone
+			turn.calls add (Call id:own (text_at block "name") input:own (broken has id))
+	if !blocks.is_empty
+		turn.message = message_of "assistant" (JsonValue.Array blocks:own)
+	ret turn
+
+fn read_claude from(JsonValue):ref -> Turn
+	blocks(list<JsonValue>) []
+	if :content from.get "content"
+		at 0
+		while :block content.get at
+			blocks add (block clone)
+			at += 1
+	turn claude_turn blocks:own []
+	turn.stop = text_at from "stop_reason"
+	turn.input_tokens = int_at from "usage.input_tokens"
+	turn.output_tokens = int_at from "usage.output_tokens"
+	ret turn
+
+fn read_arguments text(str):ref isBroken(bool):mut -> JsonValue
+	if text.trim.is_empty
+		ret object
+	match json.parse:safe text
+		ok parsed
+			match parsed:own
+				JsonValue.Object all -> ret JsonValue.Object all:own
+				_ -> pass
+		err _ -> pass
+	isBroken = true
+	ret object
+
+// The turn of a compatible service, rebuilt from its parts: some of them refuse fields of their own when those come back.
+fn openai_turn text(str):own ids(list<str>):ref names(list<str>):ref arguments(list<str>):ref -> Turn
+	turn Turn message: JsonValue.Null
+	wire(list<JsonValue>) []
+	for at, name in names
+		id ids.get_clone at or ""
+		written arguments.get_clone at or ""
+		isBroken false
+		input read_arguments written isBroken:mut
+		turn.calls add (Call id.clone (name clone) input:own isBroken)
+		function object
+		function.set "name" (value name)
+		function.set "arguments" (value written)
+		call object
+		call.set "id" (value id)
+		call.set "type" (value "function")
+		call.set "function" function:own
+		wire add call:own
+	made message_of "assistant" (value text)
+	if !wire.is_empty
+		made.set "tool_calls" (JsonValue.Array wire:own)
+	if !text.is_empty or !names.is_empty
+		turn.message = made:own
+	turn.text = text:own
+	ret turn
+
+fn read_openai from(JsonValue):ref -> Turn
+	ids(list<str>) []
+	names(list<str>) []
+	arguments(list<str>) []
+	if :calls from.at "choices.0.message.tool_calls"
+		at 0
+		while :call calls.get at
+			ids add (text_at call "id")
+			names add (text_at call "function.name")
+			arguments add (text_at call "function.arguments")
+			at += 1
+	turn openai_turn (text_at from "choices.0.message.content") ids names arguments
+	turn.stop = text_at from "choices.0.finish_reason"
+	if !(text_at from "choices.0.message.refusal").is_empty
+		turn.stop = "refusal"
+	turn.input_tokens = int_at from "usage.prompt_tokens"
+	turn.output_tokens = int_at from "usage.completion_tokens"
+	ret turn
+
+// All that is left, for the answer that says why the request was refused.
+fn:safe rest feed(net.Stream):mut -> str
+	lines(list<str>) []
+	while :line feed.read_line:pass
+		lines add line:own
+		if lines.len > 1000
+			break
+	ret lines join "\n"
+
+// The data of the next event of a stream; none at its end.
+fn:safe next_data feed(net.Stream):mut -> option<str>
+	while :line feed.read_line:pass
+		if line starts "data:"
+			ret some (line.slice 5 (line.len - 5) or "").trim
+	ret none
+
+struct Growing
+	block(JsonValue)
+	// The text, the thinking or the arguments that come by parts.
+	text(str) ""
+	signature(str) ""
+
+fn:safe hear_claude feed(net.Stream):mut on_piece(func<str, unit>):ref key(str):ref -> Turn
+	blocks(list<Growing>) []
+	stop(str) ""
+	input 0
+	output 0
+	isWhole false
+	while :data next_data:pass feed:mut
+		event json.parse:safe data or JsonValue.Null
+		kind text_at event "type"
+		if kind == "message_start"
+			input = int_at event "message.usage.input_tokens"
+		elif kind == "content_block_start"
+			block object
+			if :found event.get "content_block"
+				block = found clone
+			blocks add (Growing block:own)
+		elif kind == "content_block_delta"
+			at int_at event "index"
+			if :one blocks.get_mut at
+				part text_at event "delta.type"
+				if part == "text_delta"
+					piece text_at event "delta.text"
+					one.text add piece
+					on_piece piece
+				elif part == "thinking_delta"
+					one.text add (text_at event "delta.thinking")
+				elif part == "signature_delta"
+					one.signature add (text_at event "delta.signature")
+				elif part == "input_json_delta"
+					one.text add (text_at event "delta.partial_json")
+		elif kind == "message_delta"
+			stop = text_at event "delta.stop_reason"
+			output = int_at event "usage.output_tokens"
+		elif kind == "message_stop"
+			isWhole = true
+			break
+		elif kind == "error"
+			message text_at event "error.message"
+			if !key.is_empty
+				message = message replace key "***"
+			fail Error (text_at event "error.type") "ai: the answer broke off: {message}"
+	if !isWhole
+		fail Error.IO "ai: the connection broke off in the middle of the answer"
+	done(list<JsonValue>) []
+	broken(list<str>) []
+	for one:ref in blocks
+		block one.block clone
+		kind text_at block "type"
+		if kind == "text"
+			block.set "text" (value one.text)
+		elif kind == "thinking"
+			block.set "thinking" (value one.text)
+			if !one.signature.is_empty
+				block.set "signature" (value one.signature)
+		elif kind.ends "tool_use" and !one.text.is_empty
+			isBroken false
+			block.set "input" (read_arguments one.text isBroken:mut)
+			if isBroken
+				broken add (text_at block "id")
+		done add block:own
+	turn claude_turn done:own broken
+	turn.stop = stop:own
+	turn.input_tokens = input
+	turn.output_tokens = output
+	ret turn
+
+fn:safe hear_openai feed(net.Stream):mut on_piece(func<str, unit>):ref key(str):ref -> Turn
+	text(str) ""
+	stop(str) ""
+	ids(list<str>) []
+	names(list<str>) []
+	arguments(list<str>) []
+	isWhole false
+	while :data next_data:pass feed:mut
+		if data == "[DONE]"
+			isWhole = true
+			break
+		event json.parse:safe data or JsonValue.Null
+		if :found event.get "error"
+			message text_at event "error.message"
+			if !key.is_empty
+				message = message replace key "***"
+			fail Error.IO "ai: the answer broke off: {message}"
+		piece text_at event "choices.0.delta.content"
+		if !piece.is_empty
+			text add piece
+			on_piece piece
+		if !(text_at event "choices.0.delta.refusal").is_empty
+			stop = "refusal"
+		reason text_at event "choices.0.finish_reason"
+		if !reason.is_empty and stop != "refusal"
+			stop = reason:own
+		if :calls event.at "choices.0.delta.tool_calls"
+			at 0
+			while :call calls.get at
+				index (int_at call "index") max 0
+				if index > 100
+					fail Error.Decode "ai: too many tool calls in one answer"
+				while names.len <= index
+					ids add ""
+					names add ""
+					arguments add ""
+				id text_at call "id"
+				if !id.is_empty
+					ids.set_at:pass index id:own
+				name text_at call "function.name"
+				if !name.is_empty
+					names.set_at:pass index name:own
+				more arguments.get_clone index or ""
+				more add (text_at call "function.arguments")
+				arguments.set_at:pass index more:own
+				at += 1
+	if !isWhole and stop.is_empty
+		fail Error.IO "ai: the connection broke off in the middle of the answer"
+	turn openai_turn text:own ids names arguments
+	turn.stop = stop:own
+	ret turn
+
+// ---- Tests: a service of our own on this computer ----
+
+fn:safe read_ask conn(net.Conn):mut -> str
+	all ""
+	size 0
+	loop
+		line conn.read_line:pass or ""
+		if line == ""
+			break
+		all add "{line}\n"
+		if line starts "content-length: "
+			size = int.parse:pass (line.slice 16 (line.len - 16) or "")
+	body conn.read_exact:pass size
+	all add (body.to_text:pass)
+	ret all
+
+// Gives every connection the next of the answers and passes on what it was asked. An answer is written by parts, so that
+// it arrives in pieces.
+fn:safe play inbox(net.Listener):own answers(list<list<str>>):own asks(chan<str>)
+	for answer in answers
+		conn inbox.accept:pass
+		asks send:pass (read_ask:pass conn:mut)
+		for part in answer
+			conn.write:pass part
+			sleep 2
+		conn.finish
+
+fn reply status(str):ref body(str):ref -> list<str>
+	ret ["HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {body.bytes}\r\nretry-after: 0\r\n\r\n{body}"]
+
+fn ok_reply body(str):ref -> list<str>
+	ret reply "200 OK" body
+
+fn hex_of number(int) -> str
+	digit ("0123456789abcdef").get (number % 16) or ""
+	if number < 16
+		ret digit
+	ret "{hex_of (number / 16)}{digit}"
+
+// Server-sent events in chunks of HTTP, each cut in two.
+fn events lines(list<str>):ref -> list<str>
+	parts ["HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"]
+	for line:ref in lines
+		event "data: {line}\r\n\r\n"
+		half event.len / 2
+		for piece in [event.slice 0 half or "", event.slice half (event.len - half) or ""]
+			parts add "{hex_of piece.bytes}\r\n{piece}\r\n"
+	parts add "0\r\n\r\n"
+	ret parts
+
+fn:safe said asks(chan<str>):ref -> str
+	ret asks.recv:pass
+
+fn:safe weather input(JsonValue) -> str
+	city text_at input "city"
+	if city == "Atlantis"
+		fail Error.Missing "no such city"
+	ret "{city}: sunny"
+
+fn:safe weather_tool -> Tool
+	ret tool:pass "weather" "The weather in a city" "{{\"type\":\"object\",\"properties\":{{\"city\":{{\"type\":\"string\"}}}}}}" weather
+
+test "a question to Claude, a tool, and the blocks of thinking go back"
+	inbox net.listen:pass 0
+	base "http://127.0.0.1:{inbox.port}"
+	asks chan<str> 10
+	use_tool "{{\"content\":[{{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig-1\"}},{{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"weather\",\"input\":{{\"city\":\"Oslo\"}}}},{{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"weather\",\"input\":{{\"city\":\"Atlantis\"}}}}],\"stop_reason\":\"tool_use\",\"new_field\":1,\"usage\":{{\"input_tokens\":10,\"output_tokens\":5}}}}"
+	final "{{\"content\":[{{\"type\":\"text\",\"text\":\"Sunny in Oslo.\"}},{{\"type\":\"of_the_future\"}}],\"stop_reason\":\"end_turn\",\"usage\":{{\"input_tokens\":20,\"output_tokens\":7}}}}"
+	answers [ok_reply use_tool, ok_reply final]
+	task
+		play:pass inbox:own answers:own asks
+	chat (claude "sk-test" "some-model" base).chat "Be brief."
+	chat:mut.add_tool (weather_tool:pass)
+	assert (chat:mut.say:pass "Weather?" [image_bytes ("abc").to_buf "image/png"]) == "Sunny in Oslo."
+	assert chat.input_tokens == 30 and chat.output_tokens == 12 and chat.stop_reason == "end_turn"
+	first said:pass asks
+	assert first starts "POST /v1/messages HTTP/1.1\n", first
+	assert first has "\nx-api-key: sk-test\n" and first has "\nanthropic-version: 2026-10-21\n"
+	assert first has "\"model\":\"some-model\"" and first has "\"max_tokens\":16000" and first has "\"system\":\"Be brief.\""
+	assert first has "{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"YWJj\"}}}}"
+	assert first has "\"input_schema\""
+	second said:pass asks
+	assert second has "\"signature\":\"sig-1\""
+	assert second has "{{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"Oslo: sunny\"}}"
+	assert second has "{{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"content\":\"no such city\",\"is_error\":true}}"
+
+test "a streamed answer of Claude with a tool, in chunks that cut letters apart"
+	inbox net.listen:pass 0
+	base "http://127.0.0.1:{inbox.port}"
+	asks chan<str> 10
+	first events ["{{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":3}}}}}}", "{{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}}}", "{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}}}", "{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"sig-2\"}}}}", "{{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"weather\",\"input\":{{}}}}}}", "{{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"city\\\":\"}}}}", "{{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"Осло\\\"}}\"}}}}", "{{\"type\":\"ping\"}}", "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":9}}}}", "{{\"type\":\"message_stop\"}}"]
+	second events ["{{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}", "{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"Солнечно \"}}}}", "{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"в Осло.\"}}}}", "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":4}}}}", "{{\"type\":\"message_stop\"}}"]
+	answers [first:own, second:own]
+	task
+		play:pass inbox:own answers:own asks
+	chat (claude "sk-test" "some-model" base).chat
+	chat:mut.add_tool (weather_tool:pass)
+	pieces(list<str>) []
+	answer chat:mut.stream:pass "Погода?" fn capture [pieces:mut] piece
+		pieces add piece.clone
+	assert answer == "Солнечно в Осло."
+	assert chat.output_tokens == 13
+	assert pieces == ["Солнечно ", "в Осло."]
+	assert (said:pass asks) has "\"stream\":true"
+	next_ask said:pass asks
+	assert next_ask has "{{\"type\":\"thinking\",\"thinking\":\"hmm\",\"signature\":\"sig-2\"}}", next_ask
+	assert next_ask has "\"input\":{{\"city\":\"Осло\"}}" and next_ask has "Осло: sunny"
+
+test "a compatible service: a tool, a picture and a stream"
+	inbox net.listen:pass 0
+	base "http://127.0.0.1:{inbox.port}/v1"
+	asks chan<str> 10
+	use_tool "{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":null,\"annotations\":[],\"tool_calls\":[{{\"id\":\"c1\",\"type\":\"function\",\"function\":{{\"name\":\"weather\",\"arguments\":\"{{\\\"city\\\":\\\"Rome\\\"}}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":4,\"completion_tokens\":2}}}}"
+	final "{{\"choices\":[{{\"message\":{{\"content\":\"Sunny.\"}},\"finish_reason\":\"stop\"}}]}}"
+	streamed events ["{{\"choices\":[{{\"delta\":{{\"role\":\"assistant\"}}}}]}}", "{{\"choices\":[{{\"delta\":{{\"content\":\"One \"}}}}]}}", "{{\"choices\":[{{\"delta\":{{\"content\":\"two\"}},\"finish_reason\":null}}]}}", "{{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}", "[DONE]"]
+	answers [ok_reply use_tool, ok_reply final, streamed:own]
+	task
+		play:pass inbox:own answers:own asks
+	chat (openai "sk-test" "other-model" base).chat "Be brief."
+	chat:mut.add_tool (weather_tool:pass)
+	assert (chat:mut.say:pass "Weather?" [image_url "https://example.com/a.png"]) == "Sunny."
+	first said:pass asks
+	assert first starts "POST /v1/chat/completions HTTP/1.1\n" and first has "\nauthorization: Bearer sk-test\n"
+	assert first has "{{\"role\":\"system\",\"content\":\"Be brief.\"}}" and first has "{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"https://example.com/a.png\"}}}}"
+	assert first has "\"type\":\"function\"" and !(first has "max_tokens")
+	second said:pass asks
+	assert second has "{{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"Rome: sunny\"}}", second
+	assert !(second has "annotations")
+	assert (chat:mut.stream:pass "Count" (fn _piece => unit)) == "One two"
+	assert chat.history.len == 6
+
+test "a busy service is asked again, a refusal leaves no trace and hides the key"
+	inbox net.listen:pass 0
+	base "http://127.0.0.1:{inbox.port}"
+	asks chan<str> 10
+	answers [reply "529 Overloaded" "{{}}", ok_reply "{{\"content\":[{{\"type\":\"text\",\"text\":\"yes\"}}],\"stop_reason\":\"end_turn\"}}", reply "401 Unauthorized" "{{\"type\":\"error\",\"error\":{{\"type\":\"authentication_error\",\"message\":\"bad key sk-very-hidden\"}}}}", events ["{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"refusal\"}}}}", "{{\"type\":\"message_stop\"}}"], reply "400 Bad Request" "{{\"error\":\"no such model\"}}"]
+	task
+		play:pass inbox:own answers:own asks
+	client claude "sk-very-hidden" "some-model" base
+	assert !("{client}" has "very-hidden")
+	chat client.chat
+	assert (chat:mut.say:pass "?") == "yes"
+	match chat:mut.say:safe "again"
+		ok _ -> assert false
+		err why -> assert why.code == "401" and why.message == "ai: 401 bad key ***", why.message.clone
+	match chat:mut.stream:safe "once more" (fn _piece => unit)
+		ok _ -> assert false
+		err why -> assert why.code == "refusal", why.message.clone
+	assert chat.history.len == 2
+	match client.ask:safe "?"
+		ok _ -> assert false
+		err why -> assert why.message == "ai: 400 no such model", why.message.clone
+
+test "a stream that breaks off is an error"
+	inbox net.listen:pass 0
+	base "http://127.0.0.1:{inbox.port}"
+	asks chan<str> 10
+	answers [["HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n"], events ["{{\"type\":\"error\",\"error\":{{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}}}"]]
+	task
+		play:pass inbox:own answers:own asks
+	client claude "sk-test" "some-model" base
+	match client.stream:safe "?" (fn _piece => unit)
+		ok _ -> assert false
+		err why -> assert why.message has "broke off", why.message.clone
+	match client.stream:safe "?" (fn _piece => unit)
+		ok _ -> assert false
+		err why -> assert why.code == "overloaded_error", why.message.clone

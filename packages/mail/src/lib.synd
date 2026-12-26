@@ -1,0 +1,494 @@
+// Sending mail by SMTP (RFC 5321), with the message written as MIME asks (RFC 5322, 2045, 2047, 2231).
+//
+// The password goes over TLS only, and it is cut out of every error text. A connection is never left unencrypted
+// because the server did not offer encryption. Reading mail is not here.
+use std/net
+use std/io
+use std/fs
+use std/time
+use std/crypto
+
+struct:pub Server
+	host(str):pub
+	port(int)<1..65535>:pub
+	// Empty for a server that asks for no name.
+	user(str):pub
+	password(str):pub:secret
+	// "starttls" (port 587), "tls" from the first byte (port 465), or "none" for a server on this computer.
+	security(str):pub "starttls"
+	// The only certificate to trust, as a PEM text; empty for those of the system.
+	root(str):pub ""
+	// The name this computer gives in its greeting.
+	hello(str):pub "localhost"
+	timeout_sec(int)<1..3600>:pub 60
+
+// Port 465 means TLS at once, every other port STARTTLS; set `security` for another choice.
+fn:pub server host(str):ref port(int) user(str):ref "" password(str):ref "" -> Server
+	made Server (host clone) port (user clone) (password clone)
+	if port == 465
+		made.security = "tls"
+	ret made
+
+struct Attachment
+	name(str)
+	kind(str)
+	data(buf<u8>)
+
+// An address is "ann@example.com" or "Ann <ann@example.com>".
+struct:pub Letter
+	from(str):pub
+	to(list<str>):pub
+	subject(str):pub
+	cc(list<str>):pub []
+	// Gets the letter without being named in it.
+	bcc(list<str>):pub []
+	reply_to(str):pub ""
+	// With both, the reader shows the HTML and keeps the text for programs that cannot.
+	text(str):pub ""
+	html(str):pub ""
+	attachments(list<Attachment>) []
+
+fn:pub letter from(str):ref to(str):ref subject(str):ref text(str):ref "" -> Letter
+	ret Letter (from clone) [to clone] (subject clone) text: (text clone)
+
+impl Letter
+	// The type of the file is told by the end of its name.
+	fn:pub:safe attach self:mut path(str):ref
+		file io.open:pass path
+		data file.read_all:pass
+		name fs.file_name path
+		self.attachments add (Attachment name.clone (kind_of name) data:own)
+
+	fn:pub attach_bytes self:mut name(str):ref data(buf<u8>):ref kind(str):ref ""
+		chosen kind.clone
+		if chosen.is_empty
+			chosen = kind_of name
+		self.attachments add (Attachment (name clone) chosen:own (data clone))
+
+	// The message as it goes to the server.
+	fn:pub:safe compose self:ref -> str
+		from mailbox:pass self.from
+		if self.to.is_empty and self.cc.is_empty and self.bcc.is_empty
+			fail Error.Range "mail: a letter needs somebody to go to"
+		domain (from.address split "@").last or "localhost"
+		out "Date: {date_of time.now}\r\n"
+		out add "From: {from.written}\r\n"
+		if !self.to.is_empty
+			out add "To: {address_list:pass self.to}\r\n"
+		if !self.cc.is_empty
+			out add "Cc: {address_list:pass self.cc}\r\n"
+		if !self.reply_to.is_empty
+			answer mailbox:pass self.reply_to
+			out add "Reply-To: {answer.written}\r\n"
+		out add "Subject: {header_text:pass self.subject}\r\n"
+		out add "Message-ID: <{crypto.random_hex:pass 16}@{domain}>\r\n"
+		out add "MIME-Version: 1.0\r\n"
+		body self.body_part:pass
+		if self.attachments.is_empty
+			out add body
+			ret out
+		boundary "mixed-{crypto.random_hex:pass 12}"
+		out add "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\n{body}"
+		for one:ref in self.attachments
+			if one.kind has "\r" or one.kind has "\n"
+				fail Error.Range "mail: the type of an attachment has the end of a line in it"
+			out add "--{boundary}\r\nContent-Type: {one.kind}\r\nContent-Disposition: attachment; {file_name_parameter:pass one.name}\r\nContent-Transfer-Encoding: base64\r\n\r\n{wrapped (crypto.base64 one.data)}"
+		out add "--{boundary}--\r\n"
+		ret out
+
+	// The text, the HTML, or both as alternatives: headers, an empty line and the content.
+	fn:safe body_part self:ref -> str
+		if self.html.is_empty
+			ret text_part "plain" self.text
+		if self.text.is_empty
+			ret text_part "html" self.html
+		boundary "alternative-{crypto.random_hex:pass 12}"
+		plain text_part "plain" self.text
+		rich text_part "html" self.html
+		ret "Content-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\n{plain}--{boundary}\r\n{rich}--{boundary}--\r\n"
+
+impl Server
+	fn:pub:safe send self:ref sent(Letter):ref
+		// Everything that can be wrong with the letter is found before the server is called.
+		message sent.compose:pass
+		from mailbox:pass sent.from
+		recipients(list<str>) []
+		for list:ref in [sent.to clone, sent.cc clone, sent.bcc clone]
+			for one in list
+				box mailbox:pass one
+				if !(recipients has box.address)
+					recipients add box.address.clone
+		if !(["starttls", "tls", "none"] has self.security)
+			fail Error.Range "mail: `security` is \"starttls\", \"tls\" or \"none\""
+		conn net.connect:pass self.host self.port
+		conn.set_timeout (1_s * self.timeout_sec)
+		if self.security == "tls"
+			conn.secure:pass self.host self.root
+		match self.deliver:safe conn:mut from.address recipients message
+			ok _ -> pass
+			err why
+				message_text why.message clone
+				for secret in self.secrets
+					message_text = message_text replace secret "***"
+				fail Error why.code.clone message_text:own
+
+	// The password and the forms in which it goes to the server: a server may repeat what it was sent.
+	fn secrets self:ref -> list<str>
+		all(list<str>) []
+		if !self.password.is_empty
+			all add (self.plain_credentials)
+			all add (crypto.base64 self.password)
+			all add self.password.clone
+		ret all
+
+	fn plain_credentials self:ref -> str
+		bytes(buf<u8>) [0]
+		bytes add self.user.to_buf
+		bytes add 0
+		bytes add self.password.to_buf
+		ret crypto.base64 bytes
+
+	fn:safe deliver self:ref conn(net.Conn):mut from(str):ref recipients(list<str>):ref message(str):ref
+		_ expect:pass conn:mut 220 "the greeting"
+		offers self.greet:pass conn:mut
+		if self.security == "starttls"
+			if !(offers has "STARTTLS")
+				fail Error.Custom "mail: the server does not offer STARTTLS, and nothing is sent without encryption"
+			_ command:pass conn:mut "STARTTLS" 220 "STARTTLS"
+			conn.secure:pass self.host self.root
+			// What was offered in the open does not count any more.
+			offers = self.greet:pass conn:mut
+		if !self.user.is_empty
+			self.sign_in:pass conn:mut offers
+		_ command:pass conn:mut "MAIL FROM:<{from}>" 250 "the sender"
+		for one:ref in recipients
+			_ command:pass conn:mut "RCPT TO:<{one}>" 250 "the recipient {one}"
+		_ command:pass conn:mut "DATA" 354 "DATA"
+		// A dot at the start of a line would end the message: it is doubled.
+		text message.replace "\r\n." "\r\n.."
+		conn.write:pass "{text}\r\n.\r\n"
+		_ expect:pass conn:mut 250 "the message"
+		// The message has been taken; how the goodbye goes changes nothing.
+		conn.write:safe "QUIT\r\n" or unit
+
+	// Says hello and gives what the server offers, one extension in a line.
+	fn:safe greet self:ref conn(net.Conn):mut -> str
+		if self.hello has "\r" or self.hello has "\n"
+			fail Error.Range "mail: `hello` has the end of a line in it"
+		ret command:pass conn:mut "EHLO {self.hello}" 250 "EHLO"
+
+	fn:safe sign_in self:ref conn(net.Conn):mut offers(str):ref
+		isLocal ["localhost", "127.0.0.1", "::1"] has self.host
+		if self.security == "none" and !isLocal
+			fail Error.Custom "mail: a password is not sent without encryption"
+		ways(list<str>) []
+		for line in (offers split "\n")
+			loud line.upper
+			words (loud replace "=" " ").words
+			if (words.get 0 or "") == "AUTH"
+				ways add words:own
+		if ways has "PLAIN"
+			_ command:pass conn:mut "AUTH PLAIN {self.plain_credentials}" 235 "the sign-in"
+		elif ways has "LOGIN"
+			_ command:pass conn:mut "AUTH LOGIN" 334 "the sign-in"
+			_ command:pass conn:mut (crypto.base64 self.user) 334 "the sign-in"
+			_ command:pass conn:mut (crypto.base64 self.password) 235 "the sign-in"
+		else
+			fail Error.Custom "mail: the server offers neither the sign-in PLAIN nor LOGIN"
+
+// ---- The conversation ----
+
+fn:safe command conn(net.Conn):mut line(str):ref wanted(int) what(str):ref -> str
+	conn.write:pass "{line}\r\n"
+	ret expect:pass conn:mut wanted what
+
+// Reads a reply, which may take several lines, and gives their texts. Every other number than the wanted one is an error
+// with that number as its code; 251 is as good as 250.
+fn:safe expect conn(net.Conn):mut wanted(int) what(str):ref -> str
+	lines(list<str>) []
+	loop
+		got conn.read_line:pass
+		if got.is_none
+			fail Error.IO "mail: the server hung up at {what}"
+		line got:own or ""
+		code (line.slice 0 3 or "").to_int:safe or 0
+		if code == 0
+			fail Error.Decode "mail: this is not an SMTP server: `{line.slice 0 80 or line.clone}`"
+		lines add (line.slice 4 (line.len - 4) or "")
+		if lines.len > 200
+			fail Error.Decode "mail: a reply of the server never ends"
+		if (line.slice 3 1 or "") == "-"
+			next
+		if code != wanted and !(wanted == 250 and code == 251)
+			fail Error "{code}" "mail: the server refused {what}: {code} {lines join " "}"
+		ret lines join "\n"
+
+// ---- Writing the message ----
+
+struct Mailbox
+	// Without the angle brackets.
+	address(str)
+	// As it stands in a header.
+	written(str)
+
+fn:safe mailbox said(str):ref -> Mailbox
+	if said has "\r" or said has "\n"
+		fail Error.Range "mail: an address has the end of a line in it"
+	name(str) ""
+	address said.trim
+	if address.ends ">"
+		parts address split "<"
+		if parts.len < 2
+			fail Error.Range "mail: `{address}` is not an address"
+		last parts.get_clone (parts.len - 1) or ""
+		name = (address.slice 0 (address.len - last.len - 1) or "").trim
+		name = name trim "\""
+		address = last.slice 0 (last.len - 1) or ""
+	if !(is_printable address) or address has " " or address has "<" or address has ">" or address has ","
+		fail Error.Range "mail: `{address}`: an address is written with English letters and without spaces"
+	parts address split "@"
+	if parts.len != 2 or (parts.get_clone 0 or "").is_empty or (parts.get_clone 1 or "").is_empty
+		fail Error.Range "mail: `{address}` is not an address"
+	if name.is_empty
+		ret Mailbox address.clone address:own
+	shown header_text:pass name
+	if shown == name
+		escaped (name replace "\\" "\\\\") replace "\"" "\\\""
+		shown = "\"{escaped}\""
+	ret Mailbox address.clone "{shown} <{address}>"
+
+fn:safe address_list addresses(list<str>):ref -> str
+	written(list<str>) []
+	for one:ref in addresses
+		box mailbox:pass one
+		written add box.written.clone
+	ret written join ",\r\n "
+
+fn is_printable text(str):ref -> bool
+	for sign in text
+		if sign < " " or sign > "~"
+			ret false
+	ret true
+
+// The text of a header. What is not plain English goes as encoded words of RFC 2047, each of them short enough for its
+// line; a plain long text is folded at spaces.
+fn:safe header_text text(str):ref -> str
+	if text has "\r" or text has "\n"
+		fail Error.Range "mail: a subject or a name has the end of a line in it"
+	if (is_printable text) and !(text has "=?") and text.len <= 900
+		out(str) ""
+		width 0
+		for at, word in (text split " ")
+			if at > 0
+				if width + word.len > 70 and !word.is_empty
+					out add "\r\n "
+					width = 0
+				else
+					out add " "
+				width += 1
+			out add word
+			width += word.len
+		ret out
+	words(list<str>) []
+	piece(str) ""
+	for sign in text
+		if piece.bytes + sign.bytes > 45
+			words add "=?UTF-8?B?{crypto.base64 piece}?="
+			piece = ""
+		piece add sign
+	if !piece.is_empty
+		words add "=?UTF-8?B?{crypto.base64 piece}?="
+	ret words join "\r\n "
+
+fn:safe file_name_parameter name(str):ref -> str
+	if name has "\r" or name has "\n"
+		fail Error.Range "mail: the name of a file has the end of a line in it"
+	if (is_printable name) and !(name has "\"") and !(name has "\\") and name.len < 200
+		ret "filename=\"{name}\""
+	ret "filename*=UTF-8''{net.url_encode name}"
+
+// Base64 in lines of 76 signs.
+fn wrapped encoded(str):ref -> str
+	out(str) ""
+	at 0
+	while at < encoded.len
+		out add (encoded.slice at ((76) min (encoded.len - at)) or "")
+		out add "\r\n"
+		at += 76
+	ret out
+
+fn text_part kind(str):ref text(str):ref -> str
+	lines (text replace "\r\n" "\n") replace "\n" "\r\n"
+	ret "Content-Type: text/{kind}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{wrapped (crypto.base64 lines)}"
+
+fn kind_of name(str):ref -> str
+	kind match (fs.extension name).lower
+		"txt" -> "text/plain; charset=utf-8"
+		"csv" -> "text/csv; charset=utf-8"
+		"html", "htm" -> "text/html; charset=utf-8"
+		"pdf" -> "application/pdf"
+		"json" -> "application/json"
+		"zip" -> "application/zip"
+		"png" -> "image/png"
+		"jpg", "jpeg" -> "image/jpeg"
+		"gif" -> "image/gif"
+		"webp" -> "image/webp"
+		_ -> "application/octet-stream"
+	ret kind
+
+fn date_of moment(time.DateTime) -> str
+	days ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+	months ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+	day days.get_clone (moment.weekday - 1) or ""
+	month months.get_clone (moment.month - 1) or ""
+	ret "{day}, {moment.day} {month} {moment.year} {moment.hour:02}:{moment.minute:02}:{moment.second:02} +0000"
+
+// ---- Tests: a mail server of our own on this computer ----
+
+// For these tests only: a root and a certificate for localhost, the same as the tests of the language use.
+TEST_ROOT:const "-----BEGIN CERTIFICATE-----\nMIIBkDCCATWgAwIBAgIUZRDaxRM/ciXP7fjKtjoLx0nv080wCgYIKoZIzj0EAwIw\nHDEaMBgGA1UEAwwRU3luZHJvbSB0ZXN0IHJvb3QwIBcNMjYxMjIyMjMxNTQwWhgP\nMjEyNjExMjgyMzE1NDBaMBwxGjAYBgNVBAMMEVN5bmRyb20gdGVzdCByb290MFkw\nEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEG5E5zjNgCgy4nVGGa0YHpdCLwR46KlD1\n9wLfrCdAuUgXjM3jNF9SIT1CXQSBj/12Lp/Un4NjAkIL/qq/BI/8u6NTMFEwHQYD\nVR0OBBYEFIgf0PQBZkXfSmdRxKvNBIvy8O2GMB8GA1UdIwQYMBaAFIgf0PQBZkXf\nSmdRxKvNBIvy8O2GMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIh\nALlY4vs8DqOr1AKinpWSAinq1BJiiltUV6K0fQoJ5vDLAiEAm8o2PrPqxaLS3LTE\n9ErdhgxQatVDJd9C73bOMFJMNTU=\n-----END CERTIFICATE-----"
+TEST_CHAIN:const "-----BEGIN CERTIFICATE-----\nMIIBqjCCAU+gAwIBAgIUJxUaMbtKby+0JBROafCHb5Xuc5owCgYIKoZIzj0EAwIw\nHjEcMBoGA1UEAwwTU3luZHJvbSB0ZXN0IG1pZGRsZTAgFw0yNjEyMjIyMzE1NDBa\nGA8yMTI2MTEyODIzMTU0MFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZI\nzj0CAQYIKoZIzj0DAQcDQgAEO2an7e6MvyAnIlcdWKj/h4m/yAoCZnbCcdj/XTo2\nGVT/os4nypFbEvTF7vjBQnkLMQ0z5nge4oD0Itw0Vc9iy6NzMHEwGgYDVR0RBBMw\nEYIJbG9jYWxob3N0hwR/AAABMBMGA1UdJQQMMAoGCCsGAQUFBwMBMB0GA1UdDgQW\nBBSSNfeJfB4BYnyMhk7tVbpfSrSwtDAfBgNVHSMEGDAWgBQ+MTtA3PCux/ysOTwZ\np3NGBdaISzAKBggqhkjOPQQDAgNJADBGAiEAtT5RJMqb8+qWyy4SpWVE6IduVYg6\n3EwT8fjmQrZ0rqYCIQCFpyMoVeGlYzfHbKj8S104CmjQufPBUlgT843hd0VTNw==\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nMIIBoDCCAUegAwIBAgIUIllscPCedlmeTHv81LqKJhwuUTIwCgYIKoZIzj0EAwIw\nHDEaMBgGA1UEAwwRU3luZHJvbSB0ZXN0IHJvb3QwIBcNMjYxMjIyMjMxNTQwWhgP\nMjEyNjExMjgyMzE1NDBaMB4xHDAaBgNVBAMME1N5bmRyb20gdGVzdCBtaWRkbGUw\nWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASaTWqYM7N+4G+XSP5kRC5s7ezr5Adt\nRV5gfErVSyjNEznEw6kldEDvvSChcP/9yySWNoWWrMdfbZFmxe4R0nKmo2MwYTAP\nBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUPjE7QNzw\nrsf8rDk8GadzRgXWiEswHwYDVR0jBBgwFoAUiB/Q9AFmRd9KZ1HEq80Ei/Lw7YYw\nCgYIKoZIzj0EAwIDRwAwRAIgfrh53XDuGiYkUIY67Qzf9A2YxtOVKJ8p8rNvYKCb\ngOkCICGCWUUy/JZBC9OmLlRqKGCeL4Kk8VgqtQg/u2EN3/i9\n-----END CERTIFICATE-----"
+TEST_KEY:const "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIN0P885BnTwkJYiOAo1+OaOziSEEI0c87G9OYk5F0g/ioAoGCCqGSM49\nAwEHoUQDQgAEO2an7e6MvyAnIlcdWKj/h4m/yAoCZnbCcdj/XTo2GVT/os4nypFb\nEvTF7vjBQnkLMQ0z5nge4oD0Itw0Vc9iyw==\n-----END EC PRIVATE KEY-----"
+
+struct Play
+	// "tls" speaks TLS at once, "starttls" after the command, "plain" never.
+	mode(str)
+	// Which sign-ins it offers.
+	auth(str) "PLAIN LOGIN"
+	// The command it refuses, and the answer it gives.
+	refused(str) ""
+	refusal(str) ""
+
+// Serves one letter and passes on every line it was sent.
+fn:safe serve inbox(net.Listener):own who(net.Identity):own play(Play):own said(chan<str>)
+	conn inbox.accept:pass
+	if play.mode == "tls"
+		conn.secure_as:pass who
+	conn.write:pass "220 test ready\r\n"
+	isData false
+	isSecure play.mode == "tls"
+	wanted 0
+	loop
+		got conn.read_line:pass
+		if got.is_none
+			break
+		line got:own or ""
+		said send:pass line.clone
+		if isData
+			if line == "."
+				isData = false
+				conn.write:pass "250 taken\r\n"
+			next
+		if !play.refused.is_empty and line starts play.refused
+			conn.write:pass "{play.refusal} {line}\r\n"
+			next
+		if line starts "EHLO "
+			offer "250-test\r\n"
+			if play.mode == "starttls" and !isSecure
+				offer add "250-STARTTLS\r\n"
+			offer add "250-AUTH {play.auth}\r\n250 8BITMIME\r\n"
+			conn.write:pass offer
+		elif line == "STARTTLS"
+			conn.write:pass "220 go on\r\n"
+			conn.secure_as:pass who
+			isSecure = true
+		elif line starts "AUTH PLAIN "
+			conn.write:pass "235 ok\r\n"
+		elif line == "AUTH LOGIN"
+			wanted = 2
+			conn.write:pass "334 VXNlcm5hbWU6\r\n"
+		elif wanted > 0
+			wanted -= 1
+			conn.write:pass ("334 UGFzc3dvcmQ6\r\n" if wanted == 1 else "235 ok\r\n")
+		elif line == "DATA"
+			isData = true
+			conn.write:pass "354 end with a dot\r\n"
+		elif line == "QUIT"
+			conn.write:pass "221 bye\r\n"
+			break
+		else
+			conn.write:pass "250 ok\r\n"
+	conn.finish
+
+fn:safe lines_of said(chan<str>):ref -> str
+	said.close
+	all(list<str>) []
+	for line in said
+		all add line:own
+	ret all join "\n"
+
+// Runs one letter against a server and gives the outcome and all the server has heard.
+fn:safe attempt play(Play):own security(str):ref password(str):ref sent(Letter):ref -> tuple<str, str>
+	inbox net.listen:pass 0
+	who net.Identity.new:pass TEST_CHAIN TEST_KEY
+	said chan<str> 1000
+	to server "localhost" inbox.port "ann" password
+	to.security = security clone
+	to.root = TEST_ROOT clone
+	to.timeout_sec = 5
+	outcome(str) "sent"
+	job task serve:safe inbox:own who:own play:own said
+	match to.send:safe sent
+		ok _ -> pass
+		err why -> outcome = "{why.code}: {why.message}"
+	_(result<unit, Error>) await job
+	ret (outcome:own, lines_of:pass said)
+
+fn:pub plain_letter -> Letter
+	ret letter "Ann <ann@example.com>" "bob@example.com" "Hello" "Line one\n.dot line\nLast"
+
+test "STARTTLS, AUTH PLAIN, the recipients and the doubled dot"
+	one plain_letter
+	one.cc add "Боб Смит <carol@example.com>"
+	one.bcc add "hidden@example.com"
+	one.bcc add "bob@example.com"
+	outcome, heard attempt:pass (Play "starttls") "starttls" "s3cret" one
+	assert outcome == "sent", outcome
+	assert heard starts "EHLO localhost\nSTARTTLS\nEHLO localhost\nAUTH PLAIN AGFubgBzM2NyZXQ=\nMAIL FROM:<ann@example.com>\n", heard
+	assert heard has "\nRCPT TO:<bob@example.com>\nRCPT TO:<carol@example.com>\nRCPT TO:<hidden@example.com>\nDATA\n"
+	assert heard has "\nFrom: \"Ann\" <ann@example.com>\nTo: bob@example.com\nCc: =?UTF-8?B?0JHQvtCxINCh0LzQuNGC?= <carol@example.com>\nSubject: Hello\n"
+	assert !(heard has "Bcc") and !(heard has "To: hidden")
+	assert heard has "\nContent-Type: text/plain; charset=utf-8\n"
+	assert heard has "\n{crypto.base64 "Line one\r\n.dot line\r\nLast"}\n"
+	assert heard ends "\n.\nQUIT"
+
+test "TLS from the start, AUTH LOGIN, HTML with text and an attachment"
+	one letter "ann@example.com" "bob@example.com" "Отчёт за декабрь: всё, что сделано и что осталось на следующий год"
+	one.text = "see the page"
+	one.html = "<p>Привет</p>"
+	one.attach_bytes "отчёт.pdf" ("PDF").to_buf
+	one.attach_bytes "a b.txt" ("x").to_buf
+	outcome, heard attempt:pass (Play "tls" auth: "LOGIN") "tls" "s3cret" one
+	assert outcome == "sent", outcome
+	assert heard has "AUTH LOGIN\nYW5u\nczNjcmV0\n", heard
+	for line in (heard split "\n")
+		assert line.len <= 100, line.clone
+	assert heard has "\nSubject: =?UTF-8?B?"
+	assert heard has "\n =?UTF-8?B?"
+	assert heard has "Content-Type: multipart/mixed; boundary=" and heard has "Content-Type: multipart/alternative; boundary="
+	assert heard has "Content-Disposition: attachment; filename*=UTF-8''%D0%BE%D1%82%D1%87%D1%91%D1%82.pdf\nContent-Transfer-Encoding: base64\n\nUERG\n"
+	assert heard has "Content-Type: application/pdf"
+	assert heard has "filename=\"a b.txt\""
+
+test "a refusal has the number of the server, and the password stays out of the text"
+	one plain_letter
+	outcome, _ attempt:pass (Play "starttls" refused: "AUTH" refusal: "535 bad sign-in:") "starttls" "s3cret" one
+	assert outcome starts "535: mail: the server refused the sign-in: 535 bad sign-in: AUTH PLAIN ***", outcome
+	other, _ attempt:pass (Play "starttls" refused: "RCPT" refusal: "550 nobody here") "starttls" "s3cret" one
+	assert other starts "550: mail: the server refused the recipient bob@example.com", other
+	assert !("{server "h" 25 "u" "s3cret"}" has "s3cret")
+
+test "nothing is sent in the open unless asked for, and only to this computer with a password"
+	one plain_letter
+	outcome, heard attempt:pass (Play "plain") "starttls" "s3cret" one
+	assert outcome has "does not offer STARTTLS" and heard == "EHLO localhost", heard
+	local, open_heard attempt:pass (Play "plain") "none" "s3cret" one
+	assert local == "sent" and open_heard has "AUTH PLAIN ", local
+
+test "what cannot be sent is refused before the server is called"
+	to server "mail.invalid" 587
+	wrong [letter "ann@example.com" "bob@example.com\r\nBcc: eve@example.com" "s", letter "ann@example.com" "боб@example.com" "s", letter "ann@example.com" "nobody" "s", letter "ann@example.com" "bob@example.com" "s\r\nX: 1", letter "Ann\n <ann@example.com>" "bob@example.com" "s"]
+	for one:ref in wrong
+		match to.send:safe one
+			ok _ -> assert false
+			err why -> assert why.message starts "mail: ", why.message.clone

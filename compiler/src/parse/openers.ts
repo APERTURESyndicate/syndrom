@@ -18,7 +18,7 @@ const foreignWords: ReadonlyMap<string, string> = new Map([
   ["elsif", "elif"],
   ["return", "ret"],
 ]);
-const codeWords = ["if", "while", "for", "loop", "match", "ret", "break", "next", "pass", "select", "defer", "fail", "recover", "on", "fn"];
+const codeWords = ["if", "while", "for", "loop", "match", "ret", "yield", "break", "next", "pass", "select", "defer", "fail", "recover", "on", "fn"];
 const pairWords = ["none", "some", "ok", "err", "_"];
 
 function hasOuter(tokens: Token[], ...ops: string[]): boolean {

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, write
 import { dirname, join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { complain } from "../voice.ts";
-import { homeFolder, markName, markOf, packageFolder } from "./home.ts";
+import { markName, markOf, packageFolder, roomsFolder } from "./home.ts";
 import { RegistryError, type Registry } from "./registry.ts";
 import type { Fixed } from "./spec.ts";
 import { readTar, type PackedFile } from "./tar.ts";
@@ -29,7 +29,7 @@ export async function download(registry: Registry, wanted: Wanted, checkUnpacked
     throw new RegistryError(`${title}: the archive is not the one that was promised and has not been unpacked: its hash is ${found}, and it has to be ${integrity}`);
   }
   const files = unpack(title, archive);
-  const rooms = join(homeFolder(), "tmp");
+  const rooms = roomsFolder();
   mkdirSync(rooms, { recursive: true });
   sweep(rooms);
   const room = join(rooms, randomBytes(8).toString("hex"));
@@ -41,7 +41,6 @@ export async function download(registry: Registry, wanted: Wanted, checkUnpacked
     }
     checkUnpacked(room);
     writeFileSync(join(room, markName), `${integrity}\n`, { flag: "wx" });
-    mkdirSync(dirname(place), { recursive: true });
     await settle(room, wanted);
   } finally {
     rmSync(room, { recursive: true, force: true });
@@ -61,6 +60,8 @@ export function isHere(wanted: Wanted): boolean {
 async function settle(room: string, wanted: Wanted): Promise<void> {
   for (let tries = 1; ; tries++) {
     try {
+      // Every time anew: `synd packages clean` takes away a folder that has nothing left in it.
+      mkdirSync(dirname(packageFolder(wanted)), { recursive: true });
       renameSync(room, packageFolder(wanted));
       return;
     } catch (error) {

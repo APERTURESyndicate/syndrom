@@ -4,7 +4,7 @@ import type { Span } from "../diag.ts";
 export const reservedWords: ReadonlySet<string> = new Set(
   (
     "use as main fn struct enum trait impl for in if elif else while loop break next pass ret fail recover on_fail " +
-    "match defer unsafe extern test assert task await select on and or true false none unit raw"
+    "match defer unsafe extern test assert task await select on and or true false none unit raw yield"
   ).split(" "),
 );
 
@@ -48,6 +48,9 @@ export const unitSuffixes: ReadonlyMap<string, { kind: "time" | "size"; scale: b
   ["us", { kind: "time", scale: 1_000n }],
   ["ms", { kind: "time", scale: 1_000_000n }],
   ["s", { kind: "time", scale: 1_000_000_000n }],
+  ["min", { kind: "time", scale: 60_000_000_000n }],
+  ["h", { kind: "time", scale: 3_600_000_000_000n }],
+  ["d", { kind: "time", scale: 86_400_000_000_000n }],
   ["kb", { kind: "size", scale: 1024n }],
   ["mb", { kind: "size", scale: 1024n ** 2n }],
   ["gb", { kind: "size", scale: 1024n ** 3n }],

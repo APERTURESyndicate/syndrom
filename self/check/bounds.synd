@@ -1,0 +1,600 @@
+// Which indexes are known to lie inside of a list: only into such an element `xs.(i) = 5` may write. The proof opens
+// the way to write so and nothing more: at run time the index is looked at anyway. compiler/src/check/bounds.ts is
+// the same. What is known lies in `s.cx.bounds`, and a fact is named there by its number: the newer, the greater.
+// All arrays of one size `N` have one name, "#7": nothing changes their length.
+use std/mem
+use diag
+use table
+use wide
+use parse/ast
+use sema/defs as d
+use sema/hir
+use sema/program as p
+use sema/types as t
+use check/limits
+
+// `i + 1`, `xs.len - 1` and `3`: a variable or a length, and what is added to it. `local` is -1 and `list` is empty
+// when there is none.
+struct:pub Sum
+	local(int)
+	list(str)
+	more(wide.Wide)
+	from(list<int>)
+
+// The least that a number can be, and the facts that say so.
+struct Least
+	min(wide.Wide)
+	from(list<int>)
+
+// The ends of `for i in from..to`, computed once before the first turn.
+struct:pub Ends
+	from(option<Sum>)
+	to(option<Sum>)
+
+// The methods of a list after which it is not shorter than before.
+KEEPERS:const " add insert reserve set_at swap reverse shuffle sort sort_desc sort_by sort_by_desc get_mut "
+
+fn:pub keeps_length type(t.Type) method(str) -> bool
+	ret (t.is_adt type t.Lang.List) and KEEPERS has " {method} "
+
+fn fact_at s(p.Program) id(int) -> p.Fact:ref<s>
+	ret table.at s.cx.bounds.all id
+
+fn note s(p.Program):mut kind(p.FactKind) list(str) index(int) size(wide.Wide) from(list<int>):own -> int
+	id s.cx.bounds.all.len
+	s.cx.bounds.all add (p.Fact kind (list clone) index size from:own)
+	s.cx.bounds.live add id
+	ret id
+
+fn plus left(list<int>) right(list<int>) -> list<int>
+	all left clone
+	for one in right
+		all add one
+	ret all
+
+fn next_to value(wide.Wide) -> wide.Wide
+	ret wide.add value (wide.of 1)
+
+fn number_of value(wide.Wide) from(list<int>):own -> Sum
+	ret Sum -1 "" value from:own
+
+// What is learned after this number holds only until `close`, and what is lost meanwhile is lost for good.
+fn:pub open s(p.Program) -> int
+	ret s.cx.bounds.all.len
+
+fn:pub close s(p.Program):mut from(int)
+	while (s.cx.bounds.live.last or -1) >= from
+		drop (s.cx.bounds.live pop)
+
+// Of two ways only one is gone, so neither of them hears what the other has lost: `before` is what was known in front
+// of both, `left` what the first has left of it.
+fn:pub meet s(p.Program):mut left(list<int>)
+	both(list<int>) []
+	at 0
+	for id in s.cx.bounds.live
+		while (left get at or id) < id
+			at += 1
+		if (left get at or -1) == id
+			both add id
+	s.cx.bounds.live = both:own
+
+// The body of a loop may run again after its own end, so what it loses must not have been relied on at its beginning.
+fn:pub start_turn s(p.Program):mut
+	s.cx.bounds.turns add (p.Turn (open s) [] [])
+
+fn:pub end_turn s(p.Program):mut -> option<diag.Wrong>
+	match s.cx.bounds.turns pop
+		some turn
+			close s:mut turn.start
+			for use_:ref in turn.uses
+				for id in (chain_of s use_.facts)
+					if id < turn.start and (turn.dead has id)
+						ret some (diag.wrong "E2101" use_.span "the index is not proven for the next turn of the loop: `{use_.name}` or the index changes further down, so ask right before the write, `if i < {use_.name}.len`")
+		none -> pass
+	ret none
+
+// The facts and all that they were made of.
+fn chain_of s(p.Program) facts(list<int>) -> list<int>
+	all facts clone
+	seen(set<int>)
+	for id in facts
+		seen add id
+	at 0
+	while at < all.len
+		for one in (fact_at s (all.(at) or 0)).from
+			if !(seen has one)
+				seen add one
+				all add one
+		at += 1
+	ret all
+
+fn is_lost fact(p.Fact) path(str) local(int) way(str) -> bool
+	if !fact.list.is_empty and ("{fact.list}." starts "{path}." or "{path}." starts "{fact.list}.")
+		ret true
+	if fact.index < 0 or fact.index != local
+		ret false
+	if way == "up"
+		ret fact.kind != p.FactKind.Low
+	ret !(way == "down" and (fact.kind == p.FactKind.Below or fact.kind == p.FactKind.High))
+
+// The place is about to be changed. `i += 1` leaves a number where it was not below, "up", and `i -= 1` where it was
+// not above, "down".
+fn:pub change s(p.Program):mut place(hir.Hir) way(str)
+	if s.cx.bounds.isCalm or s.cx.bounds.live.is_empty
+		ret
+	path path_of place
+	if path.is_empty
+		ret
+	local -1
+	match place.kind
+		hir.HirKind.Local id -> local = id
+		_ -> pass
+	kept(list<int>) []
+	dead(list<int>) []
+	for id in s.cx.bounds.live
+		if (is_lost (fact_at s id) path local way)
+			dead add id
+		else
+			kept add id
+	if dead.is_empty
+		ret
+	s.cx.bounds.live = kept:own
+	for turn:mut in s.cx.bounds.turns
+		for id in dead
+			turn.dead add id
+
+// A variable has got its value; `length` is that of a list as it is written down, or -1.
+fn:pub declared s(p.Program):mut local(int) value(hir.Hir) length(int)
+	type (table.at s.cx.locals local).type clone
+	if length >= 0 and (t.is_adt type t.Lang.List)
+		note s:mut p.FactKind.Long "{local}" -1 (wide.of length) []
+	if !(t.is_int type)
+		ret
+	sum sum_of s value
+	match (least_of s value)
+		some low -> note s:mut p.FactKind.Low "" local low.min (low.from clone)
+		none -> pass
+	match sum
+		some it
+			if it.local < 0 and it.list.is_empty
+				note s:mut p.FactKind.Is "" local it.more []
+			else
+				under s:mut (Sum local "" (wide.of 0) []) (after it)
+		none -> pass
+
+fn after sum(Sum) -> Sum
+	ret Sum sum.local (sum.list clone) (next_to sum.more) (sum.from clone)
+
+// `i += step` does not make the number less. What has been known of it hangs on what is known of the step then.
+fn:pub goes_up s(p.Program):mut place(hir.Hir) step(hir.Hir) -> bool
+	match (least_of s step)
+		some least
+			if (wide.is_negative least.min)
+				ret false
+			match place.kind
+				hir.HirKind.Local local
+					for id in s.cx.bounds.live
+						fact table.edit s.cx.bounds.all:mut id
+						if fact.kind == p.FactKind.Low and fact.index == local
+							for one in least.from
+								fact.from add one
+				_ -> pass
+			ret true
+		none -> ret false
+
+fn least_of s(p.Program) it(hir.Hir) -> option<Least>
+	match (sum_of s it)
+		some sum
+			low low_of s sum none
+			if low.is_some
+				ret low
+		none -> pass
+	match (limits.interval_of s it)
+		some known -> ret some (Least known.min [])
+		none -> pass
+	match it.kind
+		hir.HirKind.Math op left right _
+			if op != ast.BinaryOp.Add and op != ast.BinaryOp.Mul and op != ast.BinaryOp.Div
+				ret none
+			match (least_of s left)
+				some a
+					match (least_of s right)
+						some b -> ret least_math op a b
+						none -> ret none
+				none -> ret none
+		_ -> ret none
+
+fn least_math op(ast.BinaryOp) a(Least) b(Least) -> option<Least>
+	from plus a.from b.from
+	if op == ast.BinaryOp.Add
+		ret some (Least (wide.add a.min b.min) from:own)
+	if (wide.is_negative a.min) or (wide.is_negative b.min)
+		ret none
+	if op == ast.BinaryOp.Div
+		ret some (Least (wide.of 0) from:own)
+	widest wide.shift_left (wide.of 1) 63
+	if (wide.less widest a.min) or (wide.less widest b.min)
+		ret none
+	ret some (Least (wide.smaller (wide.mul a.min b.min) widest) from:own)
+
+// The anchor tells of a list that gets shorter in the middle of the loop.
+fn:pub ends s(p.Program):mut from(hir.Hir) to(hir.Hir) -> Ends
+	last sum_of s to
+	match last:mut
+		some sum
+			if !sum.list.is_empty
+				sum.from add (note s:mut p.FactKind.Long sum.list -1 (wide.of 0) [])
+		none -> pass
+	ret Ends (sum_of s from) last:own
+
+fn:pub counts s(p.Program):mut local(int) edges(Ends)
+	match edges.from
+		some from
+			match (low_of s from none)
+				some low -> note s:mut p.FactKind.Low "" local low.min (low.from clone)
+				none -> pass
+		none -> pass
+	match edges.to
+		some to -> under s:mut (Sum local "" (wide.of 0) []) (after to)
+		none -> pass
+
+// The condition has come out so.
+fn:pub learn s(p.Program):mut cond(hir.Hir) isTrue(bool)
+	match cond.kind
+		hir.HirKind.Not arg -> learn s:mut arg !isTrue
+		hir.HirKind.Both left right
+			if isTrue
+				learn s:mut left true
+				learn s:mut right true
+		hir.HirKind.Either left right
+			if !isTrue
+				learn s:mut left false
+				learn s:mut right false
+		hir.HirKind.Call callee _ args
+			if !isTrue and (d.fn_at s.defs callee).name == "is_empty"
+				path (length_of s callee args).list clone
+				if !path.is_empty
+					note s:mut p.FactKind.Long path -1 (wide.of 1) []
+		hir.HirKind.Compare op left right
+			match (sum_of s left)
+				some a
+					match (sum_of s right)
+						some b -> compared s:mut (op if isTrue else (opposite op)) a b
+						none -> pass
+				none -> pass
+		_ -> pass
+
+fn opposite op(ast.BinaryOp) -> ast.BinaryOp
+	match op
+		ast.BinaryOp.Eq -> ret ast.BinaryOp.Ne
+		ast.BinaryOp.Ne -> ret ast.BinaryOp.Eq
+		ast.BinaryOp.Lt -> ret ast.BinaryOp.Ge
+		ast.BinaryOp.Ge -> ret ast.BinaryOp.Lt
+		ast.BinaryOp.Gt -> ret ast.BinaryOp.Le
+		ast.BinaryOp.Le -> ret ast.BinaryOp.Gt
+		_ -> ret op
+
+fn compared s(p.Program):mut op(ast.BinaryOp) left(Sum) right(Sum)
+	if op == ast.BinaryOp.Lt
+		under s:mut left right
+	if op == ast.BinaryOp.Gt
+		under s:mut right left
+	if op == ast.BinaryOp.Le or op == ast.BinaryOp.Eq
+		under s:mut left (after right)
+	if op == ast.BinaryOp.Ge or op == ast.BinaryOp.Eq
+		under s:mut right (after left)
+	// A length that is not zero is one at least.
+	if op == ast.BinaryOp.Ne
+		if (is_length left) and (is_zero right)
+			under s:mut right left
+		if (is_length right) and (is_zero left)
+			under s:mut left right
+
+fn is_length sum(Sum) -> bool
+	ret !sum.list.is_empty and (wide.is_zero sum.more)
+
+fn is_zero sum(Sum) -> bool
+	ret sum.list.is_empty and sum.local < 0 and (wide.is_zero sum.more)
+
+// left < right
+fn under s(p.Program):mut left(Sum) right(Sum)
+	from plus left.from right.from
+	distance wide.sub left.more right.more
+	one wide.of 1
+	if left.local >= 0 and right.local < 0 and right.list.is_empty
+		note s:mut p.FactKind.High "" left.local (wide.sub (wide.negate distance) one) (from clone)
+	if left.local >= 0 and !right.list.is_empty
+		note s:mut p.FactKind.Below right.list left.local distance (from clone)
+	elif left.local >= 0 and right.local >= 0
+		for id in (s.cx.bounds.live clone)
+			fact (fact_at s id) clone
+			if fact.index != right.local
+				next
+			because from clone
+			because add id
+			if fact.kind == p.FactKind.High
+				note s:mut p.FactKind.High "" left.local (wide.sub (wide.sub fact.size distance) one) because:own
+			elif fact.kind == p.FactKind.Below
+				note s:mut p.FactKind.Below fact.list left.local (wide.add (wide.add fact.size distance) one) because:own
+	match (low_of s left none)
+		some low
+			least wide.add (wide.sub low.min right.more) one
+			because plus low.from right.from
+			if !right.list.is_empty
+				note s:mut p.FactKind.Long right.list -1 least because:own
+			elif right.local >= 0
+				note s:mut p.FactKind.Low "" right.local least because:own
+		none -> pass
+
+// `for index, item in list`
+fn:pub walks s(p.Program):mut index(int) list(hir.Hir)
+	path path_of list
+	size size_of list.type
+	if size.count >= 0 or !size.list.is_empty
+		note s:mut p.FactKind.Low "" index (wide.of 0) []
+	if !size.list.is_empty
+		note s:mut p.FactKind.Below size.list index (wide.of 0) []
+	if size.count >= 0
+		note s:mut p.FactKind.High "" index (wide.sub (wide.of size.count) (wide.of 1)) []
+	if !path.is_empty
+		note s:mut p.FactKind.Walk path index (wide.of 0) []
+
+fn size_of type(t.Type) -> Length
+	match type
+		t.Type.Ref to _ -> ret size_of to
+		t.Type.Array _ size -> ret number_in size
+		_ -> ret Length "" -1
+
+fn number_in size(t.Type) -> Length
+	match size
+		t.Type.Count count -> ret Length "" count
+		t.Type.Param param -> ret Length "#{param}" -1
+		_ -> ret Length "" -1
+
+// Whether the index is one of an element that is there: "yes", or what is not known of it: "no", "low" when it may be
+// below zero, "walk" when the list is being walked. `name` is how the list is called in the program.
+fn:pub proves s(p.Program):mut list(hir.Hir) index(hir.Hir) span(diag.Span) name(str) -> str
+	own path_of list
+	length size_of list.type
+	size length.count
+	// An array has no length that changes, so a path to it says nothing.
+	path (length.list clone) if (t.is_array list.type) else (own clone)
+	match (sum_of s index)
+		some sum
+			isWalked !own.is_empty and (is_walked s own sum.local)
+			if isWalked and (t.is_array list.type)
+				ret "walk"
+			if path.is_empty and size < 0
+				ret "no"
+			proof proof_of s path size sum
+			if proof.is_none
+				proof = proof_of s path size (value_of s sum)
+			match proof
+				some facts
+					used plus sum.from facts
+					for turn:mut in s.cx.bounds.turns
+						turn.uses add (p.Use (used clone) span (name clone))
+					ret "yes"
+				none -> pass
+			if isWalked
+				ret "walk"
+			ret "low" if (top_of s path size sum) >= 0 else "no"
+		none -> ret "no"
+
+fn is_walked s(p.Program) path(str) index(int) -> bool
+	for id in s.cx.bounds.live
+		fact fact_at s id
+		if fact.kind == p.FactKind.Walk and fact.list == path and fact.index == index
+			ret true
+	ret false
+
+// A variable that has not changed since it got a number written in the program.
+fn value_of s(p.Program) sum(Sum) -> Sum
+	for at in (0..(s.cx.bounds.live.len - 1)).reverse
+		id table.at s.cx.bounds.live at
+		fact fact_at s id
+		if fact.kind == p.FactKind.Is and fact.index == sum.local
+			from sum.from clone
+			from add id
+			ret number_of (wide.add fact.size sum.more) from:own
+	ret sum clone
+
+// The newest fact by which the number is below the end of the list, or -1.
+fn top_of s(p.Program) path(str) size(int) sum(Sum) -> int
+	if sum.local < 0
+		ret -1
+	for at in (0..(s.cx.bounds.live.len - 1)).reverse
+		id table.at s.cx.bounds.live at
+		fact fact_at s id
+		if fact.index != sum.local
+			next
+		if size >= 0
+			if fact.kind == p.FactKind.High and (wide.less (wide.add fact.size sum.more) (wide.of size))
+				ret id
+		elif fact.kind == p.FactKind.Below and fact.list == path and !(wide.less fact.size sum.more)
+			ret id
+	ret -1
+
+// The newest facts go first: what the innermost loop has learned itself holds whatever its body does later.
+fn proof_of s(p.Program) path(str) size(int) sum(Sum) -> option<list<int>>
+	if !sum.list.is_empty
+		if size >= 0 or sum.list != path or !(wide.is_negative sum.more)
+			ret none
+		ret long_of s path (wide.negate sum.more)
+	zero wide.of 0
+	match (low_of s sum (some zero))
+		some low
+			if (wide.is_negative low.min)
+				ret none
+			if sum.local < 0
+				if size < 0
+					ret long_of s path (next_to sum.more)
+				if (wide.less sum.more (wide.of size))
+					ret some (low.from clone)
+				ret none
+			top top_of s path size sum
+			if top < 0
+				ret none
+			all low.from clone
+			all add top
+			ret some all
+		none -> ret none
+
+// What says that the list has so many elements.
+fn long_of s(p.Program) path(str) count(wide.Wide) -> option<list<int>>
+	one wide.of 1
+	for at in (0..(s.cx.bounds.live.len - 1)).reverse
+		id table.at s.cx.bounds.live at
+		fact fact_at s id
+		if fact.list != path
+			next
+		if fact.kind == p.FactKind.Long and !(wide.less fact.size count)
+			ret some [id]
+		if fact.kind != p.FactKind.Below
+			next
+		match (low_of s (Sum fact.index "" fact.size []) (some (wide.sub count one)))
+			some low
+				if !(wide.less (next_to low.min) count)
+					all [id]
+					ret some (plus all low.from)
+			none -> pass
+	ret none
+
+// The least that the number can be, or the newest fact that says it is not below `need`.
+fn low_of s(p.Program) sum(Sum) need(option<wide.Wide>) -> option<Least>
+	from sum.from clone
+	if !sum.list.is_empty
+		most -1
+		size wide.of 0
+		for id in s.cx.bounds.live
+			fact fact_at s id
+			if fact.kind == p.FactKind.Long and fact.list == sum.list and (most < 0 or (wide.less size fact.size))
+				most = id
+				size = fact.size
+		if most >= 0
+			from add most
+		ret some (Least (wide.add size sum.more) from:own)
+	if sum.local < 0
+		ret some (Least sum.more from:own)
+	best(option<wide.Wide>) own_least s sum.local
+	if (is_enough best sum.more need)
+		ret some (Least (wide.add (best or sum.more) sum.more) from:own)
+	by -1
+	for at in (0..(s.cx.bounds.live.len - 1)).reverse
+		id table.at s.cx.bounds.live at
+		fact fact_at s id
+		if fact.kind != p.FactKind.Low or fact.index != sum.local
+			next
+		if :known best
+			if !(wide.less known fact.size)
+				next
+		best = some fact.size
+		by = id
+		if (is_enough best sum.more need)
+			break
+	if by >= 0
+		from add by
+	match best
+		some min -> ret some (Least (wide.add min sum.more) from:own)
+		none -> ret none
+
+fn is_enough best(option<wide.Wide>) more(wide.Wide) need(option<wide.Wide>) -> bool
+	match best
+		some min
+			match need
+				some wanted -> ret !(wide.less (wide.add min more) wanted)
+				none -> ret false
+		none -> ret false
+
+// What the limit or the type of the variable says.
+fn own_least s(p.Program) id(int) -> option<wide.Wide>
+	local table.at s.cx.locals id
+	place hir.make (hir.HirKind.Local id) (local.type clone) local.span
+	match (limits.interval_of s place)
+		some known -> ret some known.min
+		none -> pass
+	match local.type
+		t.Type.Int _ isSigned
+			if !isSigned
+				ret some (wide.of 0)
+		_ -> pass
+	ret none
+
+fn sum_of s(p.Program) it(hir.Hir) -> option<Sum>
+	match it.kind
+		hir.HirKind.Int value -> ret some (number_of value [])
+		hir.HirKind.Copy place -> ret sum_of s place
+		hir.HirKind.Move place -> ret sum_of s place
+		hir.HirKind.Ref place _ _ -> ret sum_of s place
+		hir.HirKind.Deref base -> ret sum_of s base
+		hir.HirKind.Temp value -> ret sum_of s value
+		hir.HirKind.Convert arg
+			if (t.is_int it.type)
+				ret sum_of s arg
+			ret none
+		hir.HirKind.Local id
+			match (table.at s.cx.locals id).known
+				some known -> ret sum_of s known
+				none -> ret some (Sum id "" (wide.of 0) [])
+		hir.HirKind.Call callee types args
+			length Length "" -1
+			match (d.fn_at s.defs callee).name
+				"len" -> length = length_of s callee args
+				"_count"
+					if types.len > 0
+						length = number_in (table.at types 0)
+				_ -> pass
+			if length.count >= 0
+				ret some (number_of (wide.of length.count) [])
+			if length.list.is_empty
+				ret none
+			ret some (Sum -1 (length.list clone) (wide.of 0) [])
+		hir.HirKind.Math op left right _
+			if op != ast.BinaryOp.Add and op != ast.BinaryOp.Sub
+				ret none
+			match (sum_of s left)
+				some a
+					match (sum_of s right)
+						some b -> ret sum_math op a b
+						none -> ret none
+				none -> ret none
+		_ -> ret none
+
+fn sum_math op(ast.BinaryOp) a(Sum) b(Sum) -> option<Sum>
+	from plus a.from b.from
+	if b.local < 0 and b.list.is_empty
+		more (wide.add a.more b.more) if op == ast.BinaryOp.Add else (wide.sub a.more b.more)
+		ret some (Sum a.local (a.list clone) more from:own)
+	if op == ast.BinaryOp.Add and a.local < 0 and a.list.is_empty
+		ret some (Sum b.local (b.list clone) (wide.add a.more b.more) from:own)
+	ret none
+
+struct Length
+	list(str)
+	count(int)
+
+// `xs.len` and `xs.is_empty` of a list that has a name, or of an array.
+fn length_of s(p.Program) callee(int) args(list<hir.Hir>) -> Length
+	match args.0
+		some arg
+			if (table.at s.defs.modules (d.fn_at s.defs callee).module).isStd
+				type t.deref_type arg.type
+				if (t.is_adt type t.Lang.List)
+					ret Length (path_of arg) -1
+				ret size_of type
+		none -> pass
+	ret Length "" -1
+
+// A variable with the numbers of the fields that lead to the list, "12.0"; empty when it is something else. References
+// and boxes on the way have one owner each, so they are a part of the path like any other.
+fn path_of it(hir.Hir) -> str
+	match it.kind
+		hir.HirKind.Local id -> ret "{id}"
+		hir.HirKind.Field base _ index
+			whole path_of base
+			ret "" if whole.is_empty else "{whole}.{index}"
+		hir.HirKind.Deref base -> ret path_of base
+		hir.HirKind.Ref place _ _ -> ret path_of place
+		hir.HirKind.Copy place -> ret path_of place
+		hir.HirKind.Move place -> ret path_of place
+		_ -> ret ""

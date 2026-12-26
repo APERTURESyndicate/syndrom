@@ -68,6 +68,277 @@ impl buf<u8>
 fn:inline _mem_holds block(buf<u8>) from(int) count(int) -> bool
 	ret from >= 0 and count >= 0 and from <= block.items.len - count
 
+// Many values of one type that come and go: enemies, bullets, the windows on a screen. `add` gives an `Id`, a small
+// number by which the value is found again at once. When the value is gone its `Id` finds nothing, even if another one
+// has taken the place. The values lie side by side, so a loop over them is as fast as one over a list; when one goes,
+// the last one takes its place, and the order changes.
+struct:pub Pool<T>
+	items(list<T>)
+	// The slot of every item.
+	owners(list<u32>)
+	slots(list<_Slot>)
+	// The slot that was given back last.
+	free(u32)
+
+struct:pub:copy Id<T>
+	slot(u32)
+	turn(u32)
+
+// An odd turn stands for a slot in use, and `at` is the place of its item; otherwise it is the next free slot.
+struct _Slot
+	at(u32)
+	turn(u32)
+
+_NO_SLOT:const 4294967295
+_LAST_TURN:const 4294967294
+
+impl<T> Default for Pool<T>
+	fn default -> Pool<T>
+		ret Pool<T> [] [] [] _NO_SLOT
+
+// An `Id` that finds nothing, until a real one takes its place.
+impl<T> Default for Id<T>
+	fn default -> Id<T>
+		ret Id<T> _NO_SLOT 0
+
+impl<T> Display for Id<T>
+	fn fmt self:ref out(str):mut
+		if self.turn == 0
+			out add "#-"
+			ret
+		out add "#{self.slot}.{self.turn / 2}"
+
+impl<T> _Show for Id<T>
+	fn _show self:ref out(str):mut
+		self.fmt out:mut
+
+impl<T:Display> Display for Pool<T>
+	fn fmt self:ref out(str):mut
+		self.items.fmt out:mut
+
+impl<T:_Show> _Show for Pool<T>
+	fn _show self:ref out(str):mut
+		self.items._show out:mut
+
+impl<T> Pool<T>
+	fn:pub len self:ref -> int
+		ret self.items.len
+
+	fn:pub is_empty self:ref -> bool
+		ret self.items.len == 0
+
+	fn:pub add self:mut value(T):own -> Id<T>
+		at _cast<u32, int> self.items.len
+		if self.items.len >= _LAST_TURN
+			_trap "a pool holds no more than {_LAST_TURN} values"
+		self.items add value:own
+		slot self.free
+		if slot == _NO_SLOT
+			slot = _cast<u32, int> self.slots.len
+			self.slots add (_Slot at 1)
+			self.owners add slot
+			ret Id<T> slot 1
+		place _ref_mut (_at self.slots.data (_cast<int, u32> slot))
+		self.free = place.at
+		place.at = at
+		place.turn += 1
+		self.owners add slot
+		ret Id<T> slot place.turn
+
+	// The place among the items, or -1.
+	fn:inline _place self:ref id(Id<T>) -> int
+		slot _cast<int, u32> id.slot
+		if slot >= self.slots.len
+			ret -1
+		known _ref (_at self.slots.data slot)
+		if known.turn != id.turn or id.turn % 2 == 0
+			ret -1
+		ret _cast<int, u32> known.at
+
+	fn:pub:inline has self:ref id(Id<T>) -> bool
+		ret (self._place id) >= 0
+
+	fn:pub:inline get self:ref id(Id<T>) -> option<ref T>:ref<self>
+		at self._place id
+		if at < 0
+			ret none
+		ret some (_ref (_at self.items.data at))
+
+	fn:pub:inline get_mut self:mut id(Id<T>) -> option<mut T>:mut<self>
+		at self._place id
+		if at < 0
+			ret none
+		ret some (_ref_mut (_at self.items.data at))
+
+	fn:pub remove self:mut id(Id<T>) -> option<T>
+		at self._place id
+		if at < 0
+			ret none
+		ret some (self._take at)
+
+	fn _take self:mut at(int) -> T
+		last self.items.len - 1
+		slot _load (_at self.owners.data at)
+		value _load (_at self.items.data at)
+		if at != last
+			_copy_mem (_at self.items.data at) (_at self.items.data last) 1
+			moved _load (_at self.owners.data last)
+			_store (_at self.owners.data at) moved
+			place _ref_mut (_at self.slots.data (_cast<int, u32> moved))
+			place.at = _cast<u32, int> at
+		self.items.len = last
+		self.owners.len = last
+		self._leave slot
+		ret value
+
+	// A slot whose turns have run out is never used again: an old `Id` could find a stranger there.
+	fn _leave self:mut slot(u32)
+		place _ref_mut (_at self.slots.data (_cast<int, u32> slot))
+		if place.turn > _LAST_TURN
+			place.turn = 0
+			ret
+		place.turn += 1
+		place.at = self.free
+		self.free = slot
+
+	// Keeps the values that the function says yes to and lets the others go.
+	fn:pub:cut retain self:mut keep(func<ref T, bool>)
+		at self.items.len - 1
+		while at >= 0
+			if !(keep (_ref (_at self.items.data at)))
+				drop (self._take at)
+			at -= 1
+
+	fn:pub clear self:mut
+		at 0
+		while at < self.owners.len
+			self._leave (_load (_at self.owners.data at))
+			at += 1
+		self.owners.len = 0
+		self.items clear
+
+	fn:pub to_list self:own -> list<T>
+		made(list<T>) []
+		swap self.items:mut made:mut
+		ret made
+
+	fn:inline _iter_len self:ref -> int
+		ret self.items.len
+
+	fn:inline _key_at self:ref at(int) -> Id<T>
+		slot _load (_at self.owners.data at)
+		ret Id<T> slot (_ref (_at self.slots.data (_cast<int, u32> slot))).turn
+
+	fn:inline _iter_at self:ref at(int) -> T:ref<self>
+		ret _ref (_at self.items.data at)
+
+	fn:inline _iter_at_mut self:mut at(int) -> T:mut<self>
+		ret _ref_mut (_at self.items.data at)
+
+// Memory for what lives a short while and goes all at once: what is made for one frame, for one request, for one level.
+// `put` only moves the end of a block, `reset` begins anew and keeps the blocks. The compiler lets nobody hold a
+// reference into the arena over a `reset`.
+struct:pub Arena
+	state(ptr<_ArenaState>)
+
+struct _ArenaState
+	blocks(list<_ArenaBlock>)
+	// The block that is being filled, and how much of it is taken.
+	now(int)
+	taken(int)
+	used(int)
+	// Values that have something of their own to let go.
+	owned(list<_ArenaValue>)
+
+// Counted in words of 16 bytes, so every value lies as it should.
+struct:copy _ArenaBlock
+	data(ptr<_ArenaWord>)
+	size(int)
+
+struct:copy _ArenaWord
+	low(u64)
+	high(u64)
+
+struct _ArenaValue
+	at(ptr<u8>)
+	release(func<ptr<u8>, unit>)
+
+_ARENA_FIRST:const 1024
+_ARENA_MOST:const 65536
+
+impl Default for Arena
+	fn default -> Arena
+		state _alloc<_ArenaState> 1
+		_store state (_ArenaState [] 0 0 0 [])
+		ret Arena state
+
+impl Drop for Arena
+	fn drop self:mut
+		state _load self.state
+		_free self.state 1
+		state:mut._let_go
+		for block in state.blocks
+			_free block.data block.size
+
+impl Arena
+	// The value moves into the arena; what comes back is where it lies.
+	fn:pub:inline put<T:_Owned> self:ref value(T):own -> T:mut<self>
+		state _ref_mut self.state
+		place _ptr_cast<T, _ArenaWord> (state:mut._room ((_size_of<T> + 15) / 16))
+		_store place value:own
+		if _needs_drop<T>
+			state.owned add (_ArenaValue (_ptr_cast<u8, T> place) (fn at(ptr<u8>) => _drop_at (_ptr_cast<T, u8> at)))
+		ret _ref_mut place
+
+	// All the values go, and the memory stays for the next ones.
+	fn:pub reset self:mut
+		state _ref_mut self.state
+		state:mut._let_go
+		state.now = 0
+		state.taken = 0
+		state.used = 0
+
+	// How many bytes the values take.
+	fn:pub used self:ref -> int
+		ret (_ref self.state).used * 16
+
+impl _ArenaState
+	fn:inline _room self:mut words(int) -> ptr<_ArenaWord>
+		if self.now < self.blocks.len
+			block _ref (_at self.blocks.data self.now)
+			if words <= block.size - self.taken
+				place _at block.data self.taken
+				self.taken += words
+				self.used += words
+				ret place
+		ret self._next_room words
+
+	fn:cold _next_room self:mut words(int) -> ptr<_ArenaWord>
+		self.taken = 0
+		if self.blocks.len > 0
+			self.now += 1
+		while self.now < self.blocks.len and (_ref (_at self.blocks.data self.now)).size < words
+			self.now += 1
+		if self.now >= self.blocks.len
+			size _ARENA_FIRST
+			if self.blocks.len > 0
+				size = ((_ref (_at self.blocks.data (self.blocks.len - 1))).size * 2) min _ARENA_MOST
+			size = size max words
+			self.blocks add (_ArenaBlock (_alloc<_ArenaWord> size) size)
+			self.now = self.blocks.len - 1
+		self.taken = words
+		self.used += words
+		ret (_ref (_at self.blocks.data self.now)).data
+
+	// The last one goes first.
+	fn _let_go self:mut
+		at self.owned.len - 1
+		while at >= 0
+			one _ref (_at self.owned.data at)
+			one.release one.at
+			at -= 1
+		self.owned clear
+
 // Raw pointers, for foreign functions and for code that looks after its memory by itself. `alloc`, `free`,
 // `ptr_read` and `ptr_write` need no module.
 fn:pub:unsafe null<T> -> ptr<T>

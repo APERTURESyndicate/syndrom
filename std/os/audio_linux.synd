@@ -1,0 +1,224 @@
+// The sound device of Linux: ALSA, opened by the name `default`. PipeWire and PulseAudio stand behind this name where they
+// are in use, and they move the sound to another device by themselves.
+extern "c" "libasound"
+	fn snd_lib_error_set_handler hear(ptr<u8>) -> i32
+	fn snd_strerror code(i32) -> ptr<u8>
+	fn snd_pcm_open to(ptr<ptr<u8>>) name(ptr<u8>) direction(i32) mode(i32) -> i32
+	fn snd_pcm_close device(ptr<u8>) -> i32
+	fn snd_pcm_set_params device(ptr<u8>) format(i32) access(i32) channels(u32) rate(u32) isFitted(i32) latency(u32) -> i32
+	fn snd_pcm_get_params device(ptr<u8>) room(ptr<int>) part(ptr<int>) -> i32
+	fn snd_pcm_state device(ptr<u8>) -> i32
+	fn snd_pcm_start device(ptr<u8>) -> i32
+	fn snd_pcm_drop device(ptr<u8>) -> i32
+	fn snd_pcm_prepare device(ptr<u8>) -> i32
+	fn snd_pcm_wait device(ptr<u8>) ms(i32) -> i32
+	fn snd_pcm_avail_update device(ptr<u8>) -> int
+	fn snd_pcm_writei device(ptr<u8>) from(ptr<f32>) frames(int) -> int
+	fn snd_pcm_recover device(ptr<u8>) code(i32) isQuiet(i32) -> i32
+
+extern "c" "libc"
+	fn eventfd first(u32) flags(i32) -> i32
+	fn read file(i32) to(ptr<u8>) size(int) -> int
+	fn write file(i32) from(ptr<u8>) size(int) -> int
+	fn pread file(i32) to(ptr<u8>) size(int) at(int) -> int
+	fn setpriority kind(i32) who(i32) value(i32) -> i32
+
+extern "c" "libdl"
+	fn dlsym library(ptr<u8>) name(ptr<u8>) -> ptr<u8>
+
+_OS_LIBASOUND:const "libasound.so.2"
+
+// ---- Files and events ----
+
+// Reads at a place of the file, whatever others read from the same handle.
+fn:safe _os_audio_read file(ptr<u8>) to(ptr<u8>) at(int) size(int) -> int
+	number _os_number file
+	done 0
+	while done < size
+		got pread number (_at to done) (size - done) (at + done)
+		if got == 0
+			break
+		if got > 0
+			done += got
+			next
+		code _os_code
+		if !(_os_may_repeat number false)
+			fail _os_error "reading" code
+	ret done
+
+// A counter of the system: whoever waits takes all of it, however many times it was rung.
+fn _os_audio_bell -> ptr<u8>
+	made eventfd 0 0x80800
+	if made < 0
+		_trap "out of memory"
+	ret _os_file made
+
+fn _os_audio_ring bell(ptr<u8>)
+	one(array<int, 1>) [1]
+	write (_os_number bell) (_ptr_cast<u8, int> one._first) 8
+
+// Below zero - for as long as it takes. False when the time has run out.
+fn _os_audio_wait bell(ptr<u8>) ms(int) -> bool
+	number _os_number bell
+	until _sat_add _os_now ((ms max 0) * 1000000)
+	loop
+		taken(array<int, 1>)
+		if (read number (_ptr_cast<u8, int> taken._first) 8) == 8
+			ret true
+		left -1
+		if ms >= 0
+			left = (until - _os_now + 999999) / 1000000
+			if left <= 0
+				ret false
+		_os_poll number false left
+
+fn _os_audio_enter
+	pass
+
+// Only those who are allowed to hurry can; for the rest nothing changes.
+fn _os_audio_hurry
+	setpriority 0 0 (-11)
+
+// ---- The device ----
+
+// ENODEV: there is nothing of the kind.
+_OS_AUDIO_ABSENT(i32):const -19
+// The library is not there; ALSA has no such code.
+_OS_AUDIO_LOST(i32):const -1000000
+
+fn _os_audio_error code(i32) -> Error
+	if code == _OS_AUDIO_LOST
+		ret Error.IO "sound needs the ALSA library: {_OS_LIBASOUND}"
+	// No such name, no such address: a computer without a card says so too.
+	if code == _OS_AUDIO_ABSENT or code == -2 or code == -6
+		ret Error.IO "there is no sound output device"
+	if code == -16
+		ret Error.IO "the sound output device is taken by another program"
+	ret Error.IO "could not open sound output: {_os_text (snd_strerror code)}"
+
+// The name `default` is the current device, whichever one that is now.
+fn _os_audio_default_mark -> int
+	ret 1
+
+_OS_AUDIO_RATE:const 48000
+
+struct:racy _os_audio_Device
+	client(ptr<u8>)
+	// What is mixed waits here on its way to the device.
+	data(ptr<f32>)
+	rate(int)
+	// Frames of its buffer.
+	room(int)
+	mark(int)
+	// When the last part was given to it, and how long that part lasts, in nanoseconds.
+	last(int)
+	lasts(int)
+
+fn _os_audio_nothing -> _os_audio_Device
+	ret _os_audio_Device (_null<u8>) (_null<f32>) 0 0 0 0 0
+
+impl _os_audio_Device
+	fn:inline _is_open self:ref -> bool
+		ret !(_is_null self.client)
+
+	fn _close self:mut
+		if self._is_open
+			snd_pcm_drop self.client
+			snd_pcm_close self.client
+			self.client = _null<u8>
+		if !(_is_null self.data)
+			_free self.data (self.room * 2)
+			self.data = _null<f32>
+
+	// Opens the current device for two channels of fractions; ALSA converts what the device cannot play itself.
+	fn _open self:mut _bell(ptr<u8>) ms(int) -> i32
+		if !(_os_has_library _OS_LIBASOUND)
+			ret _OS_AUDIO_LOST
+		// Its own way to tell of a failure is to write to the output of the program. Any function that does nothing with
+		// what it gets is better.
+		calm _os_path "getpid"
+		snd_lib_error_set_handler (dlsym (_null<u8>) calm.items.data)
+		name _os_path "default"
+		// Without waiting for somebody else to let the device go.
+		code snd_pcm_open (_addr self.client) name.items.data 0 1
+		if code < 0
+			self.client = _null<u8>
+			ret code
+		code = snd_pcm_set_params self.client 14 3 2 (_cast<u32, int> _OS_AUDIO_RATE) 1 (_cast<u32, int> (ms * 1000))
+		room(array<int, 1>)
+		part(array<int, 1>)
+		if code >= 0
+			code = snd_pcm_get_params self.client room._first part._first
+		if code < 0
+			self._close
+			ret code
+		self.rate = _OS_AUDIO_RATE
+		self.room = _load room._first
+		self.data = _alloc<f32> (self.room * 2)
+		self.mark = _os_audio_default_mark
+		self.last = 0
+		self.lasts = 0
+		ret 0
+
+	// The device begins by itself once its buffer is full; one that was stopped has to be made ready first.
+	fn _start self:ref -> i32
+		state snd_pcm_state self.client
+		if state == 3
+			ret 0
+		if state == 2
+			if (snd_pcm_avail_update self.client) >= self.room
+				ret 0
+			ret snd_pcm_start self.client
+		ret snd_pcm_prepare self.client
+
+	fn _stop self:ref
+		snd_pcm_drop self.client
+
+	// Until the device wants more; false when it has been silent for too long. The bell is not heard here: the device
+	// wakes the thread many times in a second anyway.
+	fn _wait self:ref _bell(ptr<u8>) ms(int) -> bool
+		if (snd_pcm_wait self.client (_cast<i32, int> ms)) == 0
+			ret false
+		// A device that takes everything at once is no real one, like `null`: the clock says when its time has passed.
+		if (snd_pcm_state self.client) == 3 and (snd_pcm_avail_update self.client) >= self.room
+			left self.last + self.lasts - _os_now
+			if left > 0
+				_os_sleep_for left
+		ret true
+
+	// How many frames the device can take now, or a code below zero.
+	fn _free_room self:ref -> int
+		found snd_pcm_avail_update self.client
+		if found >= 0
+			ret found min self.room
+		// The program was late, or the computer has slept.
+		code snd_pcm_recover self.client (_cast<i32, int> found) 1
+		if code < 0
+			ret _cast<int, i32> code
+		ret (snd_pcm_avail_update self.client) min self.room
+
+	// Where to put so many frames.
+	fn _borrow self:ref _frames(int) -> ptr<f32>
+		ret self.data
+
+	fn _give_back self:mut frames(int) -> i32
+		self.last = _os_now
+		self.lasts = frames * 1000000000 / self.rate
+		done 0
+		tries 0
+		while done < frames
+			got snd_pcm_writei self.client (_at self.data (done * 2)) (frames - done)
+			if got > 0
+				done += got
+				next
+			tries += 1
+			if tries > 3
+				ret -5
+			// EAGAIN: there is no room yet.
+			if got == 0 or got == -11
+				snd_pcm_wait self.client 100
+				next
+			code snd_pcm_recover self.client (_cast<i32, int> got) 1
+			if code < 0
+				ret code
+		ret 0

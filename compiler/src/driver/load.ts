@@ -4,11 +4,12 @@ import { absentFrom, stdFiles, type FileSet } from "../../../std/index.ts";
 import { DiagError, type Diag, type Span } from "../diag.ts";
 import { lexFile } from "../lex/lexer.ts";
 import type { Token } from "../lex/token.ts";
-import { homeOf } from "../habits.ts";
+import { homeOf, readyAdvice } from "../habits.ts";
 import type { Program, UseDecl } from "../parse/ast.ts";
 import { fail } from "../parse/cursor.ts";
 import { parseProgram } from "../parse/parser.ts";
 import { isConstDecl } from "../sema/collect.ts";
+import type { LibraryName } from "../check/library.ts";
 import type { Locales, Module } from "../sema/defs.ts";
 import { readSource } from "../source.ts";
 import { hostSystem, type System } from "../system.ts";
@@ -20,7 +21,8 @@ const localesFolder = "locales";
 // its own folder.
 // `isHot`: functions `:hot` may be replaced while the program runs. `onFile` hears of every file of the program that is
 // looked for, whether it is there or not: whoever waits for a mistake to be corrected has to know them all.
-export type Site = { root?: string; packages?: Packages; system?: System; isHot?: boolean; onFile?: (file: string) => void };
+// `lib`: a library for programs in other languages is built.
+export type Site = { root?: string; packages?: Packages; system?: System; isHot?: boolean; lib?: LibraryName; onFile?: (file: string) => void; opened?: ReadonlyMap<string, string> };
 // `entry` is what `use pkg/name` without a longer path means. `name` is that of the registry, empty for a folder on the
 // disk.
 export type Package = { root: string; entry: string; packages: Packages; name: string };
@@ -28,7 +30,7 @@ export type Packages = Map<string, Package>;
 
 // Reads the entry file and everything it uses. A module comes after the ones it uses, the entry is the last.
 export function loadModules(entry: string, site: Site = {}): Module[] {
-  return new Loader(site.system ?? hostSystem, site.isHot ?? false, site.onFile).load(entry, { root: site.root ?? dirname(entry), packages: site.packages ?? new Map() });
+  return new Loader(site.system ?? hostSystem, site.isHot ?? false, site.lib !== undefined, site.onFile, site.opened).load(entry, { root: site.root ?? dirname(entry), packages: site.packages ?? new Map() });
 }
 
 // `isClosed`: a package of the registry, whose files may name nothing outside its folder.
@@ -43,15 +45,16 @@ function parseText(file: string, source: string, look?: (tokens: Token[]) => voi
   return parseProgram(file, tokens, inspects);
 }
 
-// A page has one thread, and waiting on it would freeze everything. A `mutex` alone waits for nobody there.
-function refuseTasks(tokens: Token[]): void {
+// A page has one thread, and waiting on it would freeze everything; a library has no threads of its own. A `mutex` alone
+// waits for nobody there.
+function refuseTasks(tokens: Token[], where: string): void {
   tokens.forEach((token, at) => {
     const next = tokens[at + 1];
     const isWord = token.kind === "kw" && ["task", "await", "select"].includes(token.text);
     const isType = token.kind === "id" && token.text === "chan" && next?.text === "<";
     const isEvery = token.kind === "id" && token.text === "every" && isStart(tokens[at - 1]) && next?.kind === "int";
-    if (isWord || isType || isEvery) fail("E6001", token.span, `${token.text}: tasks do not work in WebAssembly yet`);
-    for (const part of token.parts ?? []) if (part.kind === "expr") refuseTasks(part.tokens);
+    if (isWord || isType || isEvery) fail("E6001", token.span, `${token.text}: tasks do not work in ${where} yet`);
+    for (const part of token.parts ?? []) if (part.kind === "expr") refuseTasks(part.tokens, where);
   });
 }
 
@@ -81,7 +84,10 @@ class Loader {
   constructor(
     private readonly system: System,
     private readonly isHot: boolean,
+    private readonly isLib: boolean,
     private readonly onFile: (file: string) => void = () => {},
+    // Texts that stand in for what is on the disk, by their full paths: `synd fix` tries its edits so.
+    private readonly opened: ReadonlyMap<string, string> = new Map(),
   ) {
     this.files = stdFiles[system.files];
   }
@@ -89,22 +95,28 @@ class Loader {
   load(entry: string, home: Home): Module[] {
     for (const path of Object.keys(this.files)) if (path.startsWith(corePrefix) && !dataFiles.has(path) && !isSystemPart(path)) this.std(path);
     if (this.isHot) for (const part of ["_os_hot", "_hot"]) this.std(corePrefix + part);
+    if (this.isLib) this.std(`${corePrefix}_lib`);
     const file = entry.replaceAll("\\", "/");
     this.known.set(keyOf(entry), "busy");
     this.onFile(entry);
-    const source = readSource(entry);
+    const source = this.read(entry);
     const module = this.parse(file.replace(/^.*\//, "").replace(/\.synd$/, ""), file, source, false);
     if (module) this.homes.set(module, home);
+    if (module) module.home = { root: home.root, onFile: this.onFile };
     if (module) module.beside = besideOf(entry, home);
     this.opening.push(entry);
     if (module) this.follow(module);
     if (module) this.addLog(module, source);
     if (this.known.has("std/i18n")) this.addLocales();
     // The block is known without `use std/cli`.
-    if (module?.ast.main.some((stmt) => stmt.kind === "cli")) this.std("std/cli");
+    if (module && [...module.ast.main, ...module.ast.consts].some((stmt) => stmt.kind === "cli")) this.std("std/cli");
     if (this.diags.length > 0) throw new DiagError(this.diags);
     if (module) this.loaded.push(module);
     return this.loaded;
+  }
+
+  private read(file: string): string {
+    return this.opened.get(resolve(file)) ?? readSource(file);
   }
 
   private attempt<T>(run: () => T): T | undefined {
@@ -121,15 +133,16 @@ class Loader {
     return this.attempt(() => {
       const asts = stdAsts[this.system.files];
       const isWasm = this.system.family === "wasm";
-      const ast = (isStd ? asts.get(path) : undefined) ?? parseText(file, source, isWasm && !isStd ? refuseTasks : undefined);
+      const alone = isWasm ? (this.system.title ?? "WebAssembly") : this.isLib ? "a library" : undefined;
+      const ast = (isStd ? asts.get(path) : undefined) ?? parseText(file, source, alone !== undefined && !isStd ? (tokens) => refuseTasks(tokens, alone) : undefined);
       if (isStd) asts.set(path, ast);
       if (isStd) for (const part of this.partsOf(path)) this.std(part);
       if (isStd ? ["std/json", "std/synx", "std/db", "std/net"].includes(path) : dataWords.test(source)) for (const file of dataFiles) this.std(file);
       if (!isStd) for (const [marker, file] of markerModules) if (marker.test(source)) this.std(file);
       if (!isStd && isWasm && /:export\b/.test(source)) this.std(`${corePrefix}_os_export`);
-      const usesTasks = !isWasm && (isStd ? ["std/net", "std/audio", "std/db"].includes(path) : taskWords.test(source));
+      const usesTasks = alone === undefined && (isStd ? taskModules.includes(path) : taskWords.test(source));
       const rows = new Set(isStd ? [] : Array.from(source.matchAll(rowTypes), ([, name = ""]) => name));
-      return { path, file, isStd, ast, scope: new Map(), allowsUnsafe: ast.directives.has("unsafe"), usesTasks, usesExit: !isStd && /\bexit\b/.test(source), usesServer: !isStd && serverWord.test(source) && partWord.test(source), rows };
+      return { path, file, isStd, ast, scope: new Map(), allowsUnsafe: ast.directives.has("unsafe"), usesTasks, usesExit: !isStd && !this.isLib && /\bexit\b/.test(source), usesServer: !isStd && serverWord.test(source) && partWord.test(source), rows };
     });
   }
 
@@ -191,7 +204,7 @@ class Loader {
     expectSameLetters(path, file, home, span);
     const known = this.known.get(keyOf(file));
     if (known) return typeof known === "string" ? undefined : known;
-    const text = this.attempt(() => readSource(file));
+    const text = this.attempt(() => this.read(file));
     if (text === undefined) return undefined;
     const shown = file.replaceAll("\\", "/");
     const tree: Program = { file: shown, directives: new Set(), isScript: false, items: [], main: [], consts: [], inspects: [] };
@@ -210,7 +223,7 @@ class Loader {
       const tags = readdirSync(folder).filter((name) => name.endsWith(".synx")).map((name) => name.replace(/\.synx$/, ""));
       const files = tags.sort().flatMap((tag): Locales["files"] => {
         const file = `${folder}/${tag}.synx`;
-        const text = this.attempt(() => readSource(file));
+        const text = this.attempt(() => this.read(file));
         return text === undefined ? [] : [{ tag, file, text }];
       });
       module.data.locales = { folder, isPackage: this.homes.get(module)?.prefix !== undefined, files };
@@ -234,7 +247,7 @@ class Loader {
     if (!found) {
       const known = [...home.packages.keys()];
       const has = known.length > 0 ? `it has: ${known.join(", ")}` : "there are none";
-      fail("E2001", span, `package \`${name}\` is not in the \`deps\` of project.synx; ${has}`);
+      fail("E2001", span, `package \`${name}\` is not in the \`deps\` of project.synx; ${readyAdvice(name) ?? has}`);
     }
     const isClosed = found.name !== "";
     const inner = { root: found.root, packages: found.packages, prefix: `${isClosed ? found.name : `pkg/${name}`}/`, isClosed };
@@ -257,18 +270,19 @@ class Loader {
     if (known) return known === "broken" ? undefined : known;
     this.known.set(key, "busy");
     const shown = file.replaceAll("\\", "/");
-    const source = this.attempt(() => readSource(file));
+    const source = this.attempt(() => this.read(file));
     const name = `${home.prefix ?? ""}${relative(home.root, file).replaceAll("\\", "/").replace(/\.synd$/, "")}`;
     const module = source === undefined ? undefined : this.parse(name, shown, source, false);
     // Its mistakes are named once, for the first who uses it.
     if (!module) this.known.set(key, "broken");
     if (!module) return undefined;
     this.homes.set(module, home);
+    module.home = { root: home.root, onFile: this.onFile };
     module.beside = besideOf(file, home);
     if (module.ast.mainSpan) this.attempt(() => fail("E1101", module.ast.mainSpan ?? span, "`main` is only allowed in the main file"));
     // The statements of a script that another file uses would never run, and nobody would learn of it.
-    const idle = module.ast.isScript ? module.ast.main.find((stmt) => !isConstDecl(stmt)) : undefined;
-    if (idle) this.attempt(() => fail("E1101", idle.span, "code outside of functions only runs in the main file: move it into a function"));
+    const idle = module.ast.isScript ? module.ast.main.find((stmt) => !isConstDecl(stmt))?.span : module.ast.loose;
+    if (idle) this.attempt(() => fail("E1101", idle, "code outside of functions only runs in the main file: move it into a function"));
     this.opening.push(file);
     this.follow(module);
     this.opening.pop();
@@ -285,11 +299,13 @@ class Loader {
       const all = Object.keys(this.files).filter((name) => !name.startsWith(corePrefix) && !name.startsWith("std/_"));
       const isPlanned = plannedModules.has(plain);
       if (isPlanned) fail("E6001", span, `the module ${plain} is planned but not implemented yet; there are: ${all.join(", ")}`);
-      const home = homeOf(plain.slice("std/".length));
+      const name = plain.slice("std/".length);
+      const home = readyAdvice(name) ?? homeOf(name);
       fail("E2001", span, `the standard library has no ${plain}${home ? `: ${home}` : `; there are: ${all.join(", ")}`}`);
     }
     const lacks = this.partsOf(plain).some((part) => this.files[part] === undefined);
-    if (lacks || absentFrom[this.system.files].includes(plain)) fail("E6001", span, `the module ${plain} does not work on ${this.system.name} yet`);
+    if (lacks || absentFrom[this.system.files].includes(plain)) fail("E6001", span, `the module ${plain} does not work ${this.system.title ? `in ${this.system.title}` : `on ${this.system.name} yet`}`);
+    if (this.isLib && !isInside && taskModules.includes(plain)) fail("E6001", span, `the module ${plain} needs tasks, and they do not work in a library yet`);
     return this.std(plain);
   }
 
@@ -305,11 +321,11 @@ class Loader {
 
 // The part of the core that knows JSON and SYNX: it is big, and most programs do without it.
 const dataFiles = new Set(
-  "_os_fs _os_io data _pattern _synx _synx_active _synx_write _deflate _synxb _synxl synx _derive _synx_static".split(" ").map((name) => corePrefix + name),
+  "_os_fs _os_io data _pattern _synx _synx_active _synx_write _deflate _synxb _synxl synx _decimal _derive _synx_static".split(" ").map((name) => corePrefix + name),
 );
 // The calls to the system that one module needs are read together with it.
 const isSystemPart = (path: string): boolean =>
-  /^std\/core\/(_http$|_hot$|_net$|_sha$|_aes$|_mix$|_vorbis$|_wav$|_sqlite$|_tries$|_ui_|_wasm(?:_run)?$|_os_(?!time$|task$|port$|profile$))/.test(path);
+  /^std\/core\/(_http$|_hot$|_lib$|_net$|_sha$|_aes$|_mix$|_vorbis$|_wav$|_gpu_window$|_sqlite$|_tries$|_bench$|_ui_|_wasm(?:_run)?$|_os_(?!time$|task$|port$|profile$))/.test(path);
 export const moreParts: Record<string, string[]> = {
   "std/fs": ["_os_watch"],
   "std/net": ["_net", "_os_tls", "_http"],
@@ -320,19 +336,21 @@ export const moreParts: Record<string, string[]> = {
   "std/crypto": ["_sha", "_aes"],
   "std/zip": ["_os_fs", "_os_plugin"],
   "std/audio": ["_os_fs", "_mix", "_vorbis", "_wav"],
-  "std/gpu": ["_os_window", "_os_image", "_os_glyphs"],
+  "std/gpu": ["_gpu_window", "_os_window", "_os_wic", "_os_glyphs"],
   "std/plugin": ["_os_fs", "_os_io", "_wasm", "_wasm_run"],
   "std/ui": ["_ui_tree", "_ui_tags", "_ui_hook", "_ui_layout", "_ui_edit", "_ui_hear", "_ui_text", "_ui_paint"],
 };
-const dataWords = /json|synx|:debug|:export\b/i;
+const dataWords = /json|synx|:export\b/i;
 // The structures that a program reads rows of a database into.
 const rowTypes = /\b(?:query|one)<(?:\w+\.)*(\w+)>/g;
-// `num_re:regex raw "…"`, `q:sql "…"` `format_float ms 3` and `{ms:.3}` work without `use`.
-const markerModules: [RegExp, string][] = [[/:regex\b/, "std/regex"], [/:sql\b/, "std/db"], [/\bformat_float\b|:\.\d/, "std/text"], [/^test\b.*\(/m, `${corePrefix}_tries`]];
+// `num_re:regex raw "…"`, `q:sql "…"` `format_float ms 3`, `{ms:.3}` and `x pow 0.5` work without `use`.
+const markerModules: [RegExp, string][] = [[/:regex\b/, "std/regex"], [/:sql\b/, "std/db"], [/\bformat_float\b|:[^\s"{}]*\.\d/, "std/text"], [/\bpow\b/, "std/math"], [/\b(?:to_)?decimal\b/, `${corePrefix}_decimal`], [/^test\b.*\(/m, `${corePrefix}_tries`], [/^bench[ \t]+"/m, `${corePrefix}_bench`]];
 // A line that begins like `server 8080`, and one that begins like a part of it.
 const serverWord = /(?:^|->)[ \t]*server\b/m;
-const partWord = /(?:^|->)[ \t]*(?:route|before)\b/m;
-const taskWords = /\b(task|await|select|every|chan|mutex)\b|\.watch\b/;
+const partWord = /(?:^|->)[ \t]*(?:route|before|static)\b/m;
+// They have tasks of their own.
+const taskModules = ["std/net", "std/audio", "std/db"];
+const taskWords = /\b(task|await|select|every|chan|mutex|map_parallel|each_parallel)\b|\.watch\b/;
 
 const plannedModules = new Set(
   "io fs net math time text regex sync ui gpu audio crypto db i18n proc zip plugin cli log json"

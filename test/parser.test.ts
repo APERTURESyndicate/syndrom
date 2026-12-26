@@ -65,6 +65,17 @@ describe("declarations, lines and assignments", () => {
     expect(main("MAX:const 1000")).toEqual(["decl MAX:const 1000"]);
   });
 
+  test("a list of pairs, several places at once and the shape of a value", () => {
+    expect(main('a(map<str, int>) ["x" -> 1, "y" -> 2]\nb []\na, b.c = b.c, a\nprint "{n:>8}{n:<8,}{n:08}{x:,.2}{s:5}"')).toEqual([
+      "decl a(map<str, int>) [-> 'x' 1 'y' 2]",
+      "line b init=[] call=(b [])",
+      "(tuple a b.c) = (tuple b.c a)",
+      "line print init='{n:>8}{n:<8,}{n:08}{x:,.2}{s:5}' call=(print '{n:>8}{n:<8,}{n:08}{x:,.2}{s:5}')",
+    ]);
+    expect(codes('main\n\ta(map<str, int>) ["x" -> 1, 2]')).toEqual(["E1101"]);
+    expect(codes("main\n\ta, b += 1, 2")).toEqual(["E1101"]);
+  });
+
   test("a line without a type keeps both readings", () => {
     expect(main('a "x"\nb (a)\nf\ncalc 1 2\ntotal (calc 25) + 10')).toEqual([
       "line a init='x' call=(a 'x')",
@@ -286,7 +297,8 @@ describe("top-level declarations", () => {
       "impl<T> Drawable for Button<T> { fn draw self(Self):ref { pass } }",
     ]);
     expect(codes("trait T\n\tx 1")).toEqual(["E1101"]);
-    expect(codes("trait T\n\tfn f\n\t\tpass")).toEqual(["E1101"]);
+    // A function with a body is there for the types that have none of their own.
+    expect(items("trait T\n\tfn f\n\t\tpass")).toEqual(["trait T { fn f { pass } }"]);
     expect(codes("impl A for B\n\tx 1")).toEqual(["E1101"]);
   });
 
@@ -593,7 +605,7 @@ describe("diagnostics", () => {
 
   test("a line with a call with parentheses and commas", () => {
     expect(diagsOf("!script\nadd(1, 2)")[0]?.message).toContain("add a b");
-    expect(diagsOf('!script\nprint("a", 1)')[0]?.message).toContain('print "{a} {b}"');
+    expect(diagsOf('!script\nprint("a", 1)')[0]?.message).toContain("print a b");
   });
 
   test("`else if` is E1101 with `elif`, the chain does not break on it", () => {

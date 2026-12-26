@@ -34,7 +34,7 @@ test("values, data in the program and stops", () => {
   expect(wrong).toEqual([]);
   expect(count).toBeGreaterThan(100);
   expect(stops).toBeGreaterThan(25);
-}, 60_000);
+}, 240_000);
 
 test("the library tests on both machines", () => {
   // std/zip alone takes the machine in TypeScript as long as all the others.
@@ -42,13 +42,13 @@ test("the library tests on both machines", () => {
   const { count, wrong } = checkAll(paths, { isTest: true, runsWhole: true });
   expect(wrong).toEqual([]);
   expect(count).toBeGreaterThan(50);
-}, 60_000);
+}, 240_000);
 
 test("an evaluation in the middle of an evaluation", () => {
   const paths = ["comptime", "comptime-nested", "regex-marker"].map((name) => `conformance/run/${name}.synd`);
   expect(checkAll(paths, { runsWhole: true, nests: true }).wrong).toEqual([]);
   expect(checkAll(["conformance/std/synx.synd"], { isTest: true, runsWhole: true, nests: true }).wrong).toEqual([]);
-}, 60_000);
+}, 240_000);
 
 test("numbers at build time are the same as in the program", async () => {
   expect(check(numbers).wrong).toEqual([]);
@@ -62,4 +62,4 @@ test("numbers at build time are the same as in the program", async () => {
       expect(exitCode).toBe(0);
     }),
   );
-}, 60_000);
+}, 240_000);

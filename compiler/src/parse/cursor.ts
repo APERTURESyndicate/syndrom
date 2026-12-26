@@ -1,6 +1,6 @@
 import { DiagError, type Span } from "../diag.ts";
 import { mostDeep, type Token } from "../lex/token.ts";
-import type { Ident, Marker, TypeArg, TypeExpr } from "./ast.ts";
+import type { Binding, Ident, Marker, TypeArg, TypeExpr } from "./ast.ts";
 
 export function fail(code: string, span: Span, message: string): never {
   throw new DiagError([{ code, span, message }]);
@@ -23,6 +23,9 @@ export const notValue = (word: string): string =>
 export function source(tokens: Token[]): string {
   return tokens.map((token, i) => (i > 0 && token.spaceBefore ? ` ${token.text}` : token.text)).join("");
 }
+
+// The words that write values down and give nothing back.
+export const isShowing = (word: string | undefined): boolean => word === "print" || word === "dbg";
 
 export function joinSpans(from: Span, to: Span): Span {
   // A span cannot cross lines, so an expression continued in brackets keeps the span of its start.
@@ -125,6 +128,35 @@ export class Cursor {
     return { name: token.text, span: token.span };
   }
 
+  // The variables of a loop: `item`, `i, item`, `(name, age)` or `i, (name, age)`.
+  readBindings(shape: string): Binding[] {
+    const first = this.readBinding(shape);
+    const comma = this.takeOp(",");
+    if (comma && first.parts) fail("E1101", first.name.span, "only the item is taken apart, and it goes last: `for at, (name, age) in people`");
+    return comma ? [first, this.readBinding(shape)] : [first];
+  }
+
+  private readBinding(shape: string): Binding {
+    const open = this.takeOp("(");
+    if (!open) {
+      const name = this.readIdent(shape);
+      const [marker, extra] = this.readMarkers();
+      if (extra) fail("E1101", extra.span, "a loop variable has one marker");
+      return { name, ...(marker && { marker }) };
+    }
+    const from = this.pos;
+    const parts: Ident[] = [];
+    do {
+      const token = this.peek();
+      if (token?.kind === "id") parts.push(this.readIdent(shape));
+    } while (this.takeOp(","));
+    const close = this.takeOp(")");
+    if (!close || parts.length < 2) fail("E1101", open.span, "a loop has no parentheses: `for i in 0..10`; they only take a tuple apart: `for (name, age) in people`");
+    const marker = this.peek();
+    if (marker && isOp(marker, ":")) fail("E1101", marker.span, "a marker goes with what the loop walks: `for (name, age) in people:mut`");
+    return { name: { name: source(this.tokens.slice(from - 1, this.pos)), span: joinSpans(open.span, close.span) }, parts };
+  }
+
   // `count - 1 max 0`: a method takes what stands right before it, and that cannot be a number.
   protected rejectAfterNumber(extra: Token): void {
     const before = this.tokens[this.pos - 1];
@@ -147,7 +179,7 @@ export class Cursor {
       fail("E1101", extra.span, `a type goes in parentheses: \`${before.text}(${next.text})\``);
     }
     if (isOp(extra, ":") && next?.kind === "int") {
-      fail("E1101", extra.span, "a width is set by `pad_left` from std/text; the digits after the point are written `{x:.2}`");
+      fail("E1101", extra.span, "how wide a value is written is said in a string: `\"{x:>8}\"`");
     }
     if (isOp(extra, ":") && !next) fail("E1101", extra.span, "no colon goes before a block: a block is indentation");
     if (isOp(extra, ".") && !extra.spaceBefore && next?.kind === "id" && before && !message) {
@@ -157,7 +189,7 @@ export class Cursor {
     const isLiteral = before && (["int", "float", "str"].includes(before.kind) || isOp(before, "]"));
     if (!message && isOp(extra, ".") && before?.kind === "int" && next?.kind !== "id") fail("E1101", extra.span, "a float has digits on both sides of the point: 1.0");
     if (!message && isOp(extra, ".") && isLiteral) fail("E1101", extra.span, 'a value before `.` goes in parentheses: ("abc").len');
-    if (isOp(extra, ",") && this.tokens[0]?.text === "print") fail("E1101", extra.span, '`print` prints one value: print "{a} {b}"');
+    if (isOp(extra, ",") && isShowing(this.tokens[0]?.text)) fail("E1101", extra.span, `values are printed without commas, one after another: \`${this.tokens[0]?.text} a b\``);
     if (isOp(extra, "=")) fail("E1101", extra.span, "`==` checks equality");
     if (isOp(extra, "=>", "->") && !message) fail("E1101", extra.span, "a lambda is written `fn x(int) => x * 2`");
     if (isOp(extra, "!") && !extra.spaceBefore && before?.kind === "id") fail("E1101", extra.span, "`!` is not written after a name");
@@ -246,6 +278,12 @@ export class Cursor {
     }
   }
 
+  // `array<int, W * H>`.
+  protected rejectSizeMath(at: number): void {
+    const sign = this.peek(at);
+    if (isOp(sign, "+", "-", "*", "/", "%")) fail("E1101", sign.span, "a size is one number or one name: name the result, `CELLS:const 4 * 4`, or nest the arrays, `array<array<T, W>, H>`");
+  }
+
   readTypeArgs(advice = ""): TypeArg[] {
     const open = this.skip();
     const args: TypeArg[] = [];
@@ -259,6 +297,7 @@ export class Cursor {
       }
     } while (this.takeOp(","));
     if (!this.takeOp(">")) {
+      this.rejectSizeMath(0);
       const why = this.isConstraint() ? "a bound `<…>` goes on a variable, field or parameter, not inside a type" : `\`<\` is not closed: \`>\` is expected${advice}`;
       fail("E1101", this.peek()?.span ?? open.span, why);
     }

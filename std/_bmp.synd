@@ -1,0 +1,135 @@
+// BMP of 24 and 32 bits for std/image.
+use std/_png
+
+fn _bmp_is data(ptr<u8>) size(int) -> bool
+	ret size >= 2 and (_load data) == 66 and (_load (_at data 1)) == 77
+
+// Which byte of a pixel a mask picks, or -1 for a mask that is not one whole byte.
+fn _bmp_byte mask(int) -> int
+	match mask
+		0xFF -> ret 0
+		0xFF00 -> ret 1
+		0xFF0000 -> ret 2
+		0xFF000000 -> ret 3
+		_ -> ret -1
+
+fn:safe _bmp_read data(ptr<u8>) size(int) most(int) -> _png._ImgRaw
+	if size < 54
+		fail _png._img_wrong "bmp: the file is cut off"
+	start _png._img_le32 data 10
+	head _png._img_le32 data 14
+	if head != 40 and head != 52 and head != 56 and head != 108 and head != 124
+		fail _png._img_wrong "bmp: this kind of header is not supported"
+	width _png._img_le32 data 18
+	height _png._img_le32 data 22
+	// A negative height means that the rows go from the top.
+	isTopDown height >= 0x80000000
+	if isTopDown
+		height = 0x100000000 - height
+	_png._img_size:pass "bmp" width height most
+	bits _png._img_le16 data 28
+	packing _png._img_le32 data 30
+	if bits != 24 and bits != 32
+		fail _png._img_wrong "bmp: only 24 and 32 bits are read, not {bits}"
+	if packing != 0 and !(packing == 3 and bits == 32)
+		fail _png._img_wrong "bmp: packed pictures are not supported"
+	red 2
+	green 1
+	blue 0
+	alpha -1
+	if packing == 3
+		if size < 70
+			fail _png._img_wrong "bmp: the file is cut off"
+		red = _bmp_byte (_png._img_le32 data 54)
+		green = _bmp_byte (_png._img_le32 data 58)
+		blue = _bmp_byte (_png._img_le32 data 62)
+		if head >= 56 and (_png._img_le32 data 66) != 0
+			alpha = _bmp_byte (_png._img_le32 data 66)
+			if alpha < 0
+				fail _png._img_wrong "bmp: these color masks are not supported"
+		if red < 0 or green < 0 or blue < 0
+			fail _png._img_wrong "bmp: these color masks are not supported"
+	step bits / 8
+	rowSize (width * step + 3) / 4 * 4
+	if start < 14 + head or start > size or rowSize * (height - 1) + width * step > size - start
+		fail _png._img_wrong "bmp: the file is cut off"
+	pixels _png._img_room (width * height * 4)
+	y 0
+	while y < height
+		line height - 1 - y
+		if isTopDown
+			line = y
+		from _at data (start + line * rowSize)
+		to _at pixels.items.data (y * width * 4)
+		x 0
+		while x < width
+			pixel _at from (x * step)
+			opacity 255
+			if alpha >= 0
+				opacity = _png._img_byte pixel alpha
+			_png._img_put4 (_at to (x * 4)) (_png._img_byte pixel red) (_png._img_byte pixel green) (_png._img_byte pixel blue) opacity
+			x += 1
+		y += 1
+	ret _png._ImgRaw width height pixels
+
+fn _bmp_put out(list<u8>):mut value(int) count(int)
+	at 0
+	while at < count
+		out._push (_cast<u8, int> (_and (_shr value (at * 8)) 255))
+		at += 1
+
+// 24 bits when every pixel is opaque, otherwise 32 bits with a mask for the opacity.
+fn _bmp_write width(int) height(int) pixels(ptr<u8>) -> list<u8>
+	isOpaque true
+	at 3
+	while isOpaque and at < width * height * 4
+		isOpaque = (_load (_at pixels at)) == 255
+		at += 4
+	step 4
+	head 108
+	if isOpaque
+		step = 3
+		head = 40
+	rowSize (width * step + 3) / 4 * 4
+	out _list_new<u8> (14 + head + rowSize * height)
+	_bmp_put out:mut 0x4D42 2
+	_bmp_put out:mut (14 + head + rowSize * height) 4
+	_bmp_put out:mut 0 4
+	_bmp_put out:mut (14 + head) 4
+	_bmp_put out:mut head 4
+	_bmp_put out:mut width 4
+	_bmp_put out:mut height 4
+	_bmp_put out:mut 1 2
+	_bmp_put out:mut (step * 8) 2
+	packing 0
+	if !isOpaque
+		packing = 3
+	_bmp_put out:mut packing 4
+	_bmp_put out:mut (rowSize * height) 4
+	// 72 dots per inch, no palette.
+	_bmp_put out:mut 2835 4
+	_bmp_put out:mut 2835 4
+	_bmp_put out:mut 0 8
+	if !isOpaque
+		_bmp_put out:mut 0x00FF0000 4
+		_bmp_put out:mut 0x0000FF00 4
+		_bmp_put out:mut 0x000000FF 4
+		_bmp_put out:mut 0xFF000000 4
+		// The colors are sRGB; the rest of the header says nothing.
+		_bmp_put out:mut 0x73524742 4
+		_bmp_put out:mut 0 48
+	y height - 1
+	while y >= 0
+		x 0
+		while x < width
+			pixel _at pixels ((y * width + x) * 4)
+			out._push (_load (_at pixel 2))
+			out._push (_load (_at pixel 1))
+			out._push (_load pixel)
+			if !isOpaque
+				out._push (_load (_at pixel 3))
+			x += 1
+		pad rowSize - width * step
+		_bmp_put out:mut 0 pad
+		y -= 1
+	ret out

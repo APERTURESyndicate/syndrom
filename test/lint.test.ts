@@ -114,7 +114,7 @@ describe.concurrent("the lint and doc commands", () => {
     "lint of a project: a module that nothing is taken from, and code 1",
     async () => {
       const run = await synd("lint");
-      expect(run.stderr.split("\n").map((line) => line.replace(/^(\S+):\d+: .*\[(W\d+)\].*/, "$1 $2"))).toEqual(["src/main.synd:1 W8001", "src/shape.synd:16 W8001", ""]);
+      expect(run.stderr.split("\n").filter((line) => !/^ +\d* \|/.test(line)).map((line) => line.replace(/^(\S+):\d+: .*\[(W\d+)\].*/, "$1 $2"))).toEqual(["src/main.synd:1 W8001", "src/shape.synd:16 W8001", ""]);
       expect(run.exit).toBe(1);
       expect(await synd("lint", "src/nothing.synd")).toMatchObject({ exit: 1, stderr: "synd: there is no file src/nothing.synd\n" });
     },

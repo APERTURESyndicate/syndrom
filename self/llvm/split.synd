@@ -18,6 +18,8 @@ enum:copy Kind
 	Function
 	Data
 	Declaration
+	// What a debugger is told, see debug.synd.
+	Node
 
 // The text from one byte of the program up to another, without the end of its last line.
 struct Item
@@ -41,6 +43,7 @@ struct Part
 	copies(list<int>)
 	data(list<int>)
 	foreign(list<int>)
+	nodes(list<int>)
 
 struct:pub Plan
 	isRelease(bool)
@@ -50,6 +53,8 @@ struct:pub Plan
 	// Lines that every part has, and pieces of assembler, which the first one gets.
 	common(str)
 	assembler(str)
+	// The numbers of the nodes that the lines in every part name.
+	roots(list<int>)
 	parts(list<Part>)
 
 // ---- Reading ----
@@ -92,6 +97,18 @@ fn name_end text(str) from(int) -> int
 		ret from
 	ret at
 
+// The number of a node has ten digits.
+NODE_BYTES:const 11
+
+fn is_node text(str) at(int) -> bool
+	if (text byte at) != (some 33)
+		ret false
+	for step in 1..(NODE_BYTES - 1)
+		byte text byte (at + step) or 0
+		if byte < 48 or byte > 57
+			ret false
+	ret true
+
 fn number_of plan(Plan):mut name(str):own -> int
 	match plan.numbers.(name)
 		some known -> ret known
@@ -103,6 +120,8 @@ fn number_of plan(Plan):mut name(str):own -> int
 
 // The name at the beginning of a line that defines or declares something.
 fn first_name text(str) from(int) -> str
+	if (is_node text from)
+		ret text cut from (from + NODE_BYTES) or ""
 	at from
 	while at < text.bytes
 		if (text byte at) == (some 64)
@@ -130,9 +149,15 @@ fn read_item plan(Plan):mut text(str) kind(Kind) home(str) from(int) -> int
 					uses add used
 				at = end
 				next
+		elif byte == 33 and (is_node text at)
+			used number_of plan:mut (text cut at (at + NODE_BYTES) or "")
+			if !(uses has used)
+				uses add used
+			at += NODE_BYTES
+			next
 		// A text between quotes may have an `@` in it.
-		elif byte == 99 and (text byte (at + 1)) == (some 34)
-			end quote_end text (at + 1)
+		elif byte == 34
+			end quote_end text at
 			if end > 0
 				at = end
 				next
@@ -174,6 +199,7 @@ fn is_copied text(str) item(Item) lines(int) isRelease(bool) -> bool
 				ret false
 			line text cut item.from item.to or ""
 			ret line starts "{item.name} = private " and line has " constant "
+		Kind.Node -> ret true
 		_ -> ret false
 
 fn read_all plan(Plan):mut text(str)
@@ -193,6 +219,8 @@ fn read_all plan(Plan):mut text(str)
 			if (is_at text after " = external ") or (is_at text after " = extern_weak ")
 				kind = Kind.Declaration
 			at = read_item plan:mut text kind "" at
+		elif (is_node text at)
+			at = read_item plan:mut text Kind.Node "" at
 		else
 			end line_end text at
 			line text cut at end or ""
@@ -204,6 +232,10 @@ fn read_all plan(Plan):mut text(str)
 			elif !line.is_empty and !(line starts ";")
 				plan.common add line
 				plan.common add "\n"
+				if line starts "!"
+					for one in at..(end - NODE_BYTES)
+						if (is_node text one)
+							plan.roots add (number_of plan:mut (text cut one (one + NODE_BYTES) or ""))
 			at = end
 		at += 1
 
@@ -240,7 +272,7 @@ fn share plan(Plan):mut size(int)
 					isEnough = filled * 4 >= size * 3
 			none -> pass
 		if isEnough
-			plan.parts add (Part own:own [] [] [])
+			plan.parts add (Part own:own [] [] [] [])
 			own = []
 			filled = 0
 
@@ -262,12 +294,14 @@ fn gather plan(Plan):mut number(int) places(list<int>) seen(list<int>):mut
 	data(list<int>) []
 	copies(list<int>) []
 	foreign(list<int>) []
+	nodes plan.roots clone
 	if number == 0
 		// Variables and large constants are in the first part.
 		for at, item:ref in plan.items
 			if item.kind == Kind.Data and !item.isCopied
 				data add at
 	open add (data clone)
+	open add (nodes clone)
 	for at in open
 		table.put seen:mut at number
 	next_ 0
@@ -286,6 +320,9 @@ fn gather plan(Plan):mut number(int) places(list<int>) seen(list<int>):mut
 				if item.kind == Kind.Data
 					data add used
 					next
+				if item.kind == Kind.Node
+					nodes add used
+					next
 			item.isShared = true
 			if item.isCopied
 				copies add used
@@ -294,17 +331,19 @@ fn gather plan(Plan):mut number(int) places(list<int>) seen(list<int>):mut
 	copies sort_by fn at(int) => table.at places at
 	data sort_by fn at(int) => table.at places at
 	foreign sort_by fn at(int) => table.at places at
+	nodes sort_by fn at(int) => table.at places at
 	made table.edit plan.parts:mut number
 	made.copies = copies:own
 	made.data = data:own
 	made.foreign = foreign:own
+	made.nodes = nodes:own
 
 // None when the program is small and stays whole.
 fn:pub make_plan text(str) isRelease(bool) size(int) -> option<Plan>
 	if text.bytes * 2 < size * 3
 		ret none
 	numbers(map<str, int>)
-	made Plan isRelease [] numbers "" "" []
+	made Plan isRelease [] numbers "" "" [] []
 	read_all made:mut text
 	share made:mut size
 	places places_of made.items
@@ -335,7 +374,7 @@ fn put out(str):mut text(str) from(int) to(int)
 
 // Without optimizations every name is open: a function does not change because somebody else begins to call it.
 fn put_kept out(str):mut plan(Plan) text(str) item(Item)
-	if item.kind == Kind.Data and item.isCopied
+	if item.kind != Kind.Function and item.isCopied
 		put out:mut text item.from item.to
 		ret unit
 	found linkage_of text item
@@ -355,6 +394,9 @@ fn plain_end text(str) item(Item) -> int
 	end item.head - 2
 	head text cut item.from end or ""
 	match head index_of " section \""
+		some at -> ret item.from + at
+		none -> pass
+	match head index_of " !dbg !"
 		some at -> ret item.from + at
 		none -> ret end
 
@@ -417,5 +459,8 @@ fn:pub text_of plan(Plan) text(str) number(int) -> str
 		out add "\n"
 	for at in part.copies
 		put_copy out:mut text (table.at plan.items at)
+		out add "\n"
+	for at in part.nodes
+		put_kept out:mut plan text (table.at plan.items at)
 		out add "\n"
 	ret out

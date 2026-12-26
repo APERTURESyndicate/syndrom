@@ -1,4 +1,5 @@
 import type { SynxObject, SynxValue } from "@aperturesyndicate/synx-format";
+import { utf8Size } from "../bytes.ts";
 import { DiagError, type Diag, type Span } from "../diag.ts";
 import { readStaticSynx } from "../driver/synx.ts";
 import { fail } from "../parse/cursor.ts";
@@ -176,7 +177,7 @@ function options(branches: Branch[], span: Span): Branch[] {
   const names = branches.map(({ key }) => key);
   const isBool = names.length === 2 && names.includes("true") && names.includes("false");
   if (!isBool && !names.includes("other")) fail("E5001", span, "`select` needs an `other` variant for everything that is not named");
-  const long = names.find((name) => Buffer.byteLength(name) > nameLimit);
+  const long = names.find((name) => utf8Size(name) > nameLimit);
   if (long !== undefined || names.length > nameLimit) fail("E7001", span, `\`select\` has at most ${nameLimit} variants, and the name of each is at most ${nameLimit} bytes long`);
   const last = branches.filter(({ key }) => key === "other").map(({ body }) => ({ key: "*", body }));
   return [...branches.filter(({ key }) => key !== "other").map(({ key, body }) => ({ key: `'${key}`, body })), ...last];

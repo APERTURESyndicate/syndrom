@@ -1,0 +1,733 @@
+// Discord bots over the gateway, version 10, and the HTTP API beside it.
+//
+// The token goes in a header only. The token of one interaction stands in an address, so it is cut out of error texts.
+use std/net
+use std/json
+use std/io
+use std/fs
+use std/crypto
+use std/time
+
+// The intents say which events the gateway sends.
+GUILDS:const:pub 1
+GUILD_MESSAGES:const:pub 512
+DIRECT_MESSAGES:const:pub 4096
+// Privileged: it has to be turned on for the bot on the page of the application too.
+MESSAGE_CONTENT:const:pub 32768
+
+// Closing codes after which connecting again cannot help.
+_REFUSED:const [4004, 4010, 4011, 4012, 4013, 4014]
+
+struct:pub User
+	// Numbers of Discord are longer than what every JSON reader keeps, so they are texts.
+	id(str):pub
+	username(str):pub
+	is_bot(bool):pub
+
+// A value that a slash command asks for.
+struct:pub Param
+	name(str):pub
+	description(str):pub
+	// 3 is a text, 4 a whole number.
+	kind(int):pub
+	required(bool):pub
+
+fn:pub text_param name(str):ref description(str):ref required(bool) true -> Param
+	ret Param (name clone) (description clone) 3 required
+
+fn:pub int_param name(str):ref description(str):ref required(bool) true -> Param
+	ret Param (name clone) (description clone) 4 required
+
+struct Api
+	base(str)
+	token(str):secret
+	root(str)
+	web(net.Client)
+	isStopping(atomic<int>)
+
+struct:pub Message
+	id(str):pub
+	channel_id(str):pub
+	// Empty in a private message.
+	guild_id(str):pub
+	// Empty for everybody else's messages when the intent `MESSAGE_CONTENT` is not on.
+	content(str):pub
+	author(User):pub
+	api(shared<Api>)
+
+// A slash command that somebody has used.
+struct:pub Slash
+	name(str):pub
+	id(str):pub
+	token(str):pub:secret
+	application_id(str):pub
+	channel_id(str):pub
+	guild_id(str):pub
+	user(User):pub
+	options(JsonValue)
+	api(shared<Api>)
+
+struct Command
+	name(str)
+	description(str)
+	params(list<Param>)
+	run(func<Slash, result<unit, Error>>)
+
+struct:pub Bot
+	token(str):pub:secret
+	// Other addresses are for tests and proxies.
+	base(str):pub "https://discord.com/api/v10"
+	gateway(str):pub "wss://gateway.discord.gg"
+	// The only certificate to trust, as a PEM text; empty for those of the system.
+	root(str):pub ""
+	intents(int):pub 37377
+	// Slash commands of one server appear at once; those for everywhere may take an hour.
+	guild_id(str):pub ""
+	commands(list<Command>) []
+	messages(list<func<Message, result<unit, Error>>>) []
+	link_(option<shared<Api>>) none
+
+// What it takes to go on with a session after the connection broke.
+struct Session
+	id(str) ""
+	url(str) ""
+
+impl Bot
+	// Every message that a person writes where the bot can read it.
+	fn:pub on_message self:mut run(func<Message, result<unit, Error>>):own
+		self.messages add run:own
+
+	// `on_slash "ping" "Answers pong" ping`. The commands of the bot are registered when it connects and replace what was
+	// registered before.
+	fn:pub on_slash self:mut name(str):ref description(str):ref run(func<Slash, result<unit, Error>>):own params(list<Param>):own []
+		self.commands add (Command (name clone) (description clone) params:own run:own)
+
+	fn:safe link self:mut -> shared<Api>
+		match self.link_
+			some api -> ret api clone
+			none -> pass
+		options net.RequestOptions.default
+		options.root = self.root clone
+		options.headers set "authorization" "Bot {self.token}"
+		options.headers set "user-agent" "DiscordBot (https://github.com/APERTURESyndicate/syndrom, 1.0.0)"
+		api shared.new (Api (self.base clone) (self.token clone) (self.root clone) (net.Client.new options:own) (atomic<int>.new 0))
+		self.link_ = some (api clone)
+		ret api
+
+	// Writes to a channel outside of the handlers; gives the number of the new message.
+	fn:pub:safe send self:mut channel_id(str):ref content(str):ref -> str
+		api self.link:pass
+		ret post_message:pass:safe api channel_id content ""
+
+	fn:pub:safe send_file self:mut channel_id(str):ref path(str):ref content(str):ref "" -> str
+		api self.link:pass
+		ret post_file:pass:safe api channel_id path content
+
+	// Asks `run` to close the connection and return.
+	fn:pub:safe stop self:mut
+		api self.link:pass
+		api.isStopping.store 1
+
+	// Connects and stays until `stop`. A lost connection is resumed or opened anew; a refusal of the token or of the
+	// intents is an error.
+	fn:pub:safe run self:mut
+		_ self.link:pass
+		events chan<str> 1000
+		worker task self._work events
+		session Session
+		seq:atomic 0
+		outcome(result<unit, Error>) self._stay:safe session:mut seq events
+		events close
+		await worker or unit
+		match outcome:own
+			ok _ -> pass
+			err why -> fail why
+
+	fn:safe _stay self:ref session(Session):mut seq(atomic<int>):ref events(chan<str>):ref
+		api self._api:pass
+		waitSec 1
+		while api.isStopping.load == 0
+			match self._connect:safe session:mut seq events
+				ok isHealthy
+					if isHealthy
+						waitSec = 1
+						next
+				err why
+					if why.code == "refused"
+						fail why
+					log.warn "discord: {why.message}; again in {waitSec} s"
+			if api.isStopping.load != 0
+				break
+			sleep (waitSec * 1000)
+			waitSec = (waitSec * 2) min 60
+
+	fn:safe _api self:ref -> shared<Api>
+		match self.link_
+			some api -> ret api clone
+			none -> fail Error.Custom "discord: the bot is not connected"
+
+	// One connection from hello to its end. True when the next one may be opened at once.
+	fn:safe _connect self:ref session(Session):mut seq(atomic<int>):ref events(chan<str>):ref -> bool
+		api self._api:pass
+		options net.RequestOptions.default
+		options.root = self.root clone
+		where self.gateway clone
+		if !session.url.is_empty
+			where = session.url clone
+		sock net.ws_connect:pass "{where trim_end "/"}/?v=10&encoding=json" options
+		first sock.recv:pass or ""
+		hello json.parse:pass first
+		every int_at hello "d.heartbeat_interval"
+		if (int_at hello "op") != 10 or every <= 0
+			sock.close 4000
+			fail Error.Decode "discord: the gateway did not say hello"
+		isAcked:atomic 1
+		_beat task heartbeat sock every seq isAcked api
+		if session.id.is_empty
+			sock.send:pass (self._identify)
+		else
+			sock.send:pass (resume self.token session.id seq.load)
+		isReady false
+		isAsked false
+		loop
+			got(result<option<str>, Error>) sock.recv:safe
+			text(str) ""
+			match got:own
+				ok some_text
+					match some_text:own
+						some found -> text = found:own
+						none -> break
+				err _ -> break
+			event json.parse:safe text or JsonValue.Null
+			match int_at event "op"
+				0
+					number int_at event "s"
+					if number > 0
+						seq.store number
+					kind text_at event "t"
+					if kind == "READY"
+						session.id = text_at event "d.session_id"
+						session.url = text_at event "d.resume_gateway_url"
+					if kind == "READY" or kind == "RESUMED"
+						isReady = true
+					events send:pass text:own
+				1 -> sock.send:safe (beat_of seq.load) or unit
+				7
+					isAsked = true
+					break
+				9
+					if !(bool_at event "d")
+						session.id = ""
+						session.url = ""
+						seq.store 0
+					// Discord asks to wait a moment before the next identify.
+					sleep 1000
+					isAsked = true
+					break
+				11 -> isAcked.store 1
+				_ -> pass
+		if api.isStopping.load != 0
+			sock.close
+			ret true
+		// Closing with 1000 or 1001 would end the session, and there would be nothing to resume.
+		sock.close 4000
+		code sock.close_code
+		if _REFUSED has code
+			fail Error "refused" "discord: the gateway refused the bot with code {code} ({refusal code})"
+		if code == 4007 or code == 4009
+			session.id = ""
+			session.url = ""
+			seq.store 0
+		if isReady or isAsked
+			ret true
+		fail Error.IO "discord: the connection closed with code {code}"
+
+	fn _identify self:ref -> str
+		properties object
+		properties.set "os" (value "syndrom")
+		properties.set "browser" (value "syndrom")
+		properties.set "device" (value "syndrom")
+		data object
+		data.set "token" (value self.token)
+		data.set "intents" (JsonValue.Integer self.intents)
+		data.set "properties" properties:own
+		ret frame 2 data:own
+
+	// Handlers run here, one after another, so that a slow one never holds up the heartbeat.
+	fn _work self:ref events(chan<str>):ref
+		isRegistered false
+		for text in events
+			api self._api:safe
+				on_fail _
+					ret
+			if api.isStopping.load != 0
+				break
+			event json.parse:safe text or JsonValue.Null
+			kind text_at event "t"
+			data JsonValue.Null
+			if :found event.get "d"
+				data = found clone
+			if kind == "READY" and !isRegistered and !self.commands.is_empty
+				isRegistered = true
+				self._register:safe (text_at data "application.id")
+					on_fail why
+						isRegistered = false
+						log.warn "discord: the slash commands were not registered: {why}"
+			elif kind == "MESSAGE_CREATE"
+				message Message (text_at data "id") (text_at data "channel_id") (text_at data "guild_id") (text_at data "content") (read_user data "author") (api clone)
+				if !message.author.is_bot
+					for run:ref in self.messages
+						(run) (message clone)
+							on_fail why
+								log.warn "discord: the handler of a message failed: {why}"
+			elif kind == "INTERACTION_CREATE" and (int_at data "type") == 2
+				self._dispatch data api
+
+	fn _dispatch self:ref data(JsonValue):ref api(shared<Api>):ref
+		name text_at data "data.name"
+		// In a server the person is under `member`, in a private chat on their own.
+		user read_user data "member.user"
+		if user.id.is_empty
+			user = read_user data "user"
+		options JsonValue.Array []
+		if :found data.at "data.options"
+			options = found clone
+		slash Slash (name clone) (text_at data "id") (text_at data "token") (text_at data "application_id") (text_at data "channel_id") (text_at data "guild_id") user:own options:own (api clone)
+		for one:ref in self.commands
+			if one.name == name
+				one.run (slash clone)
+					on_fail why
+						log.warn "discord: the handler of /{name} failed: {why}"
+				ret
+
+	fn:safe _register self:ref application(str):ref
+		api self._api:pass
+		list(list<JsonValue>) []
+		for one:ref in self.commands
+			params(list<JsonValue>) []
+			for param:ref in one.params
+				made object
+				made.set "type" (JsonValue.Integer param.kind)
+				made.set "name" (value param.name)
+				made.set "description" (value param.description)
+				made.set "required" (JsonValue.Bool param.required)
+				params add made:own
+			made object
+			made.set "name" (value one.name)
+			made.set "description" (value one.description)
+			made.set "options" (JsonValue.Array params:own)
+			list add made:own
+		path "/applications/{application}/commands"
+		if !self.guild_id.is_empty
+			path = "/applications/{application}/guilds/{self.guild_id}/commands"
+		_ call:pass:safe api "PUT" path (JsonValue.Array list:own)
+
+impl Message
+	// Answers in the channel as a reply to this message; gives the number of the new one.
+	fn:pub:safe reply self:ref content(str):ref -> str
+		ret post_message:pass:safe self.api self.channel_id content self.id
+
+	// Writes into the same channel without quoting.
+	fn:pub:safe send self:ref content(str):ref -> str
+		ret post_message:pass:safe self.api self.channel_id content ""
+
+	fn:pub:safe reply_file self:ref path(str):ref content(str):ref "" -> str
+		ret post_file:pass:safe self.api self.channel_id path content
+
+	fn:pub stop_bot self:ref
+		self.api.isStopping.store 1
+
+impl Slash
+	// The value of an option; empty when the person has left it out.
+	fn:pub option self:ref name(str):ref -> str
+		at 0
+		while :one self.options.get at
+			at += 1
+			if (text_at one "name") == name
+				if :found one.get "value"
+					match found
+						JsonValue.Text text -> ret text clone
+						_ -> ret "{found}"
+		ret ""
+
+	// The answer has to come within three seconds. `private` shows it to this person alone.
+	fn:pub:safe reply self:ref content(str):ref private(bool) false
+		data message_body content
+		if private
+			data.set "flags" (JsonValue.Integer 64)
+		self._respond:pass:safe 4 data:own
+
+	// Says "thinking…" now; `edit_reply` puts the answer there within fifteen minutes.
+	fn:pub:safe defer_reply self:ref
+		self._respond:pass:safe 5 (object)
+
+	fn:pub:safe edit_reply self:ref content(str):ref
+		path "/webhooks/{self.application_id}/{self.token}/messages/@original"
+		match call:safe self.api "PATCH" path (message_body content)
+			ok _ -> pass
+			err why -> fail (hidden why self.token)
+
+	fn:pub:safe reply_file self:ref path(str):ref content(str):ref ""
+		body object
+		body.set "type" (JsonValue.Integer 4)
+		body.set "data" (message_body content)
+		match upload:safe self.api "/interactions/{self.id}/{self.token}/callback" body path
+			ok _ -> pass
+			err why -> fail (hidden why self.token)
+
+	fn:safe _respond self:ref kind(int) data(JsonValue):own
+		body object
+		body.set "type" (JsonValue.Integer kind)
+		body.set "data" data:own
+		match call:safe self.api "POST" "/interactions/{self.id}/{self.token}/callback" body
+			ok _ -> pass
+			err why -> fail (hidden why self.token)
+
+	fn:pub stop_bot self:ref
+		self.api.isStopping.store 1
+
+impl Clone for User
+	fn clone self:ref -> User
+		ret User (self.id clone) (self.username clone) self.is_bot
+
+impl Clone for Message
+	fn clone self:ref -> Message
+		ret Message (self.id clone) (self.channel_id clone) (self.guild_id clone) (self.content clone) (self.author clone) (self.api clone)
+
+impl Clone for Slash
+	fn clone self:ref -> Slash
+		ret Slash (self.name clone) (self.id clone) (self.token clone) (self.application_id clone) (self.channel_id clone) (self.guild_id clone) (self.user clone) (self.options clone) (self.api clone)
+
+// ---- The gateway ----
+
+// Sends the heartbeat. A heartbeat that was not acknowledged means a dead connection; so does `stop` mean the end of it.
+fn heartbeat sock(net.WebSocket):ref everyMs(int) seq(atomic<int>):ref isAcked(atomic<int>):ref api(shared<Api>):ref
+	// The first one comes after a part of the interval, so that bots do not all speak at once.
+	left rand (0..everyMs)
+	loop
+		step (20) min everyMs
+		sleep step
+		if api.isStopping.load != 0
+			sock.close
+			ret
+		left -= step
+		if left > 0
+			next
+		if isAcked.load == 0
+			sock.close 4000 "no acknowledgement of the heartbeat"
+			ret
+		isAcked.store 0
+		sock.send:safe (beat_of seq.load) or unit
+		left = everyMs
+
+fn frame op(int) data(JsonValue):own -> str
+	made object
+	made.set "op" (JsonValue.Integer op)
+	made.set "d" data:own
+	ret json.to_text:safe made or ""
+
+fn beat_of seq(int) -> str
+	ret frame 1 ((JsonValue.Integer seq) if seq > 0 else JsonValue.Null)
+
+fn resume token(str):ref session(str):ref seq(int) -> str
+	data object
+	data.set "token" (value token)
+	data.set "session_id" (value session)
+	data.set "seq" (JsonValue.Integer seq)
+	ret frame 6 data:own
+
+fn refusal code(int) -> str
+	kind match code
+		4004 -> "the token is wrong"
+		4013 -> "there is no such intent"
+		4014 -> "an intent is not turned on for this application"
+		_ -> "sharding or version"
+	ret kind
+
+// ---- Calls ----
+
+fn object -> JsonValue
+	ret JsonValue.Object (fields.new)
+
+fn value text(str):ref -> JsonValue
+	ret JsonValue.Text (text clone)
+
+fn text_at from(JsonValue):ref path(str):ref -> str
+	if :found from.at path
+		if :text found.as_text
+			ret text clone
+	ret ""
+
+fn int_at from(JsonValue):ref path(str):ref -> int
+	if :found from.at path
+		ret found.as_int or 0
+	ret 0
+
+fn bool_at from(JsonValue):ref path(str):ref -> bool
+	if :found from.at path
+		ret found.as_bool or false
+	ret false
+
+fn read_user from(JsonValue):ref path(str):ref -> User
+	ret User (text_at from "{path}.id") (text_at from "{path}.username") (bool_at from "{path}.bot")
+
+// What a message carries. A text of a stranger that is repeated must not wake a whole server with @everyone.
+fn message_body content(str):ref -> JsonValue
+	allowed object
+	allowed.set "parse" (JsonValue.Array [(value "users")])
+	made object
+	made.set "content" (value content)
+	made.set "allowed_mentions" allowed:own
+	ret made
+
+fn hidden why(Error):ref secret(str):ref -> Error
+	message why.message clone
+	if !secret.is_empty
+		message = message replace secret "***"
+	ret Error (why.code clone) message
+
+// Seconds to wait before the request may be sent again, or an error for a refusal; `none` when all is well.
+fn:safe wait_of status(int) body(str):ref -> option<int>
+	if status >= 200 and status < 300
+		ret none
+	parsed json.parse:safe body or JsonValue.Null
+	if status == 429
+		if :found parsed.get "retry_after"
+			// The seconds come with a fraction.
+			seconds found.as_float or 1.0
+			ret some (seconds.ceil.to_int:safe or 1)
+		ret some 1
+	fail Error "{status}" "discord: {status} {text_at parsed "message"}"
+
+fn:safe call api(shared<Api>):ref method(str):ref path(str):ref body(JsonValue):ref -> JsonValue
+	tries 0
+	loop
+		made api.web.request:pass method "{api.base}{path}" body
+		waitSec wait_of:pass made.status made.body
+		match waitSec
+			none -> ret json.parse:safe made.body or JsonValue.Null
+			some seconds
+				tries += 1
+				if tries >= 4 or seconds > 300
+					fail Error "429" "discord: too many requests"
+				sleep (seconds * 1000)
+
+fn form_part out(buf<u8>):mut boundary(str):ref head(str):ref data(buf<u8>):ref
+	out add ("--{boundary}\r\nContent-Disposition: form-data; {head}\r\n\r\n").to_buf
+	out add data
+	out add ("\r\n").to_buf
+
+// A request with a file: the JSON goes as one part of a form and the file as another.
+fn:safe upload api(shared<Api>):ref path(str):ref body(JsonValue):ref file_path(str):ref -> JsonValue
+	file io.open:pass file_path
+	data file.read_all:pass
+	name (((fs.file_name file_path) replace "\"" "_") replace "\r" "_") replace "\n" "_"
+	boundary "synd{crypto.random_hex:pass 16}"
+	form(buf<u8>) []
+	payload json.to_text:pass body
+	form_part form:mut boundary "name=\"payload_json\"\r\nContent-Type: application/json" payload.to_buf
+	form_part form:mut boundary "name=\"files[0]\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream" data
+	form add ("--{boundary}--\r\n").to_buf
+	options net.RequestOptions.default
+	options.root = api.root clone
+	options.timeout = 5_min
+	options.headers set "authorization" "Bot {api.token}"
+	options.headers set "content-type" "multipart/form-data; boundary={boundary}"
+	tries 0
+	loop
+		made net.post:pass "{api.base}{path}" form options
+		waitSec wait_of:pass made.status made.body
+		match waitSec
+			none -> ret json.parse:safe made.body or JsonValue.Null
+			some seconds
+				tries += 1
+				if tries >= 4 or seconds > 300
+					fail Error "429" "discord: too many requests"
+				sleep (seconds * 1000)
+
+fn:safe post_message api(shared<Api>):ref channel(str):ref content(str):ref quoted(str):ref -> str
+	body message_body content
+	if !quoted.is_empty
+		reference object
+		reference.set "message_id" (value quoted)
+		body.set "message_reference" reference:own
+	made call:pass:safe api "POST" "/channels/{channel}/messages" body
+	ret text_at made "id"
+
+fn:safe post_file api(shared<Api>):ref channel(str):ref path(str):ref content(str):ref -> str
+	made upload:pass:safe api "/channels/{channel}/messages" (message_body content) path
+	ret text_at made "id"
+
+// ---- Tests: a gateway and an API of our own on this computer ----
+
+fn:safe wait_for port(int)
+	loop
+		match net.connect:safe "127.0.0.1" port
+			ok _ -> ret
+			err _ -> sleep 10
+
+fn:safe said asks(chan<str>):ref -> str
+	ret asks.recv:pass
+
+fn bot_at port(int) -> Bot
+	ret Bot "secret.token" base: "http://127.0.0.1:{port}" gateway: "ws://127.0.0.1:{port}"
+
+fn:safe hears message(Message)
+	if message.content == "bye"
+		message.stop_bot
+		ret
+	_ message.reply:pass "you said {message.content}"
+
+fn:safe pong slash(Slash)
+	slash.reply:pass "pong {slash.option "word"} {slash.option "count"} {slash.user.username}" private: true
+
+fn gateway_hello every(int) -> str
+	ret "{{\"op\":10,\"d\":{{\"heartbeat_interval\":{every},\"new\":1}}}}"
+
+fn gateway_event kind(str):ref seq(int) data(str):ref -> str
+	ret "{{\"op\":0,\"t\":\"{kind}\",\"s\":{seq},\"d\":{data}}}"
+
+fn ready port(int) -> str
+	ret gateway_event "READY" 1 "{{\"session_id\":\"s1\",\"resume_gateway_url\":\"ws://127.0.0.1:{port}\",\"application\":{{\"id\":\"42\"}}}}"
+
+fn written seq(int) content(str):ref isBot(bool) -> str
+	ret gateway_event "MESSAGE_CREATE" seq "{{\"id\":\"m{seq}\",\"channel_id\":\"c1\",\"content\":\"{content}\",\"author\":{{\"id\":\"u1\",\"username\":\"ada\",\"bot\":{isBot}}}}}"
+
+test "identify, heartbeat, messages and slash commands"
+	port 27921
+	asks chan<str> 100
+	beats:atomic 0
+	task
+		server port
+			route ws "/" client
+				client send:pass (gateway_hello 100)
+				on client.message msg
+					if msg has "\"op\":1,"
+						beats += 1
+						client send:pass "{{\"op\":11}}"
+						if beats.load == 3
+							client send:pass (written 4 "bye" false)
+					elif msg has "\"op\":2,"
+						asks send:pass msg.clone
+						client send:pass (ready port)
+						client send:pass (written 2 "I am a bot" true)
+						client send:pass (written 3 "hi" false)
+						client send:pass (gateway_event "INTERACTION_CREATE" 3 "{{\"type\":2,\"id\":\"i1\",\"token\":\"itoken\",\"application_id\":\"42\",\"member\":{{\"user\":{{\"id\":\"u2\",\"username\":\"bo\"}}}},\"data\":{{\"name\":\"ping\",\"options\":[{{\"name\":\"word\",\"value\":\"x\"}},{{\"name\":\"count\",\"value\":2}}]}}}}")
+			route put "/applications/{{app}}/commands" req
+				asks send:pass "PUT {req.params.("app") or "-"} {req.body}"
+				ret "[]"
+			route post "/channels/{{channel}}/messages" req
+				asks send:pass "POST {req.headers get_clone "authorization" or "-"} {req.body}"
+				ret "{{\"id\":\"100\"}}"
+			route post "/interactions/{{id}}/{{token}}/callback" req
+				asks send:pass "CALLBACK {req.params.("token") or "-"} {req.body}"
+				ret 204
+	wait_for:pass port
+	bot bot_at port
+	bot:mut.on_message hears
+	bot:mut.on_slash "ping" "Answers pong" pong [text_param "word" "A word", int_param "count" "How many" false]
+	bot:mut.run:pass
+	identify said:pass asks
+	assert identify has "\"token\":\"secret.token\"" and identify has "\"intents\":37377"
+	all [said:pass asks, said:pass asks, said:pass asks]
+	text all join "\n"
+	assert text has "PUT 42 [{{\"type\"" or text has "PUT 42 [{{\"name\":\"ping\""
+	assert text has "\"required\":false"
+	assert text has "POST Bot secret.token {{\"content\":\"you said hi\""
+	assert text has "\"message_reference\":{{\"message_id\":\"m3\"}}"
+	assert text has "CALLBACK itoken {{\"type\":4,\"data\":{{\"content\":\"pong x 2 bo\""
+	assert text has "\"flags\":64"
+	assert !(text has "I am a bot")
+	assert beats.load >= 3
+
+test "a lost connection is resumed, and a silent one is given up"
+	port 27922
+	asks chan<str> 100
+	connections:atomic 0
+	task
+		server port
+			route ws "/" client
+				connections += 1
+				number connections.load
+				client send:pass (gateway_hello 80)
+				on client.message msg
+					if msg has "\"op\":2,"
+						client send:pass (ready port)
+						// Ask the bot to come again.
+						client send:pass "{{\"op\":7}}"
+					elif msg has "\"op\":6,"
+						asks send:pass msg.clone
+						client send:pass (gateway_event "RESUMED" 2 "{{}}")
+						// Heartbeats of the second connection get no answer.
+						if number == 3
+							client send:pass (written 3 "bye" false)
+	wait_for:pass port
+	bot bot_at port
+	bot:mut.on_message hears
+	bot:mut.run:pass
+	first said:pass asks
+	assert first == "{{\"op\":6,\"d\":{{\"token\":\"secret.token\",\"session_id\":\"s1\",\"seq\":1}}}}", first
+	assert (said:pass asks) has "\"seq\":2"
+	assert connections.load == 3
+
+test "a session that is no more is opened anew, a refused token ends the program"
+	port 27923
+	connections:atomic 0
+	task
+		server port
+			route ws "/" client
+				connections += 1
+				client send:pass (gateway_hello 60000)
+				on client.message msg
+					if msg has "\"op\":2,"
+						if connections.load == 1
+							client send:pass "{{\"op\":9,\"d\":false}}"
+						else
+							client.close 4004 "Authentication failed."
+	wait_for:pass port
+	bot bot_at port
+	match bot:mut.run:safe
+		ok _ -> assert false
+		err why
+			assert why.code == "refused"
+			assert why.message has "4004 (the token is wrong)"
+			assert !(why.message has "secret")
+	assert connections.load == 2
+	assert !("{bot}" has "secret")
+
+test "a picture, a deferred answer and too many requests"
+	port 27924
+	asks chan<str> 100
+	times:atomic 0
+	task
+		server port
+			route post "/channels/{{channel}}/messages" req
+				times += 1
+				if times.load == 1
+					ret 429 "{{\"message\":\"slow down\",\"retry_after\":0.3}}"
+				asks send:pass "{req.headers get_clone "content-type" or "-"} {req.body}"
+				ret "{{\"id\":\"100\"}}"
+			route patch "/webhooks/{{app}}/{{token}}/messages/@original" req
+				asks send:pass "PATCH {req.body}"
+				ret "{{}}"
+			route post "/interactions/{{id}}/{{token}}/callback"
+				ret 404 "{{\"message\":\"Unknown interaction\"}}"
+	wait_for:pass port
+	bot bot_at port
+	path fs.join [(fs.temp_dir:pass), "synd-discord-{crypto.random_hex:pass 8}.txt"]
+	write_file:pass path "not really a picture"
+	defer fs.remove:safe path or unit
+	watch time.start
+	assert (bot:mut.send_file:pass "c1" path "look") == "100"
+	assert watch.elapsed_ms >= 900
+	sent said:pass asks
+	assert sent starts "multipart/form-data; boundary=synd"
+	assert sent has "name=\"payload_json\"" and sent has "\"content\":\"look\""
+	assert sent has "name=\"files[0]\"; filename=\"synd-discord-" and sent has "not really a picture"
+	api bot:mut.link:pass
+	slash Slash "ping" "i1" "very-hidden" "42" "c1" "" (User "u" "bo" false) (JsonValue.Array []) api
+	slash.edit_reply:pass "done"
+	assert (said:pass asks) has "PATCH {{\"content\":\"done\""
+	match slash.reply:safe "late"
+		ok _ -> assert false
+		err why -> assert why.message == "discord: 404 Unknown interaction", why.message clone

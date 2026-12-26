@@ -157,6 +157,11 @@ fn is_release defs(d.Defs) made(d.Fn) -> bool
 				none -> ret false
 		_ -> ret false
 
+fn is_gen s(p.Program) l(Lowerer) -> bool
+	match l.source.decl
+		some id -> ret (d.fn_at s.defs id).isGen
+		none -> ret false
+
 // The first function of the program has nobody above it, and a release is never left half-done.
 fn can_trap defs(d.Defs) source(Source) isClosure(bool) -> bool
 	if !defs.hasGuard
@@ -201,7 +206,7 @@ fn lowerer s(p.Program):mut body(shared<hir.Body>):own source(Source):own isClos
 	id s.sirCount
 	s.sirCount += 1
 	isStd (d.module_at s.defs source.module).isStd
-	sir mid.SirFn id (source.name clone) source.module isStd (source.typeParams clone) [] 0 [] source.span source.decl isClosure (canTrap and cancel == Cancel.Leave)
+	sir mid.SirFn id (source.name clone) source.module isStd (source.typeParams clone) [] 0 [] source.span source.decl isClosure [] (canTrap and cancel == Cancel.Leave)
 	labels(map<int, Target>)
 	parts(map<int, list<Part>>)
 	mistakes(map<int, list<diag.Diag>>)
@@ -227,12 +232,14 @@ fn finish s(p.Program):mut l(Lowerer):mut value(hir.Hir)
 		// `main` without `ret` ends with the code 0.
 		effect s:mut l:mut value
 		put s:mut l:mut (mid.local_place 0 (gives clone)) (mid.Rvalue.Use (mid.const_int 0 gives:own)) span
+	elif (is_gen s l)
+		effect s:mut l:mut value
 	else
 		into s:mut l:mut value (mid.local_place 0 gives:own)
 	exit_to s:mut l:mut 0 span
 	end s:mut l:mut mid.TermKind.Ret span
 	mid.prune_blocks l.sir:mut
-	drop_useless_deaths l.sir:mut
+	drop_useless_deaths l.sir:mut s.defs.isDebug
 
 // Variables, blocks and statements.
 
@@ -596,7 +603,12 @@ fn into s(p.Program):mut l(Lowerer):mut it(hir.Hir) dest(mid.Place)
 			goto s:mut l:mut block span block
 		hir.HirKind.Leave id value -> leave s:mut l:mut id value span
 		hir.HirKind.Ret value
-			into s:mut l:mut value (whole l 0)
+			if (is_gen s l)
+				open l:mut true
+				effect s:mut l:mut value
+				close s:mut l:mut span
+			else
+				into s:mut l:mut value (whole l 0)
 			exit_to s:mut l:mut 0 span
 			end s:mut l:mut mid.TermKind.Ret span
 		hir.HirKind.Defer body
@@ -892,6 +904,8 @@ fn built_with s(p.Program) it(hir.Hir) -> option<bool>
 				ret some s.defs.hasGuard
 			if target.intrinsic == "_is_profiled"
 				ret some s.defs.isProfiled
+			if target.intrinsic == "_is_traced"
+				ret some s.defs.isTraced
 		_ -> pass
 	ret none
 
@@ -1197,6 +1211,8 @@ fn add_env s(p.Program):mut l(Lowerer):mut captures(list<Taken>) flag(option<t.T
 	to t.ref_of (type clone) true
 	id new_local s:mut l:mut (to clone) span none
 	l.sir.paramCount += 1
+	for one:ref in captures
+		l.sir.captures add (title_of s.defs l.body one)
 	held mid.deref_place (mid.local_place id to:own) type:own
 	for index, one:ref in captures
 		place mid.field_place held 0 index (one.type clone)
@@ -1559,8 +1575,32 @@ fn has_effects it(hir.Hir) -> bool
 			ret false
 		_ -> ret true
 
-// The end of a variable matters only when something may still point to it.
-fn drop_useless_deaths sir(mid.SirFn):mut
+// What a debugger calls something captured: a variable, or `hero.hp` when only that part is looked at.
+fn title_of defs(d.Defs) body(hir.Body) taken(Taken) -> str
+	if !(is_named body taken.outer)
+		ret ""
+	inner table.at body.locals taken.inner
+	title inner.name clone
+	from t.deref_type inner.type
+	for hop:ref in taken.path
+		match from
+			t.Type.Adt id _ _ -> title add ".{(table.at (table.at (d.adt_at defs id).variants hop.variant).fields hop.index).name}"
+			_ -> title add ".{hop.index}"
+		from = hop.type clone
+	ret title
+
+// Whether the variable stands in the source: a copy in a function that has captured it is hidden, but has its name.
+fn is_named body(hir.Body) id(int) -> bool
+	local table.at body.locals id
+	if !local.isHidden
+		ret true
+	for capture in (table.at body.frames local.frame).captures
+		if capture.inner == id
+			ret is_named body capture.outer
+	ret false
+
+// The end of a variable matters only when something may still point to it, and to a debugger, which goes by the names.
+fn drop_useless_deaths sir(mid.SirFn):mut isDebug(bool)
 	borrowed(list<bool>) []
 	for _ in sir.locals
 		borrowed add false
@@ -1572,6 +1612,10 @@ fn drop_useless_deaths sir(mid.SirFn):mut
 						mid.Rvalue.Ref place _ -> table.put borrowed:mut place.local true
 						_ -> pass
 				_ -> pass
+	if isDebug
+		for id, local:ref in sir.locals
+			if local.name.is_some
+				table.put borrowed:mut id true
 	for block:mut in sir.blocks
 		block.stmts = (mem.take block.stmts:mut):own filter (fn stmt(ref mid.SirStmt) => is_worth stmt borrowed)
 

@@ -1,4 +1,5 @@
-// What the types of Syndrom are called in HLSL. `int` keeps 32 bits there: cards have no wider numbers.
+// What the types of Syndrom are called in HLSL, for Direct3D, and in GLSL, for OpenGL. `int` keeps 32 bits there: cards
+// have no wider numbers.
 use diag
 use table
 use sema/defs as d
@@ -43,6 +44,18 @@ fn:pub scalar_of type(t.Type) -> option<str>
 				ret some "int"
 			ret none
 		_ -> ret none
+
+// The names of HLSL that GLSL calls in another way.
+fn:pub word_of word(str) isGlsl(bool) -> str
+	if isGlsl
+		match word
+			"float2" -> ret "vec2"
+			"float3" -> ret "vec3"
+			"float4" -> ret "vec4"
+			"int4" -> ret "ivec4"
+			"uint4" -> ret "uvec4"
+			_ -> pass
+	ret word clone
 
 fn:pub is_texture defs(d.Defs) type(t.Type) -> bool
 	ret is_of defs (t.deref_type type) "std/gpu" "Texture"
@@ -100,6 +113,15 @@ fn add_leaves defs(d.Defs) outer(t.Type) path(list<int>) made(list<Leaf>):mut
 				add_leaves defs field.type inner made:mut
 		none -> made add (Leaf type:own (path clone))
 
+// How many numbers of four bytes a value takes in a buffer.
+fn:pub words_of defs(d.Defs) type(t.Type) -> int
+	sum 0
+	for leaf:ref in (leaves_of defs type)
+		match (vector_of defs leaf.type)
+			some vector -> sum += vector.parts.len
+			none -> sum += 1
+	ret sum
+
 // Whether a buffer keeps such values just as the card reads them: parts of four bytes in the order of the source.
 fn:pub expect_item defs(d.Defs) type(t.Type) span(diag.Span) -> result<unit, diag.Wrong>
 	match (plain_struct defs type)
@@ -120,14 +142,17 @@ fn:pub expect_item defs(d.Defs) type(t.Type) span(diag.Span) -> result<unit, dia
 
 // The names of types in one shader and the structures that it has met, each with a maker of its values.
 struct:pub Names
+	isGlsl(bool):pub
 	known(map<int, str>)
 	// The functions that have a number.
 	fns(list<int>)
+	// The types that buffers have been read or written with.
+	items(list<str>)
 	texts(list<str>):pub
 
-fn:pub no_names -> Names
+fn:pub no_names isGlsl(bool) -> Names
 	known(map<int, str>)
-	ret Names known [] []
+	ret Names isGlsl known [] [] []
 
 fn:pub fn_name names(Names):mut id(int) -> str
 	match names.fns index_of id
@@ -143,7 +168,7 @@ fn:pub name_of defs(d.Defs) names(Names):mut outer(t.Type) what(str) span(diag.S
 		some name -> ret ok name:own
 		none -> pass
 	match (vector_of defs type)
-		some vector -> ret ok (vector.name clone)
+		some vector -> ret ok (word_of vector.name names.isGlsl)
 		none -> pass
 	match (plain_struct defs type)
 		some adt -> ret struct_name defs names:mut adt what span
@@ -167,3 +192,93 @@ fn struct_name defs(d.Defs) names(Names):mut adt(d.Adt) what(str) span(diag.Span
 	names.texts add "struct {name} {{ {params join "; "}; }};"
 	names.texts add "{name} new_{name}({params join ", "}) {{ {name} s; {sets join " "} return s; }}"
 	ret ok name:own
+
+// A value of nothing but zeros.
+fn:pub zero defs(d.Defs) names(Names):mut outer(t.Type) name(str) span(diag.Span) -> result<str, diag.Wrong>
+	if !names.isGlsl
+		ret ok "({name})0"
+	type t.deref_type outer
+	match (scalar_of type)
+		some word
+			match word
+				"bool" -> ret ok "false"
+				"int" -> ret ok "0"
+				"uint" -> ret ok "0u"
+				_ -> ret ok "0.0"
+		none -> pass
+	if (vector_of defs type).is_some
+		ret ok "{name}(0.0)"
+	parts(list<str>) []
+	match (plain_struct defs type)
+		some adt
+			for field:ref in (table.at adt.variants 0).fields
+				inner name_of:pass defs names:mut field.type "" span
+				parts add (zero:pass defs names:mut field.type inner span)
+		none -> pass
+	ret ok "{name}({parts join ", "})"
+
+// A buffer of GLSL would leave holes between the parts of a value, and here there are none: it is a row of numbers, and
+// these two functions put a value together out of them. Outside of the buffer they find zeros and leave nothing.
+fn:pub item_name defs(d.Defs) names(Names):mut type(t.Type) what(str) span(diag.Span) -> result<str, diag.Wrong>
+	name name_of:pass defs names:mut type what span
+	if !names.isGlsl or (names.items has name)
+		ret ok name:own
+	names.items add (name clone)
+	size 0
+	made load:pass defs names:mut type size:mut what span
+	count 0
+	sets(list<str>) []
+	store defs type "v" count:mut sets:mut
+	nothing zero:pass defs names:mut type name span
+	names.texts add "{name} syn_get_{name}(int b, int at) {{ int i = syn_place(b, at, {size}); if (i < 0) return {nothing}; return {made}; }}"
+	names.texts add "void syn_set_{name}(int b, int at, {name} v) {{ int i = syn_place(b, at, {size}); if (i < 0) return; {sets join " "} }}"
+	ret ok name:own
+
+fn load defs(d.Defs) names(Names):mut type(t.Type) count(int):mut what(str) span(diag.Span) -> result<str, diag.Wrong>
+	match (scalar_of type)
+		some word
+			from "(syn_load(b, i + {count}))"
+			count += 1
+			match word
+				"float" -> ret ok "uintBitsToFloat{from}"
+				"int" -> ret ok "int{from}"
+				_ -> ret ok from:own
+		none -> pass
+	own name_of:pass defs names:mut type what span
+	parts(list<str>) []
+	match (vector_of defs type)
+		some vector
+			for _ in 1..vector.parts.len
+				parts add "uintBitsToFloat(syn_load(b, i + {count}))"
+				count += 1
+			ret ok "{own}({parts join ", "})"
+		none -> pass
+	match (plain_struct defs type)
+		some adt
+			for field:ref in (table.at adt.variants 0).fields
+				parts add (load:pass defs names:mut field.type count:mut what span)
+		none -> pass
+	ret ok "{own}({parts join ", "})"
+
+fn store defs(d.Defs) type(t.Type) from(str) count(int):mut sets(list<str>):mut
+	match (scalar_of type)
+		some word
+			cast "uint"
+			if word == "float"
+				cast = "floatBitsToUint"
+			sets add "syn_store(b, i + {count}, {cast}({from}));"
+			count += 1
+			ret
+		none -> pass
+	match (vector_of defs type)
+		some vector
+			for letter in vector.parts.chars
+				sets add "syn_store(b, i + {count}, floatBitsToUint({from}.{letter}));"
+				count += 1
+			ret
+		none -> pass
+	match (plain_struct defs type)
+		some adt
+			for at, field:ref in (table.at adt.variants 0).fields
+				store defs field.type "{from}.m{at}" count:mut sets:mut
+		none -> pass

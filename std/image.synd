@@ -1,0 +1,380 @@
+// Pictures in memory: reading PNG, JPEG and BMP, writing PNG and BMP, and simple changes. Everything is written here,
+// so it works the same on every system. A pixel is red, green, blue and opacity; x goes right and y goes down.
+use std/math
+use std/_png
+use std/_jpeg
+use std/_bmp
+
+// A picture: its size and four bytes for every pixel, row after row from the top. Make one with `image.new`,
+// `image.load`, `image.decode` or `image.from_pixels`.
+struct:pub Image
+	data(_png._ImgRaw)
+
+impl Clone for Image
+	fn clone self:ref -> Image
+		ret Image (_png._ImgRaw self.data.width self.data.height (self.data.pixels clone))
+
+impl Eq for Image
+	fn eq self:ref other(Image):ref -> bool
+		ret self.data.width == other.data.width and self.data.height == other.data.height and self.data.pixels == other.data.pixels
+
+impl Display for Image
+	fn fmt self:ref out(str):mut
+		out add "Image({self.data.width}×{self.data.height})"
+
+impl _Show for Image
+	fn _show self:ref out(str):mut
+		self.fmt out:mut
+
+impl Send for Image
+impl Sync for Image
+
+fn:track _image_size width(int) height(int)
+	if width < 1 or height < 1 or width > _png._IMG_SIDE or height > _png._IMG_SIDE or width * height > _png._IMG_PIXELS
+		_trap "a picture {width}×{height}: a side is from 1 to 16384, up to 67108864 pixels in all"
+
+fn _image_blank width(int) height(int) -> Image
+	ret Image (_png._ImgRaw width height (_png._img_room (width * height * 4)))
+
+// A picture of this size filled with one color; transparent when no color is given.
+fn:pub:track new width(int) height(int) paint(math.color) (math.color 0 0 0 0) -> Image
+	_image_size width height
+	made _image_blank width height
+	made.fill paint
+	ret made
+
+// A picture from four bytes per pixel, as `gpu.read_pixels` gives them.
+fn:pub:safe from_pixels width(int) height(int) pixels(buf<u8>):ref -> Image
+	_png._img_size:pass "image" width height _png._IMG_PIXELS
+	if pixels.len != width * height * 4
+		fail Error.Range "a picture {width}×{height} needs {width * height * 4} bytes, four per pixel, but there are {pixels.len}"
+	ret Image (_png._ImgRaw width height (pixels clone))
+
+fn:safe _image_decode data(ptr<u8>) size(int) most(int) -> Image
+	if _png._png_is data size
+		ret Image (_png._png_read:pass data size most)
+	if _jpeg._jpeg_is data size
+		ret Image (_jpeg._jpeg_read_all:pass data size most)
+	if _bmp._bmp_is data size
+		ret Image (_bmp._bmp_read:pass data size most)
+	fail Error.Decode "image: this is not PNG, JPEG or BMP"
+
+// Reads a PNG, JPEG or BMP from memory; which it is, the first bytes tell. A picture of more than `max_pixels` pixels
+// is an error, as is a damaged file.
+fn:pub:safe decode data(buf<u8>):ref max_pixels(int) 67108864 -> Image
+	ret _image_decode:pass data.items.data data.items.len (max_pixels min _png._IMG_PIXELS)
+
+// The same for bytes in a list.
+fn:pub:safe decode data(list<u8>):ref max_pixels(int) 67108864 -> Image
+	ret _image_decode:pass data.data data.len (max_pixels min _png._IMG_PIXELS)
+
+// Reads a PNG, JPEG or BMP file. A JPEG from a camera comes out the right way up.
+fn:pub:safe:cut load path(str):ref max_pixels(int) 67108864 -> Image
+	bytes _os_read_file:pass path
+	match decode:safe bytes max_pixels
+		ok made -> ret made
+		err wrong -> fail Error (wrong.code clone) "{path}: {wrong.message}" none
+
+impl Image
+	// How many pixels there are in a row.
+	fn:pub width self:ref -> int
+		ret self.data.width
+
+	// How many rows of pixels there are.
+	fn:pub height self:ref -> int
+		ret self.data.height
+
+	// Four bytes of every pixel: red, green, blue and opacity, row after row from the top.
+	fn:pub pixels self:ref -> buf<u8>:ref<self>
+		ret self.data.pixels
+
+	fn:inline _image_at self:ref x(int) y(int) -> ptr<u8>
+		ret _at self.data.pixels.items.data ((y * self.data.width + x) * 4)
+
+	// The color of a pixel, or nothing outside the picture.
+	fn:pub get self:ref x(int) y(int) -> option<math.color>
+		if x < 0 or y < 0 or x >= self.data.width or y >= self.data.height
+			ret none
+		from self._image_at x y
+		ret some (math.color (_load from) (_load (_at from 1)) (_load (_at from 2)) (_load (_at from 3)))
+
+	// Changes one pixel. The place has to be inside the picture.
+	fn:pub:track set self:mut x(int) y(int) paint(math.color)
+		if x < 0 or y < 0 or x >= self.data.width or y >= self.data.height
+			_trap "set: the pixel {x}, {y} is outside the picture {self.data.width}×{self.data.height}"
+		to self._image_at x y
+		_store to paint.r
+		_store (_at to 1) paint.g
+		_store (_at to 2) paint.b
+		_store (_at to 3) paint.a
+
+	// Every pixel gets this color.
+	fn:pub fill self:mut paint(math.color)
+		self.fill_rect 0 0 self.data.width self.data.height paint
+
+	// The pixels of the rectangle get this color, opacity included; what lies outside the picture is left out.
+	fn:pub fill_rect self:mut x(int) y(int) width(int) height(int) paint(math.color)
+		if x >= self.data.width or y >= self.data.height or width <= 0 or height <= 0
+			ret
+		left x max 0
+		top y max 0
+		right self.data.width
+		if width < right - x
+			right = x + width
+		bottom self.data.height
+		if height < bottom - y
+			bottom = y + height
+		if right <= left or bottom <= top
+			ret
+		first self._image_at left top
+		_png._img_put4 first (_cast<u8, int> paint.r) (_cast<u8, int> paint.g) (_cast<u8, int> paint.b) (_cast<u8, int> paint.a)
+		column left + 1
+		while column < right
+			_copy_mem (self._image_at column top) first 4
+			column += 1
+		row top + 1
+		while row < bottom
+			_copy_mem (self._image_at left row) first ((right - left) * 4)
+			row += 1
+
+	// Draws another picture over this one with its upper left corner at this place. Its transparent pixels let this
+	// one show through; what lies outside is left out.
+	fn:pub draw self:mut over(Image):ref x(int) y(int)
+		if x >= self.data.width or y >= self.data.height or x <= -over.data.width or y <= -over.data.height
+			ret
+		top (-y) max 0
+		bottom over.data.height min (self.data.height - y)
+		left (-x) max 0
+		right over.data.width min (self.data.width - x)
+		row top
+		while row < bottom
+			column left
+			while column < right
+				_image_blend (over._image_at column row) (self._image_at (x + column) (y + row))
+				column += 1
+			row += 1
+
+	// A part of the picture as a new one. The rectangle has to lie inside.
+	fn:pub:track crop self:ref x(int) y(int) width(int) height(int) -> Image
+		if x < 0 or y < 0 or width < 1 or height < 1 or width > self.data.width - x or height > self.data.height - y
+			_trap "crop: {width}×{height} at {x}, {y} does not lie inside the picture {self.data.width}×{self.data.height}"
+		made _image_blank width height
+		row 0
+		while row < height
+			_copy_mem (made._image_at 0 row) (self._image_at x (y + row)) (width * 4)
+			row += 1
+		ret made
+
+	// The picture in another size, as a new one. `smooth false` keeps the pixels square: the choice for pixel art.
+	fn:pub:track resize self:ref width(int) height(int) smooth(bool) true -> Image
+		_image_size width height
+		// The same size changes nothing; the weighing below would lose a little of almost transparent colors.
+		if width == self.data.width and height == self.data.height
+			ret self clone
+		if !smooth
+			ret self._image_nearest width height
+		ret self._image_smooth width height
+
+	fn _image_nearest self:ref width(int) height(int) -> Image
+		made _image_blank width height
+		columns _zeros<int> width
+		for x in 0..(width - 1)
+			_store (_at columns.data x) ((x * 2 + 1) * self.data.width / (width * 2))
+		y 0
+		while y < height
+			from self._image_at 0 ((y * 2 + 1) * self.data.height / (height * 2))
+			to made._image_at 0 y
+			x 0
+			while x < width
+				_copy_mem (_at to (x * 4)) (_at from ((_load (_at columns.data x)) * 4)) 4
+				x += 1
+			y += 1
+		ret made
+
+	// Each new pixel is a weighted mean of the old ones around it, colors weighed by their opacity so that what
+	// cannot be seen does not bleed into what can. One direction after the other, as Pillow does it.
+	fn _image_smooth self:ref width(int) height(int) -> Image
+		from self.data.pixels clone
+		_image_multiply from:mut
+		wide self.data.width
+		high self.data.height
+		// Across first, as Pillow does it, unless the picture in between would be larger than a picture may be.
+		isDownFirst width * high > _png._IMG_PIXELS
+		if isDownFirst and height != high
+			from = _image_stretch_down from wide high height
+			high = height
+		if width != wide
+			from = _image_stretch from wide high width
+			wide = width
+		if height != high
+			from = _image_stretch_down from wide high height
+		_image_divide from:mut
+		ret Image (_png._ImgRaw width height from:own)
+
+	// Mirrored left to right, as a new picture.
+	fn:pub flip_x self:ref -> Image
+		ret Image (_png._img_turned self.data 2)
+
+	// Mirrored top to bottom, as a new picture.
+	fn:pub flip_y self:ref -> Image
+		ret Image (_png._img_turned self.data 4)
+
+	// Turned clockwise by 90, 180 or 270 degrees (or the same the other way: -90), as a new picture.
+	fn:pub:track rotate self:ref degrees(int) -> Image
+		way 1
+		match (degrees % 360 + 360) % 360
+			0 -> way = 1
+			90 -> way = 6
+			180 -> way = 3
+			270 -> way = 8
+			_ -> _trap "rotate: {degrees} degrees; only quarter turns: 90, 180, 270"
+		ret Image (_png._img_turned self.data way)
+
+	// Without colors, as a new picture; the opacity stays.
+	fn:pub gray self:ref -> Image
+		made self clone
+		data made.data.pixels.items.data
+		at 0
+		while at < made.data.pixels.len
+			light (_png._img_byte data at) * 19595 + (_png._img_byte data (at + 1)) * 38470 + (_png._img_byte data (at + 2)) * 7471 + 32768
+			value _cast<u8, int> (_shr light 16)
+			_store (_at data at) value
+			_store (_at data (at + 1)) value
+			_store (_at data (at + 2)) value
+			at += 4
+		ret made
+
+	// The bytes of a PNG file with this picture.
+	fn:pub encode_png self:ref -> buf<u8>
+		ret buf<u8> (_png._png_write self.data.width self.data.height self.data.pixels.items.data)
+
+	// The bytes of a BMP file with this picture.
+	fn:pub encode_bmp self:ref -> buf<u8>
+		ret buf<u8> (_bmp._bmp_write self.data.width self.data.height self.data.pixels.items.data)
+
+	// Writes a file; the end of its name says what kind: `.png` or `.bmp`.
+	fn:pub:safe save self:ref path(str):ref
+		name path.lower
+		bytes(buf<u8>) _buf_new<u8> 0
+		if name.ends ".png"
+			bytes = self.encode_png
+		elif name.ends ".bmp"
+			bytes = self.encode_bmp
+		else
+			fail Error.Custom "{path}: a picture is saved as `.png` or `.bmp`"
+		_os_write_file:pass path bytes.items.data bytes.items.len
+
+// One pixel over another, with the arithmetic of Pillow's `alpha_composite`.
+fn _image_blend from(ptr<u8>) to(ptr<u8>)
+	alpha _png._img_byte from 3
+	if alpha == 0
+		ret
+	if alpha == 255
+		_copy_mem to from 4
+		ret
+	below (_png._img_byte to 3) * (255 - alpha)
+	whole alpha * 255 + below
+	mine alpha * 255 * 255 * 128 / whole
+	theirs 255 * 128 - mine
+	part 0
+	while part < 3
+		sum (_png._img_byte from part) * mine + (_png._img_byte to part) * theirs + 128 * 128
+		_store (_at to part) (_cast<u8, int> (_shr (_shr ((_shr sum 8) + sum) 8) 7))
+		part += 1
+	sum whole + 128
+	_store (_at to 3) (_cast<u8, int> (_shr ((_shr sum 8) + sum) 8))
+
+fn _image_multiply pixels(buf<u8>):mut
+	data pixels.items.data
+	at 0
+	while at < pixels.len
+		alpha _png._img_byte data (at + 3)
+		if alpha < 255
+			for part in at..(at + 2)
+				value (_png._img_byte data part) * alpha + 128
+				_store (_at data part) (_cast<u8, int> (_shr ((_shr value 8) + value) 8))
+		at += 4
+
+fn _image_divide pixels(buf<u8>):mut
+	data pixels.items.data
+	at 0
+	while at < pixels.len
+		alpha _png._img_byte data (at + 3)
+		if alpha > 0 and alpha < 255
+			for part in at..(at + 2)
+				_store (_at data part) (_cast<u8, int> (((_png._img_byte data part) * 255 / alpha) min 255))
+		at += 4
+
+// For every new place along a side: the first old one, how many of them, and their weights in parts of 2 to the 22.
+struct _image_Weights
+	firsts(list<int>)
+	counts(list<int>)
+	weights(list<int>)
+	room(int)
+
+fn _image_weights old(int) size(int) -> _image_Weights
+	scale (_cast<float, int> old) / (_cast<float, int> size)
+	spread scale max 1.0
+	room (_cast<int, float> (_ceil spread)) * 2 + 1
+	made _image_Weights (_zeros<int> size) (_zeros<int> size) (_zeros<int> (size * room)) room
+	parts _zeros<float> room
+	at 0
+	while at < size
+		middle ((_cast<float, int> at) + 0.5) * scale
+		first (_cast<int, float> (middle - spread + 0.5)) max 0
+		end (_cast<int, float> (middle + spread + 0.5)) min old
+		sum 0.0
+		for i in 0..(end - first - 1)
+			far (((_cast<float, int> (first + i)) - middle + 0.5) / spread) abs
+			part (1.0 - far) max 0.0
+			_store (_at parts.data i) part
+			sum += part
+		for i in 0..(end - first - 1)
+			part (_load (_at parts.data i)) / sum
+			_store (_at made.weights.data (at * room + i)) (_cast<int, float> (part * 4194304.0 + 0.5))
+		_store (_at made.firsts.data at) first
+		_store (_at made.counts.data at) (end - first)
+		at += 1
+	ret made
+
+// Rows of `old` pixels become rows of `size` pixels.
+fn _image_stretch from(buf<u8>):ref old(int) rows(int) size(int) -> buf<u8>
+	table _image_weights old size
+	made _png._img_room (size * rows * 4)
+	y 0
+	while y < rows
+		source _at from.items.data (y * old * 4)
+		x 0
+		while x < size
+			first _load (_at table.firsts.data x)
+			count _load (_at table.counts.data x)
+			weights _at table.weights.data (x * table.room)
+			to _at made.items.data ((y * size + x) * 4)
+			for part in 0..3
+				sum 2097152
+				for i in 0..(count - 1)
+					sum += (_png._img_byte source ((first + i) * 4 + part)) * (_load (_at weights i))
+				_store (_at to part) (_cast<u8, int> ((_shr sum 22) min 255))
+			x += 1
+		y += 1
+	ret made
+
+fn _image_stretch_down from(buf<u8>):ref width(int) old(int) size(int) -> buf<u8>
+	table _image_weights old size
+	made _png._img_room (width * size * 4)
+	line width * 4
+	y 0
+	while y < size
+		first _load (_at table.firsts.data y)
+		count _load (_at table.counts.data y)
+		weights _at table.weights.data (y * table.room)
+		to _at made.items.data (y * line)
+		x 0
+		while x < line
+			sum 2097152
+			for i in 0..(count - 1)
+				sum += (_png._img_byte from.items.data ((first + i) * line + x)) * (_load (_at weights i))
+			_store (_at to x) (_cast<u8, int> ((_shr sum 22) min 255))
+			x += 1
+		y += 1
+	ret made

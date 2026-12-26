@@ -1,0 +1,117 @@
+// The way into the closed parts of std/gpu and std/ui on Linux for test/linux.test.ts, which adds this module to the
+// library. A hidden window hears here what the server of windows sends to the ones that people see.
+use std/gpu
+use std/ui
+
+extern "c" "libX11"
+	fn XSendEvent display(ptr<u8>) window(int) isPassed(i32) mask(int) event(ptr<int>) -> i32
+	fn XSync display(ptr<u8>) isEmptied(i32) -> i32
+	fn XNextEvent display(ptr<u8>) to(ptr<int>) -> i32
+	fn XSelectInput display(ptr<u8>) window(int) mask(int) -> i32
+	fn XSetSelectionOwner display(ptr<u8>) what(int) window(int) time(int) -> i32
+	fn XChangeProperty display(ptr<u8>) window(int) name(int) type(int) bits(i32) how(i32) data(ptr<u8>) count(i32) -> i32
+
+fn _desk_send event(ptr<int>)
+	desk _ref _x_desk
+	number (_ref desk.window)._number
+	_store (_at event 4) number
+	XSendEvent desk.display number 0 0 event
+	XSync desk.display 0
+
+// A key by its place on the keyboard, 8 more than the number that Linux gives it.
+fn:pub key place(int) state(int) isDown(bool) time(int)
+	event(array<int, 24>)
+	_store event._first (3 - (_cast<int, bool> isDown))
+	_store (_at event._first 7) time
+	parts _ptr_cast<u32, int> event._first
+	_store (_at parts 20) (_to_u32 state)
+	_store (_at parts 21) (_to_u32 place)
+	_desk_send event._first
+
+// Four is a press, five a release, six a move, seven and eight are the mouse coming to the window and leaving it.
+fn:pub mouse kind(int) button(int) x(int) y(int)
+	event(array<int, 24>)
+	_store event._first kind
+	parts _ptr_cast<u32, int> event._first
+	_store (_at parts 16) (_to_u32 x)
+	_store (_at parts 17) (_to_u32 y)
+	_store (_at parts 21) (_to_u32 button)
+	_desk_send event._first
+
+// The keyboard goes to another window: for good or, with `mode` 1, for a moment.
+fn:pub leave mode(int)
+	event(array<int, 24>)
+	_store event._first 10
+	_store (_at (_ptr_cast<u32, int> event._first) 10) (_to_u32 mode)
+	_desk_send event._first
+
+// The cross of the window.
+fn:pub cross
+	desk _ref _x_desk
+	event(array<int, 24>)
+	_store event._first 33
+	_store (_at event._first 5) desk.protocols
+	_store (_at event._first 6) 32
+	_store (_at event._first 7) desk.leaving
+	_desk_send event._first
+
+fn:pub is_inside -> bool
+	ret _os_mouse_is_in (_null<u8>)
+
+fn:pub is_dark -> bool
+	ret _os_is_dark
+
+// The clipboard of the person stays as it is: these programs have one of their own.
+fn _desk_clipboard -> int
+	desk _ref_mut _x_desk
+	desk.clipboard = _x_atom desk.display "SYNDROM_TEST"
+	ret desk.clipboard
+
+fn:pub give text(str):ref -> bool
+	_desk_clipboard
+	ret _os_set_clipboard (_ref (_ref _x_desk).window).handle text
+
+fn:pub take -> str
+	_desk_clipboard
+	ret _os_clipboard (_ref (_ref _x_desk).window).handle
+
+// A program that gives a long text in parts, as others do. It works until somebody ends it.
+fn:pub give_parts text(str):ref size(int)
+	desk _ref _x_desk
+	display desk.display
+	XSetSelectionOwner display _desk_clipboard (_ref desk.window)._number 0
+	XSync display 0
+	print "ready"
+	_out_flush
+	event(array<int, 24>)
+	asker 0
+	property 0
+	at 0
+	loop
+		XNextEvent display event._first
+		kind _cast<int, i32> (_load (_ptr_cast<i32, int> event._first))
+		if kind == 30
+			asker = _load (_at event._first 5)
+			property = _load (_at event._first 8)
+			at = 0
+			// It wants to know when a part has been taken.
+			XSelectInput display asker 0x400000
+			whole(array<int, 1>)
+			_store whole._first text.len
+			XChangeProperty display asker property (_x_atom display "INCR") 32 0 (_ptr_cast<u8, int> whole._first) 1
+			answer(array<int, 24>)
+			_store answer._first 31
+			_store (_at answer._first 4) asker
+			_store (_at answer._first 5) (_load (_at event._first 6))
+			_store (_at answer._first 6) (_load (_at event._first 7))
+			_store (_at answer._first 7) property
+			XSendEvent display asker 0 0 answer._first
+			XSync display 0
+		elif kind == 28 and (_load (_at event._first 5)) == property and (_load (_ptr_cast<i32, int> (_at event._first 7))) == 1 and at <= text.len
+			now size min (text.len - at)
+			XChangeProperty display asker property desk.utf8 8 0 (_at text.data at) (_to_i32 now)
+			XSync display 0
+			at += now
+			// The last part is empty, and nothing comes after it.
+			if now == 0
+				at = text.len + 1

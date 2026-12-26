@@ -1,0 +1,426 @@
+// What lies beside a library: a header for C and C++, and a module for Python. compiler/src/driver/c-glue.ts writes the
+// same.
+use std/text as letters
+use diag
+use source
+use table
+use wide
+use check/library
+use driver/js
+use llvm/output as made
+use sema/defs as d
+use sema/types as t
+use sir/lib as outside
+use system as sys
+
+fn number_in_c type(t.Type) -> option<str>
+	match type
+		t.Type.Int bits isSigned
+			if isSigned
+				ret some "int{bits}_t"
+			ret some "uint{bits}_t"
+		t.Type.Float bits
+			if bits == 32
+				ret some "float"
+			ret some "double"
+		t.Type.Bool -> ret some "bool"
+		_ -> ret none
+
+// How a type stands before a name, with its star.
+fn type_in_c defs(d.Defs) type(t.Type) -> str
+	match type
+		t.Type.Ptr to -> ret "{number_in_c to or "void"} *"
+		t.Type.Adt id _ _ -> ret "{(d.adt_at defs id).name} "
+		_ -> ret "{number_in_c type or "void"} "
+
+fn item_of type(t.Type) -> t.Type
+	ret (t.args_of type) get_clone 0 or (type clone)
+
+// The names that a function or a structure has by now. One that the language has a meaning for gets a sign at its end, and
+// so does one that stands there already.
+struct Namer
+	given(set<str>)
+	isForPython(bool)
+
+fn new_namer isForPython(bool) -> Namer
+	given(set<str>)
+	ret Namer given isForPython
+
+fn free_name s(Namer):mut name(str) -> str
+	free name clone
+	while s.given has free or (is_word s.isForPython free)
+		free add "_"
+	s.given add (free clone)
+	ret free
+
+// The names of a module of Python itself begin with `_`.
+fn name_for names(Namer):mut name(str) -> str
+	signs 0
+	if names.isForPython
+		while (name get signs or "") == "_"
+			signs += 1
+	ret free_name names:mut "{name cut signs name.bytes or ""}{"_" repeat signs}"
+
+fn is_word isForPython(bool) name(str) -> bool
+	if isForPython
+		ret PYTHON has " {name} "
+	ret library.is_word_of_c name
+
+PYTHON:const " False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield "
+
+// Questions to the inspector and orders to the linter are for tools.
+fn is_note line(str) -> bool
+	text line trim_start
+	ret text starts "//" and !(text starts "//?") and !(text starts "// lint:")
+
+// The comment right above a declaration, line by line.
+fn note_above files(diag.Files) span(diag.Span) -> list<str>
+	text ""
+	match (source.read (files.names get_clone span.file or "") span.file)
+		ok whole -> text = whole clone
+		err _ -> pass
+	lines text lines
+	from span.line - 1
+	while from > 0 and (is_note (lines get (from - 1) or ""))
+		from -= 1
+	note(list<str>) []
+	for at in from..(span.line - 2)
+		line (lines get at or "") trim_start
+		line = line cut 2 line.bytes or ""
+		if line starts " "
+			line = line cut 1 line.bytes or ""
+		note add (line trim_end)
+	ret note
+
+fn field_names defs(d.Defs) id(int) isForPython(bool) -> list<str>
+	free new_namer isForPython
+	names(list<str>) []
+	for field:ref in (library.fields_of defs id)
+		names add (name_for free:mut field.name)
+	ret names
+
+// A path in a parameter that is called `own` there, with the names that the fields have there.
+fn renamed defs(d.Defs) path(list<str>) own(str) type(t.Type) isForPython(bool) -> list<str>
+	names [(own clone)]
+	at type clone
+	for name:ref in path skip 1
+		match (library.struct_of defs at)
+			some id
+				fields library.fields_of defs id
+				for index, field:ref in fields
+					if field.name == name
+						at = field.type clone
+						names add ((field_names defs id isForPython) get_clone index or "")
+						break
+			none -> pass
+	ret names
+
+// The strict bounds of a parameter.
+fn bounds_there defs(d.Defs) it(outside.LibFn) at(int) own(str) isForPython(bool) -> list<library.Bound>
+	found(list<library.Bound>) []
+	param table.at it.params at
+	limit (table.at (d.fn_at defs it.id).params at).limit clone
+	for one:ref in (library.bounds_of defs param.name param.type limit)
+		if one.limit.mode == t.LimitMode.Strict
+			found add (library.Bound (renamed defs one.path own param.type isForPython) (one.type clone) (one.limit clone))
+	ret found
+
+// The same with what the types of the parameters do not say.
+fn note_of defs(d.Defs) files(diag.Files) it(outside.LibFn) bounds(list<library.Bound>) -> list<str>
+	note note_above files (d.fn_at defs it.id).span
+	for one:ref in bounds
+		note add "`{one.path join "."}` is within {t.show_limit one.limit}."
+	ret note
+
+fn all_structs defs(d.Defs) fns(list<outside.LibFn>) -> list<int>
+	all(list<int>) []
+	for it:ref in fns
+		for id in (library.structs_of defs (d.fn_at defs it.id))
+			if !(all has id)
+				all add id
+	ret all
+
+// ---- C ----
+
+fn comment_in_c lines(list<str>) -> str
+	out ""
+	for line:ref in lines
+		out add "//"
+		if !line.is_empty
+			// A sign at the end of a line would take the next one into the comment.
+			text line clone
+			while text ends "\\"
+				text = text cut 0 (text.bytes - 1) or ""
+			out add " "
+			out add text
+		out add "\n"
+	ret out
+
+fn field_in_c defs(d.Defs) name(str) type(t.Type) -> str
+	sizes ""
+	item type clone
+	while (t.is_array item)
+		sizes add "[{count_of item}]"
+		item = item_in item
+	ret "    {type_in_c defs item}{name}{sizes};\n"
+
+fn count_of type(t.Type) -> int
+	match type
+		t.Type.Array _ size
+			match (t.copy size)
+				t.Type.Count count -> ret count
+				_ -> pass
+		_ -> pass
+	ret 0
+
+fn item_in type(t.Type) -> t.Type
+	match type
+		t.Type.Array item _ -> ret t.copy item
+		_ -> ret type clone
+
+fn struct_in_c defs(d.Defs) files(diag.Files) id(int) -> str
+	adt d.adt_at defs id
+	names field_names defs id false
+	fields ""
+	for at, field:ref in (library.fields_of defs id)
+		fields add (field_in_c defs (table.at names at) field.type)
+	text "{comment_in_c (note_above files adt.span)}typedef struct {adt.name} {{\n{fields}}} {adt.name};\n"
+	if adt.markers has "packed"
+		ret "#pragma pack(push, 1)\n{text}#pragma pack(pop)\n"
+	ret text
+
+fn function_in_c defs(d.Defs) files(diag.Files) it(outside.LibFn) name(str) -> str
+	names new_namer false
+	takes(list<str>) []
+	bounds(list<library.Bound>) []
+	for at, param:ref in it.params
+		own free_name names:mut param.name
+		bounds add (bounds_there defs it at own false)
+		match param.kind
+			library.LibKind.Str
+				takes add "const char *{own}"
+				takes add "size_t {free_name names:mut "{own}_len"}"
+			library.LibKind.Buf
+				takes add "const {type_in_c defs (item_of param.type)}*{own}"
+				takes add "size_t {free_name names:mut "{own}_len"}"
+			library.LibKind.List
+				takes add "const {type_in_c defs (item_of param.type)}*{own}"
+				takes add "size_t {free_name names:mut "{own}_len"}"
+			_ -> takes add "{type_in_c defs param.type}{own}"
+	isRow library.is_row it.kind
+	given type_in_c defs it.type
+	if it.kind == library.LibKind.Str
+		given = "char *"
+	elif isRow
+		given = "{type_in_c defs (item_of it.type)}*"
+	if it.isSafe and it.kind != library.LibKind.Unit
+		takes add "{given}*{free_name names:mut "result"}"
+	if isRow
+		takes add "size_t *{free_name names:mut "result_len"}"
+	note note_of defs files it bounds
+	if it.isSafe
+		note add "Returns false after an error: {name}_last_error says which."
+		given = "bool "
+	if takes.is_empty
+		takes add "void"
+	ret "{comment_in_c note}{given}{it.name}({takes join ", "});\n"
+
+fn:pub write_header defs(d.Defs) files(diag.Files) name(str) fns(list<outside.LibFn>) -> str
+	guard "SYND_{name upper}_H"
+	parts(list<str>) []
+	parts add "// Written by synd. The next build writes it anew.\n#ifndef {guard}\n#define {guard}\n"
+	parts add "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+	parts add "#ifdef __cplusplus\nextern \"C\" {{\n#endif\n"
+	for id in (all_structs defs fns)
+		parts add (struct_in_c defs files id)
+	for it:ref in fns
+		parts add (function_in_c defs files it name)
+	parts add "// Gives back a text, bytes or a list that a function has returned. NULL is nothing to give back.\nvoid {name}_free(void *block);\n"
+	parts add "// What the last function that has failed on this thread has to say. The text stays until another one fails there.\nconst char *{name}_last_error(void);\n"
+	parts add "#ifdef __cplusplus\n}}\n#endif\n"
+	parts add "#endif\n"
+	ret parts join "\n"
+
+// ---- Python ----
+
+fn name_in_python name(str) -> str
+	if is_word true name
+		ret "{name}_"
+	ret name clone
+
+fn class_of defs(d.Defs) type(t.Type) -> str
+	match (d.adt_of defs type)
+		some adt -> ret name_in_python adt.name
+		none -> ret ""
+
+fn escaped text(str) -> str
+	ret (text replace "\\" "\\\\") replace "\"" "\\\""
+
+fn quoted text(str) -> str
+	ret "\"{escaped text}\""
+
+fn doc_of lines(list<str>) -> str
+	text ""
+	for at, line:ref in lines
+		if at > 0
+			text add "\n"
+			if !line.is_empty
+				text add "    "
+		text add (escaped line)
+	if lines.len > 1
+		text add "\n    "
+	ret "    \"\"\"{text}\"\"\"\n"
+
+fn code_of type(t.Type) -> str
+	match type
+		t.Type.Int bits isSigned
+			if isSigned
+				ret "I{bits}"
+			ret "U{bits}"
+		t.Type.Float bits -> ret "F{bits}"
+		t.Type.Bool -> ret "BOOL"
+		_ -> ret "PTR"
+
+fn kind_in_python defs(d.Defs) kind(library.LibKind) type(t.Type) -> str
+	match kind
+		library.LibKind.Unit -> ret "None"
+		library.LibKind.Str -> ret "_STR"
+		library.LibKind.Buf -> ret "_BUF"
+		library.LibKind.List -> ret "_List(_{code_of (item_of type)})"
+		library.LibKind.Struct -> ret "_Plain({class_of defs type})"
+		_ -> ret "_{code_of type}"
+
+fn hint_of defs(d.Defs) kind(library.LibKind) type(t.Type) -> str
+	match kind
+		library.LibKind.Unit -> ret "None"
+		library.LibKind.Str -> ret "str"
+		library.LibKind.Buf -> ret "bytes"
+		library.LibKind.List -> ret "list[{hint_of defs library.LibKind.Number (item_of type)}]"
+		library.LibKind.Struct -> ret class_of defs type
+		_ -> pass
+	match type
+		t.Type.Ptr _ -> ret "int | None"
+		t.Type.Bool -> ret "bool"
+		t.Type.Float _ -> ret "float"
+		_ -> ret "int"
+
+struct PyField
+	name(str)
+	code(str)
+	hint(str)
+
+fn field_in_python defs(d.Defs) name(str) type(t.Type) -> PyField
+	match type
+		t.Type.Array item _
+			code (field_in_python defs name item).code clone
+			if (t.is_array item)
+				code = "({code})"
+			ret PyField (name clone) "{code} * {count_of type}" "_c.Array"
+		t.Type.Adt id _ _
+			own name_in_python (d.adt_at defs id).name
+			ret PyField (name clone) (own clone) own
+		_ -> ret PyField (name clone) "_{code_of type}.kind" (hint_of defs library.LibKind.Number type)
+
+fn struct_in_python defs(d.Defs) files(diag.Files) id(int) -> str
+	adt d.adt_at defs id
+	names field_names defs id true
+	pairs(list<str>) []
+	hints ""
+	for at, field:ref in (library.fields_of defs id)
+		one field_in_python defs (table.at names at) field.type
+		pairs add "({quoted one.name}, {one.code})"
+		hints add "    {one.name}: {one.hint}\n"
+	out "class {name_in_python adt.name}(_Struct):\n"
+	note note_above files adt.span
+	if !note.is_empty
+		out add (doc_of note)
+		out add "\n"
+	if adt.markers has "packed"
+		// The first line says how fields are packed; from 3.14 on Python wants to know whose rules these are.
+		out add "    _layout_ = \"ms\"\n    _pack_ = 1\n"
+	out add "    _fields_ = [{pairs join ", "}]\n"
+	out add hints
+	ret out
+
+fn border_of value(option<t.Scalar>) -> str
+	match value
+		some one
+			match one
+				t.Scalar.Int whole -> ret wide.show whole
+				t.Scalar.Float number -> ret js.number number
+				_ -> pass
+		none -> pass
+	ret "None"
+
+fn all_quoted texts(list<str>) from(int) -> str
+	all(list<str>) []
+	for at, text:ref in texts
+		if at >= from
+			all add (quoted text)
+	ret all join ", "
+
+fn limit_in_python one(library.Bound) -> str
+	shown quoted (t.show_limit one.limit)
+	match one.limit.values
+		some values -> ret "_Among([{all_quoted values 0}], {shown})"
+		none -> pass
+	ret "_Limit([{all_quoted one.path 1}], {border_of one.limit.min}, {border_of one.limit.max}, {shown})"
+
+fn function_in_python defs(d.Defs) files(diag.Files) it(outside.LibFn) -> str
+	free new_namer true
+	names(list<str>) []
+	takes(list<str>) []
+	specs(list<str>) []
+	bounds(list<library.Bound>) []
+	for at, param:ref in it.params
+		own name_for free:mut param.name
+		takes add "{own}: {hint_of defs param.kind param.type}"
+		spec [(quoted own), (kind_in_python defs param.kind param.type)]
+		for one:own in (bounds_there defs it at own true):own
+			spec add (limit_in_python one)
+			bounds add one:own
+		names add own:own
+		specs add "({spec join ", "})"
+	mark ""
+	if it.isSafe
+		mark = ", may_fail=True"
+	out "_call_{it.name} = _bind({quoted it.name}, [{specs join ", "}], {kind_in_python defs it.kind it.type}{mark})\n\n\n"
+	out add "def {name_in_python it.name}({takes join ", "}) -> {hint_of defs it.kind it.type}:\n"
+	note note_of defs files it bounds
+	if !note.is_empty
+		out add (doc_of note)
+	out add "    return _call_{it.name}({names join ", "})\n"
+	ret out
+
+fn:pub write_bindings defs(d.Defs) files(diag.Files) fns(list<outside.LibFn>) -> str
+	structs all_structs defs fns
+	names(list<str>) []
+	for id in structs
+		names add (quoted (name_in_python (d.adt_at defs id).name))
+	for it:ref in fns
+		names add (quoted (name_in_python it.name))
+	parts ["__all__ = [{names join ", "}]\n"]
+	for id in structs
+		parts add (struct_in_python defs files id)
+	for it:ref in fns
+		parts add (function_in_python defs files it)
+	ret parts join "\n\n"
+
+// `template` is runtime/clib/glue.py. The files go by the names that Python has for systems; the one that is being built
+// may have a name of its own.
+fn:pub write_python template(str) it(made.Library) family(sys.Family) -> str
+	files(map<str, str>)
+	files set "win32" "{it.name}.dll"
+	files set "darwin" "lib{it.name}.dylib"
+	files set "linux" "lib{it.name}.so"
+	match family
+		sys.Family.Windows -> files set "win32" (it.file clone)
+		sys.Family.Macos -> files set "darwin" (it.file clone)
+		_ -> files set "linux" (it.file clone)
+	all(list<str>) []
+	for system, file:ref in files
+		all add "{quoted system}: {quoted file}"
+	out template replace "/* about */" "The library {it.name}."
+	out = out replace "/* files */" "{{{all join ", "}}}"
+	out = out replace "/* name */" it.name
+	ret out replace "/* functions */\n" it.python

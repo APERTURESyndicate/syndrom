@@ -58,7 +58,7 @@ export type Shape = Record<string, unknown> | string;
 const make = (name: string, fields: Record<string, unknown>): Shape => ({ [name]: fields });
 const upper = (name: string): string => name.charAt(0).toUpperCase() + name.slice(1);
 
-const langs = "str list map set buf range option result error box shared weak locked atomic mutex chan task _children map_drain duration response sqlquery sqlname synxvalue hasher".split(" ");
+const langs = "str list map set buf range option result error box shared weak locked atomic mutex chan task _children map_drain duration response sqlquery sqlname synxvalue hasher gen decimal".split(" ");
 const langOf = ({ lang }: Adt): string =>
   lang !== undefined && langs.includes(lang) ? lang.split("_").map(upper).join("") : "Other";
 
@@ -191,6 +191,7 @@ export class World {
         path: module.path,
         file: this.files.of(module.file),
         isStd: module.isStd,
+        root: module.home?.root ?? "",
         scope: scope(module.scope),
         allowsUnsafe: module.allowsUnsafe,
         usesTasks: module.usesTasks,
@@ -244,6 +245,9 @@ export class World {
       hasGuard: program.hasGuard,
       hasGaps: program.hasGaps,
       isProfiled: program.isProfiled,
+      isTraced: program.isTraced,
+      isDebug: program.isDebug,
+      isCovered: program.isCovered,
     };
   }
 
@@ -321,6 +325,7 @@ export class World {
       makes: fn.makes && { adt: this.adts.of(fn.makes.adt), variant: fn.makes.variant },
       foreign: extern && { abi: extern.abi, library: extern.library, slot: extern.slot },
       intrinsic: fn.intrinsic ?? "",
+      isGen: fn.isGen ?? false,
       span: this.span(fn.span),
     };
   }
@@ -589,6 +594,7 @@ export class World {
       span: this.span(sir.span),
       decl: sir.fn && this.fns.of(sir.fn),
       isClosure: sir.isClosure,
+      captures: sir.captures ?? [],
       isCut: sir.isCut ?? false,
     };
   }

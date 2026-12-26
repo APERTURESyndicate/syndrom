@@ -1,6 +1,6 @@
 <img src="editors/vscode/icon.svg" width="96" height="96" alt="The Syndrom mark">
 
-# Syndrom 1.1
+# Syndrom 3.0
 
 **Rust protects memory. Syndrom protects data too.** A language for programs that take in other people's data and other people's code: games with mods, servers, applications with plugins.
 
@@ -33,6 +33,25 @@ print "saves: {names.len}"
 
 On Windows take the installer from the [versions page](https://syndrom.aperturesyndicate.com/versions/). LLVM is inside, and no administrator rights are needed. Syndrom is not in winget yet: the page will show the command on the day it starts to work. For Linux x64 the same page has an archive; it needs clang 18 or newer. The [guide](https://syndrom.aperturesyndicate.com/guide/) starts from there.
 
+```sh
+synd new hello
+cd hello
+synd run
+```
+
+On GitHub Actions one step puts `synd` on the runner, with Linux or Windows:
+
+```yaml
+- uses: APERTURESyndicate/syndrom@v3
+- run: synd test
+```
+
+For Docker there is an image with `synd` and everything it needs:
+
+```sh
+docker run --rm -v "$PWD:/src" ghcr.io/aperturesyndicate/syndrom synd test
+```
+
 Start with the [half-hour introduction](docs/start.md) ([in Russian](docs/start.ru.md)). Examples are in `conformance/run`.
 
 ## Targets
@@ -40,9 +59,9 @@ Start with the [half-hour introduction](docs/start.md) ([in Russian](docs/start.
 | `--target` | What you get | What doesn't work |
 |---|---|---|
 | `windows-x64` | an `.exe` that needs only the libraries of Windows | — |
-| `linux-x64` | a program for systems with glibc, checked on Ubuntu 24.04 | `std/gpu`, `std/ui`, `std/audio` |
+| `linux-x64` | a program for systems with glibc, checked on Ubuntu 24.04 | — |
 | `macos-arm64` | a program for a Mac on Apple Silicon, checked on macOS 15 | `std/gpu`, `std/ui`, `std/audio`, `--hot` |
-| `wasm` | `.wasm`, `.js` and `.d.ts` for a web page | tasks, network, files, processes, databases, windows, sound |
+| `wasm` | `.wasm`, `.js` and `.d.ts` for a web page; its files are those that the page gives | tasks, network, `std/fs`, processes, databases, windows, sound |
 | `wasm-plugin` | a `.syndp` package for [`std/plugin`](docs/std-plugin.md) | the same as `wasm`; files go by permissions |
 
 ## Building the compiler
@@ -62,21 +81,29 @@ The folder in `out/release` can be moved anywhere: it needs neither Bun nor the 
 
 ## Commands
 
-`synd` without arguments shows all of them. Without a file name a command takes the project: the nearest folder with a `project.synx`.
+`synd help` shows all of them. Without a file name a command takes the project: the nearest folder with a `project.synx`.
 
 | Command | What it does |
 |---|---|
+| `synd new <name> [--template console\|game\|server\|window\|library]` | start a project: code, a test and [a page for AI assistants](docs/ai-card.md); `.` is this empty folder |
+| `synd` | try lines of code one by one |
 | `synd run`, `synd build [--release] [--target …]` | run, build |
+| `synd build --lib [--python]` | a [library](docs/clib.md) for C, C++, C#, Unity, Godot and Python |
+| `synd build --debug` | build for a [debugger](docs/debugger.md); in VS Code, F5 |
 | `synd run --hot` | change `:hot` functions in a [running program](docs/hot.md) |
 | `synd check [--watch] [--var name]` | check; tell about a variable before running |
-| `synd test [--filter …]` | every test of the project: next to the code and in the `tests` folder |
+| `synd test [--filter …] [--coverage]` | every test of the project: next to the code and in the `tests` folder; which lines they have run |
+| `synd fix` | put right what the errors say how to put right |
 | `synd lint`, `synd fmt [--check]` | suspicious places; one look for all code |
 | `synd doc`, `synd doc std/fs`, `synd doc list` | a page about the project; help on a module or a type in the terminal |
-| `synd profile` | where the time went |
+| `synd profile`, `synd bench` | where the time went; how long the `bench "name"` blocks take |
+| `synd bind sqlite3.h --lib sqlite3.dll` | the module of a C library, made from its header |
 | `synd add @syndrom/table`, `synd remove table` | add a [package from the registry](docs/packages.md), take it out |
-| `synd install` | download everything the lock names |
+| `synd install`, `synd update` | download everything the lock names; choose newer versions |
+| `synd packages` | where the packages lie, what they weigh and who uses them; `clean` removes the rest |
 | `synd publish [--dry-run]`, `synd login`, `synd logout` | publish a package of your own; sign in to the registry and out |
 | `synd lock` | write down which packages the project is built from |
+| `synd completions powershell` | the commands by Tab in PowerShell, bash and zsh |
 | `synd lsp` | a [server for the editor](docs/lsp.md): errors, hints, navigation, renaming |
 
 The machine code that a build has made stays in `~/.synd/objects` for a week, so after a small change only the parts of the program that are different are compiled again. The folder takes no more than 512 MB, and it can be removed at any time. `SYND_HOME` names another folder instead of `~/.synd`.
@@ -98,7 +125,7 @@ main
 	print (table.show heroes)
 ```
 
-`@syndrom/semver`, `csv`, `ini`, `toml`, `markdown`, `colors`, `table`, `fuzzy`, `noise` and `easing` are already there; their sources are in [`packages/`](packages). How to use packages and publish your own: [Packages](docs/packages.md). To check and pack the ones in this repository, run `bun tools/packages.ts`.
+`@syndrom/semver`, `csv`, `ini`, `toml`, `markdown`, `colors`, `table`, `fuzzy`, `noise`, `easing`, `telegram`, `discord`, `ai` and `mail` are already there; their sources are in [`packages/`](packages). How to use packages and publish your own: [Packages](docs/packages.md). To check and pack the ones in this repository, run `bun tools/packages.ts`.
 
 ## Editor
 
@@ -107,7 +134,8 @@ main
 ## Further reading
 
 - [How to write a library](docs/std-guide.md), [tasks and the scheduler](docs/design-tasks.md)
-- [`std/ui`](docs/std-ui.md), [`std/gpu`](docs/std-gpu.md), [`std/plugin`](docs/std-plugin.md), [`std/db`](docs/std-db.md); for the other modules see `synd doc std`
+- [`std/ui`](docs/std-ui.md), [`std/gpu`](docs/std-gpu.md), [`std/image`](docs/std-image.md), [`std/plugin`](docs/std-plugin.md), [`std/db`](docs/std-db.md); for the other modules see `synd doc std`
+- [Syndrom from C, C++, C#, Unity, Godot and Python](docs/clib.md)
 - [The compiler in Syndrom](docs/self.md) and how it is compared with the TypeScript version
 - [Speed next to Rust](docs/speed.md): measurements, hardware and flags
 - [What is not there yet](docs/limits.md)

@@ -26,15 +26,20 @@ function run(what: string, command: string[], cwd = root): string {
 
 rmSync(folder, { recursive: true, force: true });
 mkdirSync(folder, { recursive: true });
-const first = join(root, "out", "release", `first${suffix}`);
+// Under the same name: a program for Windows carries its own in its properties.
+const firstFolder = join(root, "out", "release", "first");
+const first = join(firstFolder, `synd${suffix}`);
+mkdirSync(firstFolder, { recursive: true });
 run("TypeScript builds Syndrom", [process.execPath, "compiler/src/cli.ts", "build", "self/main.synd", "--release", "--out", first]);
 run("Syndrom builds itself", [first, "build", "self/main.synd", "--release", "--out", own]);
 if (!readFileSync(first).equals(readFileSync(own))) {
   console.error("the compiler built by itself came out different");
   process.exit(1);
 }
-rmSync(first);
+rmSync(firstFolder, { recursive: true, force: true });
 for (const part of ["std", "runtime"]) cpSync(join(root, part), join(folder, "lib", part), { recursive: true, filter: (path) => !path.endsWith(".ts") });
+// `synd new` gives it to every project, and looks for it beside the library.
+cpSync(join(root, "docs", "ai-card.md"), join(folder, "lib", "docs", "ai-card.md"));
 cpSync(join(root, "README.md"), join(folder, "README.md"));
 // What the README sends to; the plans of the work are of no use there.
 cpSync(join(root, "docs"), join(folder, "docs"), { recursive: true, filter: (path) => basename(path) !== "plans" });

@@ -15,7 +15,8 @@ import {
 } from "../sema/types.ts";
 import { changes } from "../sir/clean.ts";
 import { callsOnce } from "../sir/flow.ts";
-import type { Operand, Place, Rvalue, SirFn, SirStmt, Term } from "../sir/sir.ts";
+import { nextOf, type Operand, type Place, type Rvalue, type SirFn, type SirStmt, type Term } from "../sir/sir.ts";
+import { findScopes, runOrder, seenAfter, type Scopes } from "../sir/scopes.ts";
 import { findPassing, type Passing as PassingThrough } from "../sir/stops.ts";
 import { writeTwice } from "../sir/twice.ts";
 import { namedArguments, Registers, type Passing } from "./abi.ts";
@@ -61,7 +62,22 @@ export class FnEmitter {
   // Whether all the ways out meet in one block. A result of two numbers would otherwise come together as a pair, and LLVM
   // does not look into pairs: whoever has got `none` would be asked once more what it is.
   private readonly isMeeting: boolean;
+  // Whether it keeps a record of the call that it is making, for the path to a trap; and the record as it is by now.
+  private readonly isTraced: boolean;
+  private spot: Span | undefined;
+  // For a debugger: what it knows of the function, and what an instruction says of its line.
+  private readonly info: string | undefined;
+  private readonly body: string = "";
+  private place = "";
+  private reached = 0;
+  // The variables that can be seen here, and what a debugger knows of their scopes.
+  private readonly scopes: Scopes | undefined;
+  private readonly known = new Map<number, string>();
+  private seen: number[] = [];
+  private marked: string | undefined;
   private readonly passing: PassingThrough;
+  // A function with `yield` is a coroutine for LLVM: its variables lie in a frame of their own on the heap.
+  private readonly isGen: boolean;
   // The numbers among them, by the names that their places would have.
   private readonly values = new Map<string, string>();
 
@@ -76,9 +92,24 @@ export class FnEmitter {
     this.subst = substOf(sir.typeParams, typeArgs);
     this.types = sir.locals.map((local) => this.mono(local.type));
     this.passing = findPassing(sir);
+    this.isGen = sir.fn?.isGen === true;
     this.isChecked = signature.isTracked || !sir.module.path.startsWith("std/core/");
+    this.isTraced = module.program.isTraced && !sir.module.isStd && sir.span.line > 0;
+    if (module.debug && !sir.module.isStd && sir.span.line > 0) {
+      const isShort = sir.isClosure && sir.blocks.every(({ stmts, term }) => [...stmts, term].every(({ span }) => span.line === sir.span.line));
+      this.info = module.debug.fn(symbol, module.title(sir, symbol), sir.span, isShort);
+      this.body = module.debug.body(this.info, sir.span);
+      this.scopes = findScopes(sir);
+      // A debugger reads variables from memory.
+      sir.locals.forEach(({ name }, id) => {
+        if (name === undefined) return;
+        this.passing.stops.delete(id);
+        this.passing.brief.delete(id);
+      });
+    }
     const ends = sir.blocks.filter(({ term }) => term.kind === "ret" || term.kind === "unwound");
-    this.isMeeting = ends.length > 1 && this.layout(signature.ret).pieces?.length === 2;
+    // A debugger would go to the line of another way out.
+    this.isMeeting = !this.info && ends.length > 1 && this.layout(signature.ret).pieces?.length === 2;
   }
 
   mono(type: Type): Type {
@@ -90,10 +121,11 @@ export class FnEmitter {
   }
 
   emit(): string {
-    const { sir, signature } = this;
+    const { sir, signature, module } = this;
     const isMain = this.symbol === "@syn_main";
     const params: string[] = [];
     const prologue: (() => void)[] = [];
+    if (this.isGen) this.openGen();
     this.types.forEach((type, id) => {
       const { size, align, pieces } = this.layout(type);
       const isParam = id > 0 && id <= sir.paramCount;
@@ -102,6 +134,11 @@ export class FnEmitter {
         const role = id === 0 ? `sret([${size} x i8]) ` : "";
         params.push(`ptr ${role}noalias nonnull align ${align} dereferenceable(${size}) ${name}`);
         this.addresses[id] = name;
+        if (!this.isGen || id === 0) return;
+        // The caller's memory is gone when the body runs.
+        this.addresses[id] = `%l${id}`;
+        this.allocas.push(`  %l${id} = alloca [${size} x i8], align ${align}`);
+        prologue.push(() => this.copyMemory({ base: `%l${id}`, offset: 0, align }, { base: name, offset: 0, align }, type));
         return;
       }
       const name = `%l${id}`;
@@ -122,33 +159,58 @@ export class FnEmitter {
     });
     if (signature.isTracked) params.push("ptr %place");
     for (const step of prologue) step();
+    if (this.info) this.declareAll();
+    if (this.isTraced) {
+      this.allocas.push("  %path = alloca [24 x i8], align 8");
+      this.line(`call void @syn_call_in(ptr %path, ptr ${this.module.callName(sir, this.symbol)})`);
+      // With the place of what comes next, that line does not begin before the variables can be seen.
+      const [first] = sir.blocks;
+      if (first) this.goTo((first.stmts[0] ?? first.term).span);
+      this.line("%path_at = getelementptr inbounds i8, ptr %path, i64 16");
+    }
     this.line("br label %b0");
     const once = callsOnce(sir);
     const clean = this.isSoft ? this.module.cleanOf(sir) : undefined;
-    const twice = writeTwice(this.module.store, sir, this.subst);
-    (twice?.blocks ?? sir.blocks).forEach((block, number) => {
+    // Every line is in the program once for a debugger.
+    const twice = this.info ? undefined : writeTwice(this.module.store, sir, this.subst);
+    const blocks = twice?.blocks ?? sir.blocks;
+    // By blocks, a line from which control comes there.
+    const from: (Span | undefined)[] = [];
+    if (this.info) for (const { term } of blocks) for (const to of nextOf(term)) from[to] ??= term.span;
+    for (const number of this.info ? runOrder(sir) : blocks.keys()) {
+      const block = blocks[number];
+      if (!block) continue;
       const at = twice?.origin[number] ?? number;
       this.isApart = once?.[at] ?? false;
       this.lines.push(`b${number}:`);
+      this.reached = 0;
+      this.seen = this.scopes?.starts[number] ?? [];
+      const before = from[number];
+      if (before) this.goTo(before);
       this.lastCall = undefined;
+      this.marked = undefined;
       this.isLastSoft = false;
       this.hasTrapped = false;
       this.unwind = this.isSoft && (block.term.kind === "check" || block.term.kind === "trap") ? block.term.unwind : undefined;
       this.isClean = this.isSoft && (clean?.[at] ?? true);
       for (const stmt of block.stmts) {
         this.statement(stmt);
+        if (this.info) this.seen = seenAfter(sir, this.seen, stmt);
         if (clean && this.isClean && changes(this.module.program, sir, stmt)) this.isClean = false;
       }
       this.terminator(block.term, isMain);
-    });
+    }
     if (this.isMeeting) {
       this.startBlock("end");
       this.ret(sir.span, isMain);
     }
+    if (this.isGen) this.closeGen();
     const markers = sir.fn?.markers;
-    const attributes = markers?.has("cold") ? "#2" : markers?.has("inline") || sir.isClosure ? "#1" : "#0";
-    const linkage = isMain ? "" : "internal ";
-    const head = `define ${linkage}${returnType(this.layout(signature.ret))} ${this.symbol}(${params.join(", ")}) ${attributes} {`;
+    const attributes = this.isGen ? "#0 presplitcoroutine" : markers?.has("cold") ? "#2" : markers?.has("inline") || sir.isClosure ? "#1" : "#0";
+    // A debugger names the functions of the library too, and without lines only what other objects see has a name.
+    const linkage = isMain ? "" : module.debug && !this.info ? "hidden " : "internal ";
+    const info = this.info ? ` !dbg ${this.info}` : "";
+    const head = `define ${linkage}${returnType(this.layout(signature.ret))} ${this.symbol}(${params.join(", ")}) ${attributes}${info} {`;
     return [head, "entry:", ...this.allocas, ...this.lines, "}"].join("\n");
   }
 
@@ -162,7 +224,60 @@ export class FnEmitter {
   }
 
   line(text: string): void {
-    this.lines.push(`  ${text}`);
+    this.lines.push(`  ${text}${text.startsWith(";") ? "" : this.place}`);
+  }
+
+  // From here on the instructions belong to this line. The end of a scope bears the place where the scope begins, and a
+  // debugger would jump back there: `isEnd` leaves it at the line of what has been done last.
+  private goTo({ line }: Span, isEnd = false): void {
+    if (!this.info || ((isEnd || line === this.sir.span.line) && line <= this.reached)) return;
+    this.reached = line;
+    const inner = this.seen.at(-1);
+    this.place = `, !dbg !DILocation(line: ${line}, scope: ${inner === undefined && line === this.sir.span.line ? this.body : this.scopeOf(inner ?? -1)})`;
+  }
+
+  // The scope that a variable opens, or that of the function for -1.
+  private scopeOf(local: number): string {
+    const known = local < 0 ? this.info : this.known.get(local);
+    if (known) return known;
+    const made = this.module.debug?.scope(this.symbol, local, this.scopeOf(this.scopes?.outer[local] ?? -1), this.sir.locals[local]?.span ?? this.sir.span) ?? "";
+    this.known.set(local, made);
+    return made;
+  }
+
+  // Tells a debugger where the variables lie.
+  private declareAll(): void {
+    const { locals, paramCount, isClosure, captures = [], span } = this.sir;
+    const env = isClosure ? this.types[1] : undefined;
+    if (env?.kind === "ref" && env.to.kind === "tuple") {
+      const { to } = env;
+      captures.forEach((name, index) => {
+        const type = to.items[index];
+        if (!type || name === "" || this.layout(type).size === 0) return;
+        const slot = this.temp(`getelementptr inbounds i8, ptr %a1.0, i64 ${this.module.layouts.offsetOf(to, 0, index)}`);
+        const address = type.kind === "ref" ? this.temp(`load ptr, ptr ${slot}, align 8`) : slot;
+        this.declareFar(name, type.kind === "ref" ? type.to : type, `%d1.${index}`, address, span, 0);
+      });
+    }
+    locals.forEach(({ name, span }, id) => {
+      const type = this.types[id];
+      const isParam = id > 0 && id <= paramCount;
+      if (!type || name === undefined || (!isParam && this.scopes?.outer[id] === undefined) || this.layout(type).size === 0) return;
+      const param = isParam ? id - (isClosure ? 1 : 0) : 0;
+      if (isParam && !this.layout(type).pieces && !this.isGen) this.declareFar(name, type, `%d${id}`, `%a${id}`, span, param);
+      else this.declare(name, type.kind === "ref" ? type.to : type, `%l${id}`, span, type.kind === "ref", param, isParam ? -1 : id);
+    });
+  }
+
+  // A value that lies somewhere else: a debugger finds its address in the frame.
+  private declareFar(name: string, type: Type, place: string, address: string, span: Span, param: number): void {
+    this.allocas.push(`  ${place} = alloca ptr, align 8`);
+    this.line(`store ptr ${address}, ptr ${place}, align 8`);
+    this.declare(name, type, place, span, true, param, -1);
+  }
+
+  private declare(name: string, type: Type, place: string, span: Span, isFar: boolean, param: number, scope: number): void {
+    if (this.layout(type).size > 0) this.line(this.module.debug?.variable(name, type, place, span, this.scopeOf(scope), isFar, param) ?? "");
   }
 
   temp(instruction: string): string {
@@ -332,6 +447,10 @@ export class FnEmitter {
 
   private statement(stmt: SirStmt): void {
     const { span } = stmt;
+    this.spot = span;
+    // A `unit` is put nowhere.
+    const isNothing = stmt.kind === "dead" || stmt.kind === "forget" || (stmt.kind === "assign" && stmt.value.kind === "use" && this.layout(this.mono(stmt.dest.type)).size === 0);
+    if (!isNothing) this.goTo(span, stmt.kind === "drop");
     switch (stmt.kind) {
       case "assign":
         if (this.passing.stops.has(stmt.dest.local)) return;
@@ -339,6 +458,7 @@ export class FnEmitter {
         return;
       case "call": {
         const isSoft = this.canLeave || (this.isClean && stmt.isTail === true);
+        if (!this.sir.module.isStd) this.module.expectNoExit(stmt.fn, span);
         const callee = this.module.calleeOf(stmt.fn, stmt.typeArgs.map((type) => this.mono(type)), isSoft);
         this.cuttable(cutKey(callee), stmt.isWhole, isSoft, callee.kind === "virtual", () => this.call(callee, stmt.args, stmt.dest, span));
         return;
@@ -397,6 +517,7 @@ export class FnEmitter {
 
   release(address: Address, type: Type): void {
     if (!this.module.needsDrop(type)) return;
+    this.mark();
     if (type.kind === "fn" || type.kind === "dyn") this.module.deep.link(this.symbol, releaseKey);
     if (type.kind === "fn") {
       this.line(`call void @syn_drop_fn(ptr ${this.pointer(address)})`);
@@ -638,6 +759,15 @@ export class FnEmitter {
     return this.temp(`add ${ll} ${this.temp(`select i1 ${isAbove}, ${ll} ${over}, ${ll} ${under}`)}, ${min}`);
   }
 
+  // Before a call: where it stands. A second call from the same place needs no second mark.
+  private mark(): void {
+    if (!this.isTraced || !this.spot) return;
+    const place = this.module.location(this.spot);
+    if (place === this.marked) return;
+    this.marked = place;
+    this.line(`store ptr ${place}, ptr %path_at, align 8`);
+  }
+
   // Traps.
 
   // The place that a trap names: the one of the caller in a function that speaks for it.
@@ -743,6 +873,7 @@ export class FnEmitter {
     }
     // `exit` does return: its caller then releases what it has and returns too.
     const isLast = ret.kind === "never" && !this.module.program.canQuit && !this.isLastSoft;
+    this.mark();
     const text = `call ${type} ${code}(${list.join(", ")})${isLast ? " noreturn" : ""}${this.isApart ? " noinline" : ""}`;
     if (type === "void") this.line(text);
     else this.spread(this.temp(text), type, layout, this.placeAddress(dest));
@@ -782,6 +913,7 @@ export class FnEmitter {
     if (isOpen) this.openArguments(list, named, types);
     if (callee.kind === "symbol") this.module.declareForeign(callee.symbol, type, types);
     const code = callee.kind === "symbol" ? callee.symbol : this.operation(list[0]?.text ?? "null", callee.slot);
+    this.mark();
     const text = `call ${type}${isOpen ? ` (${types.join(", ")})` : ""} ${code}(${list.map((arg) => `${arg.ll} ${arg.attributes ?? ""}${arg.text}`).join(", ")})`;
     if (pieces.length === 0) this.line(text);
     else this.spread(this.temp(text), type, { pieces }, this.placeAddress(dest));
@@ -818,9 +950,96 @@ export class FnEmitter {
     return this.load("ptr", { base: table, offset: 8 * slot, align: 8 });
   }
 
+  // Generators.
+
+  private coro(name: string, declaration: string): void {
+    this.module.declare(`llvm.coro.${name}`, declaration);
+  }
+
+  // The frame. `%gen_slot` lies in it where whoever asks can find it, and `%gen_left` says that nobody will ask any more.
+  private openGen(): void {
+    this.module.hasGens = true;
+    this.coro("id", "declare token @llvm.coro.id(i32, ptr, ptr, ptr)");
+    this.coro("alloc", "declare i1 @llvm.coro.alloc(token)");
+    this.coro("size", "declare i64 @llvm.coro.size.i64()");
+    this.coro("align", "declare i64 @llvm.coro.align.i64()");
+    this.coro("begin", "declare ptr @llvm.coro.begin(token, ptr)");
+    this.coro("suspend", "declare i8 @llvm.coro.suspend(token, i1)");
+    this.coro("free", "declare ptr @llvm.coro.free(token, ptr)");
+    this.coro("end", "declare void @llvm.coro.end(ptr, i1, token)");
+    this.allocas.push("  %gen_slot = alloca ptr, align 8", "  %gen_left = alloca i8, align 1");
+    this.line("%gen_id = call token @llvm.coro.id(i32 8, ptr %gen_slot, ptr null, ptr null)");
+    this.line("%gen_size = call i64 @llvm.coro.size.i64()");
+    this.line("%gen_align = call i64 @llvm.coro.align.i64()");
+    this.line("%gen_own = call i1 @llvm.coro.alloc(token %gen_id)");
+    this.line("br i1 %gen_own, label %gen_new, label %gen_begin");
+    this.startBlock("gen_new");
+    this.line("%gen_made = call ptr @syn_alloc(i64 1, i64 %gen_size, i64 %gen_align)");
+    this.line("br label %gen_begin");
+    this.startBlock("gen_begin");
+    this.line("%gen_memory = phi ptr [ null, %entry ], [ %gen_made, %gen_new ]");
+    this.line("%gen = call ptr @llvm.coro.begin(token %gen_id, ptr %gen_memory)");
+    this.line("store i8 0, ptr %gen_left, align 1");
+  }
+
+  // The result is a function value that goes on with the body and is released together with the frame.
+  startGen(): string {
+    const result: Address = { base: "%ret", offset: 0, align: 8 };
+    this.closure(result, "@syn_gen_next", "%gen", "@syn_gen_drop");
+    this.canCall(valueKey(partType(this.mono(this.signature.ret), 0, 0)), this.symbol);
+    return this.pause();
+  }
+
+  giveOut(value: Operand): string {
+    this.put({ base: this.temp("load ptr, ptr %gen_slot, align 8"), offset: 0, align: this.layout(this.typeOf(value)).align }, value);
+    return this.pause();
+  }
+
+  // Waits until somebody asks for the next value or lets the generator go; the answer says whether it is the latter.
+  private pause(): string {
+    const [on, off, next] = [this.label(), this.label(), this.label()];
+    this.leave();
+    const why = this.temp("call i8 @llvm.coro.suspend(token none, i1 false)");
+    this.line(`switch i8 ${why}, label %gen_off [i8 0, label %${on} i8 1, label %${off}]`);
+    this.startBlock(off);
+    this.line("store i8 1, ptr %gen_left, align 1");
+    this.line(`br label %${next}`);
+    this.startBlock(on);
+    this.line(`br label %${next}`);
+    this.startBlock(next);
+    const isLeft = this.temp(`phi i1 [ true, %${off} ], [ false, %${on} ]`);
+    this.enter();
+    return isLeft;
+  }
+
+  private closeGen(): void {
+    this.startBlock("gen_end");
+    this.line("%gen_last = call i8 @llvm.coro.suspend(token none, i1 true)");
+    this.line("switch i8 %gen_last, label %gen_off [i8 0, label %gen_lost i8 1, label %gen_free]");
+    this.startBlock("gen_lost");
+    this.line("unreachable");
+    this.startBlock("gen_free");
+    this.line("%gen_old = call ptr @llvm.coro.free(token %gen_id, ptr %gen)");
+    this.line("%gen_none = icmp eq ptr %gen_old, null");
+    this.line("br i1 %gen_none, label %gen_off, label %gen_give");
+    this.startBlock("gen_give");
+    this.line("call void @syn_free(ptr %gen_old, i64 1, i64 %gen_size, i64 %gen_align)");
+    this.line("br label %gen_off");
+    this.startBlock("gen_off");
+    this.line("call void @llvm.coro.end(ptr %gen, i1 false, token none)");
+    this.line("ret void");
+  }
+
+  // The body is over: a generator that is let go ends at once, and another one waits for that.
+  private endGen(): void {
+    this.leave();
+    this.line(`br i1 ${this.temp(`trunc nuw i8 ${this.temp("load i8, ptr %gen_left, align 1")} to i1`)}, label %gen_free, label %gen_end`);
+  }
+
   // The ends of blocks.
 
   private terminator(term: Term, isMain: boolean): void {
+    this.goTo(term.span, term.kind === "goto" || term.kind === "ret");
     switch (term.kind) {
       case "goto":
         this.line(`br label %b${term.to}`);
@@ -843,7 +1062,9 @@ export class FnEmitter {
         return;
       }
       case "unwound": {
+        if (this.isGen) return this.endGen();
         if (this.isMeeting) return this.line("br label %end");
+        this.leave();
         const type = returnType(this.layout(this.signature.ret));
         this.line(type === "void" ? "ret void" : `ret ${type} poison`);
         return;
@@ -855,12 +1076,23 @@ export class FnEmitter {
         this.line("unreachable");
         return;
       case "ret":
-        if (this.isMeeting) this.line("br label %end");
+        if (this.isGen) this.endGen();
+        else if (this.isMeeting) this.line("br label %end");
         else this.ret(term.span, isMain);
     }
   }
 
+  private enter(): void {
+    if (this.isTraced) this.line(`call void @syn_call_in(ptr %path, ptr ${this.module.callName(this.sir, this.symbol)})`);
+    this.marked = undefined;
+  }
+
+  private leave(): void {
+    if (this.isTraced) this.line("call void @syn_call_out(ptr %path)");
+  }
+
   private ret(span: Span, isMain: boolean): void {
+    this.leave();
     const layout = this.layout(this.signature.ret);
     const type = returnType(layout);
     if (type === "void") {

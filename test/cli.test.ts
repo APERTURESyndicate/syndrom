@@ -45,7 +45,7 @@ test(
     const file = source("bad.synd", "!script\nx 9223372036854775808\n");
     const run = synd(["check", file]);
     expect({ exit: run.exit, stdout: run.stdout }).toEqual({ exit: 1, stdout: "" });
-    expect(run.stderr).toMatch(/^bad\.synd:2:3: error\[E2101\]: [^\n]+\n$/);
+    expect(run.stderr).toMatch(/^bad\.synd:2:3: error\[E2101\]: [^\n]+\n {2}2 \| x 9223372036854775808\n {4}\| {3}\^+\n$/);
   },
   caseTimeoutMs,
 );
@@ -67,7 +67,7 @@ test(
   "warnings go to stderr in order, the output and the code are unchanged",
   () => {
     const file = source("warn.synd", 'main\n\tpritn 5\n\tprint "ok"\n\tret 3\nfn f\n\tx 1\n');
-    const lines = /^warn\.synd:2:2: warning\[W2001\]: [^\n]*`print`[^\n]*\nwarn\.synd:6:2: warning\[W2001\]: [^\n]+\n$/;
+    const lines = /^warn\.synd:2:2: warning\[W2001\]: [^\n]*`print`[^\n]*\n {2}2 \| pritn 5\n {4}\| \^+\nwarn\.synd:6:2: warning\[W2001\]: [^\n]+\n {2}6 \| x 1\n {4}\| \^\n$/;
     for (const [args, exit, stdout] of [
       [["check", file], 0, ""],
       [["build", file], 0, ""],
@@ -141,6 +141,8 @@ test(
     const [help, version] = [synd(["help"]), synd(["--version"])];
     expect(help).toMatchObject({ exit: 0, stderr: "" });
     expect(help.stdout).toStartWith("usage:\n");
+    for (const command of ["new", "run", "publish", "completions"]) expect(help.stdout).toContain(`\n  synd ${command} `);
+    expect(synd(["help", "bind"]).stdout.trimEnd().split("\n")).toHaveLength(4);
     expect(version).toMatchObject({ exit: 0, stdout: `synd ${manifest.version}\n`, stderr: "" });
   },
   caseTimeoutMs,

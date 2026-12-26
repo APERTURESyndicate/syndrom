@@ -1,6 +1,6 @@
 # std/gpu: window, game loop, drawing, shaders
 
-`use std/gpu` gives the module `gpu` and, without a prefix, the types `vec2 vec3 vec4 mat4 color color_linear Texture Buffer`. For now there is Windows x64 with Direct3D 11. A program has one window, and everything from `gpu` belongs to the thread that started working with it.
+`use std/gpu` gives the module `gpu` and, without a prefix, the types `vec2 vec3 vec4 mat4 color color_linear Texture Buffer`. It works on Windows x64 with Direct3D 11 and on Linux x64 with OpenGL 4.3. A program has one window, and everything from `gpu` belongs to the thread that started working with it.
 
 ```synd
 !script
@@ -44,7 +44,7 @@ The order of one turn: events, video card errors, the `fixed_step` steps, the fr
 - `next` ends its own block, `break` the whole loop, `ret` works as usual.
 - While the loop waits for a frame, other tasks run. Whatever waits inside a frame (the network, `sleep`, reading a file) holds up the picture: the warning W7001 is about this.
 - `vsync false` gives frames without waiting. A loop without `gpu.present` runs 60 times a second, and so does a hidden window, unless it presents with `vsync false`: then it runs as fast as the computer can, which is handy for tests.
-- While a person drags the window frame, the loop stands still: that is how Windows works.
+- While a person drags the window frame, the loop stands still on Windows: that is how the system works. On Linux it goes on.
 
 ## Events
 
@@ -84,7 +84,7 @@ A name is a place on a keyboard with a Latin layout, not the letter typed. For t
 | | |
 |---|---|
 | `gpu.clear color` | paint everything over |
-| `gpu.draw_sprite tex at` | `size rotation tint source shader`; `source (Rect x y width height)` is a part of the picture |
+| `gpu.draw_sprite tex at` | `size rotation tint source shader flip_x flip_y`; `source (Rect x y width height)` is a part of the picture, `flip_x true` mirrors it left to right |
 | `gpu.draw_rect at size color` | `radius outline rotation shader` |
 | `gpu.draw_circle center radius color` | `outline` |
 | `gpu.draw_line from to color` | `width` |
@@ -105,6 +105,7 @@ Text is drawn with the system font; a character it does not have is looked up in
 
 - `gpu.load_texture:safe "hero.png"`: PNG and JPEG
 - `gpu.texture:safe width height bytes`: four bytes per pixel: red, green, blue, opacity
+- `gpu.texture:safe picture`: a picture of [`std/image`](std-image.md), after you have cut or drawn it
 - `gpu.canvas:safe width height`: you draw into it:
 
 ```synd
@@ -112,7 +113,7 @@ gpu.draw_to picture fn
 	gpu.draw_circle (vec2 50.0 50.0) 50.0 white
 ```
 
-`smooth false` on any of them leaves the pixels square. `gpu.read_pixels:safe` reads a window or a texture back.
+`smooth false` on any of them leaves the pixels square. `gpu.read_pixels:safe` reads a window or a texture back; `image.from_pixels:safe` makes a picture of the bytes, to save a screenshot.
 
 ## Video card errors
 
@@ -146,7 +147,7 @@ Inside there are:
 
 A fractional number without a type is `f32` there. Integers are not checked for overflow or division by zero. Everything else (`while`, `match`, strings, lists, ordinary functions, recursion) is a build error.
 
-The compiler checks the code, turns it into HLSL at build time, and the system translates it into video card code at the first drawing.
+The compiler checks the code, turns it into HLSL at build time, or into GLSL for Linux, and the system translates it into video card code at the first drawing.
 
 ## Buffers and computing
 
@@ -175,3 +176,21 @@ fn:safe work -> list<f32>
 - `SYNDROM_GPU=warp` makes the processor draw, no video card needed; `hardware` is the video card, as without the variable; if there is none, the processor draws too. `bun run test` sets `warp` by itself.
 - `hidden true`: nobody sees the window, `gpu.read_pixels` works.
 - `win.send_key "W"`, `send_mouse`, `send_button "left" at`, `send_wheel`, `send_text`, `send_close` send the window the same messages a person would: they arrive at the next turn of the loop.
+
+## On Linux
+
+The same source builds with `--target linux-x64`, from Windows too, and nothing extra is needed for the build. The program opens these libraries when it needs them; desktops have them all:
+
+| What the program does | Library | Package of Ubuntu |
+|---|---|---|
+| draws | `libEGL.so.1`, `libGL.so.1` | `libegl1`, `libgl1` |
+| opens a window | `libX11.so.6` | `libx11-6` |
+| writes text | `libfreetype.so.6`, `libfontconfig.so.1` | `libfreetype6`, `libfontconfig1` |
+| asks how fast the monitor is | `libXrandr.so.2`, can be absent | `libxrandr2` |
+| asks whether the desktop is dark (`std/ui`) | `libdbus-1.so.3`, can be absent | `libdbus-1-3` |
+| plays sound (`std/audio`) | `libasound.so.2` | `libasound2t64`, before 24.04 `libasound2` |
+
+- Without a library or a screen `gpu.window:safe` returns an error that names what is missing. Pictures in memory, `gpu.canvas`, need no screen.
+- Windows go by way of X11. Under Wayland XWayland shows them; almost every desktop has it.
+- The font is the one that the desktop uses for texts without serifs, so letters are a little wider or narrower than on Windows. For the same look everywhere measure the text with `gpu.measure_text`.
+- `SYNDROM_GPU=warp` draws with the processor on Linux as well, by way of Mesa.

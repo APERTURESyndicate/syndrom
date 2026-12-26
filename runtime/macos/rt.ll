@@ -31,7 +31,6 @@ declare i64 @strlen(ptr)
 
 ; The loader calls it, as LC_MAIN of the file says, when libSystem is ready.
 define i32 @main(i32 %count, ptr %list) nounwind {
-  %seed_at = alloca i64
   store i32 %count, ptr @argument_count
   store ptr %list, ptr @argument_list
   call void @open_streams()
@@ -41,12 +40,32 @@ define i32 @main(i32 %count, ptr %list) nounwind {
   ; SIGSEGV and SIGBUS: which of them comes of a page that nobody may touch is up to the system.
   call void @watch_faults(i32 11)
   call void @watch_faults(i32 10)
-  store i64 0, ptr %seed_at
-  %filled = call i32 @getentropy(ptr %seed_at, i64 8)
-  %seed = load i64, ptr %seed_at
+  %seed = call i64 @syn_prepare()
   call void @syn_go(i64 %seed)
   unreachable
 }
+
+define internal i64 @syn_prepare() nounwind {
+  %seed_at = alloca i64
+  store i64 0, ptr %seed_at
+  %filled = call i32 @getentropy(ptr %seed_at, i64 8)
+  %seed = load i64, ptr %seed_at
+  ret i64 %seed
+}
+
+;libdeclare void @os_unfair_lock_lock(ptr)
+;libdeclare void @os_unfair_lock_unlock(ptr)
+;lib@lib_lock = internal global i32 0
+;lib
+;libdefine internal void @syn_lib_lock() nounwind {
+;lib  call void @os_unfair_lock_lock(ptr @lib_lock)
+;lib  ret void
+;lib}
+;lib
+;libdefine internal void @syn_lib_unlock() nounwind {
+;lib  call void @os_unfair_lock_unlock(ptr @lib_lock)
+;lib  ret void
+;lib}
 
 ; Files that the program opens must not get the numbers of streams that were closed before it started.
 define internal void @open_streams() nounwind {

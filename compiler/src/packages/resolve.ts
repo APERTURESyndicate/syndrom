@@ -21,6 +21,8 @@ export class Resolver {
     private readonly shelf: Shelf,
     // Versions that the lock has already.
     private readonly kept: ReadonlyMap<string, string>,
+    // Versions that may stay although they are yanked. `synd update` does not prefer what the lock has, but holds it.
+    private readonly held: ReadonlyMap<string, string> = kept,
   ) {}
 
   async choose(asked: Asked[]): Promise<Choice> {
@@ -61,11 +63,12 @@ export class Resolver {
 
   private async suitable(name: string, asked: Asked[]): Promise<Release[]> {
     const kept = this.kept.get(name);
+    const held = this.held.get(name);
     const all = (await this.shelf(name)).filter(({ version, language, isYanked }) => {
-      const isKept = version.text === kept;
-      return isKnownLanguage(language) && (isKept || !isYanked) && asked.every(({ range }) => isInRange(version, range));
+      return isKnownLanguage(language) && (!isYanked || version.text === held) && asked.every(({ range }) => isInRange(version, range));
     });
-    return [...all.filter(({ version }) => version.text === kept), ...all.filter(({ version }) => version.text !== kept)];
+    const others = all.filter(({ version }) => version.text !== kept);
+    return [...all.filter(({ version }) => version.text === kept), ...others.filter(({ isYanked }) => !isYanked), ...others.filter(({ isYanked }) => isYanked)];
   }
 
   private async whyNone(name: string, asked: Asked[]): Promise<string[]> {

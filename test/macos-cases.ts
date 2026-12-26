@@ -11,7 +11,7 @@ export const root = join(import.meta.dir, "..");
 const system = systems["macos-arm64"];
 // Cases with this first line are about something that only Windows has.
 const skipLine = "// only windows";
-// Modules that are only for Windows so far.
+// Modules that are not for a Mac so far.
 const absent = /^use std\/(audio|gpu)$/m;
 
 // `index` is the number of a test in the program; none for a program that is compared with its .expect.

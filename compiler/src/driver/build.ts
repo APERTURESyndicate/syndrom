@@ -1,20 +1,22 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { availableParallelism, tmpdir } from "node:os";
 import { basename, dirname, join, parse, resolve } from "node:path";
+import glue from "../../../runtime/clib/glue.py" with { type: "text" };
 import type { Family } from "../../../std/index.ts";
 import type { Host, Output } from "../llvm/module.ts";
 import { split } from "../llvm/split.ts";
 import type { ProfilePlace } from "../sema/collect.ts";
 import { hostSystem, type System } from "../system.ts";
+import { writePython, type Library } from "./c-glue.ts";
 import { awaited } from "./child.ts";
-import { compileProfiled, compileProgram, type Warn } from "./compile.ts";
+import { compileProfiled, compileProgram, compileTest, type Warn } from "./compile.ts";
 import { sharedStub } from "./elf-stub.ts";
 import { importLibrary } from "./import-lib.ts";
 import { writeJs, writeTypes } from "./js-glue.ts";
 import type { Site } from "./load.ts";
 import { writePackage, type PluginInfo } from "./package.ts";
 import { dylibStub } from "./tbd.ts";
-import { findToolchain } from "./toolchain.ts";
+import { findGatherer, findToolchain } from "./toolchain.ts";
 
 async function runTool(exe: string, args: string[]): Promise<void> {
   // lld-link adds the contents of LINK and _LINK_ to its command line; SDKROOT may lead clang to the headers of another
@@ -34,7 +36,7 @@ const linuxRuntimeCalls =
 const macosRuntimeCalls =
   "_exit write isatty fcntl open poll malloc realloc free sigaltstack sigaction signal kill raise fflush getentropy access dlopen dlsym strlen " +
   "__error _tlv_bootstrap clock_gettime_nsec_np pthread_create pthread_attr_init pthread_attr_setdetachstate pthread_attr_setstacksize " +
-  "os_unfair_lock_trylock memcpy memmove memset memcmp bcmp bzero memset_pattern4 memset_pattern8 memset_pattern16";
+  "os_unfair_lock_trylock os_unfair_lock_lock os_unfair_lock_unlock memcpy memmove memset memcmp bcmp bzero memset_pattern4 memset_pattern8 memset_pattern16";
 
 // What the runtime itself and the code that LLVM makes call.
 const runtimeImports: Record<Family, Record<string, string[]>> = {
@@ -54,13 +56,15 @@ const runtimeImports: Record<Family, Record<string, string[]>> = {
       "HeapReAlloc",
       "HeapFree",
       "TryAcquireSRWLockExclusive",
+      "AcquireSRWLockExclusive",
+      "ReleaseSRWLockExclusive",
       "Sleep",
     ],
     "ntdll.dll": ["memcpy", "memmove", "memset", "memcmp", "strlen", "wcslen"],
   },
   linux: {
     "libc.so.6": linuxRuntimeCalls.split(" "),
-    "libpthread.so.0": ["pthread_create", "pthread_detach", "pthread_attr_init", "pthread_attr_setdetachstate"],
+    "libpthread.so.0": ["pthread_create", "pthread_detach", "pthread_attr_init", "pthread_attr_setdetachstate", "pthread_mutex_lock", "pthread_mutex_unlock"],
     "libdl.so.2": ["dlopen", "dlsym"],
   },
   macos: { "/usr/lib/libSystem.B.dylib": macosRuntimeCalls.split(" ") },
@@ -104,6 +108,8 @@ export type LinkOptions = {
   plugin?: PluginInfo;
   borrowed?: { from: string; names: string[] };
   partBytes?: number;
+  // The `.res` file with the icon and the version of a program for Windows.
+  resources?: Buffer;
 };
 
 // Runs the work of all items, no more than one for each processor at a time.
@@ -123,18 +129,21 @@ export async function link(output: Output, outExe: string, options: LinkOptions)
 
   const level = options.release ? "-O2" : "-O0";
   // A program for Linux is loaded at an address that nobody can guess.
-  const place = system.family === "linux" ? [output.hot?.role === "module" ? "-fPIC" : "-fPIE"] : [];
+  const place = system.family === "linux" ? [output.hot?.role === "module" || output.lib ? "-fPIC" : "-fPIE"] : [];
   // The linker leaves out what is not used, function by function.
   const sections = system.family === "linux" || (system.family === "windows" && options.release) ? ["-ffunction-sections", "-fdata-sections"] : [];
 
   const compile = async (): Promise<string[]> => {
     // Programs for WebAssembly are small.
     const parts = system.family === "wasm" ? [output.ll] : split(output.ll, options.release, options.partBytes);
+    // The assembler reads the blobs from the folder of the build: their names alone stand in the text.
+    await Promise.all([...output.blobs].map(([name, bytes]) => writeFile(join(dir, name), bytes)));
+    const include = output.blobs.size > 0 ? ["-Xclang", "-I", "-Xclang", dir] : [];
     const jobs = parts.map((text, at) => ({ text, name: join(dir, parts.length === 1 ? "program" : `part${at}`) }));
     // The largest go first: nobody waits for the last one that way.
     await sideBySide(jobs.toSorted((a, b) => b.text.length - a.text.length), async ({ text, name }) => {
       await writeFile(`${name}.ll`, text);
-      await runTool(clang, ["-c", "-Wno-override-module", `--target=${system.triple}`, level, ...place, ...sections, `${name}.ll`, "-o", `${name}.obj`]);
+      await runTool(clang, ["-c", "-Wno-override-module", `--target=${system.triple}`, level, ...place, ...sections, ...include, `${name}.ll`, "-o", `${name}.obj`]);
     });
     return jobs.map(({ name }) => `${name}.obj`);
   };
@@ -150,12 +159,21 @@ export async function link(output: Output, outExe: string, options: LinkOptions)
     const libraries = importsOf(output, system);
     if (options.borrowed && system.family === "windows") libraries.set(options.borrowed.from, new Set(options.borrowed.names));
     const inputs = [compile(), ...[...libraries].map(async ([library, names]) => [await writeImports(library, names)])];
+    if (output.debug?.natvis) await writeFile(join(dir, natvisFile), output.debug.natvis);
     // Every step has to finish even if one fails: a running clang would keep the folder from being removed.
     await Promise.allSettled(inputs);
     const files = (await Promise.all(inputs)).flat();
+    if (options.resources && system.family === "windows") {
+      const res = join(dir, "program.res");
+      await writeFile(res, options.resources);
+      files.push(res);
+    }
     const isPlugin = system.name === "wasm-plugin";
     const linked = isPlugin ? join(dir, "plugin.wasm") : resolve(outExe);
-    await runTool(linker, linkerArgs[system.family](linked, files, output));
+    await runTool(linker, linkerArgs[system.family](linked, files, output, dir));
+    // The program only names the objects with its lines and variables, and they go away.
+    if (output.debug && system.family === "macos") await runTool(findGatherer(), [linked]);
+    if (output.lib) return await writeBeside(outExe, output.lib, system.family);
     if (!output.host) return;
     if (!isPlugin) return await writeHost(outExe, output.host);
     const plain = { name: parse(outExe).name, version: "0.0.0", needs: [], root: ".", files: [] };
@@ -171,28 +189,38 @@ async function writeHost(wasm: string, host: Host): Promise<void> {
   await Promise.all([writeFile(`${base}.js`, writeJs(wasm, host)), writeFile(`${base}.d.ts`, writeTypes(host))]);
 }
 
-type LinkerArgs = (out: string, inputs: string[], output: Output) => string[];
+async function writeBeside(out: string, lib: Library, family: Family): Promise<void> {
+  const base = join(dirname(out), lib.name);
+  await Promise.all([writeFile(`${base}.h`, lib.header), ...(lib.isForPython ? [writeFile(`${base}.py`, writePython(glue, lib, family))] : [])]);
+}
+
+// How a debugger on Windows shows values: the linker puts the file into the .pdb.
+const natvisFile = "syndrom.natvis";
+
+type LinkerArgs = (out: string, inputs: string[], output: Output, dir: string) => string[];
 
 // The same stack on every system, see widen_stack in runtime/linux/rt.ll. Only addresses are set aside for it.
 const stackSize = 67108864;
 
-const windowsArgs: LinkerArgs = (out, inputs, output) => [
-  ...(output.hot?.role === "module" ? ["/dll", "/noentry"] : ["/entry:syn_start", "/subsystem:console", `/stack:${stackSize}`]),
+const windowsArgs: LinkerArgs = (out, inputs, output, dir) => [
+  ...(output.hot?.role === "module" || output.lib ? ["/dll", "/noentry"] : ["/entry:syn_start", "/subsystem:console", `/stack:${stackSize}`]),
   ...(output.hot ? ["/noimplib"] : []),
+  ...(output.lib ? [`/implib:${out.replace(/\.dll$/i, "")}.lib`] : []),
   "/nodefaultlib",
-  "/opt:ref,icf",
+  // A debugger does not know which of two functions it is in when they are one and the same code.
+  ...(output.debug ? ["/debug", "/pdbaltpath:%_PDB%", `/natvis:${join(dir, natvisFile)}`, "/opt:ref,noicf"] : ["/opt:ref,icf"]),
   // The same source gives the same file: no time in its header.
   "/Brepro",
-  ...(output.ll.includes("@_tls_used = ") ? ["/include:_tls_used"] : []),
+  ...(output.ll.includes("\n@_tls_used = ") ? ["/include:_tls_used"] : []),
   `/out:${out}`,
   ...inputs,
 ];
 
-const linuxArgs: LinkerArgs = (out, inputs, { hot }) => [
-  ...(hot?.role === "module" ? ["-shared"] : ["-pie", "--dynamic-linker=/lib64/ld-linux-x86-64.so.2", "--entry=syn_start"]),
+const linuxArgs: LinkerArgs = (out, inputs, { hot, lib, debug }) => [
+  ...(lib ? ["-shared", `-soname=${lib.file}`] : hot?.role === "module" ? ["-shared"] : ["-pie", "--dynamic-linker=/lib64/ld-linux-x86-64.so.2", "--entry=syn_start"]),
   ...(hot?.role === "program" ? ["--export-dynamic"] : []),
   "--gc-sections",
-  "--icf=all",
+  ...(debug ? [] : ["--icf=all"]),
   "--as-needed",
   "--hash-style=gnu",
   "-znow",
@@ -204,7 +232,8 @@ const linuxArgs: LinkerArgs = (out, inputs, { hot }) => [
 ];
 
 // The system starts only what is signed; a signature without a name is enough for that.
-const macosArgs: LinkerArgs = (out, inputs) => [
+const macosArgs: LinkerArgs = (out, inputs, { lib, debug }) => [
+  ...(lib ? ["-dylib", "-install_name", `@rpath/${lib.file}`, ...lib.names.flatMap((name) => ["-exported_symbol", `_${name}`])] : []),
   "-arch",
   "arm64",
   "-platform_version",
@@ -212,9 +241,9 @@ const macosArgs: LinkerArgs = (out, inputs) => [
   "13.0",
   "13.0",
   "-dead_strip",
-  "-stack_size",
-  stackSize.toString(16),
-  "--icf=all",
+  // The stack is that of the program.
+  ...(lib ? [] : ["-stack_size", stackSize.toString(16)]),
+  ...(debug ? [] : ["--icf=all"]),
   "-adhoc_codesign",
   "-o",
   out,
@@ -228,10 +257,12 @@ const wasmArgs: LinkerArgs = (out, inputs) => ["--no-entry", "--stack-first", "-
 const linkerArgs: Record<Family, LinkerArgs> = { windows: windowsArgs, linux: linuxArgs, macos: macosArgs, wasm: wasmArgs };
 
 // `onChecked` runs before any tool is started and may stop the build.
-export type BuildOptions = Site & Pick<LinkOptions, "release" | "plugin" | "partBytes"> & { warn?: Warn; onChecked?: () => void };
+export type BuildOptions = Site & Pick<LinkOptions, "release" | "plugin" | "partBytes" | "resources"> & { isDebug?: boolean; test?: string; warn?: Warn; onChecked?: () => void };
 
+// With `test` the program is that one test of the file.
 export async function buildExe(srcPath: string, outExe: string, options: BuildOptions): Promise<void> {
-  await finish(compileProgram(srcPath, options.warn, options), outExe, options);
+  const target = { ...options, isTraced: !options.release };
+  await finish(options.test === undefined ? compileProgram(srcPath, options.warn, target) : compileTest(srcPath, options.test, target), outExe, options);
 }
 
 // The program for `synd profile`. It is optimized like a release: other numbers would say little.

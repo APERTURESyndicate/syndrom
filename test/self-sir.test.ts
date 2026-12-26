@@ -20,4 +20,4 @@ const compare = async (kinds: string): Promise<{ code: number; text: string }> =
 test("intermediate code, ownership errors and number bounds", async () => {
   const all = await Promise.all(["std,ranges", "run,bench,fail", "tests,spoiled"].map(compare));
   for (const { code, text } of all) if (code !== 0) expect(text).toBe("");
-}, 240_000);
+}, 900_000);

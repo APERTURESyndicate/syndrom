@@ -1,0 +1,242 @@
+// What the editor shows beside the text: the cures of messages, the types of variables and what can be run.
+use std/text as letters
+use diag
+use fix
+use lsp/desk
+use lsp/positions
+use lsp/probe
+use parse/ast
+use sema/defs as d
+use sema/notes
+use table
+
+// A longer type would push the line out of sight.
+LONGEST(int):const 32
+
+struct:json Change
+	range(positions.Range)
+	newText(str)
+
+// ---- Quick fixes ----
+
+// The place of a message in the counting of the compiler.
+fn span_of text(positions.Text) range(positions.Range) encoding(positions.Encoding) -> diag.Span
+	from positions.offset_at text range.start encoding
+	to positions.offset_at text range.end encoding
+	start positions.spot_at text from
+	end positions.spot_at text to
+	len end.col - start.col
+	if end.line != start.line
+		len = 0
+	ret diag.Span 0 start.line start.col len
+
+fn changes text(positions.Text) fixes(list<fix.Fix>) encoding(positions.Encoding) -> list<Change>
+	made(list<Change>) []
+	eol "\n"
+	if text.source has "\r\n"
+		eol = "\r\n"
+	for one:ref in fixes
+		from positions.offset_of text one.line one.col
+		to positions.offset_of text one.line (one.col + one.len)
+		made add (Change (positions.range_between text from to encoding) (one.text replace "\n" eol))
+	ret made
+
+fn action title(str) uri(str) edits(list<Change>) -> str
+	name to_json:safe title or "\"\""
+	file to_json:safe uri or "\"\""
+	list_ to_json:safe edits or "[]"
+	ret "{{\"title\":{name},\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{{file}:{list_}}}}}}}"
+
+// A cure for every message of the asked lines that names one, and one for all of the file.
+fn:pub actions s(desk.Desk) doc(desk.Document) asked(positions.Range) -> str
+	text(ref positions.Text) doc.text
+	page fix.new_page text.source
+	all(list<fix.Fix>) []
+	tabs(list<fix.Fix>) []
+	hasTabs false
+	isTabsAsked false
+	made(list<str>) []
+	said(set<str>)
+	for one:ref in (desk.said_about s doc.key)
+		span span_of text one.range s.encoding
+		edits fix.fixes_in page:mut span one.message
+		if edits.is_empty
+			next
+		for edit:ref in edits
+			all add (edit clone)
+		isHere one.range.start.line <= asked.end.line and one.range.end.line >= asked.start.line
+		if one.message == fix.SPACE_MESSAGE
+			// The first of them brings the edits of the whole file.
+			if !hasTabs
+				hasTabs = true
+				tabs = edits clone
+			if isHere
+				isTabsAsked = true
+		elif isHere
+			title ""
+			for edit:ref in edits
+				title = "Fix: {edit.note}"
+			if (said add "{title} {span.line}:{span.col}")
+				made add (action title doc.uri (changes text edits s.encoding))
+	if isTabsAsked
+		made add (action "Indent the file with tabs" doc.uri (changes text tabs s.encoding))
+	whole fix.apart all
+	if !made.is_empty and whole.len > 1
+		made add (action "Fix all in this file" doc.uri (changes text whole s.encoding))
+	ret "[{made join ","}]"
+
+// ---- Types of variables ----
+
+struct:json Hint
+	position(positions.Place)
+	label(str)
+	kind(int)
+
+fn is_word text(str) -> bool
+	if text.is_empty
+		ret false
+	for sign in text
+		if !(letters.is_name_part (sign.code 0 or 0))
+			ret false
+	ret true
+
+// Whether the name is declared by what stands before it in the line: nothing, `for`, or the names before it.
+fn is_declared_after before(str) -> bool
+	head before.trim
+	if head starts "for "
+		head = head.cut 4 head.bytes or ""
+	elif head == "for"
+		ret true
+	if head.is_empty
+		ret true
+	if !(head ends ",")
+		ret false
+	for one in (head.cut 0 (head.bytes - 1) or "") split ","
+		name ((one.trim) split ":").0 or ""
+		if !(is_word name)
+			ret false
+	ret true
+
+fn without_comment text(str) -> str
+	ret ((text split "//").0 or "").trim
+
+fn is_literal text(str) -> bool
+	if text == "true" or text == "false"
+		ret true
+	if text.len > 1 and (text ends "\"") and ((text starts "\"") or (text starts "raw \""))
+		ret true
+	digits text clone
+	if digits starts "-"
+		digits = digits.cut 1 digits.bytes or ""
+	first digits.code 0 or 0
+	ret first >= 48 and first <= 57 and !(digits has " ")
+
+// Whether the reader sees the type in the value itself: a literal, or the name of the type that makes it.
+fn is_obvious rest(str) type(str) -> bool
+	value without_comment rest
+	if (is_literal value)
+		ret true
+	if (value starts "[") and (value ends "]") and value.len > 2
+		for one in (value.cut 1 (value.bytes - 1) or "") split ","
+			if !(is_literal one.trim)
+				ret false
+		ret true
+	base (type split "<").0 or ""
+	ret value == base or value == type or (value starts "{base} ") or (value starts "{type} ")
+
+fn shortened type(str) -> str
+	if type.len <= LONGEST
+		ret type clone
+	ret "{type.slice 0 LONGEST or ""}…"
+
+// Where the hint goes in the text that was checked; -1 when there is nothing to add to the line.
+fn hint_end source(positions.Text) span(diag.Span) type(str) -> int
+	signs (positions.line_text source (span.line - 1)).chars
+	before ""
+	after ""
+	for at, sign:ref in signs
+		if at < span.col - 1
+			before add sign
+		elif at >= span.col - 1 + span.len
+			after add sign
+	name positions.text_at source span
+	if name == "_" or !(is_word name) or !(is_declared_after before)
+		ret -1
+	rest after.trim
+	// A type that is written, and the pattern of a branch.
+	if (after starts "(") or (rest starts "->")
+		ret -1
+	if (rest starts ":")
+		words rest split " "
+		rest = (words skip 1) join " "
+	if before.trim.is_empty and (is_obvious rest type)
+		ret -1
+	ret (positions.offset_of source span.line (span.col + span.len))
+
+fn:pub hints s(desk.Desk) good(desk.Good):mut doc(desk.Document) asked(positions.Range) -> str
+	file desk.number_of good doc or -1
+	if file < 0
+		ret "[]"
+	source desk.text_of good:mut file
+	shift desk.shift_of good:mut file doc
+	// A place may have been read twice, and the later reading knows better.
+	found(map<tuple<int, int>, int>)
+	for at, one:ref in good.checked.state.notes.all
+		if one.span.file != file
+			next
+		match one.what
+			notes.What.Local declared
+				if declared == one.span
+					found set (one.span.line, one.span.col) at
+			_ -> pass
+	keys(list<tuple<int, int, int>>) []
+	for key, at in found
+		keys add (key.0, key.1, at)
+	keys sort
+	made(list<Hint>) []
+	for key in keys
+		one(ref notes.Note) table.at good.checked.state.notes.all key.2
+		match one.type
+			some known
+				type d.show good.checked.state.defs known
+				if type has "?"
+					next
+				end hint_end source one.span type
+				if end < 0
+					next
+				match (positions.to_new shift end)
+					some now
+						place positions.place_at doc.text now s.encoding
+						if place.line >= asked.start.line and place.line <= asked.end.line
+							made add (Hint place "({shortened type})" 1)
+					none -> pass
+			none -> pass
+	ret to_json:safe made or "[]"
+
+// ---- What can be run ----
+
+fn lens text(positions.Text) span(diag.Span) encoding(positions.Encoding) title(str) command(str) arguments(list<str>) -> str
+	range to_json:safe (positions.range_of text span encoding) or "null"
+	name to_json:safe title or "\"\""
+	passed to_json:safe arguments or "[]"
+	ret "{{\"range\":{range},\"command\":{{\"title\":{name},\"command\":\"{command}\",\"arguments\":{passed}}}}}"
+
+fn:pub lenses doc(desk.Document) encoding(positions.Encoding) -> str
+	made(list<str>) []
+	lines probe.lines_of doc
+	match (probe.read_somehow 0 lines:own):own
+		some tree
+			match tree.startSpan
+				some span
+					made add (lens doc.text span encoding "Run" "syndrom.run" [doc.uri clone])
+					made add (lens doc.text span encoding "Debug" "syndrom.debug" [doc.uri clone])
+				none -> pass
+			for item:ref in tree.items
+				match item
+					ast.Item.Test it
+						if !it.isBench
+							made add (lens doc.text it.span encoding "Run test" "syndrom.test" [doc.uri clone, it.title clone])
+							made add (lens doc.text it.span encoding "Debug test" "syndrom.debugTest" [doc.uri clone, it.title clone])
+					_ -> pass
+		none -> pass
+	ret "[{made join ","}]"

@@ -1,0 +1,104 @@
+// `struct Grid<N>`: that `N` is a number is told by how it is used, `array<int, N>` or `N - 1`. The place of the use
+// may be read later than `Grid<16>`, or lie in another function, so a pair that says nothing yet waits.
+// compiler/src/sema/sizes.ts is the same.
+use std/mem
+use diag
+use sema/defs as d
+use sema/types as t
+
+// What `array<int, N>` and `N - 1` ask of `N`, and what `list<T>` asks of `T`; other places are the numbers of
+// parameters.
+SIZE_PLACE:pub:const -1
+TYPE_PLACE:pub:const -2
+
+struct Pair
+	param(int)
+	arg(t.Type)
+	owner(str)
+	span(diag.Span)
+
+struct:pub Sizes
+	// Of the parameters known so far: whether it is a number.
+	numbers(map<int, bool>)
+	waiting(list<Pair>) []
+	diags(list<diag.Diag>) []
+
+enum:copy Answer
+	Right
+	Wrong
+	Unknown
+
+fn:pub new_sizes -> Sizes
+	numbers(map<int, bool>)
+	ret Sizes numbers:own
+
+// `T:Display` is a type whatever comes of it.
+fn:pub is_type s(Sizes):mut param(int)
+	s.numbers set param false
+
+// What is not known to be a type needs no bound of one.
+fn:pub is_known_type s(Sizes) param(int) -> bool
+	ret (s.numbers get_clone param) == (some false)
+
+fn:pub is_number s(Sizes) param(int) -> bool
+	ret (s.numbers get_clone param) == (some true)
+
+fn role_of s(Sizes) param(int) -> option<bool>
+	if param == SIZE_PLACE
+		ret some true
+	if param == TYPE_PLACE
+		ret some false
+	ret s.numbers get_clone param
+
+fn settle s(Sizes):mut param(int) arg(t.Type) -> Answer
+	match (role_of s param)
+		none -> ret Answer.Unknown
+		some isNumber
+			given(option<bool>) some false
+			match arg
+				t.Type.Param id
+					given = role_of s id
+					if given.is_none
+						s.numbers set id isNumber
+						ret Answer.Right
+				t.Type.Count _ -> given = some true
+				_ -> pass
+			ret Answer.Right if given == (some isNumber) else Answer.Wrong
+
+// `arg` stands where `param` is declared.
+fn:pub link s(Sizes):mut defs(d.Defs) param(int) arg(t.Type) owner(str) span(diag.Span) -> result<unit, diag.Wrong>
+	if (t.is_error arg)
+		ret ok
+	match (settle s:mut param arg)
+		Answer.Right -> ret ok
+		Answer.Wrong
+			found mistake s defs param arg owner span
+			ret err (diag.wrong found.code found.span (found.message clone))
+		Answer.Unknown
+			s.waiting add (Pair param (arg clone) (owner clone) span)
+			ret ok
+
+// The mistakes of the pairs that have waited.
+fn:pub wrong s(Sizes):mut defs(d.Defs) -> list<diag.Diag>
+	left -1
+	while left != s.waiting.len
+		left = s.waiting.len
+		pairs mem.take s.waiting:mut
+		for pair in pairs:own
+			match (settle s:mut pair.param pair.arg)
+				Answer.Right -> pass
+				Answer.Wrong -> s.diags add (mistake s defs pair.param pair.arg pair.owner pair.span)
+				Answer.Unknown -> s.waiting add pair:own
+	ret s.diags clone
+
+fn mistake s(Sizes) defs(d.Defs) param(int) arg(t.Type) owner(str) span(diag.Span) -> diag.Diag
+	given d.show defs arg
+	isNumber (role_of s param) or false
+	wanted "a number" if isNumber else "a type"
+	found "a type" if isNumber else "a number"
+	if param < 0
+		ret diag.Diag "E2101" span "`{given}` is {found} here, not {wanted}"
+	sample ""
+	if isNumber and !(t.is_param arg)
+		sample = ": `{owner}<16>`"
+	ret diag.Diag "E2101" span "`{(d.param_at defs param).name}` of `{owner}` is {wanted}, and `{given}` is {found}{sample}"

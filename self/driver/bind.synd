@@ -1,0 +1,1861 @@
+// `synd bind`: a module of `extern "c"` for a C library by its header. clang reads the header; what is in the file is
+// taken from its tree and its macros. compiler/src/driver/bind.ts writes the same.
+use std/fs
+use std/io
+use std/json
+use std/math
+use std/proc
+use std/text as strings
+use driver/temp
+use driver/toolchain
+use driver/trouble
+use lex/token as tok
+use table
+use system as sys
+
+struct:pub Options
+	header(str):pub
+	library(str):pub
+	out(str):pub
+	system(sys.System):pub
+	includes(list<str>):pub
+	defines(list<str>):pub
+	prefix(str):pub
+	isForced(bool):pub
+
+struct Bound
+	text(str)
+	lines(list<str>)
+
+// ---- clang ----
+
+fn clang exe(str) args(list<str>) -> result<proc.Output, trouble.Trouble>
+	settings proc.options
+	settings.unset = ["SDKROOT"]
+	settings.timeout = 0_ms
+	settings.max_out = 1073741824
+	output trouble.kept:pass (proc.run:safe exe args settings)
+	if output.code != 0
+		said ((output.err.trim_end) replace "\r\n" "\n") replace "\n" "\n  "
+		advice ""
+		if output.err has "file not found"
+			advice = "\nthe folder where that file lies is given by --include <folder>"
+		ret err (trouble.refused "clang could not read the header:\n  {said}{advice}")
+	ret ok output
+
+fn common_args options(Options) -> list<str>
+	words ["-w", "-fno-color-diagnostics", "--target={options.system.triple}", "-x", "c"]
+	for dir:ref in options.includes
+		words add "-I{dir}"
+	for one:ref in options.defines
+		words add "-D{one}"
+	ret words
+
+fn without_return line(str) -> str
+	if line ends "\r"
+		ret line cut 0 (line.bytes - 1) or ""
+	ret line clone
+
+// A line that is not UTF-8 says nothing.
+fn lines_of bytes(buf<u8>) -> list<str>
+	lines(list<str>) []
+	match bytes.to_text:safe
+		ok text
+			for line in (text split "\n")
+				lines add (without_return line)
+		err _
+			part(buf<u8>)
+			for byte in bytes.to_list
+				if byte == 10
+					lines add (without_return (part.to_text:safe or ""))
+					part.clear
+				else
+					part add byte
+			lines add (without_return (part.to_text:safe or ""))
+	ret lines
+
+fn file_bytes path(str) -> buf<u8>
+	match io.open:safe path
+		ok file
+			opened file
+			match opened:mut.read_all:safe
+				ok bytes -> ret bytes
+				err _ -> pass
+		err _ -> pass
+	nothing(buf<u8>)
+	ret nothing
+
+// ---- Which files are those of the library ----
+
+fn slashed path(str) -> str
+	full fs.absolute:safe path or (path clone)
+	ret (fs.tidy full) replace "\\" "/"
+
+fn folded path(str) -> str
+	if proc.system starts "windows-"
+		ret path.lower
+	ret path clone
+
+struct Own
+	folder(str)
+	known(map<str, bool>)
+
+fn new_own header(str) -> Own
+	known(map<str, bool>)
+	ret Own (folded "{slashed (fs.parent header)}/") known:own
+
+fn is_own own(Own):mut file(str) -> bool
+	match own.known get file
+		some known -> ret known
+		none -> pass
+	isOwn !file.is_empty and !(file starts "<") and ((folded (slashed file)) starts own.folder)
+	own.known set (file clone) isOwn
+	ret isOwn
+
+// ---- Bytes of a text ----
+
+fn byte_of text(str) at(int) -> u8
+	ret text byte at or 0
+
+fn is_decimal byte(u8) -> bool
+	ret byte >= 48 and byte <= 57
+
+fn is_hex byte(u8) -> bool
+	ret (is_decimal byte) or (byte >= 65 and byte <= 70) or (byte >= 97 and byte <= 102)
+
+fn is_word_byte byte(u8) -> bool
+	ret (is_decimal byte) or (byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122) or byte == 95
+
+fn digit_of byte(u8) -> u64
+	if byte >= 97
+		ret (byte - 87).to_u64
+	if byte >= 65
+		ret (byte - 55).to_u64
+	ret (byte - 48).to_u64
+
+MOST_UNSIGNED(u64):const 18446744073709551615
+MOST_SIGNED(u64):const 9223372036854775807
+
+// Nothing when the number does not fit in 64 bits.
+fn number_of text(str) from(int) to(int) base(u64) -> option<u64>
+	if from >= to
+		ret none
+	value(u64) 0
+	at from
+	while at < to
+		byte byte_of text at
+		if !(is_hex byte)
+			ret none
+		digit digit_of byte
+		if digit >= base or value > (MOST_UNSIGNED - digit) / base
+			ret none
+		value = value * base + digit
+		at += 1
+	ret some value
+
+// ---- Macros ----
+
+struct Macro
+	name(str)
+	body(str)
+	hasArgs(bool)
+	isOwn(bool)
+	// An `#undef` or a newer `#define` has put it aside.
+	isGone(bool)
+
+struct Macros
+	all(list<Macro>)
+	byName(map<str, int>)
+
+// The file that a line marker names.
+fn marked line(str) -> option<str>
+	at 2
+	while is_decimal (byte_of line at)
+		at += 1
+	if at == 2 or (byte_of line at) != 32 or (byte_of line (at + 1)) != 34
+		ret none
+	at += 2
+	name(buf<u8>)
+	while at < line.bytes
+		byte byte_of line at
+		if byte == 34
+			ret some (name.to_text:safe or "")
+		if byte == 92
+			at += 1
+		name add (byte_of line at)
+		at += 1
+	ret none
+
+fn name_end line(str) from(int) -> int
+	first byte_of line from
+	if !(is_word_byte first) or (is_decimal first)
+		ret from
+	at from
+	while is_word_byte (byte_of line at)
+		at += 1
+	ret at
+
+fn forget macros(Macros):mut name(str)
+	match macros.byName get name
+		some at
+			gone table.edit macros.all:mut at
+			gone.isGone = true
+			drop (macros.byName remove name)
+		none -> pass
+
+// The text of `-E -dD`: the macros where they are defined, and line markers that name the files.
+fn read_macros lines(list<str>) own(Own):mut -> Macros
+	byName(map<str, int>)
+	macros Macros [] byName:own
+	isOwn false
+	for line:ref in lines
+		if line starts "# "
+			match marked line
+				some file -> isOwn = is_own own:mut file
+				none -> pass
+		elif line starts "#define "
+			to name_end line 8
+			if to == 8
+				next
+			name line cut 8 to or ""
+			hasArgs (byte_of line to) == 40
+			after to + 1 if hasArgs else to
+			body (line cut after line.bytes or "").trim
+			forget macros:mut name
+			macros.byName set (name clone) macros.all.len
+			macros.all add (Macro name:own body:own hasArgs isOwn false)
+		elif line starts "#undef "
+			forget macros:mut ((line cut 7 line.bytes or "").trim)
+	ret macros
+
+// A whole number as a sign and a size: from -2^63 to 2^64 - 1.
+struct:copy Whole
+	isNegative(bool)
+	size(u64)
+	isUnsigned(bool)
+
+enum Value
+	Int value(Whole)
+	Float text(str)
+	Str bytes(buf<u8>)
+
+enum Token
+	Int value(Whole)
+	Float text(str)
+	Str bytes(buf<u8>)
+	Name text(str)
+	Op text(str)
+
+fn simple_escape sign(u8) -> option<u8>
+	match sign
+		110 -> ret some 10
+		116 -> ret some 9
+		114 -> ret some 13
+		97 -> ret some 7
+		98 -> ret some 8
+		102 -> ret some 12
+		118 -> ret some 11
+		34 -> ret some 34
+		39 -> ret some 39
+		92 -> ret some 92
+		63 -> ret some 63
+		_ -> ret none
+
+struct Text
+	bytes(buf<u8>)
+	to(int)
+
+// The bytes of a literal that begins at the quote, and where it ends.
+fn read_text body(str) from(int) -> option<Text>
+	out(buf<u8>)
+	at from + 1
+	while at < body.bytes
+		byte byte_of body at
+		if byte == 34
+			ret some (Text out:own (at + 1))
+		if byte != 92
+			out add byte
+			at += 1
+			next
+		sign byte_of body (at + 1)
+		match simple_escape sign
+			some simple
+				out add simple
+				at += 2
+				next
+			none -> pass
+		if sign >= 48 and sign <= 55
+			code 0
+			to at + 1
+			while to < at + 4 and (byte_of body to) >= 48 and (byte_of body to) <= 55
+				code = code * 8 + ((byte_of body to) - 48).to_int
+				to += 1
+			if code > 255
+				ret none
+			out add (code.to_u8:safe or 0)
+			at = to
+		elif sign == 120 and (is_hex (byte_of body (at + 2)))
+			code (digit_of (byte_of body (at + 2))).to_int:safe or 0
+			to at + 3
+			if is_hex (byte_of body to)
+				code = code * 16 + ((digit_of (byte_of body to)).to_int:safe or 0)
+				to += 1
+			if is_hex (byte_of body to)
+				ret none
+			out add (code.to_u8:safe or 0)
+			at = to
+		else
+			ret none
+	ret none
+
+fn digits_end text(str) from(int) -> int
+	at from
+	while is_decimal (byte_of text at)
+		at += 1
+	ret at
+
+fn read_float word(str) -> option<Token>
+	size word.bytes
+	last byte_of word (size - 1)
+	if last == 102 or last == 70 or last == 108 or last == 76
+		size -= 1
+	text word cut 0 size or ""
+	at digits_end text 0
+	whole at
+	fraction 0
+	isDot (byte_of text at) == 46
+	if isDot
+		after digits_end text (at + 1)
+		fraction = after - at - 1
+		at = after
+	if whole == 0 and fraction == 0
+		ret none
+	isPower false
+	if (byte_of text at) == 101 or (byte_of text at) == 69
+		from at + 1
+		if (byte_of text from) == 43 or (byte_of text from) == 45
+			from += 1
+		after digits_end text from
+		if after == from
+			ret none
+		isPower = true
+		at = after
+	if at != text.bytes or !(isDot or isPower)
+		ret none
+	if text starts "."
+		text = "0{text}"
+	if isDot
+		dot digits_end text 0
+		if !(is_decimal (byte_of text (dot + 1)))
+			text = "{text cut 0 (dot + 1) or ""}0{text cut (dot + 1) text.bytes or ""}"
+	ret some (Token.Float text:own)
+
+fn read_whole word(str) -> option<Token>
+	base(u64) 10
+	from 0
+	to 0
+	second byte_of word 1
+	if (byte_of word 0) == 48 and (second == 120 or second == 88)
+		base = 16
+		from = 2
+		to = 2
+		while is_hex (byte_of word to)
+			to += 1
+	elif (byte_of word 0) == 48 and (second == 98 or second == 66)
+		base = 2
+		from = 2
+		to = 2
+		while (byte_of word to) == 48 or (byte_of word to) == 49
+			to += 1
+	else
+		to = digits_end word 0
+		if (byte_of word 0) == 48 and to > 1
+			base = 8
+			from = 1
+	if to == from
+		ret none
+	isUnsigned false
+	at to
+	while at < word.bytes
+		byte byte_of word at
+		if byte == 117 or byte == 85
+			isUnsigned = true
+			at += 1
+		elif byte == 108 or byte == 76
+			at += 1
+		elif byte == 105 or byte == 73
+			width (word cut (at + 1) (at + 3) or "")
+			if (byte_of word (at + 1)) == 56
+				at += 2
+			elif width == "16" or width == "32" or width == "64"
+				at += 3
+			else
+				ret none
+		else
+			ret none
+	match number_of word from to base
+		some size -> ret some (Token.Int (Whole false size isUnsigned))
+		none -> ret none
+
+fn read_number word(str) -> option<Token>
+	match read_float word
+		some token -> ret some token
+		none -> ret read_whole word
+
+fn tokens_of body(str) -> option<list<Token>>
+	tokens(list<Token>) []
+	at 0
+	while at < body.bytes
+		byte byte_of body at
+		after byte_of body (at + 1)
+		if byte == 32 or byte == 9
+			at += 1
+		elif byte == 34 or (byte == 117 and after == 56 and (byte_of body (at + 2)) == 34)
+			match read_text body (at if byte == 34 else at + 2)
+				some found
+					tokens add (Token.Str (found.bytes clone))
+					at = found.to
+				none -> ret none
+		elif (is_word_byte byte) or (byte == 46 and (is_decimal after))
+			isNumber byte == 46 or (is_decimal byte)
+			isHexed byte == 48 and (after == 120 or after == 88)
+			to at + 1
+			while to < body.bytes
+				one byte_of body to
+				before byte_of body (to - 1)
+				isSign (one == 43 or one == 45) and (before == 101 or before == 69) and !isHexed
+				if (is_word_byte one) or (isNumber and (one == 46 or isSign))
+					to += 1
+				else
+					break
+			word body cut at to or ""
+			if isNumber
+				match read_number word
+					some token -> tokens add token:own
+					none -> ret none
+			else
+				tokens add (Token.Name word:own)
+			at = to
+		elif (byte == 60 or byte == 62) and after == byte
+			tokens add (Token.Op ("<<" if byte == 60 else ">>"))
+			at += 2
+		else
+			sign body cut at (at + 1) or ""
+			if sign.is_empty or !("()+-*|&^" has sign)
+				ret none
+			tokens add (Token.Op sign:own)
+			at += 1
+	ret some tokens
+
+// From the loosest to the tightest.
+fn is_of_level op(str) level(int) -> bool
+	match level
+		0 -> ret op == "|"
+		1 -> ret op == "^"
+		2 -> ret op == "&"
+		3 -> ret op == "<<" or op == ">>"
+		4 -> ret op == "+" or op == "-"
+		_ -> ret op == "*"
+
+LEVELS:const 6
+
+fn signed whole(Whole) -> int
+	size whole.size.to_int:safe or 0
+	ret -size if whole.isNegative else size
+
+fn whole_of value(int) isUnsigned(bool) -> Whole
+	if value < 0
+		ret Whole true ((-value).to_u64:safe or 0) isUnsigned
+	ret Whole false (value.to_u64:safe or 0) isUnsigned
+
+// Far from the borders of 64 bits, so that no step overflows.
+fn apply op(str) left(Whole) right(Whole) -> option<Whole>
+	most(u64) 4611686018427387904
+	if op == "*" or op == "<<"
+		most = 2147483648
+	if left.size > most or right.size > most
+		ret none
+	if op != "+" and op != "-" and op != "*" and (left.isNegative or right.isNegative)
+		ret none
+	a signed left
+	b signed right
+	if (op == "<<" or op == ">>") and b > 31
+		ret none
+	value 0
+	match op
+		"|" -> value = a.bit_or b
+		"^" -> value = a.bit_xor b
+		"&" -> value = a.bit_and b
+		"<<"
+			value = a
+			for _ in 1..b
+				value *= 2
+		">>"
+			value = a
+			for _ in 1..b
+				value /= 2
+		"+" -> value = a + b
+		"-" -> value = a - b
+		_ -> value = a * b
+	ret some (whole_of value (left.isUnsigned or right.isUnsigned))
+
+MOST_NESTED:const 64
+
+struct Evaluator
+	// Nothing while it is being worked out: a macro that leads to itself has no value.
+	known(map<str, option<Value>>)
+	depth(int)
+
+fn value_of_name it(Evaluator):mut name(str) macros(Macros) enums(map<str, Whole>) -> option<Value>
+	match enums get name
+		some found -> ret some (Value.Int found)
+		none -> pass
+	match it.known get name
+		some known -> ret known clone
+		none -> pass
+	at macros.byName get_clone name or -1
+	if at < 0 or it.depth >= MOST_NESTED
+		ret none
+	if (table.at macros.all at).hasArgs
+		ret none
+	it.known set (name clone) none
+	it.depth += 1
+	value value_of_body it:mut (table.at macros.all at).body macros enums
+	it.depth -= 1
+	it.known set (name clone) (value clone)
+	ret value
+
+struct Cursor
+	index(int)
+	nested(int)
+
+fn value_of_body it(Evaluator):mut body(str) macros(Macros) enums(map<str, Whole>) -> option<Value>
+	tokens(list<Token>) []
+	match tokens_of body
+		some found -> tokens = found clone
+		none -> ret none
+	if tokens.is_empty
+		ret none
+	bytes(buf<u8>)
+	texts 0
+	for token:ref in tokens
+		match token
+			Token.Str part
+				texts += 1
+				for byte in part.to_list
+					bytes add byte
+			_ -> pass
+	if texts == tokens.len
+		ret some (Value.Str bytes:own)
+	at Cursor 0 0
+	value binary it:mut tokens at:mut 0 macros enums
+	if at.index != tokens.len
+		ret none
+	ret value
+
+fn op_at tokens(list<Token>) index(int) -> str
+	match tokens get index
+		some token
+			match token
+				Token.Op text -> ret text clone
+				_ -> pass
+		none -> pass
+	ret ""
+
+fn binary it(Evaluator):mut tokens(list<Token>) at(Cursor):mut level(int) macros(Macros) enums(map<str, Whole>) -> option<Value>
+	if level >= LEVELS
+		ret unary it:mut tokens at:mut macros enums
+	left binary it:mut tokens at:mut (level + 1) macros enums
+	loop
+		op op_at tokens at.index
+		if left.is_none or !(is_of_level op level)
+			ret left
+		at.index += 1
+		right binary it:mut tokens at:mut (level + 1) macros enums
+		a Whole false 0 false
+		b Whole false 0 false
+		match left
+			some value
+				match value
+					Value.Int whole -> a = whole
+					_ -> ret none
+			none -> ret none
+		match right
+			some value
+				match value
+					Value.Int whole -> b = whole
+					_ -> ret none
+			none -> ret none
+		match apply op a b
+			some made -> left = some (Value.Int made)
+			none -> left = none
+
+fn unary it(Evaluator):mut tokens(list<Token>) at(Cursor):mut macros(Macros) enums(map<str, Whole>) -> option<Value>
+	index at.index
+	at.index += 1
+	if index >= tokens.len or at.nested >= MOST_NESTED
+		ret none
+	sign ""
+	match table.at tokens index
+		Token.Int whole -> ret some (Value.Int whole)
+		Token.Float text -> ret some (Value.Float (text clone))
+		Token.Name text -> ret value_of_name it:mut text macros enums
+		Token.Str _ -> ret none
+		Token.Op text -> sign = text clone
+	at.nested += 1
+	if sign == "("
+		value binary it:mut tokens at:mut 0 macros enums
+		close op_at tokens at.index
+		at.index += 1
+		at.nested -= 1
+		if close != ")"
+			ret none
+		ret value
+	value(option<Value>) none
+	if sign == "-" or sign == "+"
+		value = unary it:mut tokens at:mut macros enums
+	at.nested -= 1
+	match value
+		some found
+			match found
+				Value.Str _ -> ret none
+				Value.Float text
+					if sign == "+"
+						ret some (Value.Float (text clone))
+					if text starts "-"
+						ret some (Value.Float (text cut 1 text.bytes or ""))
+					ret some (Value.Float "-{text}")
+				Value.Int whole
+					if sign == "+"
+						ret some (Value.Int whole)
+					if whole.isUnsigned or (!whole.isNegative and whole.size > MOST_SIGNED + 1)
+						ret none
+					ret some (Value.Int (Whole (!whole.isNegative and whole.size != 0) whole.size false))
+		none -> ret none
+
+// ---- The tree ----
+
+struct Place
+	file(str)
+	line(int)
+
+// clang names a file and a line only where they differ from the last ones that it has named, so every place is read.
+fn walk value(JsonValue) at(Place):mut
+	match value
+		JsonValue.Array items
+			for item:ref in items
+				walk item at:mut
+		JsonValue.Object all
+			for one in all
+				if one.key == "includedFrom"
+					next
+				if one.key == "file"
+					match one.value
+						JsonValue.Text file
+							at.file = file clone
+							next
+						_ -> pass
+				elif one.key == "line"
+					match one.value
+						JsonValue.Integer line
+							at.line = line
+							next
+						_ -> pass
+				walk one.value at:mut
+		_ -> pass
+
+// Where a declaration begins.
+fn track node(JsonValue) at(Place):mut -> Place
+	start Place (at.file clone) at.line
+	match node
+		JsonValue.Object all
+			for one in all
+				if one.key == "range"
+					match one.value.get "begin"
+						some begin -> walk begin at:mut
+						none -> pass
+					start = Place (at.file clone) at.line
+					match one.value.get "end"
+						some end -> walk end at:mut
+						none -> pass
+				else
+					walk one.value at:mut
+		_ -> pass
+	ret start
+
+fn text_at node(JsonValue) key(str) -> str
+	match node.get key
+		some value
+			match value.as_text
+				some text -> ret text clone
+				none -> pass
+		none -> pass
+	ret ""
+
+fn is_set node(JsonValue) key(str) -> bool
+	match node.get key
+		some value -> ret value.as_bool or false
+		none -> ret false
+
+fn inner_of node(JsonValue) -> list<JsonValue>
+	match node.get "inner"
+		some value
+			match value.as_list
+				some items -> ret items clone
+				none -> pass
+		none -> pass
+	ret []
+
+fn has_kind inner(list<JsonValue>) kind(str) -> bool
+	for one:ref in inner
+		if (text_at one "kind") == kind
+			ret true
+	ret false
+
+fn type_of node(JsonValue) -> str
+	match node.get "type"
+		some type -> ret text_at type "qualType"
+		none -> ret ""
+
+struct Field
+	name(str)
+	type(str)
+	anon(str)
+	isBits(bool)
+
+struct Struct
+	key(str)
+	tag(str)
+	alias(str)
+	isUnion(bool)
+	isComplete(bool)
+	isOwn(bool)
+	hasLayout(bool)
+	fields(list<Field>)
+	// The name that a nested structure without one gets.
+	inner(str)
+
+struct Param
+	name(str)
+	type(str)
+
+struct Function
+	name(str)
+	type(str)
+	params(list<Param>)
+	why(str)
+	file(str)
+	line(int)
+
+struct Enum
+	isOwn(bool)
+	names(list<str>)
+
+struct Alias
+	type(str)
+	record(str)
+	isEnum(bool)
+
+struct Tree
+	// In the order in which they are declared.
+	structs(list<Struct>)
+	structAt(map<str, int>)
+	aliases(map<str, Alias>)
+	enums(list<Enum>)
+	values(map<str, Whole>)
+	functions(list<Function>)
+	variables(list<str>)
+	// The keys of the records by their numbers in the tree of clang.
+	keys(map<str, str>)
+	seen(set<str>)
+
+fn new_tree -> Tree
+	structAt(map<str, int>)
+	aliases(map<str, Alias>)
+	values(map<str, Whole>)
+	keys(map<str, str>)
+	seen(set<str>)
+	ret Tree [] structAt:own aliases:own [] values:own [] [] keys:own seen:own
+
+fn declare tree(Tree):mut node(JsonValue) place(Place) isOwn(bool)
+	kind text_at node "kind"
+	if kind == "RecordDecl"
+		drop (declare_struct tree:mut node isOwn)
+	elif kind == "EnumDecl"
+		declare_enum tree:mut node isOwn
+	elif kind == "TypedefDecl"
+		declare_alias tree:mut node isOwn
+	elif kind == "FunctionDecl" and isOwn
+		declare_fn tree:mut node place
+	elif kind == "VarDecl" and isOwn
+		name text_at node "name"
+		if !name.is_empty and !(tree.seen has name)
+			tree.seen add (name clone)
+			tree.variables add name:own
+
+fn is_layout node(JsonValue) -> bool
+	kind text_at node "kind"
+	ret kind == "PackedAttr" or kind == "MaxFieldAlignmentAttr" or kind == "AlignedAttr"
+
+fn has_layout inner(list<JsonValue>) -> bool
+	for one:ref in inner
+		if is_layout one
+			ret true
+	ret false
+
+fn is_unnamed type(str) -> bool
+	ret (type has "(unnamed") or (type has "(anonymous")
+
+fn declare_struct tree(Tree):mut node(JsonValue) isOwn(bool) -> str
+	id text_at node "id"
+	tag text_at node "name"
+	key id clone
+	if !tag.is_empty
+		key = "tag {tag}"
+	tree.keys set id:own (key clone)
+	at tree.structAt get_clone key or -1
+	if at < 0
+		at = tree.structs.len
+		tree.structAt set (key clone) at
+		tree.structs add (Struct (key clone) tag:own "" ((text_at node "tagUsed") == "union") false isOwn false [] "")
+	if !(is_set node "completeDefinition") or (table.at tree.structs at).isComplete
+		ret key
+	inner inner_of node
+	isAsked has_layout inner
+	fields(list<Field>) []
+	opened table.edit tree.structs:mut at
+	opened.isComplete = true
+	opened.isOwn = isOwn
+	anon ""
+	for one:ref in inner
+		kind text_at one "kind"
+		if kind == "RecordDecl"
+			inside declare_struct tree:mut one isOwn
+			if (text_at one "name").is_empty
+				anon = inside:own
+		elif kind == "EnumDecl"
+			declare_enum tree:mut one isOwn
+		elif kind == "FieldDecl"
+			type type_of one
+			isNested is_unnamed type
+			name text_at one "name"
+			if has_layout (inner_of one)
+				isAsked = true
+			if isNested and !name.is_empty
+				match tree.structAt get anon
+					some nested
+						if (table.at tree.structs nested).inner.is_empty
+							one_of table.edit tree.structs:mut nested
+							one_of.inner = name clone
+					none -> pass
+			within(str) ""
+			if isNested
+				within = anon clone
+			fields add (Field name:own type:own within:own (is_set one "isBitfield"))
+	read table.edit tree.structs:mut at
+	read.hasLayout = isAsked
+	read.fields = fields:own
+	ret key
+
+fn constant_of node(JsonValue) -> option<str>
+	if (text_at node "kind") == "ConstantExpr"
+		value text_at node "value"
+		if !value.is_empty
+			ret some value
+	for one:ref in (inner_of node)
+		match constant_of one
+			some found -> ret some found
+			none -> pass
+	ret none
+
+fn said_value said(str) -> option<Whole>
+	isNegative said starts "-"
+	from 1 if isNegative else 0
+	match number_of said from said.bytes 10
+		some size
+			if isNegative and size > MOST_SIGNED + 1
+				ret none
+			ret some (Whole isNegative size false)
+		none -> ret none
+
+fn after_value value(Whole) -> Whole
+	if value.isNegative
+		ret Whole (value.size > 1) (value.size - 1) false
+	ret Whole false (value.size + 1 if value.size < MOST_UNSIGNED else value.size) false
+
+fn declare_enum tree(Tree):mut node(JsonValue) isOwn(bool)
+	coming Whole false 0 false
+	names(list<str>) []
+	for one:ref in (inner_of node)
+		name text_at one "name"
+		if (text_at one "kind") != "EnumConstantDecl" or name.is_empty
+			next
+		value(option<Whole>) some coming
+		match constant_of one
+			some said -> value = said_value said
+			none -> pass
+		match value
+			some found
+				coming = after_value found
+				if !(tree.values has name)
+					tree.values set (name clone) found
+					names add name:own
+			none -> pass
+	if !names.is_empty
+		tree.enums add (Enum isOwn names:own)
+
+struct Named
+	id(str)
+	kind(str)
+
+// The record or the enumeration that a `typedef` names right away.
+fn decl_of node(JsonValue) -> option<Named>
+	for one:ref in (inner_of node)
+		match one.get "ownedTagDecl"
+			some found
+				id text_at found "id"
+				kind text_at found "kind"
+				if !id.is_empty and (kind == "RecordDecl" or kind == "EnumDecl")
+					ret some (Named id:own kind:own)
+			none
+				match one.get "decl"
+					some found
+						id text_at found "id"
+						kind text_at found "kind"
+						if !id.is_empty and (kind == "RecordDecl" or kind == "EnumDecl")
+							ret some (Named id:own kind:own)
+					none -> pass
+		kind text_at one "kind"
+		if kind == "ElaboratedType" or kind == "RecordType" or kind == "EnumType"
+			match decl_of one
+				some inside -> ret some inside
+				none -> pass
+	ret none
+
+// The type without what clang says of a record that has no name.
+fn without_unnamed type(str) -> str
+	out ""
+	at 0
+	while at < type.bytes
+		rest type cut at type.bytes or ""
+		if (rest starts "(unnamed") or (rest starts "(anonymous")
+			while at < type.bytes and (byte_of type at) != 41
+				at += 1
+			at += 1
+			next
+		to at + 1
+		while to < type.bytes and (byte_of type to) != 40
+			to += 1
+		out add (type cut at to or "")
+		at = to
+	ret out
+
+fn declare_alias tree(Tree):mut node(JsonValue) isOwn(bool)
+	name text_at node "name"
+	if tree.aliases has name
+		ret
+	type type_of node
+	record ""
+	isEnum false
+	shape without_unnamed type
+	if !((shape has "*") or (shape has "[") or (shape has "("))
+		match decl_of node
+			some decl
+				if decl.kind == "RecordDecl"
+					record = tree.keys get_clone decl.id or ""
+				else
+					isEnum = true
+			none -> pass
+	match tree.structAt get record
+		some at
+			if isOwn and (table.at tree.structs at).alias.is_empty
+				named table.edit tree.structs:mut at
+				named.alias = name clone
+		none -> pass
+	tree.aliases set name:own (Alias type:own record:own isEnum)
+
+fn declare_fn tree(Tree):mut node(JsonValue) place(Place)
+	name text_at node "name"
+	if (is_set node "isImplicit") or name.is_empty or tree.seen has name
+		ret
+	tree.seen add (name clone)
+	inner inner_of node
+	params(list<Param>) []
+	for one:ref in inner
+		if (text_at one "kind") == "ParmVarDecl"
+			params add (Param (text_at one "name") (type_of one))
+	storage text_at node "storageClass"
+	why ""
+	if storage == "static"
+		why = "it is static: the library has no such function"
+	elif (is_set node "inline") and storage != "extern"
+		why = "it is inline: the library may not have it"
+	elif is_set node "variadic"
+		why = "it takes any number of arguments"
+	elif has_kind inner "AsmLabelAttr"
+		why = "the library has it under another name"
+	tree.functions add (Function name:own (type_of node) params:own why:own (place.file clone) place.line)
+
+// ---- Types ----
+
+// `base` is a number, "void", "func" (a function or a pointer to an array), "struct" with its key, or "" with why not.
+struct CType
+	base(str)
+	key(str)
+	stars(int)
+	sizes(list<str>)
+	why(str)
+
+fn plain_type base(str) -> CType
+	ret CType (base clone) "" 0 [] ""
+
+fn struct_type key(str) -> CType
+	ret CType "struct" (key clone) 0 [] ""
+
+fn cannot why(str):own -> CType
+	ret CType "" "" 0 [] why:own
+
+fn number_type name(str) -> str
+	match name
+		"char" -> ret "u8"
+		"signed char" -> ret "i8"
+		"unsigned char" -> ret "u8"
+		"short" -> ret "i16"
+		"unsigned short" -> ret "u16"
+		"int" -> ret "i32"
+		"unsigned int" -> ret "u32"
+		"unsigned" -> ret "u32"
+		"long long" -> ret "i64"
+		"unsigned long long" -> ret "u64"
+		"float" -> ret "f32"
+		"double" -> ret "f64"
+		"_Bool" -> ret "bool"
+		"bool" -> ret "bool"
+		"__int8" -> ret "i8"
+		"__int16" -> ret "i16"
+		"__int32" -> ret "i32"
+		"__int64" -> ret "i64"
+		"unsigned __int64" -> ret "u64"
+		_ -> ret ""
+
+QUALIFIERS:const "const volatile restrict __restrict __restrict__ _Nonnull _Nullable _Null_unspecified __unaligned __ptr64 __sptr __uptr"
+
+fn without_qualifiers type(str) -> str
+	words QUALIFIERS split " "
+	out ""
+	at 0
+	while at < type.bytes
+		to at
+		while is_word_byte (byte_of type to)
+			to += 1
+		if to == at
+			to += 1
+			while to < type.bytes and !(is_word_byte (byte_of type to))
+				to += 1
+			out add (type cut at to or "")
+		else
+			word type cut at to or ""
+			if !(words has word)
+				out add word
+		at = to
+	ret out
+
+// Takes `__attribute__((...))` out, whatever brackets stand in it.
+fn without_attributes type(str) -> str
+	parts type split "__attribute__"
+	text parts get_clone 0 or ""
+	for part:ref in (parts skip 1)
+		depth 0
+		at 0
+		while at < part.bytes
+			byte byte_of part at
+			at += 1
+			if byte == 40
+				depth += 1
+			elif byte == 41
+				depth -= 1
+				if depth == 0
+					break
+		text add (part cut at part.bytes or "")
+	ret text
+
+fn tidy_type type(str) -> str
+	out without_qualifiers (without_attributes type)
+	while out has "  "
+		out = out replace "  " " "
+	ret out.trim
+
+// The sizes in the brackets of a type, from left to right.
+fn sizes_in type(str) -> list<str>
+	sizes(list<str>) []
+	at 0
+	while at < type.bytes
+		if (byte_of type at) == 91
+			to digits_end type (at + 1)
+			if (byte_of type to) == 93
+				sizes add (type cut (at + 1) to or "")
+				at = to
+		at += 1
+	ret sizes
+
+fn read_type tree(Tree) system(sys.System) said(str) anon(str) depth(int) -> CType
+	text tidy_type said
+	if !anon.is_empty and (is_unnamed text)
+		shape without_unnamed text
+		stars (shape split "*").len - 1
+		sizes sizes_in shape
+		if text starts "enum"
+			ret CType "i32" "" stars sizes:own ""
+		ret CType "struct" (anon clone) stars sizes:own ""
+	if text has "("
+		if (text starts "_Atomic") or (text has "typeof")
+			ret cannot "the type `{text}`"
+		bracket 0
+		while (byte_of text bracket) != 40
+			bracket += 1
+		stars 0
+		if (byte_of text (bracket + 1)) == 42
+			at bracket + 1
+			while (byte_of text at) == 42 or (byte_of text at) == 32
+				if (byte_of text at) == 42
+					stars += 1
+				at += 1
+		ret CType "func" "" stars [] ""
+	sizes(list<str>) []
+	while text ends "]"
+		open text.bytes - 2
+		while open >= 0 and (is_decimal (byte_of text open))
+			open -= 1
+		if open < 0 or (byte_of text open) != 91
+			break
+		sizes add (text cut (open + 1) (text.bytes - 1) or "")
+		text = (text cut 0 open or "").trim
+	sizes.reverse
+	stars 0
+	while text ends "*"
+		stars += 1
+		text = (text cut 0 (text.bytes - 1) or "").trim
+	made base_type tree system text depth
+	made.stars += stars
+	sizes add (made.sizes clone)
+	made.sizes = sizes:own
+	ret made
+
+fn base_type tree(Tree) system(sys.System) name(str) depth(int) -> CType
+	if name == "void"
+		ret plain_type "void"
+	number number_type name
+	if !number.is_empty
+		ret plain_type number:own
+	if name == "long" or name == "unsigned long"
+		bits 64
+		if system.family == sys.Family.Windows or system.pointer == 4
+			bits = 32
+		letter "u"
+		if name == "long"
+			letter = "i"
+		ret plain_type "{letter}{bits}"
+	if name == "long double"
+		// Where C has nothing longer than `double`.
+		if system.family == sys.Family.Windows or system.family == sys.Family.Macos
+			ret plain_type "f64"
+		ret cannot "the type `long double`"
+	// What clang itself declares `size_t` and its kin as.
+	if name == "__size_t"
+		ret plain_type "u{system.pointer * 8}"
+	if name == "__signed_size_t" or name == "__ptrdiff_t"
+		ret plain_type "i{system.pointer * 8}"
+	if (name starts "struct ") or (name starts "union ")
+		from 7 if name starts "struct " else 6
+		ret struct_type "tag {name cut from name.bytes or ""}"
+	if name starts "enum "
+		ret plain_type "i32"
+	if name has "va_list"
+		ret cannot "a `va_list`"
+	match tree.aliases get name
+		some alias
+			if depth >= MOST_NESTED
+				ret cannot "the type `{name}`"
+			if !alias.record.is_empty
+				ret struct_type (alias.record clone)
+			if alias.isEnum
+				ret plain_type "i32"
+			ret read_type tree system alias.type "" (depth + 1)
+		none -> ret cannot "the type `{name}`"
+
+// ---- Names ----
+
+TYPE_WORDS:const "int float bool unit f32 f64 i8 i16 i32 i64 u8 u16 u32 u64 str ptr array tuple func dyn list map set option result buf chan mutex atomic shared Error"
+
+enum:copy NameKind
+	Plain
+	Param
+	Type
+
+fn is_word name(str) -> bool
+	match tok.word_sign name
+		tok.Sign.Nothing -> ret false
+		_ -> ret true
+
+fn is_taken name(str) kind(NameKind) -> bool
+	if is_word name
+		ret true
+	match kind
+		NameKind.Plain -> ret false
+		NameKind.Param -> ret name == "self"
+		NameKind.Type -> ret name == "mem" or (TYPE_WORDS split " ") has name
+
+// A name that Syndrom has a meaning for gets a sign at its end, and so does one that stands there already.
+fn free name(str) given(set<str>):mut kind(NameKind) -> str
+	made name clone
+	while (given has made) or (is_taken made kind)
+		made add "_"
+	given add (made clone)
+	ret made
+
+// ---- Structures ----
+
+struct Shape
+	name(str)
+	type(str)
+
+struct Written
+	name(str)
+	fields(list<Shape>)
+	size(int)
+	align(int)
+	isPacked(bool)
+	isCopy(bool)
+	why(str)
+	// The numbers of the structures that lie in this one. A packed structure can only hold ones that are `:copy`.
+	uses(list<int>)
+
+struct:copy Layout
+	size(int)
+	align(int)
+
+struct Structs
+	// By the key of a structure; those that could not be written have their `why`.
+	made(map<str, int>)
+	// Each after the ones that it consists of.
+	order(list<Written>)
+	usesCalls(bool)
+	// In the order in which they were met.
+	opaque(list<str>)
+	busy(set<str>)
+	given(set<str>)
+	// What clang says about the layouts that have to be asked for.
+	layouts(map<str, Layout>)
+
+fn new_structs given(set<str>):own layouts(map<str, Layout>):own -> Structs
+	made(map<str, int>)
+	busy(set<str>)
+	ret Structs made:own [] false [] busy:own given:own layouts:own
+
+fn wrap item(str) stars(int) -> str
+	out item clone
+	for _ in 1..stars
+		out = "ptr<{out}>"
+	ret out
+
+fn c_name it(Struct) -> str
+	if !it.alias.is_empty
+		ret it.alias clone
+	if it.tag.is_empty
+		ret ""
+	word "struct"
+	if it.isUnion
+		word = "union"
+	ret "{word} {it.tag}"
+
+// The number of a written structure in `order`; -1 for one that is not of the library.
+fn get_struct s(Structs):mut tree(Tree) system(sys.System) key(str) outer(str) -> int
+	at tree.structAt get_clone key or -1
+	if at < 0
+		ret -1
+	if !(table.at tree.structs at).isComplete or !(table.at tree.structs at).isOwn
+		ret -1
+	match s.made get key
+		some known -> ret known
+		none -> pass
+	if s.busy has key
+		ret -1
+	s.busy add (key clone)
+	written write_struct s:mut tree system at outer
+	drop (s.busy del key)
+	number s.order.len
+	s.made set (key clone) number
+	s.order add written:own
+	ret number
+
+fn failed name(str) why(str):own -> Written
+	ret Written (name clone) [] 0 1 false false why:own []
+
+fn bare_of name(str) -> str
+	bare name.trim_start "_"
+	if bare.is_empty
+		ret name clone
+	ret bare
+
+struct Part
+	type(str)
+	size(int)
+	align(int)
+	why(str)
+
+fn refused_part why(str):own -> Part
+	ret Part "" 0 1 why:own
+
+fn rounded size(int) align(int) -> int
+	ret (size + align - 1) / align * align
+
+fn write_struct s(Structs):mut tree(Tree) system(sys.System) at(int) outer(str) -> Written
+	tagged ""
+	it(ref Struct) table.at tree.structs at
+	if !it.alias.is_empty
+		tagged = it.alias clone
+	elif !it.tag.is_empty
+		tagged = it.tag clone
+	elif !it.inner.is_empty and !outer.is_empty
+		tagged = "{outer}_{it.inner}"
+	if it.isUnion
+		ret failed tagged "it is a union"
+	if tagged.is_empty
+		ret failed tagged "it has no name"
+	if it.fields.is_empty
+		ret failed tagged "it has no fields"
+	bare bare_of tagged
+	fields(list<Shape>) []
+	names(set<str>)
+	uses(list<int>) []
+	size 0
+	align 1
+	packedSize 0
+	for field:ref in it.fields
+		if field.isBits
+			ret failed tagged "it has bit fields"
+		if field.name.is_empty
+			ret failed tagged "it has a member without a name"
+		made write_field s:mut tree system field bare uses:mut
+		if !made.why.is_empty
+			ret failed tagged "its field `{field.name}` is {made.why}"
+		size = (rounded size made.align) + made.size
+		align = align max made.align
+		packedSize += made.size
+		fields add (Shape (free (bare_of field.name) names:mut NameKind.Plain) (made.type clone))
+	size = rounded size align
+	isPacked false
+	if it.hasLayout
+		match s.layouts get it.key
+			some real
+				if real.size != size or real.align != align
+					if real.size != packedSize or real.align != 1
+						ret failed tagged "its layout cannot be written in Syndrom"
+					isPacked = true
+					size = packedSize
+					align = 1
+			none -> ret failed tagged "its layout cannot be asked for"
+	ret Written (free bare s.given:mut NameKind.Type) fields:own size align isPacked false "" uses:own
+
+fn number_size type(str) pointer(int) -> int
+	if type starts "ptr<"
+		ret pointer
+	if type == "bool"
+		ret 1
+	ret ((type cut 1 type.bytes or "").to_int or 8) / 8
+
+fn write_field s(Structs):mut tree(Tree) system(sys.System) field(Field) outer(str) uses(list<int>):mut -> Part
+	type read_type tree system field.type field.anon 0
+	if type.base.is_empty
+		ret refused_part (type.why clone)
+	for size:ref in type.sizes
+		if size.is_empty or (size.to_int or 0) == 0
+			ret refused_part "an array of no given size"
+	made Part "" 0 1 ""
+	if type.stars > 0
+		made = Part (pointer_to s:mut tree system type) system.pointer system.pointer ""
+	elif type.base == "struct"
+		number get_struct s:mut tree system type.key outer
+		if number < 0
+			ret refused_part "a structure that is declared elsewhere"
+		inner(ref Written) table.at s.order number
+		if !inner.why.is_empty
+			ret refused_part "a structure that cannot be written: {inner.why}"
+		uses add number
+		made = Part (inner.name clone) inner.size inner.align ""
+	elif type.base == "void" or type.base == "func"
+		ret refused_part "not a value"
+	else
+		size number_size type.base system.pointer
+		made = Part (type.base clone) size size ""
+	at type.sizes.len - 1
+	while at >= 0
+		count (type.sizes.(at) or "").to_int or 0
+		made = Part "array<{made.type}, {count}>" (made.size * count) made.align ""
+		at -= 1
+	ret made
+
+// A pointer to what cannot be written here points at nothing in particular.
+fn pointer_to s(Structs):mut tree(Tree) system(sys.System) type(CType) -> str
+	if type.base == "func"
+		s.usesCalls = true
+		ret wrap "unit" (type.stars max 1)
+	if type.base == "struct"
+		at tree.structAt get_clone type.key or -1
+		// A structure that is being written may point at its own kind.
+		if s.busy has type.key
+			if at >= 0
+				own(ref Struct) table.at tree.structs at
+				name own.alias clone
+				if name.is_empty
+					name = own.tag clone
+				if !name.is_empty
+					ret wrap (bare_of name) type.stars
+			ret wrap "unit" type.stars
+		number get_struct s:mut tree system type.key ""
+		if number >= 0 and (table.at s.order number).why.is_empty
+			ret wrap (table.at s.order number).name type.stars
+		if at >= 0
+			it(ref Struct) table.at tree.structs at
+			if !it.isComplete
+				name it.alias clone
+				if name.is_empty
+					name = it.tag clone
+				if !name.is_empty and !(s.opaque has name)
+					s.opaque add name:own
+		ret wrap "unit" type.stars
+	if type.base == "void"
+		ret wrap "u8" type.stars
+	if type.base.is_empty
+		ret wrap "unit" type.stars
+	ret wrap type.base type.stars
+
+// ---- Comments ----
+
+fn is_hidden code(int) -> bool
+	ret code < 32 or code == 127 or (code >= 8203 and code <= 8207) or (code >= 8234 and code <= 8238) or (code >= 8294 and code <= 8297) or code == 65279
+
+fn without_hidden text(str) -> str
+	out ""
+	for sign in text.chars
+		if is_hidden (sign.code 0 or 32)
+			out add " "
+		else
+			out add sign
+	ret out
+
+fn is_decoration text(str) -> bool
+	for byte in text.to_buf.to_list
+		if !(byte == 45 or byte == 42 or byte == 61 or byte == 95 or byte == 47 or byte == 35 or byte == 43 or byte == 126 or byte == 32)
+			ret false
+	ret true
+
+fn trimmed_at lines(list<str>) at(int) -> str
+	ret (lines.(at) or "").trim
+
+// What stands on a line of a comment, without its signs.
+fn said_in line(str) -> str
+	text without_hidden line
+	if text starts "//"
+		text = text.trim_start "/"
+		if (text starts "!") or (text starts "<")
+			text = text cut 1 text.bytes or ""
+		if (text starts "<") and (line starts "//!<")
+			text = text cut 1 text.bytes or ""
+	else
+		if text starts "/*"
+			text = (text cut 1 text.bytes or "").trim_start "*"
+			if text starts "!"
+				text = text cut 1 text.bytes or ""
+			if text starts "<"
+				text = text cut 1 text.bytes or ""
+		if text ends "*/"
+			text = (text cut 0 (text.bytes - 1) or "").trim_end "*"
+		text = (text.trim).trim_start "*"
+	ret text.trim
+
+// The first lines of the comment right above a line of the header.
+fn note_above lines(list<str>) line(int) -> list<str>
+	from line - 2
+	to from
+	said(list<str>) []
+	if (trimmed_at lines from) starts "//"
+		while from > 0 and (trimmed_at lines (from - 1)) starts "//"
+			from -= 1
+	elif (trimmed_at lines from) ends "*/"
+		while from > 0 and !((trimmed_at lines from) has "/*")
+			from -= 1
+		if !((trimmed_at lines from) starts "/*")
+			ret said
+	else
+		ret said
+	at from
+	while at <= to and said.len < 3
+		text said_in (trimmed_at lines at)
+		at += 1
+		if is_decoration text
+			if !said.is_empty
+				break
+		elif !(text starts "lint:") and !(text starts "?")
+			said add text:own
+	ret said
+
+// ---- Writing ----
+
+fn quoted bytes(buf<u8>) -> option<str>
+	text ""
+	match bytes.to_text:safe
+		ok found -> text = found clone
+		err _ -> ret none
+	out "\""
+	for sign in text.chars
+		code sign.code 0 or 0
+		if code != 9 and code != 10 and code != 13 and code != 65279 and is_hidden code
+			ret none
+		match sign
+			"\\" -> out add "\\\\"
+			"\"" -> out add "\\\""
+			"\n" -> out add "\\n"
+			"\t" -> out add "\\t"
+			"\r" -> out add "\\r"
+			"{{" -> out add "{{{{"
+			"}}" -> out add "}}}}"
+			"\r\n" -> out add "\\r\\n"
+			_ -> out add sign
+	out add "\""
+	ret some out
+
+fn constant name(str) value(Value) -> option<str>
+	match value
+		Value.Float text -> ret some "{name}:const:pub {text}"
+		Value.Str bytes
+			match quoted bytes
+				some text -> ret some "{name}:const:pub {text}"
+				none -> ret none
+		Value.Int whole
+			if whole.isNegative
+				if whole.size > MOST_SIGNED + 1
+					ret none
+				ret some "{name}:const:pub -{whole.size}"
+			if whole.size > MOST_SIGNED
+				ret some "{name}(u64):const:pub {whole.size}"
+			ret some "{name}:const:pub {whole.size}"
+
+struct Made
+	note(list<str>)
+	line(str)
+	// Why the function is left out; empty for one that is written.
+	why(str)
+
+fn left_out why(str):own -> Made
+	ret Made [] "" why:own
+
+struct Given
+	type(str)
+	why(str)
+
+fn passed s(Structs):mut tree(Tree) system(sys.System) type(CType) what(str) -> Given
+	if type.base.is_empty
+		ret Given "" "{what} {type.why}"
+	if type.stars > 0
+		ret Given (pointer_to s:mut tree system type) ""
+	if !type.sizes.is_empty or type.base == "func"
+		ret Given "" "{what} what cannot be passed"
+	if type.base != "struct"
+		if type.base == "void"
+			ret Given "unit" ""
+		ret Given (type.base clone) ""
+	number get_struct s:mut tree system type.key ""
+	if number < 0
+		ret Given "" "{what} a structure by value that is declared elsewhere"
+	inner(ref Written) table.at s.order number
+	if !inner.why.is_empty
+		ret Given "" "{what} a structure by value that cannot be written: {inner.why}"
+	ret Given (inner.name clone) ""
+
+fn function_of shape(Function) s(Structs):mut tree(Tree) system(sys.System) lines(list<str>) -> Made
+	if !shape.why.is_empty
+		ret left_out (shape.why clone)
+	if is_word shape.name
+		ret left_out "its name is a word of Syndrom"
+	whole tidy_type shape.type
+	if !(whole has "(")
+		ret left_out "it is declared by the name of a type"
+	bracket 0
+	while (byte_of whole bracket) != 40
+		bracket += 1
+	names(set<str>)
+	params ""
+	for at, param:ref in shape.params
+		made passed s:mut tree system (read_type tree system param.type "" 0) "it takes"
+		if !made.why.is_empty
+			ret left_out (made.why clone)
+		name param.name clone
+		if name.is_empty or name == "_"
+			name = "p{at + 1}"
+		params add " {free name names:mut NameKind.Param}({made.type})"
+	// A function that returns a pointer to a function is written around its own parameters.
+	said "void (*)(void)"
+	if (byte_of whole (bracket + 1)) != 42
+		said = whole cut 0 bracket or ""
+	result passed s:mut tree system (read_type tree system said "" 0) "it returns"
+	if !result.why.is_empty
+		ret left_out (result.why clone)
+	arrow ""
+	if result.type != "unit"
+		arrow = " -> {result.type}"
+	ret Made (note_above lines shape.line) "fn:pub {shape.name}{params}{arrow}" ""
+
+// ---- The whole ----
+
+// What clang says about the size and the alignment of structures whose layout is not the usual one.
+fn ask_layouts options(Options) exe(str) tree(Tree) -> result<map<str, Layout>, trouble.Trouble>
+	asked(list<int>) []
+	for at, one:ref in tree.structs
+		if one.hasLayout and one.isOwn and one.isComplete and !(c_name one).is_empty
+			asked add at
+	found(map<str, Layout>)
+	if asked.is_empty
+		ret ok found
+	folder trouble.kept:pass (temp.new_folder:safe "syndrom-bind-")
+	probe fs.join [folder.path clone, "probe.c"]
+	code "#include \"{slashed options.header}\"\n"
+	for at, number in asked
+		name c_name (table.at tree.structs number)
+		code add "unsigned long long synd_size_{at} = sizeof({name});\nunsigned long long synd_align_{at} = _Alignof({name});\n"
+	trouble.kept:pass (write_file:safe probe code)
+	words common_args options
+	for word in ["-S", "-emit-llvm", "-o", "-"]
+		words add (word clone)
+	words add probe:own
+	output clang:pass exe words
+	said(map<str, int>)
+	for line in (output.out split "\n")
+		if !(line starts "@synd_")
+			next
+		parts line split " "
+		name (parts.0 or "") cut 6 (parts.0 or "").bytes or ""
+		for at, word:ref in parts
+			if word == "global" and (parts.(at + 1) or "") == "i64"
+				said set (name clone) (((parts.(at + 2) or "") replace "," "").to_int or 0)
+	for at, number in asked
+		found set ((table.at tree.structs number).key clone) (Layout (said get_clone "size_{at}" or 0) (said get_clone "align_{at}" or 0))
+	ret ok found
+
+fn mark_copy order(list<Written>):mut at(int)
+	for number in (table.at order at).uses clone
+		if !(table.at order number).isCopy
+			one table.edit order:mut number
+			one.isCopy = true
+			mark_copy order:mut number
+
+struct Skipped
+	name(str)
+	why(str)
+
+struct Constants
+	lines(list<str>)
+	named(set<str>)
+
+fn add_constant made(Constants):mut given(set<str>):mut name(str) value(Value) -> bool
+	bound free name given:mut NameKind.Type
+	match constant bound value
+		some line
+			made.lines add (line clone)
+			made.named add (name clone)
+			ret true
+		none -> ret false
+
+fn lines_in sources(map<str, list<str>>):mut file(str) -> list<str>
+	match sources get file
+		some known -> ret known clone
+		none -> pass
+	lines(list<str>) []
+	if fs.exists:safe file or false
+		lines = lines_of (file_bytes file)
+	sources set (file clone) (lines clone)
+	ret lines
+
+fn bind_text options(Options) exe(str) -> result<Bound, trouble.Trouble>
+	header fs.absolute:safe options.header or (options.header clone)
+	macroArgs common_args options
+	for word in ["-E", "-dD"]
+		macroArgs add (word clone)
+	macroArgs add (header clone)
+	macroText clang:pass exe macroArgs
+	dumpArgs common_args options
+	for word in ["-fsyntax-only", "-Xclang", "-ast-dump=json"]
+		dumpArgs add (word clone)
+	dumpArgs add (header clone)
+	dump clang:pass exe dumpArgs
+	own new_own header
+	tree new_tree
+	at Place "" 0
+	match json.parse:safe dump.out
+		ok root
+			match root.get "inner"
+				some value
+					match value.as_list
+						some nodes
+							for node:ref in nodes
+								place track node at:mut
+								isOwn false
+								if !(is_set node "isImplicit")
+									isOwn = is_own own:mut place.file
+								declare tree:mut node place isOwn
+						none -> pass
+				none -> pass
+		err why -> ret err (trouble.refused "the tree of the header is too big to be read: {why.message}")
+	layouts ask_layouts:pass options exe tree
+	macros read_macros (lines_of macroText.out_bytes) own:mut
+
+	known(map<str, option<Value>>)
+	evaluator Evaluator known:own 0
+	skipped(list<Skipped>) []
+	sources(map<str, list<str>>)
+
+	// The names of functions are those in the library, so they are taken before all the others.
+	given(set<str>)
+	for shape:ref in tree.functions
+		if shape.name starts options.prefix
+			given add (shape.name clone)
+	structs new_structs given:own layouts:own
+	for one:ref in tree.structs
+		if one.isOwn and one.isComplete and !(one.alias.is_empty and one.tag.is_empty)
+			drop (get_struct structs:mut tree options.system one.key "")
+
+	functions(list<Made>) []
+	for shape:ref in tree.functions
+		if !(shape.name starts options.prefix)
+			next
+		lines lines_in sources:mut shape.file
+		made function_of shape structs:mut tree options.system lines
+		if made.why.is_empty
+			functions add made:own
+		else
+			skipped add (Skipped (shape.name clone) (made.why clone))
+	for name:ref in tree.variables
+		if name starts options.prefix
+			skipped add (Skipped (name clone) "it is a variable, and only functions can be declared")
+
+	for number in 0..(structs.order.len - 1)
+		if (table.at structs.order number).why.is_empty and (table.at structs.order number).isPacked
+			mark_copy structs.order:mut number
+	structTexts(list<str>) []
+	for one:ref in structs.order
+		if !one.why.is_empty
+			if !one.name.is_empty
+				skipped add (Skipped (one.name clone) (one.why clone))
+			next
+		fields ""
+		for field:ref in one.fields
+			fields add "\t{field.name}({field.type}):pub\n"
+		copied ""
+		if one.isCopy
+			copied = ":copy"
+		packed ""
+		if one.isPacked
+			packed = ":packed"
+		structTexts add "struct:pub{copied}:repr_c{packed} {one.name}\n{fields}"
+
+	named(set<str>)
+	constants Constants [] named:own
+	enumCount 0
+	for one:ref in tree.enums
+		if !one.isOwn
+			next
+		enumCount += 1
+		for name:ref in one.names
+			match tree.values get name
+				some value -> drop (add_constant constants:mut structs.given:mut name (Value.Int value))
+				none -> pass
+	for macro:ref in macros.all
+		if !macro.isOwn or macro.isGone or constants.named has macro.name or (!macro.hasArgs and (macro.body.is_empty or macro.body == macro.name))
+			next
+		if macro.hasArgs
+			skipped add (Skipped (macro.name clone) "it is a macro with arguments")
+			next
+		isWritten false
+		match value_of_name evaluator:mut macro.name macros tree.values
+			some value -> isWritten = add_constant constants:mut structs.given:mut macro.name value
+			none -> pass
+		if !isWritten
+			skipped add (Skipped (macro.name clone) "its value is not a plain number or text")
+
+	parts ["// Written by synd bind from {fs.file_name header}.\n!unsafe\nuse std/mem\n"]
+	notes ""
+	if !structs.opaque.is_empty
+		notes add "// Opaque in C, a ptr<unit> here: {structs.opaque join ", "}.\n"
+	if structs.usesCalls
+		notes add "// A pointer to a function is a ptr<unit> here: only mem.null can be given for one.\n"
+	for one:ref in skipped
+		notes add "// Left out: {one.name}: {one.why}.\n"
+	if !notes.is_empty
+		parts add notes:own
+	if !constants.lines.is_empty
+		block ""
+		for line:ref in constants.lines
+			block add line
+			block add "\n"
+		parts add block:own
+	structCount structTexts.len
+	parts add structTexts:own
+	if !functions.is_empty
+		library quoted options.library.to_buf or "\"\""
+		block "extern \"c\" {library}\n"
+		for one:ref in functions
+			for text:ref in one.note
+				block add "\t// {text}\n"
+			block add "\t{one.line}\n"
+		parts add block:own
+	lines(list<str>) []
+	for one:ref in skipped
+		lines add "left out: {one.name}: {one.why}"
+	lines add "functions: {functions.len}, structs: {structCount}, enums: {enumCount}, constants: {constants.lines.len}, left out: {skipped.len}"
+	ret ok (Bound (parts join "\n") lines:own)
+
+// The module of a header: `sqlite3.h` is `sqlite3.synd`, and a sign that a name cannot have becomes `_`.
+fn:pub module_name header(str) -> str
+	file fs.file_name header
+	ending fs.extension file
+	stem file clone
+	if !ending.is_empty
+		cut file.bytes - ending.bytes
+		if (byte_of file (cut - 1)) == 46
+			cut -= 1
+		stem = file cut 0 cut or ""
+	name ""
+	for sign in stem.chars
+		if sign.bytes == 1 and (is_word_byte (byte_of sign 0))
+			name add sign
+		else
+			name add "_"
+	if is_decimal (byte_of name 0)
+		ret "c_{name}"
+	if is_word name
+		ret "{name}_"
+	ret name
+
+// The header where it is, or in one of the folders of `--include`.
+fn:pub find_header header(str) includes(list<str>) -> option<str>
+	paths [header clone]
+	for dir:ref in includes
+		paths add (fs.join [dir clone, header clone])
+	for path:ref in paths
+		if (fs.exists:safe path or false) and !(fs.is_dir:safe path or true)
+			ret some (path clone)
+	ret none
+
+fn:pub bind options(Options) -> result<list<str>, trouble.Trouble>
+	shown (trouble.kept:pass (fs.relative:safe options.out ".")) replace "\\" "/"
+	if !options.isForced and (fs.exists:safe options.out or false)
+		ret err (trouble.refused "{shown} is there already: --force writes it anew")
+	tools toolchain.find:pass options.system.family
+	made bind_text:pass options tools.clang
+	folder fs.parent options.out
+	if !folder.is_empty
+		trouble.kept:pass (fs.mkdir:safe folder)
+	trouble.kept:pass (write_file:safe options.out made.text)
+	lines made.lines clone
+	lines add "wrote {shown}"
+	ret ok lines

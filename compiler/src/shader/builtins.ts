@@ -1,11 +1,13 @@
 import type { Fn } from "../sema/defs.ts";
 import { showType } from "../sema/types.ts";
-import { vectorOf } from "./types.ts";
+import { vectorOf, type Language } from "./types.ts";
 
 // Functions of the library that a card has too: `$0` and `$1` are the arguments.
 
+type Shapes = Readonly<Record<string, string>>;
+
 // `extern "hlsl"` in std/_shader.synd; the others are called the same there and here.
-const renamed: Readonly<Record<string, string>> = {
+const renamed: Shapes = {
   mix: "lerp($0, $1, $2)",
   fract: "frac($0)",
   ln: "log($0)",
@@ -15,9 +17,21 @@ const renamed: Readonly<Record<string, string>> = {
   to_i32: "((int)($0))",
   to_u32: "((uint)($0))",
 };
+const renamedInGlsl: Shapes = {
+  ln: "log($0)",
+  normalize: "syn_normalize($0)",
+  atan2: "atan($0, $1)",
+  // `round` of GLSL may do as it likes with a half.
+  round: "roundEven($0)",
+  saturate: "clamp($0, 0.0, 1.0)",
+  to_f32: "float($0)",
+  to_int: "int($0)",
+  to_i32: "int($0)",
+  to_u32: "uint($0)",
+};
 
 // Methods of the vectors and of `color_linear` in std/math.synd.
-const ofVectors: Readonly<Record<string, string>> = {
+const ofVectors: Shapes = {
   _add: "($0 + $1)",
   _sub: "($0 - $1)",
   _mul: "($0 * $1)",
@@ -30,7 +44,7 @@ const ofVectors: Readonly<Record<string, string>> = {
 };
 
 // Methods of numbers in std/core/num.synd.
-const ofNumbers: Readonly<Record<string, string>> = {
+const ofNumbers: Shapes = {
   min: "min($0, $1)",
   max: "max($0, $1)",
   clamp: "clamp($0, $1, $2)",
@@ -41,18 +55,20 @@ const ofNumbers: Readonly<Record<string, string>> = {
   to_float: "((float)($0))",
   to_f32: "((float)($0))",
 };
+const ofNumbersInGlsl: Shapes = { ...ofNumbers, round: "roundEven($0)", to_float: "float($0)", to_f32: "float($0)" };
 
-export function builtinOf(fn: Fn): string | undefined {
+export function builtinOf(fn: Fn, language: Language): string | undefined {
   const { name, owner, module } = fn;
-  const ofTable = (table: Readonly<Record<string, string>>): string | undefined => (Object.hasOwn(table, name) ? table[name] : undefined);
+  const isGlsl = language === "glsl";
+  const ofTable = (table: Shapes): string | undefined => (Object.hasOwn(table, name) ? table[name] : undefined);
   if (fn.extern?.abi === "hlsl") {
     const args = fn.params.map((_, at) => `$${at}`).join(", ");
     // The sign is an integer in HLSL.
-    if (name === "sign") return `((${vectorOf(fn.ret)?.name ?? (fn.ret.kind === "float" ? "float" : "int")})sign($0))`;
-    return ofTable(renamed) ?? `${name}(${args})`;
+    if (name === "sign" && !isGlsl) return `((${vectorOf(fn.ret)?.name ?? (fn.ret.kind === "float" ? "float" : "int")})sign($0))`;
+    return ofTable(isGlsl ? renamedInGlsl : renamed) ?? `${name}(${args})`;
   }
   if (module.path === "std/math" && owner?.kind === "impl" && vectorOf(owner.impl.self)) return ofTable(ofVectors);
-  return module.path === "std/core/num" ? ofTable(ofNumbers) : undefined;
+  return module.path === "std/core/num" ? ofTable(isGlsl ? ofNumbersInGlsl : ofNumbers) : undefined;
 }
 
 export function fillIn(shape: string, args: string[]): string {

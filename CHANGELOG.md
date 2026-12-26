@@ -2,6 +2,105 @@
 
 To add an entry: put a new section above the others with the heading `## 1.0.1 — 2027-01-15` (version, dash, ISO date). Write what changes for people who use the language, one line per change, grouped under Language, Library, Tools, Platforms, Packages and Known limits. Start a line with **Breaking** if old code stops building, and say what to write instead. The site shows this file, so the text above the first version is not published.
 
+## 3.0.0 — 2026-12-27
+
+The version jumps from 1.1 to 3.0 so that Syndrom and SYNX come to one number; there is no Syndrom 2. Projects and packages with `language "1.0"` or any other 1.x go on building.
+
+What takes one command in Python takes one command here: a question to the person at the keyboard, a map in one line, a change of an item by its number, and the everyday commands of lists, texts, numbers and files without `use`. Old code builds as before, apart from the three places marked **Breaking**.
+
+### Language
+
+- A function of `extern "c"` marked `fn:pub` is open to other files. The marker used to do nothing there, and the function stayed private to its module.
+- `input` needs no type for a text and works inside an expression: `name input "Name: "`, `if (input "More? ") == "yes"`. With a type, `age(int) input "Age: "`, the question is asked again until the answer fits. `age(int):input "Age: "` works as before.
+- **Breaking.** `input "text"` on a line of its own asks a question. It used to declare a variable named `input`: give that variable another name.
+- `["Ann" -> 7, "Bob" -> 5]` is a map in one line, and `[]` is an empty one where the type is known.
+- `ages."Bob" = 7` and `counts.(word) += 1` write by a key. A new key is added; `+=` and `-=` begin with zero then.
+- `xs.(i) = v`, `xs.(i) += v` and `heroes.(i).hp -= 5` write by an index, in a list and in an `array`, where the compiler can see that the index is right: in a loop over the indexes, after a check such as `if i >= 0 and i < xs.len`, right after the list is written. Anywhere else the error says what to do, and `set_at:safe` stays.
+- `impl Dog` gives a type functions of its own: `rex.bark`, `rex:mut.feed 3`, and without `self` `Dog.puppy "Rex"`. They are closed to other files until they are `fn:pub`.
+- `fn + self other(Vec) -> Vec` in `impl` gives a type its own `+`, and so do `-`, `*`, `/` and `%`; `a += b` and `-a` work by them. A second `*` may take another type, `v * 2` beside `v * w`. `==` and `<` still come from `Eq` and `Ord`.
+- A function of a `trait` can have a body: a type whose `impl` says nothing of its own gets that one. The body calls the other functions of the contract through `self`, and `dyn` works with it as well.
+- `grid.(x, y)` of a type of your own calls its `get`, `grid.(x, y) = 5` its `set`, and with `get_mut` a part can be written: `board.(x, y).hp -= 1`.
+- `hurt heroes.(i):mut 5` gives an item of a list to a function that changes it, where the compiler can see that the index is right.
+- A call needs no parentheses beside `and`, `or` and `!`: `if n > 0 and is_ready n`, `if !is_ready n or n > 5`, `size find a or make b`, `team filter <is_ready x>`. Beside signs such as `+` and `==` it still does.
+- `for (name, age) in people` takes every tuple apart, `for at, (name, age) in people` counts them too, and with `people:mut` the parts are changed in place.
+- A lambda needs no types where the function that takes it knows them: `xs map (fn n => n * 10)`, `team sort_by (fn one => one.hp)`. With lines under it, its first `ret` says what it gives.
+- A program may do without `main` and without `!script`: the code at the edge of the file runs from top to bottom.
+- `:pass` and `fail` work in `main`: the error is written to stderr as `error: …`, what `defer` has put off runs, and the program ends with the code 1.
+- `Color.values`, `color.name` and `Color.from_str "Red"` of an enum whose variants hold nothing.
+- `to_int`, `to_i64` and the like need no `or` where the value always fits, as a `u8` in an `int`. Old code with `or` builds as before.
+- `price(decimal) 19.90`: a number for money that keeps every digit as it is written, up to 18 of them. `+`, `-`, `*`, `/`, `%`, comparisons, `round 2`, `sum`, `sum_by`, `{price:.2}`, JSON, SYNX and `std/db` know it, and an integer beside it needs no conversion. In JSON and `.synx` a number is a `float` and brings 15 digits whole, so a longer `decimal` is written there as a text.
+- `struct Grid<N>` with `cells(array<int, N>)` takes a size: `Grid<16>`, or `Grid<SIDE>` with a constant. In its code `N` is a number, and a check against it, `at >= 0 and at < N`, proves the index.
+- An `array` of structures and a type with parameters may be left without a value where everything in it has one: `cells(array<Cell, 64>)`, `(Grid<Cell, 64>)`.
+- `:json` and `:synx` read and write an `array`; a list of another length is a mistake.
+- `5_min`, `2_h` and `1_d` beside `90_s`.
+- `team max_by .hp`, `team min_by .hp` and `cart sum_by .price`.
+- `a, b = b, a`: all the values on the right are worked out first. The places may be variables, fields, items of a list or keys of a map, and the value may be a call that gives several.
+- `print a b` writes several values with a space between them, and `print` alone an empty line.
+- `print`, `{…}` and `log` show a value of any type of your own, with everything inside it: `Hero(name: "Ann", hp: 5, pet: Pet(name: "Rex"))`. The marker `:debug` is no longer needed and does no harm. A `Display` of your own still decides, a field with `:secret` is shown as `***`, a function as `…`.
+- `fn:safe line` is a lambda that can fail: `:pass` and `fail` work in it, and coming to its end is a success. It goes wherever a `func<…, result<…, Error>>` is wanted, such as a handler of a bot.
+- `xs remove_at:safe 0 or unit` on a line of its own ignores the error and also the value, and an `on_fail` under such a line may come to its end without a value.
+- `yield` gives values out one by one: `fn squares -> gen<int>` runs only as far as somebody asks, `for one in squares`. `filter`, `map`, `take`, `skip`, `to_list`, `fold`, `count` and `pull` work on it. **Breaking:** `yield` is a reserved word now.
+- `embed_text "page.html"`, `embed_file "logo.png"` and `embed_dir "public"` put a file or a whole folder into the program while it is built.
+- In a `server` block, `static "/assets" "public"` serves the files of a folder, or of what `embed_dir` has put into the program, with `ETag`, 304, `HEAD` and ranges. The routes of the program come first.
+- `dbg x (hp + 1)` writes to stderr what is written, what it is and where: `x = 5, hp + 1 = 6 (main.synd:12)`. `dbg` alone writes the place, `dbg "here"` a note. `dbg 5` declares a variable, as it did.
+- `assert a == b` that does not hold shows both sides: `assertion failed: 4 == 5`. Of long values it shows the place where they part. In `assert a and b` each half answers for itself, and what an `assert` has checked, such as `i < xs.len`, the compiler knows further on.
+- In a string a value takes a side, a width, zeros, thousands and digits: `{n:>8}`, `{n:<8}`, `{n:03}`, `{n:,}`, `{x:>10,.2}`.
+
+### Library
+
+- `confirm "Sure? "` asks for yes or no, `choose "Level:" levels` shows a list and gives the item that was chosen.
+- Lists: `average`, `sorted`, `reversed`, `pick`, `shuffle`, `zip`, `chunks`, `group_by`, `counts`, `flatten`, `position`.
+- Texts: `count`, `reversed`, `capitalize`, `title`, `chars`. The methods `words`, `lines`, `index_of`, `pad_left`, `pad_right`, `pad_center`, `trim_start`, `trim_end`, `trim` with signs of your own, `is_digit`, `is_letter`, `is_upper` and `is_lower` need no `use std/text`.
+- Numbers: `x round 2`, `x.sqrt`, `n pow 10` for whole numbers and `x pow 0.5` for fractions, `rand_float`, all without `use std/math`.
+- Files: `append_file:safe` adds to the end, `read_lines:safe` gives the lines.
+- A WebAssembly program has the files that its page gives, `load({ files: { "save.synx": text } })`: `read_file`, `write_file`, `append_file`, `load_synx`, `save_synx` and `std/io` work with them, and the page sees what the program has written. `std/fs` is still not there.
+- `std/image`: pictures in memory on every system, WebAssembly included. It reads PNG, JPEG (baseline and progressive, turned as the camera says) and BMP, writes PNG and BMP, and can `crop`, `resize` (smooth, or `smooth false` for pixel art), `flip_x`, `flip_y`, `rotate`, `draw` one picture over another, `fill_rect`, `gray`, `get` and `set` a pixel. A damaged file is an error.
+- `net.stream` takes a body, as `net.request` does: the answer to a question comes line by line while it is being written.
+- `std/mem`: `Pool<T>` holds many values that come and go, such as enemies and bullets. `add` gives an `Id`, `get` finds the value by it at once, and an `Id` whose value is gone finds nothing. `for id, enemy in enemies` goes over them as fast as over a list.
+- `std/simd`: `f32x4`, `f32x8`, `f64x4`, `i32x4` and `i32x8` do one operation on several numbers at once, with masks and `load` and `save` for lists. The longest of 4096 vectors is found 3 times faster than one by one.
+- `std/mem`: `Arena` is memory for what lives one frame: `frame put (Spark 1 2)` is several times faster than `shared`, and `frame:mut reset` lets everything go at once. The compiler lets nobody hold a reference over the `reset`.
+- `std/gpu`: `gpu.texture:safe picture` makes a texture of a picture, and `draw_sprite` takes `flip_x` and `flip_y`.
+- `numbers map_parallel slow` works on a list on all the cores at once and keeps the order, and `enemies:mut each_parallel step` changes the items in place. The compiler does not let the function change what several threads see.
+- **Breaking.** A contract of your own that gives a list, a text or a number a method with the name of a new command, such as `average`, no longer decides what `xs.average` means: the command of the language does. Give the method another name.
+
+### Packages
+
+- `@syndrom/telegram`: a bot with commands, buttons and pictures, by long polling.
+- `@syndrom/discord`: a bot with messages, slash commands and files over gateway version 10; it keeps its session through broken connections.
+- `@syndrom/ai`: one way to ask Claude and every service that speaks like OpenAI: chats, answers by pieces, tools and pictures.
+- `@syndrom/mail`: letters over SMTP with STARTTLS or TLS, HTML and attachments, names and subjects in any script.
+
+### Tools
+
+- `synd bind sqlite3.h --lib sqlite3.dll` writes the `extern "c"` module of a C library from its header: functions, structs, and enums and simple `#define`s as constants, with a list of what had to be left out and why.
+- `synd test --coverage` shows which lines of the program the tests have run, and `--coverage=lcov` writes them to `out/coverage.lcov`.
+- `synd` with nothing after it opens a session in a console: an expression prints its value; variables, `fn`, `struct`, `enum` and `use` are remembered; a mistake leaves what there was. A line that reads or writes outside of the program is done once.
+- `bench "name"` blocks and `synd bench` measure the time of a piece of code, built as with `--release`: the median of a pass, its spread and the passes in a second.
+- `synd completions powershell|bash|zsh` prints a script that completes commands, flags, targets, templates and `.synd` files on Tab.
+- `synd build --lib` makes a library of the functions `:export` for C, C++, C#, Unity and Godot: a `.dll`, `.so` or `.dylib` with a header beside it. Numbers, `bool`, texts, bytes, lists of numbers and `:repr_c` structures go both ways, and an error of a function `:safe` is an answer, not the end of the program. `--python` adds a module that is ready for `import`, with type hints and exceptions. See `docs/clib.md`.
+- `synd build` gives a program for Windows the version from `project.synx`, and with `build.icon`, `build.title`, `build.company` and `build.copyright` an icon and the names that Windows shows. It needs no other program.
+- Under a mistake stands the line of code with a mark below the place.
+- Under a trap stand the calls that have led to it, the last one first: `in share, called at game.synd:9:9`. `synd run`, `synd test` and builds without `--release` have it; a release build says only the place, as before.
+- `synd test` shows the line on which a test has stopped.
+- `synd new hello` starts a project that runs at once, with a test, a `README.md`, a `.gitignore` and `AGENTS.md`, a page from which an AI assistant learns to write Syndrom. `--template game`, `server`, `window` or `library` starts from a small game, an HTTP server, a window with a list or a package for the registry; `synd new .` uses this empty folder.
+- `synd fix [files and folders]` puts right what has one reading only: spaces at the start of lines, words of other languages such as `True` and `return`, `&&`, `x = 5` where a variable begins, a colon after `if`, a misspelled name, a forgotten `use std/…`, `:mut` or `:own`. It says each change, and `--dry-run` changes nothing. `check`, `run` and `build` say how many of their errors it can fix.
+- A message in JSON carries its edits in the field `fixes`.
+- The editor server has quick fixes, types beside variables and `Run` above `main` and tests; the VS Code extension runs, tests and fixes files.
+- A debugger. In VS Code a click beside a line sets a breakpoint and F5 starts the program, or `Debug` above `main` and above a test. The program stops there with the variables, their values and the calls that have led to it, and goes on step by step. It needs the extension C/C++ on Windows or CodeLLDB on Linux and macOS: see [docs/debugger.md](docs/debugger.md).
+- `synd build --debug` builds a program for any debugger: with a `.pdb` on Windows, with DWARF elsewhere. `--test "name"` builds one test. Other builds are as they were.
+- The installer for Windows gives `.synd` and `.synx` files their own icons; with Apeiron they appear after Syndrom is started for the first time.
+- `synd update` takes the newest versions that `deps` allows and says what has changed; for what `deps` does not allow it names the command.
+- `synd packages` shows what lies on the computer and which projects use it, `synd packages open` opens the folder, `synd packages clean` removes what no project uses.
+- On Windows the packages lie in `%LOCALAPPDATA%\APERTURESyndicate\Syndrom Packages`; the folder of the old place moves there by itself.
+- `use std/csv` and `use pkg/csv` say which command adds the ready package of the registry, and so do the others of `@syndrom`.
+- `uses: APERTURESyndicate/syndrom@v3` puts `synd` on a GitHub runner with Linux or Windows, and `ghcr.io/aperturesyndicate/syndrom` is an image for Docker with `synd` and everything it needs.
+- The compiler can work inside of a web page: `bun tools/build-play.ts` makes one file that checks, runs, tests and formats programs there, without a server. The playground of the site is made with it.
+- The compiler answers more habits from Python with the way it is written here: `raw_input`, `randint`, `"-" * 20`, `print a, b`, `x ** 2`, `isdigit`, `rjust`.
+
+### Platforms
+
+- `std/gpu`, `std/ui` and `std/audio` work on Linux x64: windows, games, shaders, interfaces and sound build with `--target linux-x64` from the same source, on Windows too. A window goes through X11 (XWayland under Wayland), pictures through OpenGL 4.3, sound through ALSA. The program opens these libraries when it needs them, and where one is missing the error says which.
+
 ## 1.1.0 — 2026-12-25
 
 Servers that outlive a mistake in one request, deeper recursion, builds and loops that take a part of the time, and many holes closed. Two things ask for a look at old code: a file needs its own `use` line for the methods of a module, and code that could read freed memory no longer builds.

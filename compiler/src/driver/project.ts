@@ -30,11 +30,15 @@ export type Manifest = {
   isHot: boolean;
   system: System;
   deps: Dep[];
+  // What a program for Windows says about itself.
+  stamp: Stamp;
   // What goes into the package of a plugin besides its code.
   plugin: { needs: string[]; files: string[] };
 };
 
 // A folder with a `project.synx`: what to build and which packages it uses.
+export type Stamp = { icon?: string; title?: string; company?: string; copyright?: string };
+
 export type Project = Omit<Manifest, "deps"> & {
   packages: Packages;
   // Those of them that came from the registry, by name.
@@ -97,7 +101,12 @@ class Reader {
     this.texts(project.keywords, "project.keywords");
     const build = this.record(data.build, "build") ?? {};
     if (build.features !== undefined) this.refuse("build.features: parts of packages cannot be turned on yet, remove this key");
-    this.expectKeys(build, ["optimize"], "build.");
+    this.expectKeys(build, ["optimize", "icon", "title", "company", "copyright"], "build.");
+    const stamp: Stamp = {};
+    for (const key of ["icon", "title", "company", "copyright"] as const) {
+      const said = this.text(build[key], `build.${key}`);
+      if (said !== undefined) stamp[key] = said;
+    }
     const optimize = this.text(build.optimize, "build.optimize") ?? "debug";
     if (optimize !== "debug" && optimize !== "release") this.refuse(`build.optimize is debug or release, not ${optimize}`);
     return {
@@ -111,6 +120,7 @@ class Reader {
       isHot,
       system: this.system(this.text(project.target, "project.target") ?? "native"),
       deps: this.deps(this.record(data.deps, "deps") ?? {}),
+      stamp,
       plugin: this.plugin(this.record(data.plugin, "plugin") ?? {}),
     };
   }

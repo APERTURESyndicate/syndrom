@@ -2,8 +2,9 @@ import { DiagError, type Diag, type Span } from "../diag.ts";
 import type * as ast from "../parse/ast.ts";
 import { fail } from "../parse/cursor.ts";
 import { lexFile } from "../lex/lexer.ts";
+import { walk } from "../lint/walk.ts";
 import type { Messages } from "../locales/embed.ts";
-import { parseProgram } from "../parse/parser.ts";
+import { ownSigns, parseProgram } from "../parse/parser.ts";
 import { nearHint } from "./closest-name.ts";
 import {
   isImplied,
@@ -53,12 +54,15 @@ const stdFnMarkers = new Set(["track", "inline", "cold", "cut", "slot", "lasting
 const typeMarkers = new Set("pub synx json copy debug repr_c packed align allow_extra".split(" "));
 // `:racy`: others may change such a value while somebody looks at it.
 const stdTypeMarkers = new Set([...typeMarkers, "racy"]);
-const derivedMarkers = ["json", "synx", "debug"];
+const derivedMarkers = ["json", "synx"];
 const sharedOfMath = ["vec2", "vec3", "vec4", "mat4", "color", "color_linear"];
+const namesOf = (all: (readonly [string, Def | undefined])[]): Map<string, Def> => new Map(all.flatMap(([name, def]) => (def ? [[name, def] as const] : [])));
 const fieldMarkers = new Set("pub const required secret strict clamp wrap".split(" "));
 const paramMarkers = new Set("ref mut own strict clamp wrap".split(" "));
 // `:take` is `:own` that a call does not repeat: the name of the function says it, as in `drop x`.
 const stdParamMarkers = new Set(["take"]);
+// So many values a tuple may have to be shown: std/core/_show.synd.
+const mostShown = 6;
 // So deep a type may stand inside itself with other parameters: `option<option<…>>`.
 const mostNested = 8;
 
@@ -108,6 +112,10 @@ export class Program {
   messages: Messages = { catalogs: [], numbers: new Map() };
   // The blocks `profile` and the functions `:profile`, in the order of their counters.
   readonly profilePlaces: ProfilePlace[] = [];
+  // For `synd test --coverage`: the lines that have a probe, and the number of each.
+  isCovered = false;
+  readonly coverPlaces: { file: string; line: number }[] = [];
+  readonly coverNumbers = new Map<string, number>();
 
   // The program for the card that `fn:shader` makes; `span` is where it is asked for.
   shaderOf: (fn: Fn, span: Span) => Shader = () => {
@@ -127,6 +135,10 @@ export class Program {
     readonly isProfiled = false,
     // `--hot`: the next version of a function may want tasks even if this one does not.
     isHot = false,
+    // A build without --release: a trap says which calls have led to it.
+    readonly isTraced = false,
+    // `--debug`: the program tells a debugger where its lines and its variables are.
+    readonly isDebug = false,
   ) {
     this.hasTasks = isHot || modules.some((module) => module.usesTasks);
     this.canQuit = !isHot && modules.some((module) => module.usesExit);
@@ -141,42 +153,76 @@ export class Program {
     this.checkOverlaps();
     each((module) => this.readFns(module));
     each((module) => this.attempt(() => this.derive(module)));
+    this.checkMethods();
   }
 
   // `vec2`, `color`, `Texture` and `Buffer` belong to the picture as much as `gpu.clear`: `use std/gpu` brings them all.
+  // A picture in memory is painted with a color too, so `use std/image` brings `color`.
   private shareNames(): void {
     const scopeOf = (path: string): Map<string, Def> | undefined => this.modules.find((module) => module.isStd && module.path === path)?.scope;
     const [gpu, math] = [scopeOf("std/gpu"), scopeOf("std/math")];
-    if (!gpu || !math) return;
-    const all = [...sharedOfMath.map((name) => [name, math.get(name)] as const), ...["Texture", "Buffer"].map((name) => [name, gpu.get(name)] as const)];
-    const names = new Map(all.flatMap(([name, def]) => (def ? [[name, def] as const] : [])));
+    if (!math) return;
+    if (gpu) {
+      const all = [...sharedOfMath.map((name) => [name, math.get(name)] as const), ...["Texture", "Buffer"].map((name) => [name, gpu.get(name)] as const)];
+      this.share("std/gpu", namesOf(all), [gpu, scopeOf("std/_shader")]);
+    }
+    this.share("std/image", namesOf([["color", math.get("color")]]), []);
+  }
+
+  // Gives `names` to the modules in `own` and to every file that takes `path` and has not got more from another one.
+  private share(path: string, names: Map<string, Def>, own: (Map<string, Def> | undefined)[]): void {
     for (const module of this.modules) {
-      const use = [...module.scope.values()].find((def) => def.kind === "module" && def.module.path === "std/gpu");
-      if (module.scope === gpu || module.scope === scopeOf("std/_shader")) module.shared = { names };
-      else if (use?.kind === "module") module.shared = { names, use };
+      const use = [...module.scope.values()].find((def) => def.kind === "module" && def.module.path === path);
+      if (own.includes(module.scope)) module.shared = { names };
+      else if (use?.kind === "module" && !module.shared) module.shared = { names, use };
     }
   }
 
-  // Writes the code of `:json`, `:synx` and `:debug` and reads it like one more file of the library.
+  // Writes the code of `:json` and `:synx` and of what `print` shows, and reads it like one more file of the library.
   private derive(module: Module): void {
     // `conn query<PlayerRow>:safe …` reads rows into a structure that has no markers.
     const isRow = (adt: Adt): boolean => adt.kind === "struct" && !adt.markers.has("json") && !adt.markers.has("synx") && this.modules.some(({ rows }) => rows?.has(adt.name));
-    const marked = module.isStd ? [] : this.adts.filter((adt) => adt.module === module && (isRow(adt) || derivedMarkers.some((name) => adt.markers.has(name))));
-    if (marked.length === 0) return;
+    const own = module.isStd ? [] : this.adts.filter((adt) => adt.module === module);
+    if (own.length === 0) return;
+    // Which parameters are numbers has to be known now.
+    this.names.sizes.wrong();
     const hasZero = ({ type, limit }: FieldDef): boolean => {
       const isIn = !limit || (!limit.values && !(Number(limit.min ?? 0) > 0) && !(Number(limit.max ?? 0) < 0));
       return isIn && this.solver.hasZero(type);
     };
     const hasDisplay = (adt: Adt): boolean => this.solver.has(adtOf(adt, adt.params.map(paramOf)), "display");
-    const { text, scope } = derive(marked, { hasZero, hasDisplay, isRow });
+    const hasOwn = (adt: Adt, name: string): boolean => this.solver.methodsOf(adtOf(adt, adt.params.map(paramOf)), name).length > 0;
+    const { text, scope } = derive(own, { hasZero, hasDisplay, isRow, hasOwn, wayOf: (type) => this.wayOf(type) });
     const file = `<${module.path}: marker code>`;
     const { tokens, inspects } = lexFile(file, text);
-    const own: Module = { path: file, file, isStd: true, ast: parseProgram(file, tokens, inspects), scope, allowsUnsafe: true, usesTasks: false, usesExit: false, writtenFor: module };
-    this.declare(own);
-    this.readImpls(own);
-    this.readFns(own);
-    for (const adt of marked) for (const name of derivedMarkers) if (adt.markers.has(name)) this.checkParts(adt, name);
-    for (const adt of marked) if (isRow(adt)) this.checkRow(adt);
+    const made: Module = { path: file, file, isStd: true, ast: parseProgram(file, tokens, inspects), scope, allowsUnsafe: true, usesTasks: false, usesExit: false, writtenFor: module };
+    this.declare(made);
+    this.readImpls(made);
+    this.readFns(made);
+    for (const adt of own) for (const name of derivedMarkers) if (adt.markers.has(name)) this.checkParts(adt, name);
+    for (const adt of own) if (isRow(adt)) this.checkRow(adt);
+  }
+
+  // How `print` shows a value that lies in another one. The types of the program get their code right now, so in the
+  // types of the library a number stands in for what they hold.
+  private wayOf(type: Type): "_show" | "fmt" | undefined {
+    const canShow = (part: Type): boolean => part.kind === "count" || this.wayOf(part) === "_show";
+    switch (type.kind) {
+      case "ref":
+        return this.wayOf(type.to);
+      case "tuple":
+        return type.items.length <= mostShown && type.items.every(canShow) ? "_show" : undefined;
+      case "array":
+        return canShow(type.item) ? "_show" : undefined;
+      case "adt": {
+        if (!type.args.every(canShow)) return undefined;
+        if (!type.def.module.isStd) return "_show";
+        const plain = adtOf(type.def, type.args.map((arg) => (arg.kind === "count" ? arg : intType)));
+        return this.solver.has(plain, "_show") ? "_show" : this.solver.has(type, "display") ? "fmt" : undefined;
+      }
+      default:
+        return ["int", "float", "bool", "param", "error"].includes(type.kind) ? "_show" : undefined;
+    }
   }
 
   private checkRow(adt: Adt): void {
@@ -193,13 +239,11 @@ export class Program {
       this.attempt(() => {
         const isPlain = (type: Type): boolean => type.kind === "adt" && !type.def.module.isStd && !type.def.markers.has(marker);
         const what = `the field \`${field.name}\``;
-        if (marker === "debug" && isPlain(field.type) && this.solver.has(field.type, "display")) return;
         if (hasPart(field.type, isPlain)) {
-          fail("E2101", field.span, `${what}: type \`${showType(field.type)}\` ${marker === "debug" ? "cannot be printed" : `cannot be turned into ${title}`}, mark it too with \`:${marker}\``);
+          fail("E2101", field.span, `${what}: type \`${showType(field.type)}\` cannot be turned into ${title}, mark it too with \`:${marker}\``);
         }
-        if (field.type.kind === "error" || isGeneric(field.type) || this.solver.has(field.type, marker === "debug" ? "_show" : "_data")) return;
-        const why = marker === "debug" ? "cannot be printed" : `cannot be written to ${title}`;
-        fail("E2101", field.span, `${what}: a value of type \`${showType(field.type)}\` ${why}`);
+        if (field.type.kind === "error" || isGeneric(field.type) || this.solver.has(field.type, "_data")) return;
+        fail("E2101", field.span, `${what}: a value of type \`${showType(field.type)}\` cannot be written to ${title}`);
       });
     }
   }
@@ -288,6 +332,7 @@ export class Program {
     for (const { name, bounds } of generics) {
       const param = scope.params.get(name.name);
       if (param) param.bounds = bounds.flatMap((bound) => this.wholeBound(this.names.traitRef(bound, scope)));
+      if (param && bounds.length > 0) param.role = "type";
     }
   }
 
@@ -322,8 +367,8 @@ export class Program {
         if (item.kind === "fn") this.put(module, item.name, { kind: "fn", fns: [], span: item.name.span, isPub });
         else if (item.kind === "extern") {
           for (const head of item.fns) {
-            const isShared = isStd && head.name.name.startsWith("_");
-            this.put(module, head.name, { kind: "fn", fns: [], span: head.name.span, isPub: isShared });
+            const isOpen = (isStd && head.name.name.startsWith("_")) || head.markers.some((marker) => marker.name === "pub");
+            this.put(module, head.name, { kind: "fn", fns: [], span: head.name.span, isPub: isOpen });
           }
         } else if (item.kind === "struct" || item.kind === "enum") {
           // `task` is a word of the language, which no declaration can take for a name.
@@ -368,14 +413,23 @@ export class Program {
         }
       });
     }
+    const calls = (decl: ast.Stmt): boolean => {
+      const known = decl.kind === "line" ? (module.scope.get(decl.head.name) ?? this.prelude.get(decl.head.name)) : undefined;
+      return known?.kind === "fn" || (known?.kind === "module" && !isImplied(known));
+    };
+    // A small program needs neither `main` nor `!script`: its lines run from the first to the last.
+    const { ast: tree } = module;
+    if (module === this.modules.at(-1) && !tree.isScript && !tree.mainSpan && (tree.loose || tree.consts.some(calls))) {
+      module.ast = { ...tree, isScript: true, main: tree.consts, consts: [] };
+    }
     const consts = module.ast.isScript ? module.ast.main.filter(isConstDecl) : module.ast.consts;
     for (const decl of consts) {
       this.attempt(() => {
         const name = decl.kind === "decl" ? decl.name : decl.kind === "line" ? decl.head : undefined;
         if (!name) return;
-        const known = decl.kind === "line" ? (module.scope.get(name.name) ?? this.prelude.get(name.name)) : undefined;
-        if (known?.kind === "fn" || (known?.kind === "module" && !isImplied(known))) {
-          fail("E1101", decl.span, "statements outside of `fn` and `main`: move them into `main` or add `!script`");
+        if (calls(decl)) {
+          const isIdle = !module.ast.mainSpan;
+          fail("E1101", decl.span, isIdle ? "code outside of functions only runs in the main file: move it into a function" : "statements outside of `fn` and `main`: move them into `main`");
         }
         const isShared = isStd && name.name.startsWith("_");
         const isPub = isShared || (decl.kind === "decl" && decl.markers.some((marker) => marker.name === "pub"));
@@ -561,6 +615,10 @@ export class Program {
           if (!fn.hasSelf && !module.isStd) fail("E1101", head.name.span, "a function of a contract starts with `self`: fn draw self:ref");
           fn.owner = { kind: "trait", trait };
           trait.methods.set(fn.name, fn);
+          const { body } = head;
+          if (!body?.length) return;
+          giveBody(fn, { ...head, body });
+          this.fns.push(fn);
         });
       }
     }
@@ -646,7 +704,7 @@ export class Program {
     const odd = [...markers].find((marker) => !["pub", "shader", "compute"].includes(marker));
     if (odd) fail("E1101", name.span, `the \`:shader\` and \`:${odd}\` markers conflict: a shader is run by the GPU`);
     if (generics.length > 0 || self) fail("E6001", name.span, "a shader is a separate function without type parameters");
-    if (!module.shared) fail("E2001", name.span, "`:shader` is a part of std/gpu: add `use std/gpu` at the top of the file");
+    if (!module.shared?.names.has("Texture")) fail("E2001", name.span, "`:shader` is a part of std/gpu: add `use std/gpu` at the top of the file");
   }
 
   private readRet(
@@ -676,7 +734,8 @@ export class Program {
     });
     if (origins.length === 0) fail("E3002", marker.span, "a returned reference names its source: `T:ref<xs>`");
     // `option<ref T>` or a structure with references needs no other one around it.
-    return { type: base.kind !== "ref" && this.solver.holdsRef(base) ? base : refOf(base, marker.name === "mut"), origins, ...(limit && { limit }) };
+    const isWhole = base.kind !== "ref" && (this.solver.holdsRef(base) || hasPart(base, (part) => isAdt(part, "gen")));
+    return { type: isWhole ? base : refOf(base, marker.name === "mut"), origins, ...(limit && { limit }) };
   }
 
   // `impl Store<V> for Cache<V>`: the letter is most likely a parameter that nobody has declared.
@@ -685,7 +744,7 @@ export class Program {
     for (const arg of written.args) {
       if (arg.kind !== "type" || arg.type.kind !== "name" || arg.type.path.length > 1 || arg.type.args.length > 0) continue;
       try {
-        this.names.type(arg.type, scope);
+        this.names.typeArg(arg, scope);
       } catch (error) {
         const [diag] = error instanceof DiagError ? error.diags : [];
         if (diag?.code !== "E2001" || diag.message.includes("did you mean")) throw error;
@@ -705,10 +764,8 @@ export class Program {
         const self = this.names.type(item.type, scope);
         scope.self = self;
         const trait = item.trait && this.names.traitRef(item.trait, scope);
-        if (!trait && !module.isStd) {
-          // Its functions are read all the same: their calls are no mistakes of their own.
-          this.attempt(() => fail("E1101", item.span, "an `impl` without a contract: write `impl Contract for Type` or an ordinary function with a parameter of this type"));
-        }
+        // Its functions are read all the same: their calls are no mistakes of their own.
+        if (!trait && !module.isStd) this.attempt(() => expectOwn(self, module, item.type.span));
         const impl: Impl = {
           id: this.newId(),
           module,
@@ -723,7 +780,7 @@ export class Program {
         // One that lacks a function is known all the same: a use of it is no mistake of its own.
         this.solver.addImpl(impl);
         if (trait) {
-          const missing = [...trait.trait.methods.keys()].filter((name) => !impl.methods.has(name));
+          const missing = [...trait.trait.methods].flatMap(([name, { decl }]) => (impl.methods.has(name) || decl ? [] : [name]));
           if (missing.length > 0) this.hasGaps = true;
           const isBroken = item.methods.some((decl) => missing.includes(decl.name.name));
           if (missing[0] !== undefined && !isBroken) {
@@ -784,6 +841,34 @@ export class Program {
     });
   }
 
+  // The functions of a type of one's own: none of them may stand in the way of another, of a field or of a contract.
+  private checkMethods(): void {
+    const own = this.solver.impls.filter(({ trait, module }) => !trait && !module.isStd);
+    own.forEach((impl, at) => {
+      const { self } = impl;
+      if (self.kind !== "adt") return;
+      const { def } = self;
+      const fields = def.variants.flatMap((variant) => (def.kind === "struct" ? variant.fields.map((field) => field.name) : [variant.name]));
+      const others = own.slice(0, at).filter((other) => this.solver.matchImpl(impl, other.self) !== undefined || this.solver.matchImpl(other, self) !== undefined);
+      for (const [name, fns] of impl.methods) {
+        for (const [number, fn] of fns.entries()) {
+          this.attempt(() => {
+            const place = fn.decl?.name.span ?? fn.span;
+            if (fields.includes(name)) fail("E2001", place, `\`${def.name}\` already has the ${def.kind === "struct" ? "field" : "variant"} \`${name}\`: give the function another name`);
+            const rival = [...others.flatMap((other) => other.methods.get(name) ?? []), ...fns.slice(0, number)].find((one) => !ownSigns.includes(name) || isSameSign(one, fn));
+            if (rival) {
+              const line = rival.span.file === fn.span.file ? `line ${rival.span.line}` : `${rival.span.file}, line ${rival.span.line}`;
+              fail("E2001", place, `\`${def.name}\` already has \`${name}\` (${line})`);
+            }
+            if (name === "drop" && fn.hasSelf) fail("E2101", place, `what happens when a value is released stands in \`impl Drop for ${def.name}\``);
+            const [known] = this.solver.traitMethods(self, name);
+            if (known?.owner?.kind === "trait") fail("E2001", place, `\`${def.name}\` has \`${name}\` from the contract \`${known.owner.trait.name}\`: give the function another name`);
+          });
+        }
+      }
+    });
+  }
+
   private readMethod(impl: Impl, decl: ast.FnDecl, scope: TypeScope): void {
     const name = decl.name.name;
     const wanted = impl.trait?.trait.methods.get(name);
@@ -793,8 +878,9 @@ export class Program {
     const known = impl.methods.get(name) ?? [];
     if (known[0] && impl.trait) fail("E2001", decl.name.span, `function \`${name}\` is repeated`);
     const fn = this.readHead(decl, scope, impl.params);
+    if (ownSigns.includes(name)) expectSign(fn, decl);
     fn.owner = { kind: "impl", impl };
-    fn.decl = decl;
+    giveBody(fn, decl);
     if (wanted) this.matchSignature(fn, wanted, impl, decl);
     impl.methods.set(name, [...known, fn]);
     this.fns.push(fn);
@@ -882,7 +968,7 @@ export class Program {
         this.attempt(() => {
           if (item.isUi) this.expectUi(item, module);
           const fn = this.readHead(item, scope, []);
-          fn.decl = item;
+          giveBody(fn, item);
           put(fn);
           if (!module.isStd && item.markers.some((marker) => marker.name === "pub")) this.expectOpen(item, fn);
         });
@@ -937,3 +1023,41 @@ function slotOf(head: ast.FnHead): number {
 export function isConstDecl(stmt: ast.Stmt): boolean {
   return stmt.kind === "decl" && stmt.markers.some((marker) => marker.name === "const");
 }
+
+// Only its own project gives a type functions without a contract.
+function expectOwn(self: Type, module: Module, span: Span): void {
+  if (self.kind === "error") return;
+  const packageOf = ({ path }: Module): string => /^@[^/]+\/[^/]+\//.exec(path)?.[0] ?? "";
+  if (self.kind === "adt" && !self.def.module.isStd && packageOf(self.def.module) === packageOf(module)) return;
+  fail("E1101", span, `\`${showType(self)}\` is not a type of your own, so its functions come from a contract, \`impl Contract for ${showType(self)}\`; an ordinary function with a parameter of this type does as well`);
+}
+
+// `+` makes a new value of two others, and `-` may also stand before one.
+function giveBody(fn: Fn, decl: ast.FnDecl): void {
+  fn.decl = decl;
+  if (isAdt(fn.ok, "gen") && hasYield(decl.body)) fn.isGen = true;
+}
+
+function hasYield(stmts: ast.Stmt[]): boolean {
+  let isFound = false;
+  walk(stmts, (node) => {
+    isFound ||= node.kind === "yield";
+    return !isFound;
+  });
+  return isFound;
+}
+
+function expectSign({ name, params, hasSelf, ret, isSafe }: Fn, decl: ast.FnDecl): void {
+  const { span } = decl.name;
+  const shape = `\`fn ${name} self other(Type) -> Type\``;
+  if (!hasSelf || (params.length !== 2 && !(name === "-" && params.length === 1))) {
+    fail("E1101", span, `\`${name}\` takes \`self\` and one value more: ${shape}${name === "-" ? ", or `fn - self -> Type` for `-x`" : ""}`);
+  }
+  if (ret === unitType) fail("E1101", span, `\`${name}\` gives a new value: ${shape}`);
+  if (isSafe) fail("E1101", span, `\`${name}\` cannot give an error, there is nobody to hear about it: an ordinary function with \`:safe\` can`);
+  const odd = decl.params.flatMap(({ markers }) => markers).find((marker) => marker.name === "mut" || marker.name === "own");
+  if (odd) fail("E1101", odd.span, `\`${name}\` only reads its two sides: remove \`:${odd.name}\``);
+}
+
+// `-a` and `a - b` are two functions, and so are `a * 2` and `a * b`.
+const isSameSign = (one: Fn, two: Fn): boolean => one.params.length === two.params.length && one.params[1]?.type === two.params[1]?.type;

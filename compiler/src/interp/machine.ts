@@ -408,7 +408,7 @@ export class FnCompiler {
         return () => at;
       }
       case "static": {
-        const at = op.data.at;
+        const at = this.memory.static(op.data);
         return () => at;
       }
       case "copy":

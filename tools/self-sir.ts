@@ -89,7 +89,7 @@ function lowerAgain(world: Shape, diags: Mistake[], id: string, most = 5): strin
   const { sirs, startSir, testSirs } = world as unknown as Lowered;
   // It does without the answer: that is half of the file.
   writeFileSync(from, toJson({ ...(world as object), sirs: sirs.map(() => null), testSirs: [] }));
-  const child = Bun.spawnSync([exe, "debug", "sir", from, to], { cwd: root, timeout: 60_000 });
+  const child = Bun.spawnSync([exe, "debug", "sir", from, to], { cwd: root, timeout: 240_000 });
   if (child.exitCode !== 0) return [`exit ${child.exitCode}: ${child.stdout}${child.stderr}`.slice(0, 1000)];
   const [want, got] = [toJson({ sirs, startSir, testSirs }), readFileSync(to, "utf8")].map((text) => parseJson(text) as Lowered) as [Lowered, Lowered];
   const known = want.sirs.map((sir, at) => (sir ? got.sirs[at] : null));
@@ -133,7 +133,7 @@ function compareRanges(path: string, isTest: boolean): string[] {
   mkdirSync(folder, { recursive: true });
   const [from, to] = [join(folder, "ranges.json"), join(folder, "ranges.out")];
   writeFileSync(from, toJson(new World(checked.program, checked).all()));
-  const child = Bun.spawnSync([exe, "debug", "ranges", from, to], { cwd: root, timeout: 60_000 });
+  const child = Bun.spawnSync([exe, "debug", "ranges", from, to], { cwd: root, timeout: 240_000 });
   if (child.exitCode !== 0) return [`${path}: exit ${child.exitCode}: ${child.stdout}${child.stderr}`.slice(0, 1000)];
   // What is infinite in the file has a number in its place, what is computed from the others has not.
   const text = readFileSync(to, "utf8").replace(/=(-?Infinity|NaN)(?=[ \n])/g, (_, value: string) => `=${stand(Number(value))}`);

@@ -1,6 +1,6 @@
 ; The part of the runtime that is the same everywhere: output, traps and the heap. It is a part of every program's own
 ; module, so that LLVM sees through it. Lines that begin with `;profile` are for `synd profile` alone: see
-; profile.ll.
+; profile.ll. Those with `;lib` are for a library that programs in other languages call.
 ;
 ; A system adds its own part, runtime/<system>/rt.ll. It defines the entry point, which calls `syn_go`, and
 ;   leave(status)             ends the program
@@ -8,6 +8,8 @@
 ;   out_kind()                1 - stdout is a console, 2 - a file or a pipe, 3 - there is none
 ;   raw_alloc, raw_realloc, raw_free   blocks aligned to 16 bytes, null when there is no memory
 ;   syn_cycles()              the counter of the processor, or whatever goes on as evenly
+;   syn_prepare()             makes the heap ready and gives the seed of chance
+;   syn_lib_lock(), syn_lib_unlock()   in a library: one thread at a time
 ;   memcmp                    of C, with a size of 64 bits
 
 declare i64 @llvm.umin.i64(i64, i64)
@@ -59,6 +61,58 @@ define internal void @syn_abort() noreturn nounwind cold {
   unreachable
 }
 
+; A library. The program around it calls it from any thread, while the heap and the words here are for one: so a function
+; that goes out holds a lock from its beginning to its end, and the first of all makes ready what a program has from its
+; start. `lib_depth` counts how deep this thread is inside, for a call that comes back into the library from there.
+;lib@lib_depth = internal thread_local global i64 0, align 8
+;lib@lib_is_ready = internal global i8 0
+;lib; The text of the last error on this thread.
+;lib@lib_wrong = internal thread_local global ptr null, align 8
+;lib
+;libdefine internal ptr @syn_lib_wrong() nounwind {
+;lib  ret ptr @lib_wrong
+;lib}
+;lib
+;libdefine internal void @syn_lib_in() nounwind {
+;lib  %depth = load i64, ptr @lib_depth
+;lib  %depth.next = add i64 %depth, 1
+;lib  store i64 %depth.next, ptr @lib_depth
+;lib  %is_first = icmp eq i64 %depth, 0
+;lib  br i1 %is_first, label %wait, label %exit
+;lib
+;libwait:
+;lib  call void @syn_lib_lock()
+;lib  %ready = load i8, ptr @lib_is_ready
+;lib  %is_new = icmp eq i8 %ready, 0
+;lib  br i1 %is_new, label %prepare, label %exit
+;lib
+;libprepare:
+;lib  store i8 1, ptr @lib_is_ready
+;lib  %seed = call i64 @syn_prepare()
+;lib  store i64 %seed, ptr @syn_hash_seed
+;lib  br label %exit
+;lib
+;libexit:
+;lib  ret void
+;lib}
+;lib
+;lib; What has been printed is seen when the function is over: nobody says when the library is.
+;libdefine internal void @syn_lib_out() nounwind {
+;lib  %depth = load i64, ptr @lib_depth
+;lib  %depth.next = sub i64 %depth, 1
+;lib  %is_last = icmp eq i64 %depth.next, 0
+;lib  br i1 %is_last, label %leave, label %exit
+;lib
+;libleave:
+;lib  call void @syn_flush()
+;lib  call void @syn_lib_unlock()
+;lib  br label %exit
+;lib
+;libexit:
+;lib  store i64 %depth.next, ptr @lib_depth
+;lib  ret void
+;lib}
+
 ; `place` is the length and the text of `file:line:col`, or null.
 define internal void @syn_trap_at(ptr %reason, i64 %len, ptr %place) noreturn nounwind cold noinline {
 ;tasks  call void @syn_out_hold()
@@ -77,9 +131,148 @@ show:
 
 end:
   call void @syn_put_error(ptr @newline, i64 1)
+;path  call void @syn_path(i1 %nowhere)
   call void @syn_exit(i32 101)
   unreachable
 }
+;path; The path to a trap. Every function of the program itself has a record of three words in its frame: the record of who has
+;path; called it, its name or null, and where the call stands that it is making. @syn_calls is the last record.
+;path@syn_calls = internal thread_local(localexec) global ptr null, align 8
+;path@path_in = private unnamed_addr constant [5 x i8] c"  in "
+;path@path_from = private unnamed_addr constant [12 x i8] c", called at "
+;path@path_at = private unnamed_addr constant [5 x i8] c"  at "
+;path@path_and = private unnamed_addr constant [6 x i8] c"  and "
+;path@path_same = private unnamed_addr constant [22 x i8] c" more calls like this\0A"
+;path@path_more = private unnamed_addr constant [12 x i8] c" more calls\0A"
+;path
+;pathdefine internal void @syn_call_in(ptr %mine, ptr %name) nounwind alwaysinline {
+;path  %top = load ptr, ptr @syn_calls, align 8
+;path  store ptr %top, ptr %mine, align 8
+;path  %name_at = getelementptr inbounds i8, ptr %mine, i64 8
+;path  store ptr %name, ptr %name_at, align 8
+;path  %place_at = getelementptr inbounds i8, ptr %mine, i64 16
+;path  store ptr null, ptr %place_at, align 8
+;path  store ptr %mine, ptr @syn_calls, align 8
+;path  ret void
+;path}
+;path
+;pathdefine internal void @syn_call_out(ptr %mine) nounwind alwaysinline {
+;path  %top = load ptr, ptr %mine, align 8
+;path  store ptr %top, ptr @syn_calls, align 8
+;path  ret void
+;path}
+;path
+;path; A text with its length before it; null is no text.
+;pathdefine internal void @syn_put_sized(ptr %text) nounwind cold noinline {
+;path  %is_null = icmp eq ptr %text, null
+;path  br i1 %is_null, label %exit, label %put
+;path
+;pathput:
+;path  %len = load i64, ptr %text, align 8
+;path  %from = getelementptr i8, ptr %text, i64 8
+;path  call void @syn_put_error(ptr %from, i64 %len)
+;path  br label %exit
+;path
+;pathexit:
+;path  ret void
+;path}
+;path
+;path; "  and 12 more calls": nothing for zero.
+;pathdefine internal void @syn_path_more(i64 %count, ptr %words, i64 %len) nounwind cold noinline {
+;pathentry:
+;path  %digits = alloca [20 x i8], align 1
+;path  %is_none = icmp eq i64 %count, 0
+;path  br i1 %is_none, label %exit, label %next
+;path
+;pathnext:
+;path  %left = phi i64 [ %count, %entry ], [ %left.next, %next ]
+;path  %at = phi i64 [ 20, %entry ], [ %at.next, %next ]
+;path  %digit = urem i64 %left, 10
+;path  %left.next = udiv i64 %left, 10
+;path  %at.next = sub i64 %at, 1
+;path  %sign = add i64 %digit, 48
+;path  %byte = trunc i64 %sign to i8
+;path  %to = getelementptr i8, ptr %digits, i64 %at.next
+;path  store i8 %byte, ptr %to, align 1
+;path  %is_last = icmp eq i64 %left.next, 0
+;path  br i1 %is_last, label %put, label %next
+;path
+;pathput:
+;path  %size = sub i64 20, %at.next
+;path  call void @syn_put_error(ptr @path_and, i64 6)
+;path  call void @syn_put_error(ptr %to, i64 %size)
+;path  call void @syn_put_error(ptr %words, i64 %len)
+;path  br label %exit
+;path
+;pathexit:
+;path  ret void
+;path}
+;path
+;path; Says who has called whom, the last call first and up to 16 of them. The same call again and again is said once.
+;pathdefine internal void @syn_path(i1 %nowhere) nounwind cold noinline {
+;pathentry:
+;path  %top = load ptr, ptr @syn_calls, align 8
+;path  %is_empty = icmp eq ptr %top, null
+;path  br i1 %is_empty, label %exit, label %first
+;path
+;pathfirst:
+;path  %near_at = getelementptr i8, ptr %top, i64 16
+;path  %near = load ptr, ptr %near_at, align 8
+;path  %is_near = icmp ne ptr %near, null
+;path  %is_said = and i1 %nowhere, %is_near
+;path  br i1 %is_said, label %say, label %next
+;path
+;pathsay:
+;path  call void @syn_put_error(ptr @path_at, i64 5)
+;path  call void @syn_put_sized(ptr %near)
+;path  call void @syn_put_error(ptr @newline, i64 1)
+;path  br label %next
+;path
+;pathnext:
+;path  %mine = phi ptr [ %top, %first ], [ %top, %say ], [ %above, %skip ], [ %above, %show ]
+;path  %shown = phi i64 [ 0, %first ], [ 0, %say ], [ %shown, %skip ], [ %shown.next, %show ]
+;path  %more = phi i64 [ 0, %first ], [ 0, %say ], [ %more.next, %skip ], [ 0, %show ]
+;path  %last_name = phi ptr [ null, %first ], [ null, %say ], [ %last_name, %skip ], [ %name, %show ]
+;path  %last_place = phi ptr [ null, %first ], [ null, %say ], [ %last_place, %skip ], [ %place, %show ]
+;path  %above = load ptr, ptr %mine, align 8
+;path  %is_full = icmp eq i64 %shown, 16
+;path  %is_first = icmp eq ptr %above, null
+;path  br i1 %is_first, label %end, label %look
+;path
+;pathlook:
+;path  %name_at = getelementptr i8, ptr %mine, i64 8
+;path  %name = load ptr, ptr %name_at, align 8
+;path  %place_at = getelementptr i8, ptr %above, i64 16
+;path  %place = load ptr, ptr %place_at, align 8
+;path  %is_same_name = icmp eq ptr %name, %last_name
+;path  %is_same_place = icmp eq ptr %place, %last_place
+;path  %is_same = and i1 %is_same_name, %is_same_place
+;path  %is_over = or i1 %is_same, %is_full
+;path  br i1 %is_over, label %skip, label %show
+;path
+;pathskip:
+;path  %more.next = add i64 %more, 1
+;path  br label %next
+;path
+;pathshow:
+;path  call void @syn_path_more(i64 %more, ptr @path_same, i64 22)
+;path  call void @syn_put_error(ptr @path_in, i64 5)
+;path  call void @syn_put_sized(ptr %name)
+;path  call void @syn_put_error(ptr @path_from, i64 12)
+;path  call void @syn_put_sized(ptr %place)
+;path  call void @syn_put_error(ptr @newline, i64 1)
+;path  %shown.next = add i64 %shown, 1
+;path  br label %next
+;path
+;pathend:
+;path  %words = select i1 %is_full, ptr @path_more, ptr @path_same
+;path  %words_len = select i1 %is_full, i64 12, i64 22
+;path  call void @syn_path_more(i64 %more, ptr %words, i64 %words_len)
+;path  br label %exit
+;path
+;pathexit:
+;path  ret void
+;path}
 
 ; Returns false as soon as nothing can be written.
 define internal i1 @write_all(i32 %which, ptr %text, i64 %len) nounwind {
@@ -545,3 +738,26 @@ define internal i32 @syn_ask_proc(ptr %value) nounwind {
   %word = trunc i64 %answer to i32
   ret i32 %word
 }
+
+; Generators: the code of the function value in a `gen`, whose captured value is the frame of a coroutine. In the frame
+; lies the address where the next value goes. One that has come to its end does nothing any more.
+;gendeclare i1 @llvm.coro.done(ptr)
+;gendeclare void @llvm.coro.resume(ptr)
+;gendeclare void @llvm.coro.destroy(ptr)
+;gen
+;gendefine internal void @syn_gen_next(ptr %gen) nounwind {
+;gen  %is_over = call i1 @llvm.coro.done(ptr %gen)
+;gen  br i1 %is_over, label %exit, label %go
+;gen
+;gengo:
+;gen  call void @llvm.coro.resume(ptr %gen)
+;gen  br label %exit
+;gen
+;genexit:
+;gen  ret void
+;gen}
+;gen
+;gendefine internal void @syn_gen_drop(ptr %gen) nounwind {
+;gen  call void @llvm.coro.destroy(ptr %gen)
+;gen  ret void
+;gen}

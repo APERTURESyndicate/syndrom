@@ -9,6 +9,7 @@ use sema/defs as d
 use sema/hir
 use sema/loaded
 use sema/program as p
+use sema/sizes
 use sema/types as t
 use shader/program as card
 use check/data_files
@@ -17,12 +18,14 @@ use check/externs
 use check/functions
 use check/stmt as steps
 use sir/export
+use sir/lib as outside
 
 struct:pub Test
 	title(str):pub
 	isIsolated(bool):pub
 	// It has values that the library makes, and runs many times.
 	isTried(bool):pub
+	isBench(bool):pub
 	module(int):pub
 	span(diag.Span):pub
 	body(shared<hir.Body>):pub
@@ -37,6 +40,11 @@ struct:pub:copy Purpose
 	isTest(bool):pub
 	isProfiled(bool):pub
 	isHot(bool):pub
+	// A build without --release: a trap says which calls have led to it.
+	isTraced(bool):pub false
+	// `--debug`: the program tells a debugger where its lines and variables are.
+	isDebug(bool):pub false
+	isCovered(bool):pub false
 
 // `lower` has the parts that work on what has been checked: `sir_of` and `evaluate`.
 fn:pub late_of lower(p.Late):own -> p.Late
@@ -50,7 +58,13 @@ fn:pub late_of lower(p.Late):own -> p.Late
 		p.Late _ _ _ _ _ _ sir_of evaluate -> ret p.Late expr:own block:own body:own leaving:own check_fn:own value:own sir_of:own evaluate:own
 
 fn:pub analyze from(loaded.Loaded):own why(Purpose) late(p.Late):own -> Analysis
-	s collect.program_of (collect.collect from:own why.isProfiled why.isHot) late:own
+	isWasm from.isWasm
+	isGlsl from.isGlsl
+	lib from.lib clone
+	s collect.program_of (collect.collect from:own why.isProfiled why.isHot why.isTraced why.isDebug why.isCovered) late:own
+	s.isWasm = isWasm
+	s.isGlsl = isGlsl
+	s.lib = lib:own
 	data_files.open_all s:mut
 	embed.embed s:mut
 	last s.defs.loaded - 1
@@ -67,14 +81,26 @@ fn:pub analyze from(loaded.Loaded):own why(Purpose) late(p.Late):own -> Analysis
 		if !one.isStd and !(d.is_from_registry one)
 			tests add (tests_of s:mut module)
 	externs.check_externs s:mut
-	export.check_exports s:mut
+	if s.lib.is_some
+		outside.check_library s:mut
+	else
+		export.check_exports s:mut
+	lack ""
+	if why.isTest or (has_export s)
+		pass
+	elif s.lib.is_some
+		lack = "a library needs functions `:export`, and there are none"
+	elif !(has_main s) and tests.is_empty
+		lack = "the program has no `main` block"
+	if !lack.is_empty
+		span diag.Span (d.module_at s.defs last).file 1 1 1
+		p.report s:mut (diag.wrong "E2001" span lack:own)
 	main_(option<shared<hir.Body>>) none
 	if (has_main s)
 		main_ = functions.check_main s:mut last
-	elif !why.isTest and tests.is_empty and !(has_export s)
-		span diag.Span (d.module_at s.defs last).file 1 1 1
-		p.report s:mut (diag.wrong "E2001" span "the program has no `main` block")
 	inspect_shaders s:mut
+	defs s.defs clone
+	s.diags add (sizes.wrong s.sizes:mut defs)
 	// Computing at build time looks for mistakes of ownership too: some may be known already here.
 	if s.diags.is_empty
 		s.diags = s.sirDiags clone
@@ -141,7 +167,7 @@ fn tests_of s(p.Program):mut module(int) -> list<Test>
 		match item
 			ast.Item.Test it
 				match (functions.check_test s:mut module it)
-					some body -> tests add (Test (it.title clone) it.isIsolated !it.params.is_empty module it.span body:own)
+					some body -> tests add (Test (it.title clone) it.isIsolated !it.params.is_empty it.isBench module it.span body:own)
 					_ -> pass
 			_ -> pass
 	ret tests

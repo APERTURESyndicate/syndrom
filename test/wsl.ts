@@ -6,6 +6,8 @@ export const isLinux = process.platform === "linux";
 export const linuxShell = isLinux ? ["bash"] : ["wsl.exe", "--", "bash"];
 const hasWsl = (): boolean => process.platform === "win32" && process.env.SYNDROM_LINUX !== "off" && Bun.spawnSync([...linuxShell, "-c", "true"]).exitCode === 0;
 export const hasLinux = isLinux || hasWsl();
+// Whether windows can be made there: hidden ones need a screen too.
+export const hasLinuxScreen = hasLinux && Bun.spawnSync([...linuxShell, "-c", '[ -n "$DISPLAY" ]']).exitCode === 0;
 
 export const linuxPath = (path: string): string => path.replaceAll("\\", "/").replace(/^([A-Za-z]):/, (_, drive: string) => `/mnt/${drive.toLowerCase()}`);
 

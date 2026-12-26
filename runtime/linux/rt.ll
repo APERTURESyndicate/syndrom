@@ -59,13 +59,33 @@ define hidden i32 @syn_begin_main(i32 %count, ptr %list, ptr %environment) nounw
   call void @syn_guard_stack(ptr @spare_stack)
   call void @watch_faults(i32 11)
   call void @watch_faults(i32 7)
+  %seed = call i64 @syn_prepare()
+  call void @syn_go(i64 %seed)
+  unreachable
+}
+
+define internal i64 @syn_prepare() nounwind {
   ; Sixteen bytes that the system chooses anew for every start.
   %random = call i64 @getauxval(i64 25)
   %place = inttoptr i64 %random to ptr
   %seed = load i64, ptr %place, align 1
-  call void @syn_go(i64 %seed)
-  unreachable
+  ret i64 %seed
 }
+
+;libdeclare i32 @pthread_mutex_lock(ptr)
+;libdeclare i32 @pthread_mutex_unlock(ptr)
+;lib; pthread_mutex_t; zeros are PTHREAD_MUTEX_INITIALIZER.
+;lib@lib_lock = internal global [40 x i8] zeroinitializer, align 8
+;lib
+;libdefine internal void @syn_lib_lock() nounwind {
+;lib  %taken = call i32 @pthread_mutex_lock(ptr @lib_lock)
+;lib  ret void
+;lib}
+;lib
+;libdefine internal void @syn_lib_unlock() nounwind {
+;lib  %given = call i32 @pthread_mutex_unlock(ptr @lib_lock)
+;lib  ret void
+;lib}
 
 ; Files that the program opens must not get the numbers of streams that were closed before it started.
 define internal void @open_streams() nounwind {

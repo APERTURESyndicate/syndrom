@@ -398,11 +398,19 @@ fn _resume job(ptr<_Task>) mine(ptr<_Fiber>)
 		if !(_is_null one.profile)
 			(_ref_mut one.profile)._resume
 	if !(_is_same one.fiber mine)
-		_os_fiber_switch (_ref one.fiber).system
+		if _is_traced
+			// Each fiber has a path of its own.
+			calls _calls
+			_os_fiber_switch (_ref one.fiber).system
+			_set_calls calls
+		else
+			_os_fiber_switch (_ref one.fiber).system
 
 // What every fiber does: one task after another.
 fn _live fiber(ptr<_Fiber>)
 	_os_fiber_guard
+	if _is_traced
+		_set_calls (_null<u8>)
 	loop
 		job (_ref fiber).job
 		worker (_ref job).worker
@@ -1038,6 +1046,98 @@ impl Drop for _Children
 			drop (_join job (_ref job).place true (_null<_Timer>))
 			_let_go job
 			at += 1
+
+// ---- Lists on all the cores ----
+
+// How many pieces the work goes into: more than there are cores, so that one long piece holds up nobody.
+fn _pieces size(int) -> int
+	ret size min (_os_processors * 4)
+
+fn:cut:track _whole<T> job(_Job<T>):take -> T
+	match (_await job:own):own
+		ok value -> ret value:own
+		err wrong -> _trap "{wrong}"
+
+// What the pieces have made, one after another.
+fn:cut:track _gather<U> jobs(list<_Job<list<U>>>):take size(int) -> list<U>
+	made _list_new<U> size
+	for job in jobs:own
+		for one in (_whole job:own):own
+			made._push one:own
+	ret made
+
+fn:cut _map_piece<T, U> data(ptr<T>) work(ptr<func<ref T, U>>) from(int) till(int) -> list<U>
+	made _list_new<U> (till - from)
+	change _ref work
+	at from
+	while at < till
+		made._push (change (_ref (_at data at)))
+		at += 1
+	ret made
+
+fn:cut _copied_piece<T:Copy, U> data(ptr<T>) work(ptr<func<T, U>>) from(int) till(int) -> list<U>
+	made _list_new<U> (till - from)
+	change _ref work
+	at from
+	while at < till
+		made._push (change (_load (_at data at)))
+		at += 1
+	ret made
+
+fn:cut _change_piece<T> data(ptr<T>) work(ptr<func<mut T, unit>>) from(int) till(int)
+	change _ref work
+	at from
+	while at < till
+		item _ref_mut (_at data at)
+		change item:mut
+		at += 1
+
+// Where there are no threads, in a page and in a library, the same is done in turn.
+impl<T:Sync> list<T>
+	// The same as `map`, on all the cores at once. The answers stand in the order of the items.
+	fn:pub:cut:track map_parallel<U:Send> self:ref change(func<ref T, U>) -> list<U>
+		data self.data
+		work _addr<func<ref T, U>> change
+		size self.len
+		if _has_tasks
+			parts _pieces size
+			if parts > 1
+				jobs(list<_Job<list<U>>>) _list_new<_Job<list<U>>> parts
+				for part in 0..(parts - 1)
+					jobs._push (_spawn<list<U>> (fn => _map_piece data work (size * part / parts) (size * (part + 1) / parts)) true)
+				ret _gather jobs:own size
+		ret _map_piece data work 0 size
+
+impl<T:Copy+Sync> list<T>
+	fn:pub:cut:track map_parallel<U:Send> self:ref change(func<T, U>) -> list<U>
+		data self.data
+		work _addr<func<T, U>> change
+		size self.len
+		if _has_tasks
+			parts _pieces size
+			if parts > 1
+				jobs(list<_Job<list<U>>>) _list_new<_Job<list<U>>> parts
+				for part in 0..(parts - 1)
+					jobs._push (_spawn<list<U>> (fn => _copied_piece data work (size * part / parts) (size * (part + 1) / parts)) true)
+				ret _gather jobs:own size
+		ret _copied_piece data work 0 size
+
+impl<T:Send> list<T>
+	// Changes every item in its place, on all the cores at once: `enemies:mut each_parallel step`.
+	fn:pub:cut:track each_parallel self:mut change(func<mut T, unit>)
+		data self.data
+		work _addr<func<mut T, unit>> change
+		size self.len
+		if _has_tasks
+			parts _pieces size
+			if parts > 1
+				jobs(list<_Job<unit>>) _list_new<_Job<unit>> parts
+				for part in 0..(parts - 1)
+					jobs._push (_spawn<unit> (fn => _change_piece data work (size * part / parts) (size * (part + 1) / parts)) true)
+				for job in jobs:own
+					_whole job:own
+				ret
+		_change_piece data work 0 size
 
 // What may go to another thread. The compiler tells by the fields; those that own memory say it themselves.
 impl Send for str

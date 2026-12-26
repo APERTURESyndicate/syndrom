@@ -1,5 +1,6 @@
 import { DiagError, type Span } from "../diag.ts";
 import type * as ast from "../parse/ast.ts";
+import { isCompareOp } from "../parse/ast.ts";
 import { isAction, isOuter, nativeWord, ownMethod, statementAdvice } from "../habits.ts";
 import { fail } from "../parse/cursor.ts";
 import { elementLike } from "../parse/elements.ts";
@@ -7,7 +8,7 @@ import { misspelledOpener } from "../parse/openers.ts";
 import { declMarkers, parseEntries, type Entry } from "../parse/parser.ts";
 import { closestName, nearHint } from "../sema/closest-name.ts";
 import type { ProfilePlace, Program } from "../sema/collect.ts";
-import { isImplied, type Adt, type Const, type Fn, type Module, type ParamDef } from "../sema/defs.ts";
+import { isImplied, type Adt, type Const, type Def, type Fn, type Module, type ParamDef } from "../sema/defs.ts";
 import type { Body, Hir, Local } from "../sema/hir.ts";
 import { basicTypes, describeDef } from "../sema/scope.ts";
 import { isBoxed, isOption, isResult } from "../sema/solve.ts";
@@ -33,6 +34,9 @@ import { isSecret } from "../sema/secret.ts";
 import { blockOf, failQuietly, isGuarded, isHandle, isPlace, leave, readLocal, unalignedField, unitAt, type Loop, type NewLocal, type Owner } from "./cx.ts";
 import type { GameLoop } from "./frames.ts";
 import type { Children } from "./tasks.ts";
+import type { Way } from "./bounds.ts";
+import { askingNames, noKeyboard, signAdvice, splitMark, type CallArg } from "./calls.ts";
+import { pathText, sourceOfIndex } from "./expr.ts";
 import { intervalOf, limited, limitOf } from "./limits.ts";
 import { lostTasks } from "./lost-tasks.ts";
 import { Interfaces, type Rows } from "./ui.ts";
@@ -61,6 +65,15 @@ type Declaration = {
   span: Span;
 };
 
+const plainKinds = new Set(["int", "float", "bool", "measure", "list", "none"]);
+
+// What stands after `input`, `confirm` or `choose` begins with a text in quotes. `choose "Color" xs` is no value at all.
+function isQuestion(init: ast.Reading<ast.Expr>): boolean {
+  if ("error" in init) return true;
+  const first = firstOf(init.ok);
+  return (first.kind === "seq" ? first.head : first).kind === "str";
+}
+
 // What comes first in `xs pop or 0` and `xs filter … | map …`.
 function firstOf(expr: ast.Expr): ast.Expr {
   if (expr.kind === "pipe") return firstOf(expr.source);
@@ -81,7 +94,21 @@ export class Checker extends Interfaces {
 
   // Every statement is checked on its own, so that all mistakes are reported in one run.
   private statements(stmts: ast.Stmt[]): Hir[] {
-    return this.gather(stmts).flatMap((stmt) => this.program.attempt(() => this.statement(stmt)) ?? []);
+    return this.gather(stmts).flatMap((stmt) => this.counted(stmt, this.program.attempt(() => this.statement(stmt)) ?? []));
+  }
+
+  // With `--coverage` a probe in front of a statement marks its line.
+  private counted(stmt: ast.Stmt | GameLoop, made: Hir[]): Hir[] {
+    const { program } = this;
+    if (!program.isCovered || this.module.isStd || this.owner.isUncounted || made.length === 0) return made;
+    const { span } = stmt;
+    const key = `${span.file}:${span.line}`;
+    let at = program.coverNumbers.get(key);
+    if (at === undefined) {
+      at = program.coverPlaces.push({ file: span.file, line: span.line }) - 1;
+      program.coverNumbers.set(key, at);
+    }
+    return [this.callHook("_cover_hit", [], [{ kind: "int", value: BigInt(at), type: intType, span }], span), ...made];
   }
 
   // A statement of the function itself and not of a block in it: the tasks that it starts are released next to it.
@@ -92,7 +119,7 @@ export class Checker extends Interfaces {
       this.program.attempt(() => fail("E1101", stmt.span, `a temporary variable lives in a block such as \`if\` or \`while\`: here an ordinary one is enough, \`${name} …\``));
       return [];
     }
-    return this.withChildren(stmt.span, waited, () => this.program.attempt(() => this.statement(stmt)) ?? []);
+    return this.counted(stmt, this.withChildren(stmt.span, waited, () => this.program.attempt(() => this.statement(stmt)) ?? []));
   }
 
   private withChildren(span: Span, waited: Local[], build: () => Hir[]): Hir[] {
@@ -128,7 +155,7 @@ export class Checker extends Interfaces {
     return this.block(stmts, stmts[0]?.span ?? { file: this.module.file, line: 0, col: 0, len: 0 });
   }
 
-  body(stmts: ast.Stmt[], ret: Type, span: Span): Hir {
+  body(stmts: ast.Stmt[], wanted: Type | undefined, span: Span): Hir {
     if (!this.module.isStd) this.program.warnings.push(...lostTasks(stmts));
     const before = this.program.failures;
     const body = this.scoped(() => {
@@ -138,10 +165,16 @@ export class Checker extends Interfaces {
       // In the same block: at its end the handlers are gone already.
       return blockOf([...(made.kind === "block" ? made.body : [made]), ...waited.map((one) => this.listenOut(one, span))], undefined, span);
     });
+    const ret = wanted ?? this.owner.ret;
     if (ret === unitType || body.type.kind === "never" || this.program.failures > before) return body;
     if (this.owner.isSafe && this.owner.ok === unitType) return blockOf([body, this.finish(unitAt(span), span)], undefined, span);
     if (ret.kind === "never") fail("E2101", span, `\`${this.owner.name}\` is declared \`-> never\`, but it can come to its end: every path has to stop the program or call what does`);
-    fail("E2101", span, `\`${this.owner.name}\` returns \`${showType(this.owner.ok)}\`, but not every path has a \`ret\`${misspelledEnd(stmts)}`);
+    fail("E2101", span, `\`${this.owner.name}\` returns \`${showType(this.owner.ok)}\`, but not every path has a \`ret\`${misspelledEnd(stmts) || this.safeAdvice()}`);
+  }
+
+  private safeAdvice(): string {
+    const { name, ret, isSafe } = this.owner;
+    return name === "lambda" && !isSafe && isResult(ret) ? "; `fn:safe` instead of `fn` makes a success of its end" : "";
   }
 
   // The function has come to its end and waits until its handlers have nothing more to hear.
@@ -182,6 +215,7 @@ export class Checker extends Interfaces {
         return [
           this.loop(span, (loop) => {
             const cond = this.program.attempt(() => this.condition(stmt.cond, "the condition of `while`"));
+            if (cond) this.bounds.learn(cond, true);
             const body = this.block(stmt.body, span);
             const exit = leave(loop.end, undefined, span);
             if (!cond) return [body];
@@ -198,6 +232,8 @@ export class Checker extends Interfaces {
         return [this.matchStmt(stmt)];
       case "ret":
         return [this.ret(stmt)];
+      case "yield":
+        return [this.giveOut(stmt)];
       case "fail":
         return [this.failStmt(stmt)];
       case "recover": {
@@ -208,12 +244,15 @@ export class Checker extends Interfaces {
         return [leave(handler.label, value, span)];
       }
       case "assert": {
-        const cond = this.condition(stmt.value, "assert");
-        const { message } = stmt;
-        const trap: Hir = message
-          ? this.callHook("_assert_failed", [], [this.value(message, this.program.langType("str"), "the message of `assert`")], span)
-          : { kind: "trap", reason: "assertion failed", type: neverType, span };
-        return [{ kind: "if", cond, then: blockOf([], undefined, span), else: trap, type: unitType, span }];
+        const { message, value } = stmt;
+        if (message) {
+          const cond = this.condition(value, "assert");
+          return [this.asserted(cond, this.callHook("_assert_failed", [], [this.value(message, this.program.langType("str"), "the message of `assert`")], span), span)];
+        }
+        // Each half says for itself what is wrong with it.
+        if (value.kind === "binary" && value.op === "and") return [value.left, value.right].flatMap((half) => this.statement({ ...stmt, value: half }));
+        if (value.kind === "binary" && isCompareOp(value.op) && !this.module.isStd) return [this.assertion(value.op, value, span)];
+        return [this.asserted(this.condition(value, "assert"), { kind: "trap", reason: "assertion failed", type: neverType, span }, span)];
       }
       case "defer": {
         const { loops, handler } = this;
@@ -284,7 +323,7 @@ export class Checker extends Interfaces {
     const { owner } = this;
     if (this.deferDepth > 0) fail("E1101", span, "no error can leave `defer`, so `undo` has nothing to do there");
     if (!isResult(owner.ret)) {
-      const where = owner.isTest ? "in a test an error is the end: call a function with `undo` inside" : owner.isMain ? "`main` cannot return an error" : `\`${owner.name}\` is not declared as \`fn:safe\``;
+      const where = owner.isTest ? "in a test an error is the end: call a function with `undo` inside" : owner.isMain ? "in `main` an error ends the program: call a function with `undo` inside" : `\`${owner.name}\` is not declared as \`fn:safe\``;
       fail("E1101", span, `\`undo\` puts the values back when an error leaves the function, but ${where}`);
     }
     const errorType = owner.ret.args[1] ?? unitType;
@@ -420,8 +459,19 @@ export class Checker extends Interfaces {
       return made ?? blockOf([], undefined, span);
     }
     const cond = this.program.attempt(() => this.condition(arm.cond));
-    const then = this.block(arm.body, arm.cond.span);
-    const other = this.ifStmt(stmt, at + 1);
+    const learn = (isTrue: boolean): void => cond && this.bounds.learn(cond, isTrue);
+    const [then, other] = this.bounds.either(
+      () => {
+        learn(true);
+        return this.block(arm.body, arm.cond.span);
+      },
+      () => {
+        learn(false);
+        return this.ifStmt(stmt, at + 1);
+      },
+    );
+    // `if i >= xs.len` with `ret` in it: whoever goes on knows better.
+    if (then.type.kind === "never" && !stmt.else && at === stmt.arms.length - 1) learn(false);
     const isEndless = then.type.kind === "never" && other.type.kind === "never";
     const type = isEndless ? neverType : unitType;
     return { kind: "if", cond: cond ?? { kind: "bool", value: true, type: boolType, span }, then, else: other, type, span };
@@ -432,7 +482,7 @@ export class Checker extends Interfaces {
     this.loops.push(loop);
     let body: Hir[];
     try {
-      body = build(loop);
+      body = this.bounds.loop(() => build(loop), (check) => void this.program.attempt(check));
     } finally {
       this.loops.pop();
     }
@@ -459,14 +509,21 @@ export class Checker extends Interfaces {
       fail("E1101", span, "`fs.watch` needs a block below it, which runs on every change");
     }
     const isCall = ["name", "field", "seq", "marked", "generic", "pipe", "await"].includes(head.kind);
-    if (!isCall) fail("E1101", expr.span, "only a call can stand on its own line");
-    const hir = this.expr(expr);
+    if (!isCall) {
+      // `check a and b`: the call ends at `and`.
+      let first = head;
+      while (first.kind === "binary" && first.op === "and") first = first.left;
+      const callee = first.kind === "seq" && first !== head && first.head.kind === "name" ? first.head.name : undefined;
+      fail("E1101", expr.span, `only a call can stand on its own line${callee ? `; an argument with \`and\` goes in parentheses: \`${callee} (… and …)\`` : ""}`);
+    }
+    const isIgnored = expr.kind === "binary" && expr.op === "or" && expr.right.kind === "unit";
+    const hir = isIgnored ? this.orElse(expr, undefined, true) : this.expr(expr);
     if (hir.type.kind === "error") return blockOf([], undefined, span);
     if (head.kind === "seq" && this.isWith(this.strip(hir).type, head.args)) {
       const name = pathText(head.head);
       fail("E1101", span, `\`with\` makes a changed copy and leaves \`${name}\` as it is: write \`${name} = ${name} with …\` or give the copy a name`);
     }
-    if (onFail) return this.handled(hir, onFail, span);
+    if (onFail) return this.handled(hir, onFail, span, true);
     if (isResult(hir.type)) {
       fail("E2301", span, "the error of this call gets lost: add `on_fail`, `or unit` or `:pass`");
     }
@@ -479,8 +536,10 @@ export class Checker extends Interfaces {
     return hir;
   }
 
-  // `subject` with the handler below it: the value inside, or whatever the handler recovers with.
-  private handled(subject: Hir, onFail: ast.OnFail, span: Span): Hir {
+  // `subject` with the handler below it: the value inside, or whatever the handler recovers with. Nobody needs the value
+  // of a line of its own, so its handler may come to the end without one.
+  private handled(given: Hir, onFail: ast.OnFail, span: Span, isAlone = false): Hir {
+    const subject = this.asResult(given);
     const type = derefType(subject.type);
     if (type.kind === "error") failQuietly();
     if (!isOption(type) && !isResult(type)) {
@@ -490,6 +549,7 @@ export class Checker extends Interfaces {
     // What a failure says may quote the value it is about.
     const isHidden = isSecret(subject);
     const label = this.newLabel(value);
+    const end = isAlone && value !== unitType ? this.newLabel(unitType) : undefined;
     const outer = this.handler;
     const split = this.splitFail(
       this.take(this.strip(subject)),
@@ -501,11 +561,13 @@ export class Checker extends Interfaces {
             const local = this.declare(onFail.error, cause.type, { isSecret: isHidden });
             const before = this.program.diags.length;
             const body = this.block(onFail.body, onFail.span);
+            const first = this.let(local, cause, onFail.span);
+            if (body.type.kind !== "never" && end) return blockOf([first, body], leave(end, undefined, onFail.span), onFail.span);
             if (body.type.kind !== "never" && value !== unitType && this.program.diags.length === before) {
               const what = `the handler must give \`${showType(value)}\` with \`recover\` or leave with \`ret\`, \`fail\` or \`exit\`${misspelledEnd(onFail.body)}`;
               fail("E2301", onFail.span, what);
             }
-            return blockOf([this.let(local, cause, onFail.span), body], undefined, onFail.span);
+            return blockOf([first, body], undefined, onFail.span);
           });
         } finally {
           this.handler = outer;
@@ -514,7 +576,8 @@ export class Checker extends Interfaces {
       value,
       span,
     );
-    return label.isUsed ? { kind: "label", label, body: split, type: value, span } : split;
+    const whole: Hir = label.isUsed ? { kind: "label", label, body: split, type: value, span } : split;
+    return end?.isUsed ? { kind: "label", label: end, body: blockOf([whole], undefined, span), type: unitType, span } : whole;
   }
 
   // `a b c`: a call when `a` is a function or a value with the operation `b`, otherwise a declaration.
@@ -528,7 +591,8 @@ export class Checker extends Interfaces {
     if (local === "broken") failQuietly();
     const named = local ? undefined : this.program.names.find(this.module, head.name);
     // `speed 5` outside of functions: the name stands for the constant that this very line declares.
-    const def = named?.kind === "const" && named.const.decl === stmt ? undefined : named;
+    const isOwn = (named?.kind === "const" && named.const.decl === stmt) || (named !== undefined && init !== undefined && this.isFreeWord(head.name, named, init));
+    const def = isOwn ? undefined : named;
     if (!init) {
       if (block.length > 0 && !local && !def) {
         return this.habitual(head, () => this.declaration({ name: head, markers: [], block, onFail, span }));
@@ -562,6 +626,17 @@ export class Checker extends Interfaces {
     const declared = method && this.lookup(head.name);
     if (declared && declared !== "broken") this.meant.set(declared, method);
     return made;
+  }
+
+  // `input "Name? "` asks, and `input 5` is a variable: these words were free for longer than the language has asked.
+  private isAskingName(name: string, def: Def): boolean {
+    return askingNames.has(name) && def.kind === "fn" && def === this.program.names.prelude.get(name);
+  }
+
+  // The same goes for `dbg 5`, which would show nothing new.
+  private isFreeWord(name: string, def: Def, init: ast.Reading<ast.Expr>): boolean {
+    if (name === "dbg") return def === this.program.names.prelude.get(name) && "ok" in init && plainKinds.has(init.ok.kind);
+    return this.isAskingName(name, def) && !isQuestion(init);
   }
 
   // `sort xs` and `add xs 5` read as declarations, but in other languages they are calls.
@@ -769,6 +844,8 @@ export class Checker extends Interfaces {
       ...(decl.isTemp && { isTemp: true }),
     });
     if (!name.name.startsWith("_")) this.declared.push(local);
+    const items = decl.init ? (decl.init.kind === "list" ? decl.init.items.length : undefined) : decl.block.length;
+    this.bounds.declared(local, checked, items);
     return [...made, this.let(local, checked, span)];
   }
 
@@ -822,19 +899,22 @@ export class Checker extends Interfaces {
     const { init, block, span } = decl;
     const maker = typeMakers.find((name) => marks.has(name));
     if (marks.has("regex") || marks.has("sql")) return this.markedLiteral(decl, marks);
-    if (marks.has("input")) {
-      if (this.isBuildTime) fail("E4001", span, `\`${decl.name.name}\`: there is no keyboard input at build time, and everything here is computed at build time`);
-      return this.input(decl, type, limit);
+    const isAsked = this.isAsked(decl, type, limit);
+    if (marks.has("input") || isAsked) {
+      if (this.isBuildTime) fail("E4001", span, `\`${decl.name.name}\`: ${noKeyboard}`);
+      const prompt = isAsked && init?.kind === "seq" ? init.args[0]?.value : isAsked ? undefined : init;
+      return this.input({ ...decl, init: prompt }, type ?? this.program.langType("str"), limit);
     }
     if (maker === "words") return this.words(decl);
     if (block.length === 0) {
       if (maker === "map") {
-        if (init) fail("E1101", init.span, 'the entries of a map go in a block on the lines below: "key" -> value');
+        if (init?.kind === "list" && init.isPairs) return this.list(init, type);
+        if (init) fail("E1101", init.span, 'the entries of a map go in brackets, `["key" -> value]`, or in a block on the lines below: "key" -> value');
         if (!type) fail("E2101", span, "the type of an empty map cannot be inferred: write `scores(map<str, int>)`");
         return undefined;
       }
       if (maker === "set") {
-        if (init?.kind !== "list") fail("E1101", span, 'a set is written as a list: tags:set ["a", "b"]');
+        if (init?.kind !== "list" || init.isPairs) fail("E1101", span, 'a set is written as a list: tags:set ["a", "b"]');
         return this.setOf(init, type);
       }
       if (!init) return undefined;
@@ -848,9 +928,18 @@ export class Checker extends Interfaces {
     if (odd) fail("E1101", odd.span, "a block holds only `- …` items, only `key -> value` pairs or only fields");
     if (first?.kind === "field") return this.fieldBlock(decl, entries, type);
     if (init) fail("E1101", init.span, "a value or a block below, not both");
-    if (first?.kind === "pair") return this.mapOf(entries, type, span);
+    if (first?.kind === "pair") return this.mapOf(entries.flatMap((entry) => (entry.kind === "pair" ? [entry] : [])), type, span);
     const list: ast.ExprOf<"list"> = { kind: "list", items: entries.map((entry) => entry.value), span };
     return maker === "set" ? this.setOf(list, type) : this.expr(list, type);
+  }
+
+  // `age(int) input "Age: "` is the same as `age(int):input "Age: "`: the answer is read as the type says.
+  private isAsked({ init, block }: Declaration, type: Type | undefined, limit: Limit | undefined): boolean {
+    if (!type || !init || block.length > 0 || (isAdt(type, "str") && !limit)) return false;
+    const { head, args } = init.kind === "seq" ? init : { head: init, args: [] };
+    if (head.kind !== "name" || head.name !== "input" || this.lookup("input") || args.length > 1 || args[0]?.tag) return false;
+    const def = this.program.names.find(this.module, "input");
+    return def !== undefined && this.isAskingName("input", def);
   }
 
   private markedLiteral({ init, block, span, name }: Declaration, marks: Set<string>): Hir {
@@ -884,36 +973,9 @@ export class Checker extends Interfaces {
     return this.expr({ kind: "seq", head, args: [...args, ...tagged], span: init.span }, type);
   }
 
-  private mapOf(entries: Entry[], want: Type | undefined, span: Span): Hir {
-    const pairs = entries.flatMap((entry) => (entry.kind === "pair" ? [entry] : []));
-    let types: Type[] = want && isAdt(want, "map") ? want.args : [];
-    if (want && types.length === 0) fail("E2101", span, `\`key -> value\` pairs make a map, not \`${showType(want)}\``);
-    const [first] = pairs;
-    if (types.length === 0 && first) {
-      types = [this.settle(this.expr(first.key)).type, this.settle(this.expr(first.value)).type];
-    }
-    const [key = unitType, value = unitType] = types;
-    if (key.kind === "ref" || value.kind === "ref") fail("E3002", span, "a map owns its values: put a copy in with `… clone`");
-    this.expectKey(key, span);
-    const seen = new Set<string>();
-    const type = this.program.langType("map", key, value);
-    const local = this.hidden("literal", type, span);
-    const into = (): Hir => ({ kind: "ref", place: readLocal(local, span), isMut: true, type: refOf(type, true), span });
-    const puts = pairs.map((pair): Hir => {
-      const name = pair.key.kind === "str" || pair.key.kind === "int" ? JSON.stringify(textOfKey(pair.key)) : undefined;
-      if (name !== undefined && seen.has(name)) fail("E2001", pair.key.span, `key \`${name}\` is repeated`);
-      if (name !== undefined) seen.add(name);
-      const args = [into(), this.value(pair.key, key, "a key"), this.value(pair.value, value, "the value")];
-      return this.callHook("_map_put", types, args, pair.span);
-    });
-    const size: Hir = { kind: "int", value: BigInt(pairs.length), type: intType, span };
-    const make = this.callHook("_map_new", types, [size], span);
-    return { kind: "block", body: [this.let(local, make, span), ...puts], value: this.take(readLocal(local, span)), type, span };
-  }
-
   private words(decl: Declaration): Hir {
     const { init, span } = decl;
-    if (init?.kind !== "list") fail("E1101", span, "words are written as a list: items:words [sword, shield]");
+    if (init?.kind !== "list" || init.isPairs) fail("E1101", span, "words are written as a list: items:words [sword, shield]");
     const type = this.program.langType("str");
     const values = init.items.map((item): Hir => {
       if (item.kind === "name") return { kind: "str", text: item.name, type, span: item.span };
@@ -927,9 +989,8 @@ export class Checker extends Interfaces {
   }
 
   // Asks again until the answer can be read and fits the limit.
-  private input(decl: Declaration, type: Type | undefined, limit: Limit | undefined): Hir {
-    const { init, span, name } = decl;
-    if (!type) fail("E2101", span, `an input needs a type: \`${name.name}(int):input "…"\``);
+  private input(decl: Declaration, type: Type, limit: Limit | undefined): Hir {
+    const { init, span } = decl;
     if (!this.solver.has(type, "parse")) fail("E2101", span, `\`${showType(type)}\` cannot be read from a line of input`);
     const str = this.program.langType("str");
     const text: Hir = init ? this.expr(init, str) : { kind: "str", text: "", type: str, span };
@@ -974,8 +1035,139 @@ export class Checker extends Interfaces {
   }
 
   private assignment(stmt: ast.StmtOf<"assign">): Hir[] {
+    const { target } = stmt;
+    if (target.kind === "tuple") return this.assignMany(target.items, stmt);
+    const map = target.kind === "at" || target.kind === "index" ? this.mapIn(target.base) : undefined;
+    const owner = map || (target.kind !== "at" && target.kind !== "index") ? undefined : this.ownerOf(this.strip(this.readTarget(target.base)), "set");
+    if (!map && (!owner || this.lendsPlace(owner.type))) return this.change(stmt, this.targetOf(target));
+    const key: ast.Expr = target.kind === "at" ? target.key : { kind: "int", value: (target as ast.ExprOf<"index">).at, span: target.span };
+    if (map) return this.changeEntry(stmt, map, key);
+    return owner ? this.changeOwn(stmt, owner, key) : [];
+  }
+
+  // `grid.(x, y) = 5` of a type of one's own is its `set x y 5`, and `+=` asks its `get` first.
+  private changeOwn({ target, op, value, onFail, span }: ast.StmtOf<"assign">, owner: Hir, key: ast.Expr): Hir[] {
+    const call = (name: string, args: CallArg[]): Hir => this.callMethod({ name, isSafe: false, receiver: { hir: owner }, args, span }, target.span);
+    const items = this.keysOf(owner.type, "set", key, 2);
+    const what = `\`${pathText(target)}\``;
+    const put = (args: CallArg[]): Hir => {
+      const done = call("set", args);
+      if (done.type !== unitType) fail("E2101", span, `${what} is written by \`set\`, and here it gives \`${showType(done.type)}\`: call it itself, \`${pathText((target as ast.ExprOf<"at">).base)} set …\``);
+      return done;
+    };
+    if (op === "=") {
+      const given: CallArg = onFail ? { value, hir: this.handled(this.expr(value), onFail, span) } : splitMark({ value });
+      return [put([...items.map((item) => splitMark({ value: item })), given])];
+    }
+    if (onFail) fail("E1101", onFail.span, `\`on_fail\` cannot go under \`${op}\`: first get the value on its own line`);
+    const early: Hir[] = [];
+    owner = this.steady(owner, early);
+    const [method] = this.methodsNamed(owner.type, "set") ?? [];
+    const keys = items.map((item, at): CallArg => {
+      const type = method?.params[at + 1]?.type;
+      const hir = this.settle(this.expr(item, type && method?.typeParams.length === 0 ? derefType(type) : undefined));
+      if (hir.type.kind === "error") failQuietly();
+      if (hir.kind === "int" || hir.kind === "str") return { value: item, hir };
+      const kept = this.hidden("key", hir.type, item.span);
+      early.push(this.let(kept, hir, item.span));
+      return { value: item, hir: readLocal(kept, item.span) };
+    });
+    if (!this.methodsNamed(owner.type, "get")) fail("E2101", span, `\`${op}\` reads ${what} first, and \`${showType(owner.type)}\` has no \`get\``);
+    const now = this.strip(call("get", keys.map((one) => ({ ...one }))));
+    this.rejectWrapped(now, `\`${op}\` needs the value itself`);
+    const right = this.strip(this.expr(value, this.isNumeric(now.type) || now.type.kind === "adt" ? now.type : undefined));
+    if (right.type.kind === "error") failQuietly();
+    return [...early, put([...keys, { value, hir: this.mathOf(op.slice(0, 1) as ast.ArithOp, now, right, span) }])];
+  }
+
+  // `a, b = b, a`: all the values are there before the first of them is put in its place.
+  private assignMany(targets: ast.Expr[], { value, onFail, span }: ast.StmtOf<"assign">): Hir[] {
+    const unknown = targets.find((target) => target.kind === "name" && !this.lookup(target.name));
+    if (unknown?.kind === "name" && targets.every((target) => target.kind === "name")) {
+      const names = targets.map(pathText).join(", ");
+      const known = this.program.names.find(this.module, unknown.name);
+      if (!known) fail("E2001", unknown.span, `unknown variable \`${unknown.name}\`: several variables are declared from a tuple and without \`=\`, \`${names} (…, …)\``);
+    }
+    const typeOf = (target: ast.Expr): Type | undefined => {
+      const map = target.kind === "at" || target.kind === "index" ? this.quietly(() => this.mapIn(target.base)) : undefined;
+      if (map?.type.kind === "adt") return map.type.args[1];
+      const place = this.quietly(() => this.targetOf(target));
+      return place && this.strip(place).type;
+    };
+    const values = value.kind === "tuple" && !onFail ? value.items : undefined;
+    const [one, two] = targets;
+    if (values && one && two && targets.length === 2 && pathText(one) === pathText(values[1] as ast.Expr) && pathText(two) === pathText(values[0] as ast.Expr) && isPath(one) && isPath(two)) {
+      const [a, b] = [one, two].map((target) => this.strip(this.targetOf(target))) as [Hir, Hir];
+      if (a.type === b.type && !this.solver.isCopy(a.type) && !limitOf(a) && !limitOf(b)) {
+        return [this.callHook("_exchange", [a.type], [this.borrow(a, true, one.span), this.borrow(b, true, two.span)], span)];
+      }
+    }
+    const names = targets.map((_, at) => `value ${at + 1}`);
+    const kept: Local[] = [];
+    const made: Hir[] = [];
+    if (values) {
+      values.forEach((item, at) => {
+        const type = typeOf(targets[at] as ast.Expr);
+        const what = `\`${pathText(targets[at] as ast.Expr)}\``;
+        const own = type ? this.fit(this.expr(item, type), type, what) : this.settle(this.expr(item));
+        if (own.type.kind === "error") failQuietly();
+        const local = this.hidden(names[at] as string, own.type, item.span);
+        kept.push(local);
+        made.push(this.let(local, own, item.span));
+      });
+    } else {
+      const init = this.expr(value);
+      const whole = onFail ? this.handled(init, onFail, span) : this.take(this.strip(init));
+      const { type } = whole;
+      if (type.kind === "error") failQuietly();
+      this.rejectWrapped(whole, "several variables need a tuple");
+      if (type.kind !== "tuple") fail("E2101", value.span, `several variables need a tuple, but this is \`${showType(type)}\``);
+      if (type.items.length !== targets.length) fail("E2101", span, `wrong number of names for \`${showType(type)}\`: expected ${type.items.length}, found ${targets.length}`);
+      kept.push(...type.items.map((item, at) => this.hidden(names[at] as string, item, span)));
+      made.push({ kind: "unpack", locals: kept, value: whole, type: unitType, span });
+    }
+    return this.scoped(() => {
+      kept.forEach((local, at) => this.scopes.at(-1)?.set(names[at] as string, local));
+      const sets = targets.flatMap((target, at) => this.assignment({ kind: "assign", target, op: "=", value: { kind: "name", name: names[at] as string, span: target.span }, span }));
+      return [...made, ...sets];
+    });
+  }
+
+  // The map whose value is written, `counts` of `counts.(word) += 1`.
+  private mapIn(base: ast.Expr): Hir | undefined {
+    let place = this.strip(this.readTarget(base));
+    while (isAdt(place.type, "locked") || (isBoxed(place.type) && !isAdt(place.type, "atomic"))) place = this.unbox(place);
+    return isAdt(place.type, "map") && isPlace(place) && place.kind !== "temp" ? place : undefined;
+  }
+
+  private changeEntry(stmt: ast.StmtOf<"assign">, map: Hir, at: ast.Expr): Hir[] {
     const { target, op, span, onFail } = stmt;
-    const place = this.targetOf(target);
+    const types = map.type.kind === "adt" ? map.type.args : [];
+    const [keyType = unitType, type = unitType] = types;
+    const what = `\`${pathText(target)}\``;
+    const asked = this.strip(this.expr(at, keyType));
+    if (asked.type.kind === "error") failQuietly();
+    const key = asked.type === keyType ? asked : this.fit(asked, keyType, "a key");
+    if (!this.solver.has(keyType, "clone")) {
+      fail("E2101", at.span, `a new key is copied into the map, and \`${showType(keyType)}\` cannot be copied: give it away with \`${pathText((target as ast.ExprOf<"at">).base)} set key:own value\``);
+    }
+    if (op !== "=") {
+      if (op !== "+=" && op !== "-=") fail("E2101", span, `the key may be missing, and \`${op}\` has nothing to begin with then: \`+=\` and \`-=\` begin with zero`);
+      const start = this.isNumeric(type) || (type.kind === "adt" && type.def.module.isStd && this.solver.hasZero(type)) ? this.zero(type, undefined, what, span) : undefined;
+      if (!start) fail("E2101", span, `\`${op}\` works with numbers, but ${what} is \`${showType(type)}\`; to change a value of another type, take it with \`get_or_add\``);
+      return this.change(stmt, this.strip(this.callHook("_map_slot", types, [this.borrow(map, true, target.span), this.borrow(key, false), start], span)));
+    }
+    const init = this.expr(stmt.value, type);
+    const value = onFail ? this.handled(init, onFail, span) : init;
+    const own = value.type.kind === "never" ? value : this.fit(value, type, what);
+    if (own.type.kind === "never") return [own];
+    const kept = this.hidden("value", type, span);
+    const args = [this.borrow(map, true, target.span), this.borrow(key, false), this.take(readLocal(kept, span))];
+    return [this.let(kept, own, span), this.callHook("_map_write", types, args, span)];
+  }
+
+  private change(stmt: ast.StmtOf<"assign">, place: Hir): Hir[] {
+    const { target, op, span, onFail } = stmt;
     const what = `\`${pathText(target)}\``;
     const isRebound = place.kind === "local" && place.type.kind === "ref" && !place.type.isMut && op === "=" && !this.isCaptured(place.local) && !isAdt(place.type.to, "atomic");
     let real = isRebound ? place : this.strip(place);
@@ -994,6 +1186,7 @@ export class Checker extends Interfaces {
     }
     const early: Hir[] = [];
     const steady = op === "=" ? real : this.steady(real, early);
+    let way: Way;
     const limit = limitOf(steady);
     let value: Hir;
     if (op === "=") {
@@ -1002,18 +1195,27 @@ export class Checker extends Interfaces {
     } else {
       if (onFail) fail("E1101", onFail.span, `\`on_fail\` cannot go under \`${op}\`: first get the value on its own line`);
       const isMath = this.isNumeric(type) || type.kind === "adt";
-      const right = this.strip(this.hinted(stmt.value, isMath ? type : undefined));
-      if (!this.isNumeric(type) && !(type.kind === "adt" && type.def.module.isStd && type.def.lang !== "str")) {
-        const add = isAdt(type, "str") || isAdt(type, "list") ? `; to append, use \`${pathText(target)} add …\`` : "";
+      let right = this.strip(this.hinted(stmt.value, isMath ? type : undefined));
+      if (!this.isNumeric(type) && !(type.kind === "adt" && type.def.module.isStd && type.def.lang !== "str") && !this.methodsNamed(type, op.slice(0, 1))) {
+        const add = isAdt(type, "str") || isAdt(type, "list") ? `; to append, use \`${pathText(target)} add …\`` : signAdvice(type, op.slice(0, 1));
         fail("E2101", span, `\`${op}\` works with numbers, but ${what} is \`${showType(type)}\`${add}`);
       }
       if (right.type.kind === "error") failQuietly();
       if (isNumber(type) && isNumber(right.type) && right.type !== type) this.fit(right, type, what);
+      if (op === "+=" && this.bounds.goesUp(steady, right)) way = "up";
+      if (op === "-=" && (intervalOf(right)?.min ?? -1n) >= 0n) way = "down";
+      // The element is held while the sum is computed, and the value may ask the same list for something.
+      if (early.some((one) => one.kind === "let" && one.init?.kind === "call") && right.kind !== "int" && right.kind !== "float") {
+        const by = this.hidden("by", right.type, right.span);
+        early.unshift(this.let(by, this.take(right), right.span));
+        right = readLocal(by, right.span);
+      }
       // A number times a vector is a vector, and there is no room for it here.
       value = this.fit(this.mathOf(op.slice(0, 1) as ast.ArithOp, steady, right, span), type, what);
     }
-    this.expectMutable(steady, target.span);
+    this.expectMutable(steady, target.span, way);
     if (value.type.kind === "never") return [value];
+    if (steady.kind === "local" && op === "=") this.bounds.declared(steady.local, value, stmt.value.kind === "list" ? stmt.value.items.length : undefined);
     return [...early, { kind: "assign", place: steady, value: limited(value, limit, what), type: unitType, span }];
   }
 
@@ -1087,10 +1289,15 @@ export class Checker extends Interfaces {
     if (place.type.kind === "error") failQuietly();
     const fixed = this.constantIn(target);
     if (fixed) fail("E3002", target.span, `\`${fixed}\` cannot be changed: it is a module constant`);
-    const base = target.kind === "index" || target.kind === "at" ? derefType(this.expr(target.base).type) : undefined;
-    const name = target.kind === "index" || target.kind === "at" ? pathText(target.base) : "";
-    if (base && isAdt(base, "map")) fail("E2101", target.span, `to write into a map, use \`${name} set key value\``);
-    if (base) fail("E2101", target.span, `the index is not proven, so the write is checked: \`${name} set_at:safe index value\``);
+    if (target.kind === "index" || target.kind === "at") {
+      const name = pathText(target.base);
+      const index = sourceOfIndex(target);
+      if (this.methodsNamed(this.bare(this.expr(target.base)).type, "set_at")) fail("E2101", target.span, `the index is not proven, so the write is checked: \`${name} set_at:safe ${index} value\``);
+    }
+    if (place.kind === "call" && place.fn.name === "get" && !place.fn.module.isStd && (target.kind === "index" || target.kind === "at")) {
+      const type = showType(derefType((place.args[0] as Hir).type));
+      fail("E2101", target.span, `\`${type}\` has no \`set\`, so \`${pathText(target)}\` can only be read: \`fn set self:mut key(…) value(…)\` in \`impl\` writes it`);
+    }
     fail("E1101", target.span, "the left side of `=` must be a name, a field or an element");
   }
 
@@ -1106,6 +1313,11 @@ export class Checker extends Interfaces {
   // Computes the index of a place once, although `+=` both reads and writes it.
   private steady(place: Hir, early: Hir[]): Hir {
     if (place.kind === "field" || place.kind === "deref") return { ...place, base: this.steady(place.base, early) };
+    if (place.kind === "call" && (["_list_slot", "_array_slot", "_map_slot"].includes(place.fn.name) || (place.fn.name === "get_mut" && !place.fn.module.isStd))) {
+      const slot = this.hidden("slot", place.type, place.span);
+      early.push(this.let(slot, place, place.span));
+      return readLocal(slot, place.span);
+    }
     if (place.kind !== "item") return place;
     const base = this.steady(place.base, early);
     const { index } = place;
@@ -1154,7 +1366,7 @@ export class Checker extends Interfaces {
     const read = this.program.attempt(() => this.forSource(stmt, source, isMarked ? mark.name : undefined));
     if (read) return read;
     // The body is still checked when the header is wrong.
-    for (const { name } of stmt.bindings) this.declareBroken(name);
+    for (const name of stmt.bindings.flatMap((one) => one.parts ?? one.name)) this.declareBroken(name);
     return this.loop(span, (loop) => [this.nextLabel(loop, this.block(stmt.body, span)), leave(loop.end, undefined, span)]);
   }
 
@@ -1212,6 +1424,8 @@ export class Checker extends Interfaces {
       const kept = this.keeper("items", place, span);
       return blockOf([this.let(kept, place, span), walk(readLocal(kept, span))], undefined, span);
     }
+    // A generator that has a name is asked where it lies, so what a loop leaves in it can be taken later.
+    if (isAdt(type, "gen") && !isOwned && isPlace(place)) return this.pullLoop(stmt, this.borrow(place, true, source.span));
     if (this.methodsNamed(type, "_next")) return this.pullLoop(stmt, this.take(place));
     fail("E2101", source.span, `\`${showType(type)}\` cannot be looped over`);
   }
@@ -1234,6 +1448,8 @@ export class Checker extends Interfaces {
     const { bindings, span } = stmt;
     const [first, second] = bindings;
     if (first?.marker) fail("E1101", first.marker.span, "a loop counter has no markers");
+    const taken = second ?? first;
+    if (taken?.parts) fail("E2101", taken.name.span, "a range gives one number at a time, and there is nothing to take apart: `for i in 0..10`");
     const { type } = from;
     const low = intervalOf(from);
     const high = intervalOf(to);
@@ -1261,8 +1477,10 @@ export class Checker extends Interfaces {
     // The distance between a negative number and a positive one may be more than the type holds.
     const isNear = least === 0n || (low !== undefined && (low.min >= 0n || (high !== undefined && high.max - low.min <= most)));
     const offset: Hir = { kind: "math", op: "-", left: wide(counter), right: wide(start), isProved: true, type: isNarrow ? intType : type, span };
+    const ends = this.bounds.ends(from, to);
     const loop = this.loop(span, (loop) => {
       const local = this.loopLocal(item, type, range ? { range } : {});
+      if (local) this.bounds.counts(local, ends);
       const lets: Hir[] = [];
       if (index && turn) lets.push(this.let(index, read(turn), span));
       else if (index) lets.push(this.let(index, offset.type === intType ? offset : { kind: "convert", arg: offset, type: intType, span }, span));
@@ -1354,11 +1572,12 @@ export class Checker extends Interfaces {
     const { bindings, span } = stmt;
     const [first, second] = bindings;
     const { type } = place;
-    const isMap = isAdt(type, "map");
-    if (isMap && !second) fail("E2101", span, "a map gives pairs: for key, value in scores");
+    // The pairs of a map or of a pool: what stands first is no number.
+    const hasKeys = this.methodsNamed(type, "_key_at") !== undefined;
+    if (isAdt(type, "map") && !second) fail("E2101", span, "a map gives pairs: for key, value in scores");
     const item = second ?? first;
     const isMut = item?.marker?.name === "mut" || mark === "mut";
-    if (second && first?.marker) fail("E1101", first.marker.span, isMap ? "a map key cannot be changed" : "the number has no markers");
+    if (second && first?.marker) fail("E1101", first.marker.span, hasKeys ? "a key cannot be changed" : "the number has no markers");
     const isHidden = isSecret(place);
     const early: Hir[] = [];
     let owner = place;
@@ -1403,10 +1622,16 @@ export class Checker extends Interfaces {
       }
       const bind = (binding: ast.Binding | undefined, value: () => Hir, isPart: boolean): void => {
         if (!binding || binding.name.name === "_") return;
+        if (binding.parts) {
+          lets.push(...this.takeApart(binding, value(), isMut, isHidden));
+          return;
+        }
         const hir = this.settleItem(value(), binding.marker);
-        lets.push(this.let(this.declare(binding.name, hir.type, { isSecret: isPart && isHidden }), hir, span));
+        const local = this.declare(binding.name, hir.type, { isSecret: isPart && isHidden });
+        if (!isPart) this.bounds.walks(local, owner);
+        lets.push(this.let(local, hir, span));
       };
-      if (second) bind(first, () => (isMap ? call("_key_at", [position()]) : position()), isMap);
+      if (second) bind(first, () => (hasKeys ? call("_key_at", [position()]) : position()), hasKeys);
       bind(item, itemAt, true);
       const body = this.nextLabel(loop, blockOf([...lets, this.block(stmt.body, span)], undefined, span));
       const isMore: Hir = { kind: "compare", op: "<", left: position(), right: this.take(readLocal(size, span)), type: boolType, span };
@@ -1417,6 +1642,31 @@ export class Checker extends Interfaces {
       return [{ kind: "if", cond: isMore, then: round, else: leave(loop.end, undefined, span), type: unitType, span }];
     });
     return { kind: "block", body: [...early, loop], type: unitType, span };
+  }
+
+  // `for (name, age) in people`: the item stays where it is, and every name is one part of it.
+  private takeApart(binding: ast.Binding, item: Hir, isMut: boolean, isHidden: boolean): Hir[] {
+    const { name: whole, parts = [] } = binding;
+    const kept = this.hidden("item", item.type, whole.span);
+    const types = this.partTypes(binding, item.type);
+    const lets = [this.let(kept, item, whole.span)];
+    for (const [at, name] of parts.entries()) {
+      if (name.name === "_") continue;
+      const part = this.settleItem(this.borrow(this.partOf(kept, at, types[at] ?? unitType, name.span), isMut), undefined);
+      lets.push(this.let(this.declare(name, part.type, { isSecret: isHidden }), part, name.span));
+    }
+    return lets;
+  }
+
+  private partTypes({ name, parts = [] }: ast.Binding, item: Type): Type[] {
+    let type = item;
+    while (type.kind === "ref") type = type.to;
+    if (type.kind === "error") failQuietly();
+    if (type.kind !== "tuple") fail("E2101", name.span, `\`${name.name}\` takes a tuple apart, but every item here is \`${showType(type)}\``);
+    if (type.items.length !== parts.length) {
+      fail("E2101", name.span, `wrong number of names for \`${showType(type)}\`: expected ${type.items.length}, found ${parts.length}`);
+    }
+    return type.items;
   }
 
   private settleItem(item: Hir, marker: ast.Marker | undefined): Hir {
@@ -1457,8 +1707,17 @@ export class Checker extends Interfaces {
           const step: Hir = { kind: "math", op: "+", left: position, right: one, isProved: true, type: intType, span };
           lets.push({ kind: "assign", place: readLocal(count, span), value: step, type: unitType, span });
         }
-        const local = this.loopLocal(second ?? first, item, { isSecret: isHidden });
-        if (local) lets.push(this.let(local, this.take(readLocal(bound, span)), span));
+        const last = second ?? first;
+        if (last?.parts && item.kind === "tuple") {
+          const types = this.partTypes(last, item);
+          const locals = last.parts.map((name, at) => this.loopLocal({ name }, types[at] ?? unitType, { isSecret: isHidden }));
+          lets.push({ kind: "unpack", locals, value: this.take(readLocal(bound, span)), type: unitType, span });
+        } else if (last?.parts) {
+          lets.push(...this.takeApart(last, this.take(readLocal(bound, span)), false, isHidden));
+        } else {
+          const local = this.loopLocal(last, item, { isSecret: isHidden });
+          if (local) lets.push(this.let(local, this.take(readLocal(bound, span)), span));
+        }
       }
       const body = this.nextLabel(loop, blockOf([...lets, this.block(stmt.body, span)], undefined, span));
       const mode = this.solver.isCopy(item) ? "copy" : "own";
@@ -1509,10 +1768,12 @@ export class Checker extends Interfaces {
       return leave(owner.end, undefined, span);
     }
     const finish = (value: Hir): Hir => this.finish(value, span);
+    if (owner.gives && values[0]) fail("E2101", values[0].span, `\`${owner.name}\` gives its values out with \`yield\`, so \`ret\` only ends it and takes no value`);
     const [pair] = values;
     if (pair?.kind === "seq" && pair.head.kind === "int") fail("E1101", pair.span, "`ret` with a response body only goes in a `server` route");
     const [first, ...more] = values;
     if (!first) {
+      owner.isOpen = false;
       if (owner.isMain) return finish({ kind: "int", value: 0n, type: intType, span });
       if (owner.ok !== unitType) fail("E2101", span, `\`${owner.name}\` returns \`${showType(owner.ok)}\`: \`ret\` needs a value`);
       return finish(unitAt(span));
@@ -1526,13 +1787,21 @@ export class Checker extends Interfaces {
       return finish(code);
     }
     const what = `the result of \`${owner.name}\``;
+    const expr: ast.Expr = more.length > 0 ? { kind: "tuple", items: values, span } : first;
+    if (owner.isOpen) {
+      const value = this.settle(this.expr(expr));
+      if (value.type.kind === "never" || value.type.kind === "error") return value;
+      owner.isOpen = false;
+      owner.ok = value.type;
+      owner.ret = value.type;
+      return finish(value);
+    }
     if (owner.ok === unitType) {
       const extra = this.expr(first);
       if (extra.type === unitType) return blockOf([extra, finish(unitAt(span))], undefined, span);
       if (extra.type.kind === "never" || extra.type.kind === "error") return extra;
       fail("E2101", first.span, `\`${owner.name}\` returns nothing: \`ret\` takes no value`);
     }
-    const expr: ast.Expr = more.length > 0 ? { kind: "tuple", items: values, span } : first;
     const value = this.value(expr, owner.ok, what, owner.limit);
     if (value.type.kind === "never") return value;
     // `ret err x` in a function that is not `:safe`.
@@ -1542,14 +1811,42 @@ export class Checker extends Interfaces {
     return finish({ kind: "make", variant: 0, fields: [good], type: owner.ret, span });
   }
 
+  // `yield n` is `if _yield (some n)` with `ret` below: the answer says that nobody is going to ask any more.
+  private giveOut({ values, span }: ast.StmtOf<"yield">): Hir {
+    const { gives, name } = this.owner;
+    if (this.deferDepth > 0) fail("E1101", span, "`yield` is not allowed in `defer`");
+    if (!gives) {
+      if (this.owner.isMain || this.owner.isTest || !this.fn) fail("E1101", span, `\`yield\` goes in a function whose result is a \`gen<…>\`, and not in ${name === "lambda" ? "a lambda" : `\`${name}\``}`);
+      if (name !== this.fn.name) fail("E1101", span, `\`yield\` belongs to the function itself, and this is ${name === "lambda" ? "a lambda" : `\`${name}\``} inside of it`);
+      const [first] = values;
+      const known = first && values.length === 1 ? this.quietly(() => this.settle(this.expr(first)).type) : undefined;
+      fail("E2101", span, `\`yield\` gives values out one by one, so the result of \`${name}\` is a \`gen\`: \`-> gen<${known ? showType(known) : "int"}>\``);
+    }
+    const [first, ...more] = values;
+    if (!first) failQuietly();
+    const expr: ast.Expr = more.length > 0 ? { kind: "tuple", items: values, span } : first;
+    const value = this.value(expr, gives, "the value of `yield`");
+    if (value.type.kind === "never" || value.type.kind === "error") return value;
+    const some: Hir = { kind: "make", variant: 0, fields: [value], type: this.program.langType("option", gives), span };
+    return this.leaveIf(this.callHook("_yield", [gives], [some], span), span);
+  }
+
+  private leaveIf(cond: Hir, span: Span): Hir {
+    return { kind: "if", cond, then: this.finish(unitAt(span), span), type: unitType, span };
+  }
+
+  // A function with `yield` does nothing until somebody asks for the first value.
+  generator(stmts: ast.Stmt[], locals: Local[], span: Span): Body {
+    const start = this.leaveIf(this.callHook("_gen_start", [], [], span), span);
+    const body = this.checkBody(stmts, locals, span);
+    return { ...body, value: blockOf([start], body.value, span) };
+  }
+
   private failStmt(stmt: ast.StmtOf<"fail">): Hir {
     const { span } = stmt;
     const { owner } = this;
     if (this.deferDepth > 0) fail("E1101", span, "`fail` is not allowed in `defer`");
-    if (!owner.isSafe) {
-      const where = owner.isMain ? "`main` cannot return an error" : `\`${owner.name}\` is not declared as \`fn:safe\``;
-      fail("E1101", span, `\`fail\` works inside \`fn:safe\`, but ${where}`);
-    }
+    if (!owner.isSafe && !owner.isMain) fail("E1101", span, `\`fail\` works inside \`fn:safe\`, but \`${owner.name}\` is not declared as \`fn:safe\``);
     const errorType = this.program.langType("error");
     const hir = this.expr(stmt.value);
     const place = this.strip(hir);
@@ -1557,7 +1854,7 @@ export class Checker extends Interfaces {
       place.type === errorType || !isAdt(place.type, "str")
         ? this.fit(hir, errorType, "fail")
         : this.callHook("_custom", [], [this.fit(hir, place.type, "fail")], span);
-    return this.leaveWith(error, span);
+    return owner.isMain ? this.endMain(error, span) : this.leaveWith(error, span);
   }
 
   // The value of a constant is computed once and repeated where it is used.
@@ -1629,9 +1926,19 @@ export class Checker extends Interfaces {
   }
 
   // `test "damage" hp(int)<0..100>`: the library makes the values, others each time.
-  checkTries({ params, body, span }: ast.TestDecl): Body {
+  // What the last expression of a `bench` gives has to be made, or the optimizer takes the work away.
+  private keepValue(body: Hir): void {
+    const last = body.kind === "block" ? body.body.at(-1) : undefined;
+    if (body.kind !== "block" || !last || ["unit", "never", "error"].includes(last.type.kind)) return;
+    const lent = this.borrow(last, false);
+    if (lent.type.kind !== "ref") return;
+    body.body[body.body.length - 1] = this.callIn("std/core/_bench", "_bench_keep", [lent.type.to], [lent], last.span);
+  }
+
+  checkTries({ params, body, span, isBench }: ast.TestDecl): Body {
     const lets = params.map((param, at) => this.tried(param, at, params.length));
     const { value, ...rest } = this.checkBody(body, [], span);
+    if (isBench) this.keepValue(value);
     return { ...rest, value: lets.length > 0 ? blockOf(lets, value, span) : value };
   }
 
@@ -1710,13 +2017,20 @@ export function checkFn(program: Program, fn: Fn): void {
   const before = program.diags.length;
   const params = new Map(fn.typeParams.map((param): [string, TypeParam] => [param.name, param]));
   const self = owner?.kind === "impl" ? owner.impl.self : owner?.kind === "trait" ? paramOf(owner.trait.self) : undefined;
+  const gives = fn.isGen && isAdt(fn.ok, "gen") ? fn.ok.args[0] : undefined;
   const checker = new Checker(
     program,
     module,
     { module, params, ...(self && { self }) },
-    { name: fn.name, ok: fn.ok, ret: fn.ret, isSafe: fn.isSafe, isMain: false, ...(fn.retLimit && { limit: fn.retLimit }) },
+    gives
+      ? { name: fn.name, ok: unitType, ret: unitType, isSafe: false, isMain: false, gives }
+      : { name: fn.name, ok: fn.ok, ret: fn.ret, isSafe: fn.isSafe, isMain: false, ...(fn.retLimit && { limit: fn.retLimit }) },
     fn,
   );
+  if (gives && fn.markers.has("profile")) program.attempt(() => fail("E1101", fn.span, `\`:profile\` measures one call, and \`${fn.name}\` works bit by bit after it: put \`profile "…"\` around the loop that asks for the values`));
+  if (gives && fn.isSafe) {
+    program.attempt(() => fail("E1101", fn.span, `\`${fn.name}\` gives its values out later, when the call is over, so it cannot be \`:safe\`: give the errors out too, \`-> gen<result<${showType(gives)}, Error>>\``));
+  }
   const locals = fn.params.map((param) =>
     checker.declare({ name: param.name, span: param.span }, param.passed, { ...(param.limit && { limit: param.limit }), isShadow: true }),
   );
@@ -1728,8 +2042,9 @@ export function checkFn(program: Program, fn: Fn): void {
       program.attempt(() => fail("E2001", param.span, `${describeDef(def, param.name)} is already on line ${def.span.line}: the parameter needs another name`));
     }
   }
+  if (fn.markers.has("shader") && !module.isStd) Object.assign(checker.owner, { isUncounted: true });
   if (decl.isUi) checker.startTree();
-  const body = program.attempt(() => checker.checkBody(decl.body, locals, fn.span));
+  const body = program.attempt(() => (gives ? checker.generator(decl.body, locals, fn.span) : checker.checkBody(decl.body, locals, fn.span)));
   // What the library has for shaders is known to compiler/src/shader; its body only says that it is not for the processor.
   if (body) fn[fn.markers.has("shader") && !module.isStd ? "shader" : "body"] = body;
   fn.state = program.diags.length > before ? "failed" : "done";
@@ -1745,12 +2060,13 @@ export function checkMain(program: Program, module: Module): Body | undefined {
 
 export function checkTest(program: Program, module: Module, test: ast.TestDecl): Body | undefined {
   const checker = checkerOf(program, module, `test \`${test.title}\``);
-  Object.assign(checker.owner, { isTest: true, isValue: false });
+  Object.assign(checker.owner, { isTest: true, isValue: false, isUncounted: true });
   return program.attempt(() => checker.checkTries(test));
 }
 
-// `World.update` for a function in `impl World`.
+// `World.update` for a function in `impl World`, `Shape.describe` for one that has its body in the contract.
 function nameOf({ name, owner }: Fn): string {
+  if (owner?.kind === "trait") return `${owner.trait.name}.${name}`;
   return owner?.kind === "impl" ? `${showType(owner.impl.self)}.${name}` : name;
 }
 
@@ -1772,26 +2088,6 @@ function reversedRange(expr: ast.Expr): ast.ExprOf<"range"> | undefined {
 
 // `shop.hero`: names all the way.
 const isPath = (expr: ast.Expr): boolean => expr.kind === "name" || (expr.kind === "field" && isPath(expr.base));
-
-function textOfKey(expr: ast.Expr): string {
-  if (expr.kind === "int") return String(expr.value);
-  return expr.kind === "str" ? expr.parts.map((part) => ("text" in part ? part.text : "{}")).join("") : "";
-}
-
-function pathText(expr: ast.Expr): string {
-  switch (expr.kind) {
-    case "name":
-      return expr.name;
-    case "field":
-      return `${pathText(expr.base)}.${expr.name.name}`;
-    case "index":
-      return `${pathText(expr.base)}.${expr.at}`;
-    case "at":
-      return `${pathText(expr.base)}.(…)`;
-    default:
-      return "…";
-  }
-}
 
 // Whether the statements may change the variable: `i = …`, `i:mut`, `capture [i:mut]`. A method that changes it is
 // found out later, by `expectMutable`.

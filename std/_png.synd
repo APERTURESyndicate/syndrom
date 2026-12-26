@@ -1,0 +1,508 @@
+// What the codecs of std/image share, and PNG. Every size from a file is tested before it becomes memory or a place.
+// The deflate file lives in the data part of the core, which only a user of JSON brings in.
+use std/json as _png_data
+
+_IMG_SIDE:const 16384
+_IMG_PIXELS:const 67108864
+
+// The chunks that are read, as big-endian numbers of their names.
+_PNG_IHDR:const 0x49484452
+_PNG_PLTE:const 0x504C5445
+_PNG_IDAT:const 0x49444154
+_PNG_IEND:const 0x49454E44
+_PNG_TRNS:const 0x74524E53
+
+// Red, green, blue and opacity of every pixel, row after row from the top.
+struct _ImgRaw
+	width(int)
+	height(int)
+	pixels(buf<u8>)
+
+fn _img_wrong what(str):ref -> Error
+	ret Error.Decode what.clone
+
+fn:safe _img_size what(str):ref width(int) height(int) most(int)
+	if width < 1 or height < 1
+		fail Error.Decode "{what}: the picture is {width}×{height}, it has no pixels"
+	if width > _IMG_SIDE or height > _IMG_SIDE or width * height > most
+		fail Error.Range "{what}: the {width}×{height} picture is too large: a side is up to {_IMG_SIDE}, up to {most} pixels in all"
+
+fn _img_room size(int) -> buf<u8>
+	ret buf<u8> (_zeros<u8> size)
+
+fn:inline _img_byte data(ptr<u8>) at(int) -> int
+	ret _cast<int, u8> (_load (_at data at))
+
+fn:inline _img_be16 data(ptr<u8>) at(int) -> int
+	ret (_img_byte data at) * 256 + (_img_byte data (at + 1))
+
+fn:inline _img_be32 data(ptr<u8>) at(int) -> int
+	ret (_img_be16 data at) * 65536 + (_img_be16 data (at + 2))
+
+fn:inline _img_le16 data(ptr<u8>) at(int) -> int
+	ret (_img_byte data at) + (_img_byte data (at + 1)) * 256
+
+fn:inline _img_le32 data(ptr<u8>) at(int) -> int
+	ret (_img_le16 data at) + (_img_le16 data (at + 2)) * 65536
+
+fn:inline _img_put4 to(ptr<u8>) r(int) g(int) b(int) a(int)
+	_store to (_cast<u8, int> r)
+	_store (_at to 1) (_cast<u8, int> g)
+	_store (_at to 2) (_cast<u8, int> b)
+	_store (_at to 3) (_cast<u8, int> a)
+
+// The picture as a camera has to be turned to look right: the numbers of EXIF, 1 is as it is, 6 a quarter clockwise.
+fn _img_turned source(_ImgRaw):ref way(int) -> _ImgRaw
+	width source.width
+	height source.height
+	isSideways way >= 5
+	wide width
+	high height
+	if isSideways
+		wide = height
+		high = width
+	made _img_room (wide * high * 4)
+	from source.pixels.items.data
+	to made.items.data
+	y 0
+	while y < high
+		x 0
+		while x < wide
+			column x
+			row y
+			match way
+				2 -> column = width - 1 - x
+				3
+					column = width - 1 - x
+					row = height - 1 - y
+				4 -> row = height - 1 - y
+				5
+					column = y
+					row = x
+				6
+					column = y
+					row = height - 1 - x
+				7
+					column = width - 1 - y
+					row = height - 1 - x
+				8
+					column = width - 1 - y
+					row = x
+				_ -> pass
+			_copy_mem (_at to ((y * wide + x) * 4)) (_at from ((row * width + column) * 4)) 4
+			x += 1
+		y += 1
+	ret _ImgRaw wide high made
+
+// ---- Reading PNG ----
+
+struct _png_Head
+	width(int)
+	height(int)
+	depth(int)
+	kind(int)
+	isLaced(bool)
+	// Four bytes of each color of the palette.
+	palette(list<u8>)
+	colors(int)
+	// The color that is transparent, as the file spells its samples; -1 when there is none.
+	keyRed(int)
+	keyGreen(int)
+	keyBlue(int)
+
+fn _png_channels kind(int) -> int
+	match kind
+		0 -> ret 1
+		2 -> ret 3
+		3 -> ret 1
+		4 -> ret 2
+		6 -> ret 4
+		_ -> ret 0
+
+fn:safe _png_header head(_png_Head):mut body(ptr<u8>) count(int) most(int)
+	if count != 13
+		fail _img_wrong "png: the header has a wrong length"
+	head.width = _img_be32 body 0
+	head.height = _img_be32 body 4
+	head.depth = _img_byte body 8
+	head.kind = _img_byte body 9
+	_img_size:pass "png" head.width head.height most
+	depth head.depth
+	isKnown depth == 8
+	if head.kind == 0
+		isKnown = isKnown or depth == 1 or depth == 2 or depth == 4 or depth == 16
+	elif head.kind == 3
+		isKnown = isKnown or depth == 1 or depth == 2 or depth == 4
+	elif head.kind == 2 or head.kind == 4 or head.kind == 6
+		isKnown = isKnown or depth == 16
+	else
+		isKnown = false
+	if !isKnown
+		fail _img_wrong "png: there is no color type {head.kind} of {depth} bits"
+	if (_img_byte body 10) != 0 or (_img_byte body 11) != 0 or (_img_byte body 12) > 1
+		fail _img_wrong "png: an unknown way of packing, filtering or interlacing"
+	head.isLaced = (_img_byte body 12) == 1
+
+fn:safe _png_palette head(_png_Head):mut body(ptr<u8>) count(int)
+	if count == 0 or count > 768 or count % 3 != 0 or head.colors != 0
+		fail _img_wrong "png: a wrong palette"
+	head.colors = count / 3
+	head.palette = _zeros<u8> 1024
+	to head.palette.data
+	at 0
+	while at < head.colors
+		_img_put4 (_at to (at * 4)) (_img_byte body (at * 3)) (_img_byte body (at * 3 + 1)) (_img_byte body (at * 3 + 2)) 255
+		at += 1
+
+fn:safe _png_clear head(_png_Head):mut body(ptr<u8>) count(int)
+	if head.kind == 3
+		if count > head.colors
+			fail _img_wrong "png: more transparent colors than colors"
+		to head.palette.data
+		at 0
+		while at < count
+			_store (_at to (at * 4 + 3)) (_load (_at body at))
+			at += 1
+	elif head.kind == 0 and count == 2
+		head.keyRed = _img_be16 body 0
+	elif head.kind == 2 and count == 6
+		head.keyRed = _img_be16 body 0
+		head.keyGreen = _img_be16 body 2
+		head.keyBlue = _img_be16 body 4
+	else
+		fail _img_wrong "png: a wrong transparent color"
+
+fn _png_row_size width(int) bits(int) -> int
+	ret (width * bits + 7) / 8
+
+// The passes of an interlaced picture: where each begins and how far apart its pixels lie. One pass when it is not.
+struct:copy _png_Pass
+	x(int)
+	y(int)
+	across(int)
+	down(int)
+	width(int)
+	height(int)
+
+fn _png_pass head(_png_Head):ref at(int) -> _png_Pass
+	if !head.isLaced
+		ret _png_Pass 0 0 1 1 head.width head.height
+	lefts [0, 4, 0, 2, 0, 1, 0]
+	tops [0, 0, 4, 0, 2, 0, 1]
+	steps [8, 8, 4, 4, 2, 2, 1]
+	falls [8, 8, 8, 4, 4, 2, 2]
+	x lefts.(at) or 0
+	y tops.(at) or 0
+	across steps.(at) or 1
+	down falls.(at) or 1
+	ret _png_Pass x y across down ((head.width - x + across - 1) / across) ((head.height - y + down - 1) / down)
+
+// Undoes the filter of a row in place. `above` is the row before, or zeros. False for an unknown filter.
+fn _png_unfilter row(ptr<u8>) above(ptr<u8>) size(int) step(int) filter(int) -> bool
+	match filter
+		0 -> pass
+		1
+			at step
+			while at < size
+				_store (_at row at) (_wrap_add (_load (_at row at)) (_load (_at row (at - step))))
+				at += 1
+		2
+			at 0
+			while at < size
+				_store (_at row at) (_wrap_add (_load (_at row at)) (_load (_at above at)))
+				at += 1
+		3
+			at 0
+			while at < size
+				left 0
+				if at >= step
+					left = _img_byte row (at - step)
+				_store (_at row at) (_wrap_add (_load (_at row at)) (_cast<u8, int> (_shr (left + (_img_byte above at)) 1)))
+				at += 1
+		4
+			at 0
+			while at < step and at < size
+				_store (_at row at) (_wrap_add (_load (_at row at)) (_load (_at above at)))
+				at += 1
+			while at < size
+				guess _png_paeth (_img_byte row (at - step)) (_img_byte above at) (_img_byte above (at - step))
+				_store (_at row at) (_wrap_add (_load (_at row at)) (_cast<u8, int> guess))
+				at += 1
+		_ -> ret false
+	ret true
+
+fn:inline _png_paeth left(int) up(int) corner(int) -> int
+	fromLeft (up - corner) abs
+	fromUp (left - corner) abs
+	fromCorner (left + up - corner * 2) abs
+	if fromLeft <= fromUp and fromLeft <= fromCorner
+		ret left
+	if fromUp <= fromCorner
+		ret up
+	ret corner
+
+// Sample `at` of a row, as the file spells it.
+fn:inline _png_sample row(ptr<u8>) at(int) depth(int) -> int
+	if depth == 8
+		ret _img_byte row at
+	if depth == 16
+		ret _img_be16 row (at * 2)
+	bit at * depth
+	ret _and (_shr (_img_byte row (bit / 8)) (8 - depth - bit % 8)) ((_shl 1 depth) - 1)
+
+// A sample as a byte: 16 bits keep the upper half, fewer bits are spread over 0 to 255.
+fn:inline _png_scale value(int) depth(int) -> int
+	if depth == 8
+		ret value
+	if depth == 16
+		ret _shr value 8
+	ret value * (255 / ((_shl 1 depth) - 1))
+
+// One row of a pass becomes pixels. False when a pixel names a color that the palette does not have.
+fn _png_spread head(_png_Head):ref row(ptr<u8>) to(ptr<u8>) lap(_png_Pass) -> bool
+	depth head.depth
+	kind head.kind
+	gap lap.across * 4
+	if depth == 8 and kind == 6
+		if lap.across == 1
+			_copy_mem to row (lap.width * 4)
+			ret true
+	if depth == 8 and kind == 2 and head.keyRed < 0
+		at 0
+		while at < lap.width
+			place _at to (at * gap)
+			_copy_mem place (_at row (at * 3)) 3
+			_store (_at place 3) 255
+			at += 1
+		ret true
+	channels _png_channels kind
+	at 0
+	while at < lap.width
+		place _at to (at * gap)
+		first at * channels
+		value _png_sample row first depth
+		match kind
+			0
+				gray _png_scale value depth
+				alpha 255
+				if value == head.keyRed
+					alpha = 0
+				_img_put4 place gray gray gray alpha
+			2
+				green _png_sample row (first + 1) depth
+				blue _png_sample row (first + 2) depth
+				alpha 255
+				if value == head.keyRed and green == head.keyGreen and blue == head.keyBlue
+					alpha = 0
+				_img_put4 place (_png_scale value depth) (_png_scale green depth) (_png_scale blue depth) alpha
+			3
+				if value >= head.colors
+					ret false
+				_copy_mem place (_at head.palette.data (value * 4)) 4
+			4
+				gray _png_scale value depth
+				_img_put4 place gray gray gray (_png_scale (_png_sample row (first + 1) depth) depth)
+			_
+				_img_put4 place (_png_scale value depth) (_png_scale (_png_sample row (first + 1) depth) depth) (_png_scale (_png_sample row (first + 2) depth) depth) (_png_scale (_png_sample row (first + 3) depth) depth)
+		at += 1
+	ret true
+
+// The picture from the zlib stream of the data chunks.
+fn:safe _png_pixels head(_png_Head):ref packed(list<u8>):ref -> _ImgRaw
+	bits (_png_channels head.kind) * head.depth
+	passes 1
+	if head.isLaced
+		passes = 7
+	whole 0
+	at 0
+	while at < passes
+		lap _png_pass head at
+		if lap.width > 0 and lap.height > 0
+			whole += (1 + (_png_row_size lap.width bits)) * lap.height
+		at += 1
+	size packed.len
+	data packed.data
+	if size < 6 or (_and (_img_byte data 0) 15) != 8 or ((_img_byte data 0) * 256 + (_img_byte data 1)) % 31 != 0 or (_and (_img_byte data 1) 32) != 0
+		fail _img_wrong "png: the picture data is not a zlib stream"
+	// Deflate cannot grow more than this, so a short file cannot make us take the memory of a large picture.
+	if size < whole / 1040
+		fail _img_wrong "png: the picture data is cut off"
+	used 0
+	plain(list<u8>) []
+	match _inflate_used (_at data 2) (size - 2) whole whole used:mut
+		some out -> plain = out:own
+		none -> fail _img_wrong "png: the picture data is damaged, cut off or too long"
+	if plain.len != whole
+		fail _img_wrong "png: the picture data is cut off"
+	if used + 6 > size or (_img_be32 data (used + 2)) != (_adler32 plain.data plain.len)
+		fail _img_wrong "png: the checksum of the picture data does not match"
+	pixels _img_room (head.width * head.height * 4)
+	zeros _zeros<u8> (_png_row_size head.width bits)
+	step ((bits + 7) / 8)
+	from 0
+	at = 0
+	while at < passes
+		lap _png_pass head at
+		at += 1
+		if lap.width <= 0 or lap.height <= 0
+			next
+		rowSize _png_row_size lap.width bits
+		above zeros.data
+		y 0
+		while y < lap.height
+			row _at plain.data (from + 1)
+			if !(_png_unfilter row above rowSize step (_img_byte plain.data from))
+				fail _img_wrong "png: an unknown filter of a row"
+			to _at pixels.items.data (((lap.y + y * lap.down) * head.width + lap.x) * 4)
+			if !(_png_spread head row to lap)
+				fail _img_wrong "png: a pixel has a color that is not in the palette"
+			above = row
+			from += 1 + rowSize
+			y += 1
+	ret _ImgRaw head.width head.height pixels
+
+fn _png_is data(ptr<u8>) size(int) -> bool
+	ret size >= 8 and (_load64 data) == 0x0A1A0A0D474E5089
+
+fn:safe _png_read data(ptr<u8>) size(int) most(int) -> _ImgRaw
+	head _png_Head 0 0 0 0 false [] 0 -1 -1 -1
+	packed(list<u8>) []
+	at 8
+	isFirst true
+	isEnded false
+	while !isEnded
+		if size - at < 12
+			fail _img_wrong "png: the file is cut off"
+		count _img_be32 data at
+		if count > size - at - 12
+			fail _img_wrong "png: the file is cut off"
+		name _img_be32 data (at + 4)
+		body _at data (at + 8)
+		if (_crc32 (_at data (at + 4)) (count + 4)) != (_img_be32 body count)
+			fail _img_wrong "png: the checksum of a chunk does not match"
+		if isFirst != (name == _PNG_IHDR)
+			fail _img_wrong "png: the header is not at the start"
+		isFirst = false
+		if name == _PNG_IHDR
+			_png_header:pass head:mut body count most
+		elif name == _PNG_PLTE
+			_png_palette:pass head:mut body count
+		elif name == _PNG_TRNS
+			_png_clear:pass head:mut body count
+		elif name == _PNG_IDAT
+			packed._reserve count
+			_copy_mem (_at packed.data packed.len) body count
+			packed.len += count
+		elif name == _PNG_IEND
+			isEnded = true
+		elif (_and name 0x20000000) == 0
+			fail _img_wrong "png: an unknown chunk that cannot be skipped"
+		at += 12 + count
+	if head.kind == 3 and head.colors == 0
+		fail _img_wrong "png: the palette is missing"
+	ret _png_pixels:pass head packed
+
+// ---- Writing PNG ----
+
+fn _png_put32 out(list<u8>):mut value(int)
+	out._push (_cast<u8, int> (_and (_shr value 24) 255))
+	out._push (_cast<u8, int> (_and (_shr value 16) 255))
+	out._push (_cast<u8, int> (_and (_shr value 8) 255))
+	out._push (_cast<u8, int> (_and value 255))
+
+fn _png_chunk out(list<u8>):mut name(int) body(list<u8>):ref
+	_png_put32 out:mut body.len
+	from out.len
+	_png_put32 out:mut name
+	out._reserve body.len
+	_copy_mem (_at out.data out.len) body.data body.len
+	out.len += body.len
+	_png_put32 out:mut (_crc32 (_at out.data from) (out.len - from))
+
+// Writes one row under one filter into `to` and tells how far from zero its bytes lie: less packs better.
+fn _png_filter row(ptr<u8>) above(ptr<u8>) size(int) step(int) filter(int) to(ptr<u8>) -> int
+	total 0
+	at 0
+	while at < size
+		left 0
+		corner 0
+		if at >= step
+			left = _img_byte row (at - step)
+			corner = _img_byte above (at - step)
+		up _img_byte above at
+		guess 0
+		match filter
+			1 -> guess = left
+			2 -> guess = up
+			3 -> guess = _shr (left + up) 1
+			4 -> guess = _png_paeth left up corner
+			_ -> pass
+		made _and ((_img_byte row at) - guess) 255
+		_store (_at to at) (_cast<u8, int> made)
+		total += made min (256 - made)
+		at += 1
+	ret total
+
+fn _png_write width(int) height(int) pixels(ptr<u8>) -> list<u8>
+	// Opacity that says nothing is left out of the file.
+	isOpaque true
+	at 3
+	while isOpaque and at < width * height * 4
+		isOpaque = (_load (_at pixels at)) == 255
+		at += 4
+	step 4
+	kind 6
+	if isOpaque
+		step = 3
+		kind = 2
+	rowSize width * step
+	row _zeros<u8> rowSize
+	above _zeros<u8> rowSize
+	tried _zeros<u8> rowSize
+	plain _zeros<u8> ((rowSize + 1) * height)
+	y 0
+	while y < height
+		from _at pixels (y * width * 4)
+		if step == 4
+			_copy_mem row.data from rowSize
+		else
+			x 0
+			while x < width
+				_copy_mem (_at row.data (x * 3)) (_at from (x * 4)) 3
+				x += 1
+		to _at plain.data (y * (rowSize + 1))
+		best -1
+		filter 0
+		while filter < 5
+			score _png_filter row.data above.data rowSize step filter tried.data
+			if best < 0 or score < best
+				best = score
+				_store to (_cast<u8, int> filter)
+				_copy_mem (_at to 1) tried.data rowSize
+			filter += 1
+		_copy_mem above.data row.data rowSize
+		y += 1
+	head(list<u8>) []
+	_png_put32 head:mut width
+	_png_put32 head:mut height
+	head._push 8
+	head._push (_cast<u8, int> kind)
+	head._push 0
+	head._push 0
+	head._push 0
+	packed(list<u8>) []
+	packed._push 0x78
+	packed._push 0x9C
+	body _deflate plain.data plain.len
+	packed._reserve body.len
+	_copy_mem (_at packed.data packed.len) body.data body.len
+	packed.len += body.len
+	_png_put32 packed:mut (_adler32 plain.data plain.len)
+	out(list<u8>) []
+	_png_put32 out:mut 0x89504E47
+	_png_put32 out:mut 0x0D0A1A0A
+	_png_chunk out:mut _PNG_IHDR head
+	_png_chunk out:mut _PNG_IDAT packed
+	empty(list<u8>) []
+	_png_chunk out:mut _PNG_IEND empty
+	ret out

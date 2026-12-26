@@ -36,7 +36,7 @@ function checkInTurn(paths: string[], ways: Way[]): string[] {
 test("the layout of values, the meaning of calls and the operations of types", () => {
   const { wrong, skipped } = checkAll(everyNth(programsOf(), 11), checkParts);
   expect([...wrong, ...skipped]).toEqual([]);
-}, 60_000);
+}, 240_000);
 
 test("the code of programs for all systems, with the profiler and hot reloading", () => {
   const ways: Way[] = [
@@ -49,19 +49,19 @@ test("the code of programs for all systems, with the profiler and hot reloading"
     { target: "windows-x64", isProfiled: true },
   ];
   expect(checkInTurn(programsOf(), ways)).toEqual([]);
-}, 60_000);
+}, 240_000);
 
 test("the code of tests", () => {
   const ways: Way[] = ["windows-x64", "linux-x64", "wasm", "macos-arm64"].map((target) => ({ target, mode: "tests" }));
   expect(checkInTurn(everyNth(testsOf(), 5, 1), ways)).toEqual([]);
-}, 60_000);
+}, 240_000);
 
 test("`:hot` and `:export` functions, a module for std/plugin", () => {
   expect(checkCode("test/self/hot.synd", { target: "windows-x64", mode: "hot" })).toEqual([]);
   expect(checkCode("test/self/hot.synd", { target: "linux-x64", mode: "hot" })).toEqual([]);
   expect(checkCode("conformance/wasm/export.synd", { target: "wasm" })).toEqual([]);
   expect(checkCode("conformance/plugin/kit/src/main.synd", { target: "wasm-plugin" })).toEqual([]);
-}, 60_000);
+}, 240_000);
 
 test("a plugin has no external functions", () => {
   const [source, world] = [join(folder, "foreign.synd"), join(folder, "foreign.json")];

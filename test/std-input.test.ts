@@ -90,3 +90,61 @@ for (const { how, main } of [
     );
   }
 }
+
+const questions = `main
+	name input "Name: "
+	print "hi {name}"
+	if (input "More? ") == "da"
+		print "more"
+	print (confirm "Sure? ")
+	print (choose "Color" ["red", "blue"])
+	print (choose "Size" [10, 20])
+	input "Press Enter"
+	age(int) input "Age: "
+	print (age + 1)
+	level(int)<1..10> input "Level: "
+	pet(str)<enum: cat, dog> input "Pet: "
+	city:input "City: "
+	print level pet city
+	input name.len
+	confirm 5
+	choose confirm + input
+	print input confirm choose
+`;
+
+const answered = `Name: hi Ann
+More? more
+Sure? please answer yes or no
+Sure? true
+Color
+1. red
+2. blue
+> please enter a number from 1 to 2
+> blue
+Size
+1. 10
+2. 20
+> 10
+Press EnterAge: \`ten\` is not int
+Age: 42
+Level: the value is out of bounds
+Level: Pet: the value is out of bounds
+Pet: City: 7 dog Tallinn
+3 5 8
+`;
+
+for (const release of [false, true]) {
+  test(
+    `questions, ${release ? "release" : "debug"}`,
+    async () => {
+      const file = join(folder, `questions-${release}.synd`);
+      writeFileSync(file, questions);
+      await buildExe(file, `${file}${ending}`, { release });
+      const answers = ["Ann", "da", "maybe", "Да", "3", "blue", "1", "", "ten", "41", "11", "7", "cow", "dog", "Tallinn"];
+      const child = Bun.spawn([`${file}${ending}`], { stdin: new Blob([`${answers.join("\n")}\n`]), stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+      expect({ stdout: stdout.replaceAll("\r\n", "\n"), stderr }).toEqual({ stdout: answered, stderr: "" });
+    },
+    caseTimeoutMs,
+  );
+}

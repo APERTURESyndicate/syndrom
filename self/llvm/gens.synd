@@ -1,0 +1,108 @@
+// Generators: a function with `yield` is a coroutine for LLVM. The frame lies on the heap; `%gen_slot` in it is where
+// whoever asks can find it and says where the next value goes, and `%gen_left` says that nobody will ask any more.
+use llvm/cuts
+use llvm/module as m
+use llvm/value as v
+use sema/program as p
+use sema/types as t
+use sir/sir as mid
+
+fn coro e(m.Emitter):mut name(str) line(str)
+	m.declare e:mut "llvm.coro.{name}" line
+
+// At the very beginning of the function.
+fn:pub open e(m.Emitter):mut
+	e.hasGens = true
+	coro e:mut "id" "declare token @llvm.coro.id(i32, ptr, ptr, ptr)"
+	coro e:mut "alloc" "declare i1 @llvm.coro.alloc(token)"
+	coro e:mut "size" "declare i64 @llvm.coro.size.i64()"
+	coro e:mut "align" "declare i64 @llvm.coro.align.i64()"
+	coro e:mut "begin" "declare ptr @llvm.coro.begin(token, ptr)"
+	coro e:mut "suspend" "declare i8 @llvm.coro.suspend(token, i1)"
+	coro e:mut "free" "declare ptr @llvm.coro.free(token, ptr)"
+	coro e:mut "end" "declare void @llvm.coro.end(ptr, i1, token)"
+	e.code.allocas add "  %gen_slot = alloca ptr, align 8\n  %gen_left = alloca i8, align 1\n"
+	v.line e:mut "%gen_id = call token @llvm.coro.id(i32 8, ptr %gen_slot, ptr null, ptr null)"
+	v.line e:mut "%gen_size = call i64 @llvm.coro.size.i64()"
+	v.line e:mut "%gen_align = call i64 @llvm.coro.align.i64()"
+	v.line e:mut "%gen_own = call i1 @llvm.coro.alloc(token %gen_id)"
+	v.line e:mut "br i1 %gen_own, label %gen_new, label %gen_begin"
+	v.start_block e:mut "gen_new"
+	v.line e:mut "%gen_made = call ptr @syn_alloc(i64 1, i64 %gen_size, i64 %gen_align)"
+	v.line e:mut "br label %gen_begin"
+	v.start_block e:mut "gen_begin"
+	v.line e:mut "%gen_memory = phi ptr [ null, %entry ], [ %gen_made, %gen_new ]"
+	v.line e:mut "%gen = call ptr @llvm.coro.begin(token %gen_id, ptr %gen_memory)"
+	v.line e:mut "store i8 0, ptr %gen_left, align 1"
+
+// The result is a function value that goes on with the body and is released together with the frame.
+fn:pub start e(m.Emitter):mut -> str
+	result v.at_base "%ret" 8
+	v.store e:mut "ptr" "@syn_gen_next" result
+	v.store e:mut "ptr" "%gen" (v.further result 8)
+	v.store e:mut "ptr" "@syn_gen_drop" (v.further result 16)
+	from cuts.value_node e.cuts:mut (t.fn_type [] t.Type.Unit)
+	node e.code.to.node
+	if node >= 0
+		cuts.add_step e.cuts:mut from node
+		if e.hasCuts
+			cuts.add_call e.cuts:mut from node
+			cuts.add_risk e.cuts:mut from node
+	ret pause e:mut
+
+fn:pub give_out e(m.Emitter):mut s(p.Program):mut value(mid.Operand) -> str
+	align (v.layout_of e:mut s (v.type_of e value)).align
+	to v.temp e:mut "load ptr, ptr %gen_slot, align 8"
+	v.put e:mut s:mut (v.at_base to:own align) value
+	ret pause e:mut
+
+// Tells a generator where the next value goes.
+fn:pub ask e(m.Emitter):mut it(str):own place(str)
+	m.declare e:mut "llvm.coro.promise" "declare ptr @llvm.coro.promise(ptr, i32, i1)"
+	gen v.load e:mut "ptr" (v.Address it:own 8 8)
+	slot v.temp e:mut "call ptr @llvm.coro.promise(ptr {gen}, i32 8, i1 false)"
+	v.line e:mut "store ptr {place}, ptr {slot}, align 8"
+
+// Waits until somebody asks for the next value or lets the generator go; the answer says whether it is the latter.
+fn pause e(m.Emitter):mut -> str
+	on_ v.label e:mut
+	off v.label e:mut
+	next_ v.label e:mut
+	if e.code.isTraced
+		v.line e:mut "call void @syn_call_out(ptr %path)"
+	why v.temp e:mut "call i8 @llvm.coro.suspend(token none, i1 false)"
+	v.line e:mut "switch i8 {why}, label %gen_off [i8 0, label %{on_} i8 1, label %{off}]"
+	v.start_block e:mut off
+	v.line e:mut "store i8 1, ptr %gen_left, align 1"
+	v.line e:mut "br label %{next_}"
+	v.start_block e:mut on_
+	v.line e:mut "br label %{next_}"
+	v.start_block e:mut next_
+	isLeft v.temp e:mut "phi i1 [ true, %{off} ], [ false, %{on_} ]"
+	if e.code.isTraced
+		v.line e:mut "call void @syn_call_in(ptr %path, ptr {e.code.named_call})"
+	e.code.marked = ""
+	ret isLeft
+
+// The body is over: a generator that is let go ends at once, and another one waits for that.
+fn:pub end_body e(m.Emitter):mut
+	left v.temp e:mut "load i8, ptr %gen_left, align 1"
+	bit v.temp e:mut "trunc nuw i8 {left} to i1"
+	v.line e:mut "br i1 {bit}, label %gen_free, label %gen_end"
+
+fn:pub close e(m.Emitter):mut
+	v.start_block e:mut "gen_end"
+	v.line e:mut "%gen_last = call i8 @llvm.coro.suspend(token none, i1 true)"
+	v.line e:mut "switch i8 %gen_last, label %gen_off [i8 0, label %gen_lost i8 1, label %gen_free]"
+	v.start_block e:mut "gen_lost"
+	v.line e:mut "unreachable"
+	v.start_block e:mut "gen_free"
+	v.line e:mut "%gen_old = call ptr @llvm.coro.free(token %gen_id, ptr %gen)"
+	v.line e:mut "%gen_none = icmp eq ptr %gen_old, null"
+	v.line e:mut "br i1 %gen_none, label %gen_off, label %gen_give"
+	v.start_block e:mut "gen_give"
+	v.line e:mut "call void @syn_free(ptr %gen_old, i64 1, i64 %gen_size, i64 %gen_align)"
+	v.line e:mut "br label %gen_off"
+	v.start_block e:mut "gen_off"
+	v.line e:mut "call void @llvm.coro.end(ptr %gen, i1 false, token none)"
+	v.line e:mut "ret void"

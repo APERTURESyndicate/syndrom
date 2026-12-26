@@ -10,7 +10,8 @@ const copiedLines = 100;
 const copiedBytes = 4096;
 
 type Item = {
-  kind: "function" | "data" | "declaration";
+  // A node is what a debugger is told, see debug.ts.
+  kind: "function" | "data" | "declaration" | "node";
   name: string;
   text: string;
   home: string;
@@ -23,11 +24,11 @@ type Item = {
 };
 
 // What a part has besides its own functions: copies of small ones, data, and the names of what lies in other parts.
-type Part = { own: Item[]; copies: Item[]; data: Item[]; foreign: Item[] };
+type Part = { own: Item[]; copies: Item[]; data: Item[]; foreign: Item[]; nodes: Item[] };
 
 const linkage = /^(define |@(?:"[^"]*"|[\w.$]+) = )(internal |private |hidden |dllexport )?/;
-// A text between quotes may have an `@` in it, and a name in quotes a `c` at its end.
-const names = /@(?:"[^"\n]*"|[\w.$]+)|c"[^"\n]*"/g;
+// A text between quotes may have an `@` in it. The number of a node has ten digits.
+const names = /@"[^"\n]*"|"[^"\n]*"|@[\w.$]+|!\d{10}/g;
 
 // Only the function itself lies in a section and has something in front of it.
 const withoutPlace = (text: string): string => text.replace(/^(define .*?) section "[^"]*" prefix <[^>]*> <[^>]*>/, "$1");
@@ -62,17 +63,19 @@ class Splitter {
       else if (text.startsWith("declare ")) this.add("declaration", text);
       else if (text.startsWith("@")) this.add(isForeign(text) ? "declaration" : "data", text);
       else if (text.startsWith("module asm ")) this.assembler.push(text);
+      else if (/^!\d{10} /.test(text)) this.add("node", text);
       else if (text !== "" && !text.startsWith(";")) this.common.push(text);
     }
   }
 
   private add(kind: Item["kind"], text: string, home = ""): void {
-    const name = nameIn(text);
+    const name = kind === "node" ? text.slice(0, text.indexOf(" ")) : nameIn(text);
     this.items.set(name, { kind, name, text, home, part: 0, isCopied: this.isCopied(kind, name, text), isShared: false });
   }
 
   private isCopied(kind: Item["kind"], name: string, text: string): boolean {
     if (kind === "declaration") return false;
+    if (kind === "node") return true;
     if (kind === "data") return text.length <= copiedBytes && text.startsWith(`${name} = private `) && text.includes(" constant ");
     const head = text.slice(0, text.indexOf("\n"));
     if (head.includes(" alwaysinline")) return true;
@@ -104,32 +107,37 @@ class Splitter {
     return parts;
   }
 
+  private find(text: string): Item[] {
+    return [...new Set(text.match(names))].flatMap((name) => this.items.get(name) ?? []);
+  }
+
   private usesOf(item: Item): Item[] {
-    item.uses ??= [...new Set(item.text.match(names))].flatMap((name) => this.items.get(name) ?? []);
+    item.uses ??= this.find(item.text);
     return item.uses;
   }
 
   private gather(own: Item[], number: number): Part {
     // Variables and large constants are in the first part.
     const kept = number === 0 ? [...this.items.values()].filter(({ kind, isCopied }) => kind === "data" && !isCopied) : [];
-    const part: Part = { own, copies: [], data: [...kept], foreign: [] };
+    const nodes = this.common.flatMap((line) => (line.startsWith("!") ? this.find(line) : []));
+    const part: Part = { own, copies: [], data: [...kept], foreign: [], nodes };
     // Everything with a body here; copies are added while it is gone through.
-    const open = [...own, ...kept];
+    const open = [...own, ...kept, ...nodes];
     const seen = new Set(open);
     for (const item of open) {
       for (const used of this.usesOf(item)) {
         if (seen.has(used)) continue;
         seen.add(used);
         if (used.isCopied) open.push(used);
-        if (used.isCopied && used.kind === "data") {
-          part.data.push(used);
+        if (used.isCopied && used.kind !== "function") {
+          (used.kind === "node" ? part.nodes : part.data).push(used);
           continue;
         }
         used.isShared = true;
         (used.isCopied ? part.copies : part.foreign).push(used);
       }
     }
-    [part.copies, part.data, part.foreign].forEach(sortByName);
+    [part.copies, part.data, part.foreign, part.nodes].forEach(sortByName);
     return part;
   }
 
@@ -142,7 +150,7 @@ class Splitter {
 
   private declare(item: Item): string {
     if (item.kind === "declaration") return item.text;
-    const line = item.kind === "function" ? withoutPlace(item.text.slice(0, item.text.indexOf(" {\n"))) : item.text;
+    const line = item.kind === "function" ? withoutPlace(item.text.slice(0, item.text.indexOf(" {\n"))).replace(/ !dbg !\d+$/, "") : item.text;
     const [start = "", , was = ""] = linkage.exec(line) ?? [];
     const seen = was === "" || was === "dllexport " ? "" : "hidden ";
     const rest = line.slice(start.length);
@@ -162,6 +170,7 @@ class Splitter {
         ...part.data.map((item) => this.keep(item)),
         ...part.own.map((item) => this.keep(item)),
         ...part.copies.map((item) => withoutPlace(item.text).replace(linkage, "define available_externally hidden ")),
+        ...part.nodes.map((item) => item.text),
       ];
       return `${lines.join("\n")}\n`;
     });

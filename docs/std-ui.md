@@ -1,6 +1,6 @@
 # std/ui: an interface over std/gpu
 
-`use std/ui` gives `ui Name` components, `draw_ui` inside `frame`, and the module `ui` with themes, focus and help for tests. It has no loop of its own: the window, the events and the frames come from `std/gpu`. For now there is Windows x64.
+`use std/ui` gives `ui Name` components, `draw_ui` inside `frame`, and the module `ui` with themes, focus and help for tests. It has no loop of its own: the window, the events and the frames come from `std/gpu`. It works on Windows x64 and Linux x64; what a program needs there is in [std/gpu](std-gpu.md#on-linux).
 
 ```synd
 !script
@@ -175,7 +175,7 @@ Below it is ordinary code that draws with `gpu`; 0, 0 is the corner of the eleme
 
 ## Theme
 
-By default it is light or dark, as in the Windows settings; it changes on the fly.
+By default it is light or dark, as in the settings of Windows or of the Linux desktop; it changes on the fly.
 
 - `ui.theme look` for always this one, `ui.themes day night` for your own pair
 - `ui.light`, `ui.dark` are ready-made, `ui.current_theme` is the current one

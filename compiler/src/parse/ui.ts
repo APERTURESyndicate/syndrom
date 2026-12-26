@@ -160,10 +160,8 @@ class ElementParser {
   private readItems(): { bindings: Binding[]; iter: Expr } {
     const { parser, shape } = this;
     const message = `a list is written \`${shape.shape}\``;
-    const bindings: Binding[] = [];
     if (parser.atEnd()) fail("E7001", this.name.span, message);
-    do bindings.push({ name: parser.readIdent(message) });
-    while (bindings.length < 2 && parser.takeOp(","));
+    const bindings = parser.readBindings(message);
     if (!isKw(parser.peek(), "in") || !parser.peek(1)) fail("E7001", parser.peek()?.span ?? parser.lastSpan(), message);
     parser.skip();
     // Whatever goes through a loop goes here too: `0..(count - 1)`, `names sorted`. It lasts until the first tag.

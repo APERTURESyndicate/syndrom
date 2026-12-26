@@ -18,6 +18,9 @@
 | `completion` | after `name.` and `name ` fields and methods, after `module.` and `Type.` the public names and variants, after `:` markers, after `use ` modules, otherwise the names around and the words of the language |
 | `signatureHelp` | the signature and the argument being typed |
 | `documentSymbol`, `formatting`, `semanticTokens/full` | the list of declarations, `synd fmt`, the kinds of names |
+| `codeAction` | quick fixes: the edits that the messages of the asked lines name (those of `synd fix`), and one action for all of the file |
+| `inlayHint` | the type beside a variable that has none written, also in `for` and for several names at once; nothing where the value is a literal or names its type |
+| `codeLens` | `Run` and `Debug` above `main`, `Run test` and `Debug test` above every `test`; the commands `syndrom.run`, `syndrom.debug`, `syndrom.test` and `syndrom.debugTest` are the editor's |
 
 Edits are accepted as a whole text and in pieces. Positions are counted in UTF-16 or, if the editor puts it first in `positionEncodings`, in UTF-8.
 
@@ -25,6 +28,7 @@ Edits are accepted as a whole text and in pieces. Positions are counted in UTF-1
 
 - **Which program.** A file is checked together with its program: the entry of the project from the nearest `project.synx`; without a project, the nearest `main.synd` above, if it really uses this file; otherwise the file on its own. The open text takes priority over the file on disk for everyone who refers to it.
 - **When.** A check starts 200 ms after the last edit. First names, types and ownership in the open files, then ownership in the rest, in pieces of 15 ms so that a question does not wait. A small program (up to 100 ms) is rechecked before every answer, a large one answers from the last state, and positions are carried over to the new text.
+- **Quick fixes** are worked out from what has been said of the file and the text as it is now (`self/fix.synd`), so a text that cannot be read has them too, and one that no longer fits its message has none.
 - **Unfinished text.** If a file does not parse, the lines with errors are replaced by `pass` and names are learned from the rest; if that does not work either, the last good state stays. For `completion` and `signatureHelp` one function under the cursor is checked with a question in place of the line being typed, without changing anything in the program.
 - **Where names are known from.** The type check itself records what each name means (`self/sema/notes.synd`), only for the editor; nothing changes for ordinary commands.
 - **`rename`** first tries the new name: the program is checked with it again, and if an error has appeared or a name has come to mean something else somewhere, there is no edit, but an explanation. The names of the library, of modules and the words of the language are not changed; with errors in the program `rename` refuses.
@@ -33,7 +37,7 @@ Edits are accepted as a whole text and in pieces. Positions are counted in UTF-1
 
 - `rename` sees the files of its own program. Another program that takes the same module, and keys in `.synx`, are up to you.
 - The files of the standard library open and answer `hover` and `definition`, but are not checked themselves.
-- There are no quick fixes, `inlayHint`, search for names across the whole project (`workspace/symbol`) or formatting of a selected piece.
+- There is no search for names across the whole project (`workspace/symbol`) or formatting of a selected piece.
 - `$/cancelRequest` is supported just enough not to break the conversation: answers take milliseconds and are not interrupted.
 
 ## Speed

@@ -45,7 +45,7 @@ export class Cuts {
     return `br label %${to} ;check ${this.site(key)} ${unwind} ${by.wait ? 1 : 0}${by.trap ? 1 : 0}`;
   }
 
-  // Puts code in the place of the marks.
+  // Puts code in the place of the marks; for a debugger the line stands behind them.
   apply(parts: string[]): string[] {
     this.waits.settle();
     this.traps.settle();
@@ -55,7 +55,7 @@ export class Cuts {
       return part
         .replace(/^ {2};whole (-?1) (\d+)$/gm, (_, by: string, at: string) => (has(this.waits, at) ? `  call void @syn_shield(i64 ${by})` : ""))
         .replace(/^ {2};firm (-?1) (\d+)$/gm, (_, by: string, at: string) => (has(this.traps, at) ? `  call void @syn_firm(i64 ${by})` : ""))
-        .replace(/^ {2}br label %(\w+) ;check (\d+) (\w+) (\d)(\d)$/gm, (_, to: string, at: string, unwind: string, wait: string, trap: string) => {
+        .replace(/^ {2}br label %(\w+) ;check (\d+) (\w+) (\d)(\d)/gm, (_, to: string, at: string, unwind: string, wait: string, trap: string) => {
           if (!(wait === "1" && has(this.waits, at)) && !(trap === "1" && has(this.traps, at))) return `  br label %${to}`;
           const cut = `%cut${count++}`;
           return `  ${cut} = call i1 @syn_is_cut()\n  br i1 ${cut}, label %${unwind}, label %${to}, !prof !0`;

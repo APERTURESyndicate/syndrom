@@ -1,0 +1,329 @@
+// What a debugger wants to know about a program built with `--debug`: from which line an instruction comes, where the
+// variables lie and what their types look like. LLVM makes a .pdb or DWARF of it. compiler/src/llvm/debug.ts writes the
+// same.
+use std/fs
+use diag
+use llvm/hash
+use llvm/layout as lay
+use llvm/natvis
+use llvm/quote
+use sema/defs as d
+use sema/types as t
+use table
+
+// So many numbers there are for the nodes; the first of them is `FIRST`, and all have ten digits.
+NUMBERS:const 1000000000
+FIRST:const 1000000000
+
+struct Member
+	name(str)
+	type(str)
+	size(int)
+	offset(int)
+
+struct:pub DebugInfo
+	isWindows(bool)
+	nodes(list<str>)
+	taken(set<int>)
+	// By the numbers of the files.
+	files(map<int, str>)
+	types(map<t.Type, str>)
+	views(natvis.Views)
+	// The enumerations that have a view already, by their names with the way in which they tell their variants.
+	viewed(set<str>)
+	// The node of the file with `main`.
+	entry(str)
+
+// Where a variable lies. `isFar`: `at` holds its address instead of being its place. A parameter has its number, others 0.
+struct:pub Spot
+	at(str):pub
+	isFar(bool):pub
+	param(int):pub
+
+fn:pub new_info isWindows(bool) names(diag.Files) entry(int) -> DebugInfo
+	it DebugInfo
+		isWindows isWindows
+		views natvis.no_views
+		entry ""
+	it.entry = file_of it:mut names entry
+	ret it
+
+// The number of a node comes from its name and not from its turn: a function is written the same way whatever else is in
+// the program, see split.synd.
+fn number_of it(DebugInfo):mut name(str) -> str
+	number (hash.hash64 name) % NUMBERS
+	if number < 0
+		number += NUMBERS
+	while !(it.taken add number)
+		number = (number + 1) % NUMBERS
+	ret "!{FIRST + number}"
+
+// An editor looks for the file by its whole path.
+fn file_of it(DebugInfo):mut names(diag.Files) file(int) -> str
+	match it.files.(file)
+		some known -> ret known clone
+		none -> pass
+	path names.names get_clone file or ""
+	whole fs.absolute:safe path or (path clone)
+	id number_of it:mut "file {whole}"
+	it.nodes add "{id} = !DIFile(filename: \"{quote.escape whole}\", directory: \"\")"
+	it.files set file (id clone)
+	ret id
+
+// A function of the program; those of the library have nothing, and a debugger steps over them. Its result is not told:
+// it does not come back by the rules of C, and a debugger would show something else.
+// Visual Studio's debugger stops where a function begins, before the parameters are in their places. In a function of one
+// line it would show nothing but that, so the beginning belongs to no line there.
+fn:pub fn_of it(DebugInfo):mut names(diag.Files) symbol(str) title(str) span(diag.Span) isShort(bool) -> str
+	head span.line
+	if isShort and it.isWindows
+		head = 0
+	from file_of it:mut names span.file
+	id number_of it:mut "fn {symbol}"
+	node "{id} = distinct !DISubprogram(name: \"{quote.escape title}\", scope: {from}, file: {from}, line: {span.line}, "
+	node add "type: !DISubroutineType(types: !{{null}}), scopeLine: {head}, spFlags: DISPFlagDefinition, unit: !1)"
+	it.nodes add node:own
+	ret id
+
+// What stands in the line of the function itself. A debugger has to tell it from the beginning, where the parameters are
+// not in their places yet, and between two places in one line it does so by the scope.
+fn:pub body_of it(DebugInfo):mut names(diag.Files) info(str) span(diag.Span) -> str
+	ret "!DILexicalBlock(scope: {info}, file: {file_of it:mut names span.file}, line: {span.line}, column: {span.col})"
+
+// Where a variable can be seen, inside a function or the scope of another variable.
+fn:pub scope_of it(DebugInfo):mut names(diag.Files) symbol(str) local(int) outer(str) span(diag.Span) -> str
+	id number_of it:mut "scope {local} {symbol}"
+	from file_of it:mut names span.file
+	it.nodes add "{id} = distinct !DILexicalBlock(scope: {outer}, file: {from}, line: {span.line}, column: {span.col})"
+	ret id
+
+fn:pub variable_of it(DebugInfo):mut layouts(lay.Layouts):mut defs(d.Defs) names(diag.Files) name(str) type(t.Type) spot(Spot) span(diag.Span) scope(str) -> str
+	arg ""
+	if spot.param > 0
+		arg = ", arg: {spot.param}"
+	how ""
+	if spot.isFar
+		how = "DW_OP_deref"
+	from file_of it:mut names span.file
+	shown type_of it:mut layouts:mut defs type
+	line "#dbg_declare(ptr {spot.at}, !DILocalVariable(name: \"{quote.escape name}\"{arg}, scope: {scope}, file: {from}, line: {span.line}, "
+	line add "type: {shown}), !DIExpression({how}), !DILocation(line: {span.line}, scope: {scope}))"
+	ret line
+
+// Types.
+
+fn type_of it(DebugInfo):mut layouts(lay.Layouts):mut defs(d.Defs) type(t.Type) -> str
+	match it.types.(type)
+		some known -> ret known clone
+		none -> pass
+	// A type may lead to itself, so it has its number before it is written.
+	id number_of it:mut "type {name_of defs type true}"
+	it.types set (type clone) (id clone)
+	it.nodes add "{id} = {describe it:mut layouts:mut defs type}"
+	ret id
+
+fn describe it(DebugInfo):mut layouts(lay.Layouts):mut defs(d.Defs) type(t.Type) -> str
+	size lay.size_of layouts:mut defs type
+	name name_of defs type false
+	match type
+		t.Type.Int _ isSigned
+			if isSigned
+				ret basic name size "DW_ATE_signed"
+			ret basic name size "DW_ATE_unsigned"
+		t.Type.Float _ -> ret basic name size "DW_ATE_float"
+		t.Type.Bool -> ret basic name size "DW_ATE_boolean"
+		t.Type.Ref to _ -> ret address_to it:mut layouts:mut defs to
+		t.Type.Ptr to -> ret address_to it:mut layouts:mut defs to
+		t.Type.Array item many
+			of type_of it:mut layouts:mut defs item
+			ret "!DICompositeType(tag: DW_TAG_array_type, baseType: {of}, size: {size * 8}, elements: !{{!DISubrange(count: {name_of defs many false})}})"
+		t.Type.Tuple items
+			names(list<str>) []
+			for at, _ in items
+				names add "_{at}"
+			members members_of it:mut layouts:mut defs type 0 names
+			ret struct_of defs type size members ""
+		t.Type.Fn _ _ -> ret struct_of defs type size (addresses ["code", "captured", "release"]) ""
+		t.Type.Dyn _ _ -> ret struct_of defs type size (addresses ["value", "table"]) ""
+		t.Type.Adt id _ _
+			adt d.adt_at defs id
+			if adt.isEnum
+				ret enumeration it:mut layouts:mut defs type adt
+			members members_of it:mut layouts:mut defs type 0 (fields_of adt 0)
+			ret struct_of defs type size members ""
+		_ -> pass
+	print "bug in the compiler: {name} has no size"
+	ret exit 70
+
+fn basic name(str) size(int) encoding(str) -> str
+	ret "!DIBasicType(name: \"{name}\", size: {size * 8}, encoding: {encoding})"
+
+fn address to(str) -> str
+	ret "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: {to}, size: 64)"
+
+fn address_to it(DebugInfo):mut layouts(lay.Layouts):mut defs(d.Defs) to(t.Type) -> str
+	if (lay.size_of layouts:mut defs to) == 0
+		ret address "null"
+	ret address (type_of it:mut layouts:mut defs to)
+
+fn addresses names(list<str>) -> list<Member>
+	all(list<Member>) []
+	for at, name:ref in names
+		all add (Member (name clone) (address "null") 8 (at * 8))
+	ret all
+
+fn fields_of adt(d.Adt) variant(int) -> list<str>
+	names(list<str>) []
+	for field:ref in (table.at adt.variants variant).fields
+		names add (field.name clone)
+	ret names
+
+fn members_of it(DebugInfo):mut layouts(lay.Layouts):mut defs(d.Defs) type(t.Type) variant(int) names(list<str>) -> list<Member>
+	all(list<Member>) []
+	for at, name:ref in names
+		part d.part_type defs type variant at
+		size lay.size_of layouts:mut defs part
+		if size > 0
+			of type_of it:mut layouts:mut defs part
+			all add (Member (name clone) of size (lay.offset_of layouts:mut defs type variant at))
+	ret all
+
+fn struct_of defs(d.Defs) type(t.Type) size(int) members(list<Member>) part(str) -> str
+	ret composite "DW_TAG_structure_type" "{name_of defs type false}{part}" "{name_of defs type true}{part}" size members
+
+fn composite tag(str) name(str) identifier(str) size(int) members(list<Member>) -> str
+	elements(list<str>) []
+	for one:ref in members
+		elements add "!DIDerivedType(tag: DW_TAG_member, name: \"{quote.escape one.name}\", baseType: {one.type}, size: {one.size * 8}, offset: {one.offset * 8})"
+	head "!DICompositeType(tag: {tag}, name: \"{quote.escape name}\", size: {size * 8}, "
+	ret "{head}elements: !{{{elements join ", "}}}, identifier: \"{quote.escape identifier}\")"
+
+// The numbers of the variants with their names.
+fn marks_of defs(d.Defs) type(t.Type) names(list<str>) width(int) part(str) -> str
+	items(list<str>) []
+	for at, name:ref in names
+		items add "!DIEnumerator(name: \"{quote.escape name}\", value: {at}, isUnsigned: true)"
+	base basic "u{width * 8}" width "DW_ATE_unsigned"
+	head "!DICompositeType(tag: DW_TAG_enumeration_type, name: \"{quote.escape (name_of defs type false)}{part}\", baseType: {base}, "
+	ret "{head}size: {width * 8}, elements: !{{{items join ", "}}}, identifier: \"{quote.escape (name_of defs type true)}{part}\")"
+
+// One that holds values is a union: of the mark that tells the variants, and of a structure for each variant.
+fn enumeration it(DebugInfo):mut layouts(lay.Layouts):mut defs(d.Defs) type(t.Type) adt(d.Adt) -> str
+	layout lay.of layouts:mut defs type
+	names(list<str>) []
+	holds false
+	for at, variant:ref in adt.variants
+		names add (variant_name adt at)
+		if !variant.fields.is_empty
+			holds = true
+	width 8
+	// The mark without room of its own is an address that is null in the empty variant, whose name it has here.
+	empty ""
+	where 0
+	match layout.tag
+		lay.Tag.Number _ size -> width = size
+		lay.Tag.Niche offset at
+			empty = names get_clone at or ""
+			where = offset
+		lay.Tag.None -> pass
+	if !holds
+		ret marks_of defs type names width ""
+	parts [(Member "tag" "" width 0)]
+	views(list<natvis.VariantView>) []
+	// All members come before the structures around them, as compiler/src/llvm/debug.ts does it.
+	variants(list<list<Member>>) []
+	for at, _ in names
+		variants add [(members_of it:mut layouts:mut defs type at (fields_of adt at))]
+	for at, name:ref in names
+		members table.at variants at
+		fields(list<str>) []
+		for one:ref in members
+			fields add (one.name clone)
+		if !members.is_empty
+			parts add (Member (name clone) (struct_of defs type layout.size members ".{name}") layout.size 0)
+		condition "(int)tag == {at}"
+		if !empty.is_empty
+			condition = "tag.{empty} != 0"
+			if name == empty
+				condition = "tag.{empty} == 0"
+		views add (natvis.VariantView (name clone) condition:own fields:own)
+	mark table.edit parts:mut 0
+	by "number"
+	if empty.is_empty
+		mark.type = marks_of defs type names width ".tag"
+	else
+		by = "niche"
+		mark.type = struct_of defs type layout.size [(Member empty:own (address "null") 8 where)] ".tag"
+		mark.size = layout.size
+	if (it.viewed add "{by} {adt.name}")
+		natvis.add_view it.views:mut adt.name !adt.params.is_empty views
+	ret composite "DW_TAG_union_type" (name_of defs type false) (name_of defs type true) layout.size parts
+
+// `some` and `ok`, as they are written in the language.
+fn variant_name adt(d.Adt) at(int) -> str
+	name (table.at adt.variants at).name clone
+	if adt.isStd and (adt.kind == t.Lang.Option or adt.kind == t.Lang.Result)
+		ret name.lower
+	ret name
+
+// The name of a type by the rules of C++, or a debugger would not read it: `ref<int>` and a space between two `>`. With
+// `isWhole` types of different modules have different names.
+fn name_of defs(d.Defs) type(t.Type) isWhole(bool) -> str
+	match type
+		t.Type.Tuple items -> ret with_args defs "tuple" items isWhole
+		t.Type.Array item size -> ret "array<{name_of defs item isWhole}, {name_of defs size isWhole}>"
+		t.Type.Ref to isMut
+			if isMut
+				ret with_args defs "mut" [(t.copy to)] isWhole
+			ret with_args defs "ref" [(t.copy to)] isWhole
+		t.Type.Ptr to -> ret with_args defs "ptr" [(t.copy to)] isWhole
+		t.Type.Adt id _ args
+			adt d.adt_at defs id
+			if isWhole
+				ret with_args defs "{(d.module_at defs adt.module).path}.{adt.name}" args isWhole
+			ret with_args defs adt.name args isWhole
+		t.Type.Fn params gives
+			all t.list_of params
+			all add (t.copy gives)
+			ret with_args defs "func" all isWhole
+		t.Type.Dyn id args
+			contract d.trait_at defs id
+			name contract.name clone
+			if isWhole
+				name = "{(d.module_at defs contract.module).path}.{contract.name}"
+			ret closed "dyn" (with_args defs name args isWhole)
+		_ -> ret d.show defs type
+
+fn with_args defs(d.Defs) name(str) args(list<t.Type>) isWhole(bool) -> str
+	if args.is_empty
+		ret name clone
+	texts(list<str>) []
+	for one:ref in args
+		texts add (name_of defs one isWhole)
+	ret closed name (texts join ", ")
+
+fn closed name(str) inside(str) -> str
+	if inside ends ">"
+		ret "{name}<{inside} >"
+	ret "{name}<{inside}>"
+
+// The whole.
+
+// For the linker of Windows; empty for other systems.
+fn:pub views_of it(DebugInfo) -> str
+	if it.isWindows
+		ret natvis.text_of it.views
+	ret ""
+
+fn:pub finish it(DebugInfo) -> str
+	lines(list<str>) ["!llvm.dbg.cu = !{{!1}}", "!llvm.module.flags = !{{!2, !3}}"]
+	// Debuggers read values and names by the rules of a language that they know.
+	program "!1 = distinct !DICompileUnit(language: DW_LANG_C_plus_plus_14, file: {it.entry}, producer: \"synd\", isOptimized: false, "
+	lines add "{program}runtimeVersion: 0, emissionKind: FullDebug, nameTableKind: None)"
+	if it.isWindows
+		lines add "!2 = !{{i32 2, !\"CodeView\", i32 1}}"
+	else
+		lines add "!2 = !{{i32 7, !\"Dwarf Version\", i32 4}}"
+	lines add "!3 = !{{i32 2, !\"Debug Info Version\", i32 3}}"
+	lines add (it.nodes clone)
+	ret lines join "\n"

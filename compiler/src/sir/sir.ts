@@ -92,6 +92,8 @@ export type SirFn = {
   fn?: Fn;
   // For a closure its first parameter is a reference to what it has captured.
   isClosure: boolean;
+  // For a debugger, by the parts of that: what the variable is called, nothing for one without a name.
+  captures?: string[];
   // Its callers may be left in the middle of a call of it.
   isCut?: boolean;
 };

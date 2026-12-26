@@ -1,9 +1,11 @@
 // The text of a program for LLVM becomes a program: clang makes machine code of it, a linker puts it together with stubs
 // of the libraries that it needs.
 use std/fs
+use std/io
 use std/proc
 use std/text
 use driver/bytes
+use driver/c_glue
 use driver/elf_stub
 use driver/import_lib
 use driver/js_glue
@@ -33,6 +35,8 @@ struct:pub Options
 	partBytes(int):pub
 	// Whether objects of earlier builds are taken, and new ones stay for the next.
 	isKept(bool):pub
+	// The `.res` file with the icon and the version of a program for Windows.
+	resources(list<u8>):pub []
 
 fn:pub plain_options system(sys.System) isRelease(bool) -> Options
 	ret Options (system clone) isRelease none none split.PART_BYTES true
@@ -45,20 +49,20 @@ fn runtime_imports family(sys.Family) -> list<tuple<str, str>>
 		sys.Family.Windows
 			kernel "GetStdHandle GetConsoleMode WriteFile ExitProcess SetConsoleOutputCP GetConsoleOutputCP "
 			kernel add "AddVectoredExceptionHandler SetThreadStackGuarantee GetProcessHeap EncodePointer HeapAlloc HeapReAlloc HeapFree "
-			kernel add "TryAcquireSRWLockExclusive Sleep"
+			kernel add "TryAcquireSRWLockExclusive AcquireSRWLockExclusive ReleaseSRWLockExclusive Sleep"
 			ret [("kernel32.dll", kernel), ("ntdll.dll", "memcpy memmove memset memcmp strlen wcslen")]
 		sys.Family.Linux
 			libc "__libc_start_main _exit write isatty fcntl open poll malloc realloc free sigaltstack sigaction signal kill raise fflush "
 			libc add "getauxval getrlimit setrlimit access __errno_location mmap munmap memcpy memmove memset memcmp bcmp strlen"
 			ret [
 				("libc.so.6", libc),
-				("libpthread.so.0", "pthread_create pthread_detach pthread_attr_init pthread_attr_setdetachstate"),
+				("libpthread.so.0", "pthread_create pthread_detach pthread_attr_init pthread_attr_setdetachstate pthread_mutex_lock pthread_mutex_unlock"),
 				("libdl.so.2", "dlopen dlsym"),
 			]
 		sys.Family.Macos
 			all "_exit write isatty fcntl open poll malloc realloc free sigaltstack sigaction signal kill raise fflush getentropy access dlopen dlsym "
 			all add "strlen __error _tlv_bootstrap clock_gettime_nsec_np pthread_create pthread_attr_init pthread_attr_setdetachstate "
-			all add "pthread_attr_setstacksize os_unfair_lock_trylock "
+			all add "pthread_attr_setstacksize os_unfair_lock_trylock os_unfair_lock_lock os_unfair_lock_unlock "
 			all add "memcpy memmove memset memcmp bcmp bzero memset_pattern4 memset_pattern8 memset_pattern16"
 			ret [("/usr/lib/libSystem.B.dylib", all)]
 		// A module names its imports itself.
@@ -125,6 +129,17 @@ fn:safe write_stub dir(str) library(str) names(set<str>) family(sys.Family) -> s
 	ret path
 
 // What clang is told besides the names of the files.
+fn write_blob dir(str) one(made.Blob) -> result<unit, trouble.Trouble>
+	ret trouble.kept (write_bytes:safe (fs.join [dir clone, one.name clone]) one.bytes)
+
+fn:safe write_bytes path(str) bytes(list<u8>)
+	data(buf<u8>) []
+	for byte in bytes
+		data add byte
+	file io.create:pass path
+	file.write:pass data
+	file.close:pass
+
 fn clang_args output(made.Output) options(Options) -> list<str>
 	level "-O0"
 	if options.isRelease
@@ -133,7 +148,7 @@ fn clang_args output(made.Output) options(Options) -> list<str>
 	isLinux options.system.family == sys.Family.Linux
 	if isLinux
 		// A program for Linux is loaded at an address that nobody can guess.
-		if output.role == made.Role.Module
+		if output.role == made.Role.Module or output.lib.is_some
 			line add "-fPIC"
 		else
 			line add "-fPIE"
@@ -142,41 +157,75 @@ fn clang_args output(made.Output) options(Options) -> list<str>
 		line add ["-ffunction-sections", "-fdata-sections"]
 	ret line
 
-fn linker_args output(made.Output) family(sys.Family) isGnu(bool) out(str) -> list<str>
+// How a debugger on Windows shows values: the linker puts the file into the .pdb.
+NATVIS:const "syndrom.natvis"
+
+fn linker_args output(made.Output) family(sys.Family) isGnu(bool) out(str) dir(str) -> list<str>
 	line(list<str>) []
+	isDebug output.natvis.is_some
 	isModule output.role == made.Role.Module
 	match family
 		sys.Family.Windows
-			if isModule
+			if isModule or output.lib.is_some
 				line add ["/dll", "/noentry"]
 			else
 				// As much stack as Linux gives: what is not deep enough for one system is not for the other.
 				line add ["/entry:syn_start", "/subsystem:console", "/stack:67108864"]
 			if output.role != made.Role.Whole
 				line add "/noimplib"
+			if output.lib.is_some
+				line add "/implib:{without_dll out}.lib"
+			line add "/nodefaultlib"
+			if isDebug
+				// A debugger does not know which of two functions it is in when they are one and the same code.
+				line add ["/debug", "/pdbaltpath:%_PDB%", "/natvis:{fs.join [dir clone, NATVIS clone]}", "/opt:ref,noicf"]
+			else
+				line add "/opt:ref,icf"
 			// The same source gives the same file: no time in its header.
-			line add ["/nodefaultlib", "/opt:ref,icf", "/Brepro"]
-			if output.text has "@_tls_used = "
+			line add "/Brepro"
+			if output.text has "\n@_tls_used = "
 				line add "/include:_tls_used"
 			line add "/out:{out}"
 		sys.Family.Linux
-			if isModule
+			match output.lib
+				some lib_ -> line add ["-shared", "-soname={lib_.file}"]
+				none -> pass
+			if output.lib.is_some
+				pass
+			elif isModule
 				line add "-shared"
 			else
 				line add ["-pie", "--dynamic-linker=/lib64/ld-linux-x86-64.so.2", "--entry=syn_start"]
 			if output.role == made.Role.Program
 				line add "--export-dynamic"
-			if !isGnu
+			if !isGnu and !isDebug
 				line add "--icf=all"
 			line add ["--gc-sections", "--as-needed", "--hash-style=gnu", "-znow", "-zrelro", "-znoexecstack", "-o", out clone]
 		// The system starts only what is signed; a signature without a name is enough for that.
 		sys.Family.Macos
-			line add ["-arch", "arm64", "-platform_version", "macos", "13.0", "13.0", "-dead_strip", "-stack_size", "4000000", "--icf=all", "-adhoc_codesign", "-o", out clone]
+			match output.lib
+				some lib_
+					line add ["-dylib", "-install_name", "@rpath/{lib_.file}"]
+					for name in lib_.names
+						line add ["-exported_symbol", "_{name}"]
+				none -> pass
+			line add ["-arch", "arm64", "-platform_version", "macos", "13.0", "13.0", "-dead_strip"]
+			// The stack is that of the program.
+			if output.lib.is_none
+				line add ["-stack_size", "4000000"]
+			if !isDebug
+				line add "--icf=all"
+			line add ["-adhoc_codesign", "-o", out clone]
 		// The stack comes first in memory, so that its end is the end of memory and meets a trap there. The host puts the
 		// pointer back after an exception.
 		sys.Family.Wasm
 			line add ["--no-entry", "--stack-first", "-zstack-size=1048576", "--export=__stack_pointer", "--gc-sections", "-o", out clone]
 	ret line
+
+fn without_dll out(str) -> str
+	if out.lower ends ".dll"
+		ret out cut 0 (out.bytes - 4) or ""
+	ret out clone
 
 // ---- The work ----
 
@@ -200,6 +249,11 @@ fn:pub link_in library(lib.Library) output(made.Output) out(str) options(Options
 	if system.family != sys.Family.Wasm
 		plan = split.make_plan output.text options.isRelease options.partBytes
 	line clang_args output options
+	// The assembler reads the blobs from the folder of the build: their names alone stand in the text.
+	for one:ref in output.blobs
+		write_blob:pass dir one
+	if !output.blobs.is_empty
+		line add ["-Xclang", "-I", "-Xclang", dir.clone]
 	work objects.start:pass tools.clang line:own output.text plan:own dir options.isKept
 	stubs(list<str>) []
 	imports imports_of output system
@@ -210,18 +264,31 @@ fn:pub link_in library(lib.Library) output(made.Output) out(str) options(Options
 		none -> pass
 	for name, names:ref in imports
 		stubs add (trouble.kept:pass (write_stub:safe dir name names system.family))
+	if !options.resources.is_empty and system.family == sys.Family.Windows
+		file fs.join [dir clone, "program.res"]
+		trouble.kept:pass (write_bytes:safe (file clone) options.resources)
+		stubs add file:own
+	match output.natvis
+		some views
+			if !views.is_empty
+				trouble.kept:pass (write_file:safe (fs.join [dir clone, NATVIS clone]) views)
+		none -> pass
 	inputs objects.finish:pass work:mut output.text
 	isPlugin system.name == "wasm-plugin"
 	linked trouble.kept:pass (fs.absolute:safe out)
 	if isPlugin
 		linked = fs.join [dir clone, "plugin.wasm"]
-	parts linker_args output system.family tools.isGnu linked
+	parts linker_args output system.family tools.isGnu linked dir
 	parts add inputs:own
 	parts add stubs:own
 	linker toolchain.start:pass tools.linker parts
 	objects.weigh work:mut
 	match toolchain.finish tools.linker linker:mut
-		ok _ -> objects.keep work:mut
+		ok _
+			// The program only names the objects with its lines and variables, and they go away.
+			if output.natvis.is_some and system.family == sys.Family.Macos
+				toolchain.run:pass (toolchain.find_gatherer:pass) [linked clone]
+			objects.keep work:mut
 		err why
 			if !(objects.has_taken work) or (is_closed why linked)
 				ret err why:own
@@ -231,6 +298,9 @@ fn:pub link_in library(lib.Library) output(made.Output) out(str) options(Options
 			link_in:pass library output out anew dir
 			objects.forget work
 			ret ok unit
+	match output.lib
+		some it -> ret trouble.kept (write_beside:safe library out it system.family)
+		none -> pass
 	match output.host
 		some host
 			if isPlugin
@@ -240,6 +310,12 @@ fn:pub link_in library(lib.Library) output(made.Output) out(str) options(Options
 				ret trouble.kept (package.write:safe out code:own host info)
 			ret trouble.kept (write_host:safe library out host)
 		none -> ret ok unit
+
+fn:safe write_beside library(lib.Library) out(str) it(made.Library) family(sys.Family)
+	base fs.join [fs.parent out, it.name clone]
+	write_file:pass:safe "{base}.h" it.header
+	if it.isForPython
+		write_file:pass:safe "{base}.py" (c_glue.write_python (lib.python_glue:pass library) it family)
 
 fn:safe write_host library(lib.Library) wasm(str) host(made.Host)
 	base wasm clone

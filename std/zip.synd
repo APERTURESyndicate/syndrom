@@ -27,84 +27,11 @@ _ZIP_MANY:const 65535
 
 // ---- Check sums ----
 
-fn _zip_crc_table -> list<u32>
-	table _zeros<u32> 2048
-	at 0
-	while at < 256
-		value(u32) _cast<u32, int> at
-		bit 0
-		while bit < 8
-			if (_and value 1) == 1
-				value = _xor (_shr value 1) 0xEDB88320
-			else
-				value = _shr value 1
-			bit += 1
-		_store (_at table.data at) value
-		at += 1
-	at = 256
-	while at < 2048
-		before _load (_at table.data (at - 256))
-		low _load (_at table.data (_cast<int, u32> (_and before 255)))
-		_store (_at table.data at) (_xor (_shr before 8) low)
-		at += 1
-	ret table
-
-fn:inline _zip_crc_cell table(list<u32>):ref slice(int) value(u64) -> u32
-	ret _load (_at table.data (slice * 256 + (_cast<int, u64> (_and value 255))))
-
-// Eight bytes a step. A short text is not worth the table: an archive of a hundred thousand of them would build it as
-// many times.
-fn _zip_crc data(ptr<u8>) size(int) -> int
-	if size < 512
-		ret _zip_crc_short data size
-	table _zip_crc_table
-	crc(u64) 0xFFFFFFFF
-	at 0
-	while at + 8 <= size
-		word _xor (_load64 (_at data at)) crc
-		made _xor (_zip_crc_cell table 7 word) (_zip_crc_cell table 6 (_shr word 8))
-		made = _xor made (_xor (_zip_crc_cell table 5 (_shr word 16)) (_zip_crc_cell table 4 (_shr word 24)))
-		made = _xor made (_xor (_zip_crc_cell table 3 (_shr word 32)) (_zip_crc_cell table 2 (_shr word 40)))
-		made = _xor made (_xor (_zip_crc_cell table 1 (_shr word 48)) (_zip_crc_cell table 0 (_shr word 56)))
-		crc = _cast<u64, u32> made
-		at += 8
-	while at < size
-		byte _cast<u64, u8> (_load (_at data at))
-		crc = _xor (_shr crc 8) (_cast<u64, u32> (_zip_crc_cell table 0 (_xor crc byte)))
-		at += 1
-	ret _cast<int, u64> (_xor crc 0xFFFFFFFF)
-
-fn _zip_adler data(ptr<u8>) size(int) -> int
-	a 1
-	b 0
-	at 0
-	while at < size
-		stop (at + 4096) min size
-		while at < stop
-			a += _cast<int, u8> (_load (_at data at))
-			b += a
-			at += 1
-		a = a % 65521
-		b = b % 65521
-	ret b * 65536 + a
-
-fn _zip_crc_short data(ptr<u8>) size(int) -> int
-	crc(u64) 0xFFFFFFFF
-	at 0
-	while at < size
-		crc = _xor crc (_cast<u64, u8> (_load (_at data at)))
-		bit 0
-		while bit < 8
-			crc = _xor (_shr crc 1) (_and 0xEDB88320 (_wrap_sub 0 (_and crc 1)))
-			bit += 1
-		at += 1
-	ret _cast<int, u64> (_xor crc 0xFFFFFFFF)
-
 fn:pub crc32 data(list<u8>):ref -> int
-	ret _zip_crc data.data data.len
+	ret _crc32 data.data data.len
 
 fn:pub crc32 data(buf<u8>):ref -> int
-	ret _zip_crc data.items.data data.items.len
+	ret _crc32 data.items.data data.items.len
 
 // ---- Bytes ----
 
@@ -145,7 +72,7 @@ fn:pub:safe gzip data(list<u8>):ref -> list<u8>
 	out._push 255
 	packed _deflate data.data data.len
 	_zstd._zstd_append out:mut packed
-	_zip_put out:mut (_zip_crc data.data data.len) 4
+	_zip_put out:mut (_crc32 data.data data.len) 4
 	_zip_put out:mut (_and data.len 0xFFFFFFFF) 4
 	ret out
 
@@ -201,7 +128,7 @@ fn:safe _zip_gunzip data(ptr<u8>) size(int) limit(int) -> list<u8>
 		at += used
 		if at + 8 > size
 			fail Error.Decode "gzip: the data is cut off"
-		if (_zip_le (_at data at) 4) != (_zip_crc part.data part.len)
+		if (_zip_le (_at data at) 4) != (_crc32 part.data part.len)
 			fail Error.Decode "gzip: the checksum does not match"
 		if (_zip_le (_at data (at + 4)) 4) != (_and part.len 0xFFFFFFFF)
 			fail Error.Decode "gzip: the size does not match"
@@ -226,7 +153,7 @@ fn:safe _zip_zlib data(ptr<u8>) size(int) limit(int) -> list<u8>
 	while i < 4
 		sum = sum * 256 + (_cast<int, u8> (_load (_at data (at + i))))
 		i += 1
-	if sum != (_zip_adler out.data out.len)
+	if sum != (_adler32 out.data out.len)
 		fail Error.Decode "zlib: the checksum does not match"
 	ret out
 
@@ -563,7 +490,7 @@ fn:safe _zip_body file(io.File):mut size(int) shift(int) entry(_zip_Entry):ref -
 	out _zip_method:pass blob:own entry.method entry.size name
 	if out.len != entry.size
 		fail Error.Decode "{name}: the size does not match the declared one"
-	if (_zip_crc out.data out.len) != entry.crc
+	if (_crc32 out.data out.len) != entry.crc
 		fail Error.Decode "{name}: the checksum does not match"
 	ret out
 
@@ -972,7 +899,7 @@ fn:safe _zip_add writer(_zip_Writer):mut root(option<_zip_Root>):ref source(_zip
 	if data.items.len > _ZIP_SOURCE
 		fail Error.Range "{source.path}: the file is larger than {_ZIP_SOURCE} bytes"
 	entry.size = data.items.len
-	entry.crc = _zip_crc data.items.data data.items.len
+	entry.crc = _crc32 data.items.data data.items.len
 	packed _deflate data.items.data data.items.len
 	// What does not get smaller is stored as it is.
 	if packed.len < data.items.len
@@ -1043,7 +970,7 @@ fn:pub:safe pack_bytes parts(list<tuple<str, list<u8>>>):ref -> list<u8>
 		data _ref (_addr part.1)
 		if data.len > _ZIP_SOURCE
 			fail Error.Range "{name}: more than {_ZIP_SOURCE} bytes"
-		entry _zip_Entry name 0 0 (_zip_crc data.data data.len) data.len data.len out.len 0 0
+		entry _zip_Entry name 0 0 (_crc32 data.data data.len) data.len data.len out.len 0 0
 		packed _deflate data.data data.len
 		isSmaller packed.len < data.len
 		if isSmaller

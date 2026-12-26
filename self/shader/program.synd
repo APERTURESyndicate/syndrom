@@ -1,5 +1,5 @@
 // A whole program for the card: one `fn:shader`, everything it calls, its parameters and the entry `main`. Structures and
-// names that begin with `syn_` and the type `Point` come from `_GPU_HEAD` in std/gpu.synd.
+// names that begin with `syn_` and the type `Point` come from `_OS_GPU_HEAD` in std/os/gpu_win64.synd and gpu_linux.synd.
 use diag
 use table
 use sema/defs as d
@@ -25,6 +25,26 @@ float4 syn_sample(Texture2D from, bool isSmooth, float2 uv)
 float2 syn_normalize(float2 v) { float n = length(v); return n == 0.0 ? v : v / n; }
 float3 syn_normalize(float3 v) { float n = length(v); return n == 0.0 ? v : v / n; }
 float4 syn_normalize(float4 v) { float n = length(v); return n == 0.0 ? v : v / n; }
+"""
+
+// A name of a buffer is its number here, and the program says at its end which one that is.
+SAMPLING_IN_GLSL:const raw """
+vec2 syn_dx = vec2(0.0, 0.0);
+vec2 syn_dy = vec2(0.0, 0.0);
+vec4 syn_sample(sampler2D from, vec2 uv)
+{
+	vec4 c = textureGrad(from, uv, syn_dx, syn_dy);
+	return c.a > 0.0 ? vec4(c.rgb / c.a, c.a) : vec4(0.0, 0.0, 0.0, 0.0);
+}
+vec2 syn_normalize(vec2 v) { float n = length(v); return n == 0.0 ? v : v / n; }
+vec3 syn_normalize(vec3 v) { float n = length(v); return n == 0.0 ? v : v / n; }
+vec4 syn_normalize(vec4 v) { float n = length(v); return n == 0.0 ? v : v / n; }
+float syn_mod(float a, float b) { return a - b * trunc(a / b); }
+int syn_mod(int a, int b) { return a - b * (a / b); }
+int syn_len(int b);
+uint syn_load(int b, int at);
+void syn_store(int b, int at, uint v);
+int syn_place(int b, int at, int size) { return at >= 0 && at < syn_len(b) / size ? at * size : -1; }
 """
 
 fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
@@ -56,7 +76,7 @@ fn look_through s(p.Program):mut fn_id(int) -> result<unit, diag.Wrong>
 	it d.fn_of s.defs fn_id
 	if (d.has_marker it "compute")
 		drop (shader_of:pass s:mut fn_id it.span)
-	names types.no_names
+	names types.no_names s.isGlsl
 	drop (functions:pass s:mut fn_id names:mut)
 	ret ok
 
@@ -71,21 +91,29 @@ fn:pub shader_of s(p.Program):mut fn_id(int) span(diag.Span) -> result<shared<p.
 	it d.fn_of s.defs fn_id
 	own own_params:pass s it span
 	s.cardShaders set fn_id none
-	names types.no_names
+	names types.no_names s.isGlsl
 	texts functions:pass s:mut fn_id names:mut
 	outside params_of:pass s it own names:mut
 	parts(list<str>) []
-	if (d.has_marker it "compute")
+	if s.isGlsl
+		parts add SAMPLING_IN_GLSL
+	elif (d.has_marker it "compute")
 		parts add "SamplerState syn_smooth : register(s1);\n{SAMPLING}"
 	else
 		parts add SAMPLING
 	parts add (names.texts clone)
 	parts add (outside.texts clone)
 	parts add texts:own
+	name types.fn_name names:mut fn_id
 	if (d.has_marker it "compute")
-		parts add (compute_main (types.fn_name names:mut fn_id) outside.args)
+		if s.isGlsl
+			parts add (compute_main_in_glsl name outside.args)
+		else
+			parts add (compute_main name outside.args)
+	elif s.isGlsl
+		parts add (pixel_main_in_glsl name (own > 1) outside.args)
 	else
-		parts add (pixel_main (types.fn_name names:mut fn_id) (own > 1) outside.args)
+		parts add (pixel_main name (own > 1) outside.args)
 	made(shared<p.CardShader>) shared (p.CardShader own (parts join "\n"))
 	s.cardShaders set fn_id (some (made clone))
 	ret ok made:own
@@ -152,6 +180,7 @@ fn params_of s(p.Program) it(d.Fn) own(int) names(types.Names):mut -> result<Out
 	registers(list<str>) []
 	texts(list<str>) []
 	args(list<str>) []
+	reads(list<int>) []
 	views 0
 	accesses 0
 	isCompute d.has_marker it "compute"
@@ -181,17 +210,37 @@ fn params_of s(p.Program) it(d.Fn) own(int) names(types.Names):mut -> result<Out
 			views += 1
 		if number >= MOST_VIEWS
 			ret err (wrong "E6001" param.span "{what}: a shader has at most {MOST_VIEWS} textures and buffers")
-		if isTexture
+		if isTexture and s.isGlsl
+			at_ number
+			if !isCompute
+				at_ += 2
+			texts add "layout(binding = {at_}) uniform sampler2D {name};"
+			args add name:own
+		elif isTexture
 			texts add "Texture2D {name} : register({place});"
 			args add "{name}, (syn_about.x & {bit (number + 1)}) != 0"
 		else
 			item types.name_of:pass s.defs names:mut (types.item_of param.type) what param.span
+			if s.isGlsl
+				if isMut
+					number += MOST_VIEWS
+				else
+					reads add number
+				args add "{number}"
+				next
 			texts add "{emit.if_mut isMut "RW"}StructuredBuffer<{item}> {name} : register({place});"
 			args add name:own
 	if registers.len > MOST_NUMBERS
 		ret err (wrong "E6001" it.span "`{it.name}`: the number parameters take {registers.len} slots, but there are {MOST_NUMBERS}")
-	all(list<str>) ["cbuffer Params : register(b0) {{ uint4 syn_about; {registers join " "} }};"]
+	all(list<str>) []
+	inside "{types.word_of "uint4" s.isGlsl} syn_about; {registers join " "}"
+	if s.isGlsl
+		all add "layout(std140, binding = 0) uniform Params {{ {inside} }};"
+	else
+		all add "cbuffer Params : register(b0) {{ {inside} }};"
 	all add texts:own
+	if s.isGlsl
+		all add (buffers_in_glsl reads views accesses)
 	ret ok (Outside all:own args:own)
 
 fn bit power(int) -> int
@@ -221,12 +270,12 @@ fn uniform defs(d.Defs) param(d.ParamDef) what(str) registers(list<str>):mut nam
 			_ -> pass
 		kind types.scalar_of leaf.type or ""
 		name "syn_p{registers.len}"
-		registers add "{register_of kind} {name};"
+		registers add "{types.word_of (register_of kind) names.isGlsl} {name};"
 		match (types.vector_of defs leaf.type)
 			some vector -> values add "{name}.{"xyzw" slice 0 vector.parts.len or ""}"
 			none
 				if kind == "bool"
-					values add "({name}.x != 0)"
+					values add "({name}.x != 0{emit.if_mut names.isGlsl "u"})"
 				else
 					values add "{name}.x"
 	if (is_plain defs (t.deref_type param.type))
@@ -273,6 +322,67 @@ fn compute_main name(str) given(list<str>) -> str
 void main(uint3 id : SV_DispatchThreadID)
 {{
 	uint at = id.y * 4194240u + id.x;
+	if (at < syn_about.y) {name}({args join ", "});
+}}
+"""
+
+struct BufferOf
+	id(int)
+	place(int)
+	name(str)
+
+fn choose cases(list<str>) -> str
+	if cases.is_empty
+		ret ""
+	ret "switch (b) {{ {cases join " "} }} "
+
+// OpenGL promises a shader eight buffers and no more, so those to write are bound right after what is only read.
+fn buffers_in_glsl reads(list<int>) views(int) accesses(int) -> list<str>
+	all(list<BufferOf>) []
+	for at in reads
+		all add (BufferOf at at "syn_in{at}")
+	for at in 0..(accesses - 1)
+		all add (BufferOf (MOST_VIEWS + at) (views + at) "syn_out{at}")
+	made(list<str>) []
+	sizes(list<str>) []
+	loads(list<str>) []
+	stores(list<str>) []
+	for one:ref in all
+		isRead one.id < MOST_VIEWS
+		made add "layout(std430, binding = {one.place}) {emit.if_mut isRead "readonly "}buffer Of_{one.name} {{ uint {one.name}[]; }};"
+		sizes add "case {one.id}: return {one.name}.length();"
+		loads add "case {one.id}: return {one.name}[at];"
+		if !isRead
+			stores add "case {one.id}: {one.name}[at] = v; break;"
+	made add "int syn_len(int b) {{ {choose sizes}return 0; }}"
+	made add "uint syn_load(int b, int at) {{ {choose loads}return 0u; }}"
+	made add "void syn_store(int b, int at, uint v) {{ {choose stores}}}"
+	ret made
+
+fn pixel_main_in_glsl name(str) hasPicture(bool) given(list<str>) -> str
+	args(list<str>) ["uv"]
+	if hasPicture
+		args add "syn_picture"
+	args add (given clone)
+	ret """void main()
+{{
+	vec2 uv = p.kind == 1u ? p.uv / (2.0 * p.shape.xy) + 0.5 : p.uv;
+	syn_dx = dFdx(uv);
+	syn_dy = dFdy(uv);
+	float cover = p.kind == 1u ? syn_cover() : 1.0;
+	vec4 c = {name}({args join ", "});
+	float a = clamp(c.a, 0.0, 1.0) * p.tint.a * cover;
+	syn_shown = vec4(c.rgb * p.tint.rgb * a, a);
+}}
+"""
+
+fn compute_main_in_glsl name(str) given(list<str>) -> str
+	args(list<str>) ["int(at)"]
+	args add (given clone)
+	ret """layout(local_size_x = 64) in;
+void main()
+{{
+	uint at = gl_GlobalInvocationID.y * 4194240u + gl_GlobalInvocationID.x;
 	if (at < syn_about.y) {name}({args join ", "});
 }}
 """

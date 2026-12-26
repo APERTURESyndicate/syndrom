@@ -10,6 +10,7 @@ RequestExecutionLevel user
   SetCompress off
   !define PRODUCT_KEY "${TEST_KEY}\Product"
   !define SYNDROM_ENVIRONMENT "${TEST_KEY}"
+  !define SYNDROM_CLASSES "${TEST_KEY}\Classes"
 !else
   SetCompressor /SOLID lzma
   SetCompressorDictSize 64
@@ -47,7 +48,9 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !include WinVer.nsh
 !include x64.nsh
 !include FileFunc.nsh
+!include WordFunc.nsh
 !include path.nsh
+!include types.nsh
 
 Var Banner
 Var BannerImage
@@ -130,7 +133,7 @@ Function ShowFinish
   Push $mui.FinishPage.Image
   Call FitBanner
   ${If} $IsPathWanted = 0
-    ${NSD_SetText} $mui.FinishPage.Text "It is not on PATH, as you asked. Start it by its full name:$\r$\n$\r$\n$INSTDIR\synd.exe version"
+    ${NSD_SetText} $mui.FinishPage.Text "It is not on PATH, as you asked. Start it by its full name:$\r$\n$\r$\n$INSTDIR\synd.exe --version"
   ${EndIf}
 FunctionEnd
 
@@ -232,6 +235,9 @@ Section
 
   ClearErrors
   !include "${FILES}\install.nsh"
+  SetOutPath "$INSTDIR\icons"
+  File "synd-file.ico"
+  File "synx-file.ico"
   SetOutPath "$INSTDIR"
   ${If} ${Errors}
     MessageBox MB_ICONSTOP "Not every file could be written to $INSTDIR." /SD IDOK
@@ -259,6 +265,8 @@ Section
   WriteRegDWORD HKCU "${PRODUCT_KEY}" "EstimatedSize" ${SIZE_KB}
   WriteRegDWORD HKCU "${PRODUCT_KEY}" "AddedToPath" $IsPathWanted
 
+  !insertmacro AddFileTypes
+
   Push "$INSTDIR"
   ${If} $IsPathWanted = 1
     Push "add"
@@ -284,6 +292,9 @@ Section "Uninstall"
     Quit
   ${EndIf}
   !include "${FILES}\uninstall.nsh"
+  Delete "$INSTDIR\icons\synd-file.ico"
+  Delete "$INSTDIR\icons\synx-file.ico"
+  RMDir "$INSTDIR\icons"
 
   ${GetParameters} $0
   ClearErrors
@@ -293,6 +304,7 @@ Section "Uninstall"
     Push "remove"
     Call un.ChangePath
     Pop $0
+    !insertmacro RemoveFileTypes
     Delete "$INSTDIR\uninstall.exe"
     RMDir "$INSTDIR"
     DeleteRegKey HKCU "${PRODUCT_KEY}"

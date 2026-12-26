@@ -1,8 +1,9 @@
 import type { Diag } from "../diag.ts";
+import { compareUtf8, utf8Size } from "../bytes.ts";
 import type { Module } from "../sema/defs.ts";
 import { messageFor, openCatalog, type Catalog, type Param } from "./catalog.ts";
 import { languageOf, readLanguages, rowsName, rowsOf } from "./rules.ts";
-import { encode, pack, sizeOf } from "./text.ts";
+import { encode, pack } from "./text.ts";
 
 // The messages of a program: what `i18n.t` may name and what lies in the program for it.
 export type Messages = {
@@ -70,14 +71,12 @@ function localesOf(catalogs: Catalog[]): string[] {
 
 type Book = { texts: Record<string, string>; sources: string[] };
 
-const compareBytes = (a: Entry, b: Entry): number => Buffer.compare(Buffer.from(a.key), Buffer.from(b.key));
-
 // Texts lie one after another, equal ones once. The keys are in order so that a program finds one by halves.
 function write({ catalogs, numbers }: Messages, locales: string[]): Book {
   const entries = catalogs.flatMap((catalog) => [...catalog.params].map(([key, params]): Entry => ({ catalog, key, params })));
   const first = new Map<string, Entry>();
   for (const entry of entries) if (!first.has(entry.key)) first.set(entry.key, entry);
-  const named = [...first.values()].sort(compareBytes);
+  const named = [...first.values()].sort((a, b) => compareUtf8(a.key, b.key));
   const ordered = [...named, ...entries.filter((entry) => first.get(entry.key) !== entry)];
   const sources = [...locales];
   const texts = new Pool();
@@ -89,7 +88,7 @@ function write({ catalogs, numbers }: Messages, locales: string[]): Book {
       if (!found) throw new Error(`write: ${key} has no text`);
       if (!sources.includes(found.tag)) sources.push(found.tag);
       const text = pack(found.message.pieces, params.map((param) => param.name));
-      index.push(encode(texts.add(text), 4) + encode(sizeOf(text), 3) + encode(sources.indexOf(found.tag), 2));
+      index.push(encode(texts.add(text), 4) + encode(utf8Size(text), 3) + encode(sources.indexOf(found.tag), 2));
     }
   });
   const keys = new Pool();
@@ -120,7 +119,7 @@ class Pool {
   append(text: string): number {
     const at = this.size;
     this.parts.push(text);
-    this.size += sizeOf(text);
+    this.size += utf8Size(text);
     return at;
   }
 

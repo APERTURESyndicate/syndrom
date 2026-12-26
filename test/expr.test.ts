@@ -85,15 +85,17 @@ describe("expressions", () => {
     ]);
   });
 
-  test("a call on the left of `or`", () => {
+  test("a call beside `or`, `and` and `!`", () => {
     table([
       ["calc 1 or b", "(or (calc 1) b)"],
       ["calc 1 or b or c and d", "(or (or (calc 1) b) (and c d))"],
       ["(calc 1 or b)", "(or (calc 1) b)"],
+      ["b or calc 1", "(or b (calc 1))"],
+      ["calc 1 and b", "(and (calc 1) b)"],
+      ["calc 1 or calc 2", "(or (calc 1) (calc 2))"],
+      ["!calc 1", "(! (calc 1))"],
+      ["a and !calc 1 2", "(and a (! (calc 1 2)))"],
     ]);
-    expect(at("b or calc 1")).toBe("E1101 6");
-    expect(at("calc 1 and b")).toBe("E1101 8");
-    expect(at("calc 1 or calc 2")).toBe("E1101 11");
   });
 
   test("a parenthesis right against it", () => {
@@ -110,7 +112,7 @@ describe("expressions", () => {
     expect(found.message).toContain("add a b");
     expect(at("add((1), (f 2), 3)")).toBe("E1101 4");
     expect(at('"{add(1, 2)}"')).toBe("E1101 6");
-    expect(diag('(print("a", 1))').message).toContain('print "{a} {b}"');
+    expect(diag('(print("a", 1))').message).toContain("`print a b`");
   });
 
   test("a chain of comparisons is E1101", () => {
@@ -168,8 +170,7 @@ describe("expressions", () => {
     expect(diag("len items..5").message).toContain("(len items)..5");
   });
 
-  test("a call after a sign goes in parentheses", () => {
-    expect(diag("!calc 1").message).toContain("!(calc 1)");
+  test("a call after a minus goes in parentheses", () => {
     expect(diag("a + -calc 1 2").message).toContain("-(calc 1 2)");
   });
 
@@ -257,8 +258,8 @@ describe("expressions", () => {
       ["fn a(int) b(int) -> int => a + b", "(fn a(int) b(int) -> int => (+ a b))"],
       ["fn capture [a:mut, b:own] => a.push b", "(fn [a:mut b:own] => (a.push b))"],
       ['button "Close" on_click (fn => close_window)', "(button 'Close' on_click (fn => close_window))"],
+      ["fn x => 1", "(fn x(_) => 1)"],
     ]);
-    expect(at("fn x => 1")).toBe("E1101 4");
     expect(at("fn capture [a] => 1")).toBe("E1101 13");
     expect(at("fn x(int) x + 1")).toBe("E1101 13");
   });

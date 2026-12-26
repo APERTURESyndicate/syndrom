@@ -71,6 +71,8 @@ class BorrowChecker {
     });
     const entry: State = new Map();
     for (let id = 1; id <= sir.paramCount; id++) this.addParam(id, entry);
+    // A generator works after the call: it looks at everything it was given for as long as it lives.
+    if (sir.fn?.isGen) for (let id = 1; id <= sir.paramCount; id++) this.addTo(entry, 0, this.held(entry, id));
     for (const { stmts } of sir.blocks) {
       for (const stmt of stmts) {
         if (stmt.kind !== "assign" || stmt.value.kind !== "ref") continue;
@@ -514,6 +516,8 @@ class BorrowChecker {
       }
       case "call":
         this.call(state, stmt.dest, stmt.args, stmt.fn);
+        // What is given out may be kept outside.
+        if (stmt.fn.intrinsic === "_yield" && stmt.args[0]) this.addTo(state, 0, this.ofOperand(state, stmt.args[0]));
         return;
       case "invoke":
         this.call(state, stmt.dest, [stmt.callee, ...stmt.args]);

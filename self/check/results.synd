@@ -100,7 +100,8 @@ fn silent_call s(p.Program):mut it(ast.Expr) -> result<str, diag.Wrong>
 		_ -> pass
 	ret ok ""
 
-fn:pub or_else s(p.Program):mut leftExpr(ast.Expr) rightExpr(ast.Expr) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+// `isIgnored`: `call or unit` on a line of its own, where neither the value nor the error is needed.
+fn:pub or_else s(p.Program):mut leftExpr(ast.Expr) rightExpr(ast.Expr) want(option<t.Type>) isIgnored(bool) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	silent silent_call:pass s:mut leftExpr
 	if silent != ""
 		ret err (wrong "E2101" leftExpr.span "`or` applies to the whole call of `{silent}`, which returns nothing: put the value in parentheses together with `or`: `{silent} (… or …)`")
@@ -110,7 +111,7 @@ fn:pub or_else s(p.Program):mut leftExpr(ast.Expr) rightExpr(ast.Expr) want(opti
 			if !(t.is_bool (t.deref_type wanted)) and !(calls.is_flexible s leftExpr)
 				hint = wrap_wish s leftExpr wanted
 		none -> pass
-	left cx.strip (before_or:pass s:mut leftExpr hint)
+	left cx.strip (values.as_result s (before_or:pass s:mut leftExpr hint))
 	type left.type clone
 	if (t.is_error type)
 		ret err (diag.quiet span)
@@ -125,6 +126,11 @@ fn:pub or_else s(p.Program):mut leftExpr(ast.Expr) rightExpr(ast.Expr) want(opti
 		ret ok (hir.make (hir.HirKind.Either (shared first:own) (shared right:own)) t.Type.Bool span)
 	subject cx.take:pass s:mut left:own
 	inner t.arg_at type 0
+	if isIgnored
+		opened open s:mut subject:own span
+		value value_in:pass s:mut opened span
+		_ error_in:pass s:mut opened span
+		ret ok (close s:mut opened:own (cx.block_of [value:own] none span) (cx.unit_at rightExpr.span) t.Type.Unit span)
 	// `items."x" or "none"`: the wanted value decides whether a copied element is meant.
 	other p.expr:pass s:mut rightExpr (some (t.deref_type inner))
 	if (t.is_unit inner) and !(t.is_unit other.type) and !(t.is_never other.type) and !(t.is_error other.type)
@@ -182,7 +188,7 @@ fn:pub missing_error s(p.Program) span(diag.Span) -> hir.Hir
 
 // `:pass`: gives the value inside or returns the error from the function.
 fn:pub unwrap_pass s(p.Program):mut it(hir.Hir):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
-	place cx.strip it:own
+	place cx.strip (values.as_result s it:own)
 	type place.type clone
 	if (t.is_error type)
 		ret err (diag.quiet span)
@@ -195,17 +201,18 @@ fn:pub unwrap_pass s(p.Program):mut it(hir.Hir):own span(diag.Span) -> result<hi
 		kind = some (t.arg_at type 1)
 	outer s.cx.owner.gives clone
 	isTest s.cx.owner.isTest
-	if isTest
+	isMain s.cx.owner.isMain
+	if isTest or isMain
+		where "a test"
+		if isMain
+			where = "`main`"
 		match kind
 			some error
 				if error != (cx.lang_type s "error" [])
-					ret err (wrong "E2101" span "in a test `:pass` takes an Error, but this is `{cx.show s error}`: handle it with `match`")
+					ret err (wrong "E2101" span "in {where} `:pass` takes an Error, but this is `{cx.show s error}`: handle it with `match`")
 			none -> pass
 	elif !(t.is_result outer)
-		where "`{s.cx.owner.name}` is not declared as `fn:safe`"
-		if s.cx.owner.isMain
-			where = "`main` cannot return an error"
-		ret err (wrong "E1101" span "`:pass` returns the error to the caller, but {where}: handle it with `or`, `on_fail` or `match`")
+		ret err (wrong "E1101" span "`:pass` returns the error to the caller, but `{s.cx.owner.name}` is not declared as `fn:safe`: handle it with `or`, `on_fail` or `match`")
 	subject cx.take:pass s:mut place:own
 	opened open s:mut subject:own span
 	value value_in:pass s:mut opened span
@@ -213,6 +220,8 @@ fn:pub unwrap_pass s(p.Program):mut it(hir.Hir):own span(diag.Span) -> result<hi
 	result_ t.arg_at type 0
 	if isTest
 		ret ok (close s:mut opened:own value:own (values.call_hook s "_fail_test" [] [cause:own] span) result_:own span)
+	if isMain
+		ret ok (close s:mut opened:own value:own (end_main s cause:own span) result_:own span)
 	match kind
 		some error
 			wanted t.arg_at outer 1
@@ -221,6 +230,11 @@ fn:pub unwrap_pass s(p.Program):mut it(hir.Hir):own span(diag.Span) -> result<hi
 		none -> pass
 	left leave_with s:mut cause:own span
 	ret ok (close s:mut opened:own value:own left:own result_:own span)
+
+// An error that leaves `main` is said in stderr, and the program ends with 1.
+fn:pub end_main s(p.Program) error(hir.Hir):own span(diag.Span) -> hir.Hir
+	end hir.make (hir.HirKind.Ret (shared (cx.int_at 1 span))) t.Type.Never span
+	ret cx.block_of [(values.call_hook s "_say_error" [] [error:own] span)] (some end:own) span
 
 // Ends the function with an error, by way of the blocks that put values back.
 fn:pub leave_with s(p.Program):mut error(hir.Hir):own span(diag.Span) -> hir.Hir

@@ -27,6 +27,8 @@ import {
   type Limit,
   type Type,
 } from "../sema/types.ts";
+import { isDecimal } from "./decimals.ts";
+import { Bounds, type Way } from "./bounds.ts";
 import { intervalOf, limitOf } from "./limits.ts";
 
 // The same mistake seen again: the statement is given up without another message.
@@ -50,13 +52,19 @@ export type Owner = {
   isMain: boolean;
   // A test: an error that goes up from it makes it fail.
   isTest?: boolean;
+  // Its lines are not those that `synd test --coverage` counts: a test, a `bench`, a shader.
+  isUncounted?: boolean;
   // One value and no lines, `<.age or 0>`, a default, a constant: there is nothing to leave.
   isValue?: boolean;
+  // A lambda with lines under it and nobody to tell what it gives: its first `ret` does.
+  isOpen?: boolean;
   // A handler of `server`: what stands after `ret` becomes an answer.
   answers?: "route" | "before";
   // A handler in `ui`: `ret` leaves this and not the function around it.
   end?: Label;
   limit?: Limit;
+  // A function that gives values out with `yield`: their type.
+  gives?: Type;
 };
 
 export type NewLocal = Partial<Pick<Local, "limit" | "isFixed" | "isHidden" | "known" | "range" | "isSecret" | "isTemp">>;
@@ -114,6 +122,7 @@ export class Cx {
   protected isDrawn = false;
   // What stands on the left of `=`.
   protected written: ast.Expr | undefined;
+  readonly bounds = new Bounds();
   private readonly unknown = new Set<string>();
 
   constructor(
@@ -151,7 +160,7 @@ export class Cx {
   scoped<T>(run: () => T): T {
     this.scopes.push(new Map());
     try {
-      return run();
+      return this.bounds.scoped(run);
     } finally {
       this.scopes.pop();
     }
@@ -325,9 +334,9 @@ export class Cx {
   }
 
   // The names that a misspelled one may stand for.
-  suggestion(name: string): string {
+  suggestion(name: string, isRead = false): string {
     if (this.fn && this.module.ast.main.some((stmt) => declares(stmt, name))) {
-      return ": it is a variable of the main code, which the function cannot see, so pass it as a parameter";
+      return `: it is a variable of the main code, which the function cannot see, so pass it as a parameter; if it never changes, \`${name}:const …\` outside of functions is seen by all of them`;
     }
     const locals = this.scopes.flatMap((scope) => [...scope.keys()]);
     const { names } = this.program;
@@ -338,7 +347,12 @@ export class Cx {
     const habit = functionAdvice(name);
     if (habit) return `; ${habit}`;
     if (isLibrary(name)) return `; if it is a module, \`use std/${name}\` brings it in`;
-    const near = names.elsewhere(this.module, name) ?? closestName(name, [...locals, ...parts, ...defs]);
+    const other = names.elsewhere(this.module, name);
+    const near = other ?? closestName(name, [...locals, ...parts, ...defs]);
+    // `text.trim clone`, `clone text`.
+    if (isRead && other === undefined && this.solver.isMethodName(name) && !(near !== undefined && locals.includes(near))) {
+      return `; \`${name}\` is a method, it goes after its value: \`x ${name}\`, or \`(x f) ${name}\` after another call`;
+    }
     return near ? `; did you mean \`${near}\`?` : "";
   }
 
@@ -393,6 +407,7 @@ export class Cx {
   // Why a variable that a lambda or a task has taken from the outside is only read there.
   private whyCaptured(local: Local): string | undefined {
     if (!local.frame.parent || !local.isHidden) return undefined;
+    if (this.owner.answers) return "requests are answered side by side, so a route only reads what is outside it: make a counter an atomic and a shared value a mutex";
     return this.frame.handles
       ? "a task only reads what is outside it: make a counter an atomic and a shared value a mutex"
       : `the lambda captured it for reading only; to change it write \`fn capture [${local.name}:mut] …\``;
@@ -440,7 +455,12 @@ export class Cx {
   }
 
   // Checks that the place may be written or borrowed as `:mut`, and remembers that it is.
-  expectMutable(place: Hir, span: Span): void {
+  expectMutable(place: Hir, span: Span, way?: Way): void {
+    this.bounds.change(place, way);
+    this.expectOpenPlace(place, span);
+  }
+
+  private expectOpenPlace(place: Hir, span: Span): void {
     switch (place.kind) {
       case "local": {
         const { local } = place;
@@ -455,16 +475,16 @@ export class Cx {
         const { type } = place.base;
         const field = type.kind === "adt" ? type.def.variants[place.variant]?.fields[place.index] : undefined;
         if (field?.isConst) fail("E3002", span, `field \`${field.name}\` is declared \`:const\`: it cannot change after creation`);
-        this.expectMutable(place.base, span);
+        this.expectOpenPlace(place.base, span);
         return;
       }
       case "item":
-        this.expectMutable(place.base, span);
+        this.expectOpenPlace(place.base, span);
         return;
       case "deref": {
         const { base } = place;
         if (isAdt(base.type, "box") || isAdt(base.type, "locked")) {
-          this.expectMutable(base, span);
+          this.expectOpenPlace(base, span);
           return;
         }
         this.expectSole(place, span);
@@ -702,6 +722,9 @@ export class Cx {
     if (isAdt(has, "box") && has.kind === "adt" && has.args[0] === want) return "; `take` gets the value out of a `box`: (name:own take)";
     if (isAdt(want, "str") && this.solver.has(has, "display")) return "; `to_str` gives a string";
     if (isAdt(want, "sqlquery") && isAdt(has, "str")) return '; the `q:sql "… {id}"` marker builds a query, and for text known only when the program runs use `db.sql:safe text params`';
+    if (isDecimal(want) && isNumber(has)) return `; to convert, write \`x.to_decimal${has.kind === "float" ? ":pass" : ""}\``;
+    if (isDecimal(want) && isAdt(has, "str")) return "; `to_decimal:safe` reads a number from a string";
+    if (isDecimal(has) && isNumber(want)) return `; to convert, write \`${want.kind === "float" ? "to_float" : "to_int:safe"}\``;
     if (want.kind === "float" && isNumber(has)) return `; to convert, write ${toFloat(want)}`;
     if (want.kind === "int" && has.kind === "float") return "; to convert, write `to_int:safe`";
     if (isNumber(want) && isAdt(has, "str")) return `; \`to_${want.kind}:safe\` reads a number from a string`;

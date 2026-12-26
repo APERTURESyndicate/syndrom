@@ -61,7 +61,7 @@ test("the examples lose nothing and do not touch foreign memory", async () => {
       const isKept = got.exit === 101 && leftOf(got.stderr) > 0 && keeps.test(readFileSync(join(root, file), "utf8"));
       const wanted = lines.filter((line) => !line.startsWith("stderr: ")).join("\n");
       // The number of the blocks takes the place of the program's own exit code.
-      if ((!isKept && `exit ${got.exit}` !== exit) || got.stdout !== wanted) wrong.push(`${file}: ${got.exit} ${got.stderr.slice(-200)}`);
+      if ((!isKept && `exit ${got.exit}` !== exit) || got.stdout !== wanted) wrong.push(`${file}: ${got.exit} ${got.stderr.slice(-200)}\n${got.stdout.slice(-400)}`);
     }
   };
   await Promise.all([0, 1, 2, 3].map(worker));

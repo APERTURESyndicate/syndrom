@@ -1,0 +1,283 @@
+// `embed_text`, `embed_file` and `embed_dir`: a file of the project becomes a part of the program. It is read while the
+// program is built, so its path is written in the program.
+use std/fs
+use std/io
+use std/text
+use diag
+use table
+use parse/ast
+use sema/closest
+use sema/defs as d
+use sema/hir
+use sema/program as p
+use sema/types as t
+use check/cx
+use check/values
+
+MOST_FILE_MB:const 64
+MOST_FOLDER_MB:const 256
+MOST_FILES:const 4096
+// The size of a `_embedded_file` of the library: a name, an address and a length.
+RECORD:const 40
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message:own
+
+fn slashes path(str) -> str
+	ret path replace "\\" "/"
+
+// What the system leaves in folders. Together with what begins with a dot, it is no part of a folder.
+fn is_junk name(str) -> bool
+	small name.lower
+	ret name starts "." or small == "desktop.ini" or small == "thumbs.db"
+
+fn is_within root(str) path(str) -> bool
+	way slashes (fs.relative:safe path root or "..")
+	if (fs.is_absolute way)
+		ret false
+	ret ((way split "/").0 or "") != ".."
+
+fn full path(str) -> str
+	ret fs.absolute:safe path or (path clone)
+
+// One call: the word, the path as it is written and where.
+struct Call
+	word(str)
+	written(str)
+	span(diag.Span)
+	root(str)
+
+fn:pub is_word name(str) -> bool
+	ret name == "embed_text" or name == "embed_file" or name == "embed_dir"
+
+fn example word(str) -> str
+	name "page.html"
+	if word == "embed_dir"
+		name = "public"
+	ret "{word} \"{name}\""
+
+fn note s(p.Program):mut file(str)
+	s.embedded add (slashes file)
+
+fn outside call(Call) -> diag.Wrong
+	ret wrong "E4001" call.span "`{call.written}` lies outside the folder of the project: `{call.word}` takes only what is in it"
+
+fn names_in folder(str) -> list<str>
+	names(list<str>) []
+	for one:ref in (fs.list:safe folder or [])
+		names add (fs.file_name one)
+	ret names
+
+fn missing s(p.Program):mut call(Call) file(str) hint(str) -> diag.Wrong
+	// It is waited for by whoever watches the files.
+	note s:mut file
+	kind "file"
+	if call.word == "embed_dir"
+		kind = "folder"
+	ret wrong "E2001" call.span "there is no {kind} `{call.written}`{hint}"
+
+fn expect_name s(p.Program):mut call(Call) folder(str) parts(list<str>) at(int) -> result<unit, diag.Wrong>
+	part (parts.(at) or "") clone
+	names(list<str>) []
+	if (fs.is_dir:safe folder or false)
+		names = names_in folder
+	if names has part
+		ret ok unit
+	other(option<str>) none
+	for name:ref in names
+		if name.lower == part.lower
+			other = some name.clone
+			break
+	near(option<str>) other clone
+	if near.is_none
+		plain(list<str>) []
+		for name:ref in names
+			if !(is_junk name)
+				plain add name.clone
+		near = closest.closest_name part plain
+	fixed ""
+	match near
+		some name
+			right parts clone
+			right set_at:safe at (name clone) or unit
+			fixed = right join "/"
+		none -> pass
+	if other.is_some
+		ret err (wrong "E2001" call.span "upper and lower case matter in a path: {call.word} \"{fixed}\"")
+	hint ""
+	if near.is_some
+		hint = "; did you mean \"{fixed}\"?"
+	ret err (missing s:mut call (slashes (fs.join [folder clone, part:own])) hint)
+
+// A link may lead anywhere.
+fn expect_inside call(Call) file(str) -> result<unit, diag.Wrong>
+	root fs.real:safe call.root or (full call.root)
+	real fs.real:safe file or (full file)
+	if !(is_within root real)
+		ret err (outside call)
+	ret ok unit
+
+// The path on the disk, with the letters checked: Windows would find `Logo.png` for `logo.png`, and Linux would not.
+fn find s(p.Program):mut call(Call) from(str) -> result<str, diag.Wrong>
+	written call.written clone
+	if written has "\\"
+		ret err (wrong "E4001" call.span "a path is written with `/`: {call.word} \"{slashes written}\"")
+	isDrive written.bytes >= 2 and (written.byte 1 or 0) == 58
+	if written.is_empty or written starts "/" or isDrive
+		ret err (wrong "E4001" call.span "the path of `{call.word}` starts at the folder of this file, as in {example call.word}")
+	start "{from}/{written}"
+	if !(is_within (full call.root) (fs.tidy (full start)))
+		ret err (outside call)
+	parts(list<str>) []
+	for part in written split "/"
+		if part != "" and part != "."
+			parts add part.clone
+	folder from clone
+	for at, part:ref in parts
+		if part != ".."
+			expect_name:pass s:mut call folder parts at
+		folder = fs.tidy (fs.join [folder:own, part clone])
+		folder = slashes folder
+	if !(fs.exists:safe folder or false)
+		ret err (missing s:mut call folder "")
+	expect_inside:pass call folder
+	note s:mut folder
+	ret ok folder
+
+fn bytes_of s(p.Program):mut call(Call) file(str) shown(str) -> result<list<u8>, diag.Wrong>
+	size fs.size:safe file or 0
+	if size > MOST_FILE_MB * 1024 * 1024
+		ret err (wrong "E4001" call.span "`{shown}` is larger than {MOST_FILE_MB} MB: read a file of this size while the program runs")
+	data io.open:safe file
+		on_fail why
+			ret err (wrong "E4001" call.span "`{shown}` cannot be read: {why}")
+	read data.read_all:safe
+		on_fail why
+			ret err (wrong "E4001" call.span "`{shown}` cannot be read: {why}")
+	bytes(list<u8>) []
+	for byte in read
+		bytes add byte
+	ret ok bytes
+
+struct Found
+	name(str)
+	file(str)
+
+fn visit s(p.Program):mut call(Call) dir(str) inside(str) above(list<str>):mut found(map<str, str>):mut -> result<unit, diag.Wrong>
+	real fs.real:safe dir or (full dir)
+	if above has real
+		ret ok unit
+	note s:mut dir
+	above add real:own
+	for entry:ref in names_in dir
+		if (is_junk entry)
+			next
+		file "{dir}/{entry}"
+		name "{inside}{entry}"
+		if !(fs.exists:safe file or false)
+			ret err (wrong "E4001" call.span "`{call.written}/{name}` is a link that leads nowhere")
+		expect_inside:pass call file
+		if (fs.is_dir:safe file or false)
+			visit:pass s:mut call file "{name}/" above:mut found:mut
+		else
+			note s:mut file
+			found set name:own file:own
+		if found.len > MOST_FILES
+			ret err (wrong "E4001" call.span "`{call.written}` holds more than {MOST_FILES} files")
+	_ above.pop
+	ret ok unit
+
+fn static_of s(p.Program):mut bytes(list<u8>):own align(int) links(list<p.Link>):own -> int
+	if bytes.is_empty
+		bytes add 0
+	s.statics add (p.StaticData bytes:own align links:own)
+	ret s.statics.len - 1
+
+fn pointer_to number(int) span(diag.Span) -> hir.Hir
+	ret hir.make (hir.HirKind.Static number) (t.ptr_of (t.u8_type)) span
+
+fn put_number bytes(list<u8>):mut at(int) value(int)
+	left value
+	for step in 0..7
+		bytes set_at:safe (at + step) ((left % 256).to_u8 or 0) or unit
+		left = left / 256
+
+fn text_of s(p.Program):mut call(Call) file(str) -> result<hir.Hir, diag.Wrong>
+	bytes bytes_of:pass s:mut call file call.written
+	data(buf<u8>) []
+	for byte in bytes
+		data add byte
+	decoded data.to_text:safe
+		on_fail _
+			ret err (wrong "E4001" call.span "`{call.written}` is not UTF-8 text: `embed_file` takes any file")
+	ret ok (cx.str_at s decoded call.span)
+
+fn file_of s(p.Program):mut call(Call) file(str) -> result<hir.Hir, diag.Wrong>
+	bytes bytes_of:pass s:mut call file call.written
+	size bytes.len
+	number static_of s:mut bytes:own 1 []
+	given [(pointer_to number call.span), (cx.int_at size call.span)]
+	ret ok (values.call_hook s "_embedded" [] given:own call.span)
+
+fn folder_of s(p.Program):mut call(Call) folder(str) -> result<hir.Hir, diag.Wrong>
+	found(map<str, str>) []
+	above(list<str>) []
+	visit:pass s:mut call folder "" above:mut found:mut
+	names(list<str>) []
+	for name, _ in found
+		names add name.clone
+	names sort
+	table_(list<u8>) []
+	for _ in 1..(((names.len) max 1) * RECORD)
+		table_ add 0
+	links(list<p.Link>) []
+	total 0
+	for at, name:ref in names
+		bytes bytes_of:pass s:mut call ((found.(name) or "") clone) "{call.written}/{name}"
+		total += bytes.len
+		if total > MOST_FOLDER_MB * 1024 * 1024
+			ret err (wrong "E4001" call.span "`{call.written}` holds more than {MOST_FOLDER_MB} MB")
+		written(list<u8>) []
+		for byte in name.to_buf
+			written add byte
+		put_number table_:mut (at * RECORD + 8) written.len
+		put_number table_:mut (at * RECORD + 32) bytes.len
+		title static_of s:mut written:own 1 []
+		content static_of s:mut bytes:own 1 []
+		links add (p.Link (at * RECORD) title)
+		links add (p.Link (at * RECORD + 24) content)
+	number static_of s:mut table_:own 8 links:own
+	given [(pointer_to number call.span), (cx.int_at names.len call.span)]
+	ret ok (values.call_hook s "_embedded_dir" [] given:own call.span)
+
+fn:pub embedded s(p.Program):mut word(str) args(list<ast.Arg>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	if args.len != 1 or (table.at args 0).tag.is_some
+		ret err (wrong "E2101" span "`{word}` takes one path: {example word}")
+	value (table.at args 0).value clone
+	at value.span
+	path cx.strip (p.expr:pass s:mut value:own none)
+	if (t.is_error path.type)
+		ret err (diag.quiet span)
+	written ""
+	match path.kind
+		hir.HirKind.Str said -> written = said clone
+		_ -> ret err (wrong "E4001" at "`{word}` reads the file while the program is built: write the path as a text, as in {example word}")
+	module d.module_at s.defs s.cx.types.module
+	if module.root.is_empty
+		ret err (wrong "E4001" at "`{word}` cannot be used here: there is no folder to start at")
+	call Call (word clone) written:own at module.root.clone
+	own (table.at s.files.names module.file) clone
+	from fs.parent own
+	if from.is_empty
+		from = "."
+	file find:pass s:mut call from
+	isDir fs.is_dir:safe file or false
+	if word == "embed_dir"
+		if !isDir
+			ret err (wrong "E4001" at "`{call.written}` is a file, and `embed_dir` wants a folder")
+		ret folder_of s:mut call file
+	if isDir
+		ret err (wrong "E4001" at "`{call.written}` is a folder: `embed_dir` puts a whole folder into the program")
+	if word == "embed_text"
+		ret text_of s:mut call file
+	ret file_of s:mut call file

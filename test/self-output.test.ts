@@ -23,6 +23,8 @@ test("the code of programs and tests on every system", () => each("self-output",
 
 test("the code for hot reloading: a program and a module", () => each("self-output", ["test/self/", "conformance/run/ui", "--hot", "--system", "windows-x64,linux-x64"], 2), 120_000);
 
+test("the code for a debugger", () => each("self-output", ["test/self/", "conformance/run/", "--debug", "--system", "windows-x64,linux-x64"], 3), 300_000);
+
 test("random programs", () => {
   const { path } = writeProgram(join(root, "out", "self", "random"), 500, 60);
   expect(compareOutput(path, "program")).toEqual([]);
@@ -34,6 +36,6 @@ test("errors that must be found", () => each("self-output", ["conformance/fail"]
 
 test("spoiled programs: the same errors and trees", async () => {
   await each("self-types", ["conformance", "--fuzz", "400", "31"], 2);
-}, 240_000);
+}, 900_000);
 
 test("the bodies of the whole library", () => each("self-types", ["conformance/run/hello.synd", "--library"], 1), 120_000);

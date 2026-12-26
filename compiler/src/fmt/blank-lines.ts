@@ -46,7 +46,7 @@ function isDeclarationWithBody(unit: Line[], isScript: boolean): boolean {
   const [head] = unit;
   if (!head || !isCode(head)) return false;
   const [first] = head.words;
-  const isDeclaration = (first?.kind === "kw" && itemWords.has(first.text)) || isUi(head.words) || (!isScript && first?.kind !== "directive");
+  const isDeclaration = (first?.kind === "kw" && itemWords.has(first.text)) || (first?.text === "bench" && head.words[1]?.kind === "str") || isUi(head.words) || (!isScript && first?.kind !== "directive");
   return isDeclaration && unit.some((line) => isCode(line) && !line.isContinued && line.indent > 0);
 }
 

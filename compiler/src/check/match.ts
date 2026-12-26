@@ -158,7 +158,7 @@ export abstract class Matches extends Shaders {
     const subject = expr.kind === "marked" ? expr.base : expr;
     const [mark, extra] = expr.kind === "marked" ? expr.markers : [];
     const isMarked = mark && !extra && ["own", "mut", "ref"].includes(mark.name);
-    const hir = this.expr(isMarked ? subject : expr);
+    const hir = this.asResult(this.expr(isMarked ? subject : expr));
     // Like a field or a method, a pattern looks at what lies in a `box` or a `shared`; the library takes them apart itself.
     const place = this.module.isStd ? this.strip(hir) : this.bare(hir);
     const { type } = place;

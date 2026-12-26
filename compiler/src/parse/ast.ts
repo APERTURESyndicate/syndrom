@@ -29,10 +29,15 @@ export type CompareOp = "==" | "!=" | "<" | ">" | "<=" | ">=";
 export type WordOp = "has" | "!has" | "in" | "!in" | "starts" | "ends" | "matches";
 export type BinaryOp = ArithOp | CompareOp | WordOp | "and" | "or";
 
+const compareOps: ReadonlySet<BinaryOp> = new Set(["==", "!=", "<", ">", "<=", ">="]);
+
+export const isCompareOp = (op: BinaryOp): op is CompareOp => compareOps.has(op);
+
 // `source` and `span` say where the characters of the text stand in the file; `span` of an expression is its brace.
 export type StrExprPart = { text: string; source?: string; span?: Span } | { expr: Expr; span?: Span };
 
-export type Arg = { tag?: Ident; value: Expr };
+// `text`: how an argument of `dbg` is written.
+export type Arg = { tag?: Ident; value: Expr; text?: string };
 
 export type Expr = { span: Span } & (
   | { kind: "int"; value: bigint }
@@ -56,15 +61,16 @@ export type Expr = { span: Span } & (
   | { kind: "unary"; op: "-" | "!"; arg: Expr }
   | { kind: "binary"; op: BinaryOp; left: Expr; right: Expr }
   | { kind: "range"; from: Expr; to: Expr }
-  | { kind: "list"; items: Expr[] }
+  // `isPairs`: `["Ann" -> 7, "Bob" -> 5]`, where every key is followed by its value.
+  | { kind: "list"; items: Expr[]; isPairs?: true }
   | { kind: "tuple"; items: Expr[] }
-  | { kind: "lambda"; captures: { name: Ident; marker: Marker }[]; params: Param[]; ret?: RetType; body: Expr | Stmt[] }
+  | { kind: "lambda"; isSafe: boolean; captures: { name: Ident; marker: Marker }[]; params: Param[]; ret?: RetType; body: Expr | Stmt[] }
   // `<x.age >= 18>` after `filter` and `find`.
   | { kind: "angle"; body: Expr }
   // `.pos.x`: a function of one value. The path in it starts at the name "", which nothing else can have.
   | { kind: "member"; body: Expr }
-  // `{price:.2}`, only in a string.
-  | { kind: "fixed"; value: Expr; digits: number }
+  // `{price:.2}` and `{name:>8}`, only in a string.
+  | { kind: "shaped"; value: Expr; shape: Shape }
   | { kind: "pipe"; source: Expr; stages: Expr[] }
   // `match n` on the right side of a line, with its branches below: a branch is one value or a way out.
   | { kind: "match"; subject: Expr; arms: MatchArm[] }
@@ -103,12 +109,19 @@ export type Pattern = { span: Span } & (
 
 export type MatchArm = { pattern: Pattern; guard?: Expr; body: Stmt[]; span: Span };
 
-export type Binding = { name: Ident; marker?: Marker };
+// `for (name, age) in pairs` has `parts`, and `name` is all that stands in the parentheses.
+export type Binding = { name: Ident; marker?: Marker; parts?: Ident[] };
+
+// The parameter of a lambda that is written without its type.
+export const isBareType = (type: TypeExpr): boolean => type.kind === "name" && type.path[0]?.name === "_";
 
 export type SelectArm = { event: Expr; name?: Ident; body: Stmt[]; span: Span };
 
 // The lines under a declaration that are neither `| stage` nor `on_fail`: entries of a list, a map
 // or a structure, or the body of a DSL block. Their meaning depends on the line above.
+// How a value is written in a string: `>8`, `<8`, `03`, `,` and `.2`. `text` is all of it as it stands there.
+export type Shape = { text: string; side?: "left" | "right" | "zeros"; width?: number; isGrouped: boolean; digits?: number };
+
 export type Tail = { block: Line[]; onFail?: OnFail };
 
 export type Stmt = { span: Span } & (
@@ -117,6 +130,7 @@ export type Stmt = { span: Span } & (
   // `a b c`: a declaration of `a` or a call, whichever `a` allows. `init` is absent when nothing follows `a`.
   | ({ kind: "line"; head: Ident; init?: Reading<Expr>; call: Reading<Expr> } & Tail)
   | ({ kind: "expr"; expr: Expr } & Tail)
+  // The target may be a tuple, and then the value is one too or gives one: `a, b = b, a`.
   | { kind: "assign"; target: Expr; op: AssignOp; value: Expr; onFail?: OnFail }
   | { kind: "unpack"; names: Ident[]; value: Expr; onFail?: OnFail }
   // `if :hero team.0`: the branch runs when there is a value, and `name` stands for it.
@@ -126,6 +140,8 @@ export type Stmt = { span: Span } & (
   | { kind: "for"; bindings: Binding[]; iter: Expr; step?: Expr; body: Stmt[] }
   | { kind: "match"; subject: Expr; arms: MatchArm[] }
   | { kind: "ret"; values: Expr[] }
+  // In a function whose result is a `gen<…>`: gives a value out and waits until the next one is asked for.
+  | { kind: "yield"; values: Expr[] }
   | { kind: "fail"; value: Expr }
   | { kind: "recover"; value: Expr }
   | { kind: "assert"; value: Expr; message?: Expr }
@@ -164,7 +180,8 @@ export type UiTag = { name: Ident; value: Expr };
 export type UiEvent = { event: Ident; act?: Expr; body?: Stmt[]; span: Span };
 
 // `route get "/ping" req` or `before req` with a block.
-export type ServerPart = { route?: { method: Ident; path: Expr }; name?: Ident; body: Stmt[]; span: Span };
+// `files` is a line `static "/assets" "public"`, which has no body.
+export type ServerPart = { route?: { method: Ident; path: Expr }; files?: { address: Expr; source: Expr }; name?: Ident; body: Stmt[]; span: Span };
 
 // `arg input(str) "Path"` or `flag out(str) "a.txt" "Where" short "-o" aliases ["--output"]`.
 export type CliItem = {
@@ -238,7 +255,8 @@ export type TraitDecl = {
   name: Ident;
   markers: Marker[];
   generics: GenericParam[];
-  methods: FnHead[];
+  // With a body it is what a type has when its `impl` says nothing else.
+  methods: (FnHead & { body?: Stmt[] })[];
   span: Span;
 };
 
@@ -257,7 +275,8 @@ export type ExternDecl = { kind: "extern"; abi: string; library?: string; fns: F
 export type UseDecl = { kind: "use"; path: string; alias?: Ident; span: Span };
 
 // An isolated test starts in an empty folder of its own.
-export type TestDecl = { kind: "test"; title: string; isIsolated: boolean; params: Param[]; body: Stmt[]; span: Span };
+// `bench "name"` is read like a test and is told apart by `isBench`.
+export type TestDecl = { kind: "test"; title: string; isIsolated: boolean; isBench: boolean; params: Param[]; body: Stmt[]; span: Span };
 
 export type Item = FnDecl | StructDecl | EnumDecl | TraitDecl | ImplDecl | ExternDecl | UseDecl | TestDecl;
 
@@ -271,5 +290,8 @@ export type Program = {
   mainSpan?: Span;
   // Declarations at the top level of a module that is not a script.
   consts: Stmt[];
+  // The first line that only runs, in a file with neither `main` nor `!script`: then `consts` holds every line, and the
+  // main file is a script.
+  loose?: Span;
   inspects: Inspect[];
 };

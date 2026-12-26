@@ -77,6 +77,7 @@ tell:
   call void @syn_put_error(ptr @deep_in, i64 4)
   call void @syn_put_error(ptr %name_text, i64 %name_len)
   call void @syn_put_error(ptr @newline, i64 1)
+;path  call void @syn_path(i1 false)
   call void @syn_exit(i32 101)
   unreachable
 

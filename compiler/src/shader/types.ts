@@ -3,7 +3,9 @@ import { fail } from "../parse/cursor.ts";
 import type { Adt, Fn } from "../sema/defs.ts";
 import { derefType, showType, type Type } from "../sema/types.ts";
 
-// What the types of Syndrom are called in HLSL. `int` keeps 32 bits there: cards have no wider numbers.
+// What the types of Syndrom are called in HLSL, for Direct3D, and in GLSL, for OpenGL. `int` keeps 32 bits there: cards
+// have no wider numbers.
+export type Language = "hlsl" | "glsl";
 
 const vectors: Readonly<Record<string, { name: string; parts: string }>> = {
   vec2: { name: "float2", parts: "xy" },
@@ -25,6 +27,10 @@ export function scalarOf(type: Type): string | undefined {
   if (type.bits === 32) return type.isSigned ? "int" : "uint";
   return type.isSigned ? "int" : undefined;
 }
+
+// The names of HLSL that GLSL calls in another way.
+const inGlsl: Readonly<Record<string, string>> = { float2: "vec2", float3: "vec3", float4: "vec4", int4: "ivec4", uint4: "uvec4" };
+export const wordOf = (word: string, language: Language): string => (language === "glsl" ? (inGlsl[word] ?? word) : word);
 
 function isGpuType(type: Type, name: string): boolean {
   return type.kind === "adt" && type.def.module.path === "std/gpu" && type.def.name === name;
@@ -62,7 +68,10 @@ export function rejectType(type: Type, what: string, span: Span): never {
 export class ShaderTypes {
   private readonly names = new Map<Adt, string>();
   private readonly fns = new Map<Fn, string>();
+  private readonly items = new Set<string>();
   readonly texts: string[] = [];
+
+  constructor(readonly language: Language) {}
 
   fnName(fn: Fn): string {
     const name = this.fns.get(fn) ?? `f${this.fns.size}`;
@@ -74,9 +83,52 @@ export class ShaderTypes {
   nameOf(outer: Type, what: string, span: Span): string {
     const type = derefType(outer);
     const known = scalarOf(type) ?? vectorOf(type)?.name;
-    if (known) return known;
+    if (known) return wordOf(known, this.language);
     const adt = plainStruct(type);
     return adt ? this.structName(adt, what, span) : rejectType(type, what, span);
+  }
+
+  // A value of nothing but zeros.
+  zero(outer: Type, name: string): string {
+    if (this.language === "hlsl") return `(${name})0`;
+    const type = derefType(outer);
+    const zeros = { bool: "false", int: "0", uint: "0u", float: "0.0" }[scalarOf(type) ?? ""];
+    if (zeros) return zeros;
+    if (vectorOf(type)) return `${name}(0.0)`;
+    const fields = plainStruct(type)?.variants[0]?.fields ?? [];
+    return `${name}(${fields.map((field) => this.zero(field.type, this.nameOf(field.type, "", field.span))).join(", ")})`;
+  }
+
+  // A buffer of GLSL would leave holes between the parts of a value, and here there are none: it is a row of numbers, and
+  // these two functions put a value together out of them. Outside of the buffer they find zeros and leave nothing.
+  itemName(type: Type, what: string, span: Span): string {
+    const name = this.nameOf(type, what, span);
+    if (this.language === "hlsl" || this.items.has(name)) return name;
+    this.items.add(name);
+    let count = 0;
+    const load = (part: Type): string => {
+      const word = scalarOf(part);
+      if (word) return { float: "uintBitsToFloat", int: "int", uint: "" }[word as "float"] + `(syn_load(b, i + ${count++}))`;
+      const own = this.nameOf(part, what, span);
+      const vector = vectorOf(part);
+      if (vector) return `${own}(${[...vector.parts].map(() => `uintBitsToFloat(syn_load(b, i + ${count++}))`).join(", ")})`;
+      return `${own}(${(plainStruct(part)?.variants[0]?.fields ?? []).map((field) => load(field.type)).join(", ")})`;
+    };
+    const made = load(type);
+    const size = count;
+    count = 0;
+    const store = (part: Type, from: string): string[] => {
+      const word = scalarOf(part);
+      if (word) return [`syn_store(b, i + ${count++}, ${word === "float" ? "floatBitsToUint" : "uint"}(${from}));`];
+      const vector = vectorOf(part);
+      if (vector) return [...vector.parts].map((letter) => `syn_store(b, i + ${count++}, floatBitsToUint(${from}.${letter}));`);
+      return (plainStruct(part)?.variants[0]?.fields ?? []).flatMap((field, at) => store(field.type, `${from}.m${at}`));
+    };
+    this.texts.push(
+      `${name} syn_get_${name}(int b, int at) { int i = syn_place(b, at, ${size}); if (i < 0) return ${this.zero(type, name)}; return ${made}; }`,
+      `void syn_set_${name}(int b, int at, ${name} v) { int i = syn_place(b, at, ${size}); if (i < 0) return; ${store(type, "v").join(" ")} }`,
+    );
+    return name;
   }
 
   private structName(adt: Adt, what: string, span: Span): string {
@@ -103,6 +155,9 @@ export function leavesOf(outer: Type, path: number[] = []): Leaf[] {
   if (!adt) return [{ type, path }];
   return (adt.variants[0]?.fields ?? []).flatMap((field, at) => leavesOf(field.type, [...path, at]));
 }
+
+// How many numbers of four bytes a value takes in a buffer.
+export const wordsOf = (type: Type): number => leavesOf(type).reduce((sum, leaf) => sum + (vectorOf(leaf.type)?.parts.length ?? 1), 0);
 
 // Whether a buffer keeps such values just as the card reads them: parts of four bytes in the order of the source.
 export function expectItem(type: Type, span: Span): void {

@@ -1,3 +1,4 @@
+import { utf8Size } from "../bytes.ts";
 import type { Span } from "../diag.ts";
 import { fail } from "../parse/cursor.ts";
 
@@ -108,8 +109,6 @@ export function encode(value: number, width: number): string {
   return Array.from({ length: width }, (_, at) => String.fromCharCode(48 + (Math.floor(value / 64 ** (width - 1 - at)) & 63))).join("");
 }
 
-export const sizeOf = (text: string): number => Buffer.byteLength(text);
-
 // Turns a translation into the text that `_i18n_write` of std/i18n carries out; `params` are in the order of the message.
 export function pack(pieces: Piece[], params: string[]): string {
   const numberOf = (name: string): string => encode(params.indexOf(name), 1);
@@ -122,7 +121,7 @@ export function pack(pieces: Piece[], params: string[]): string {
       case "choice": {
         const branches = piece.branches.map(({ key, body }) => {
           const inner = pack(body, params);
-          return `${encode(sizeOf(key), 1)}${key}${encode(sizeOf(inner), 4)}${inner}`;
+          return `${encode(utf8Size(key), 1)}${key}${encode(utf8Size(inner), 4)}${inner}`;
         });
         const mode = { plural: "c", ordinal: "o", select: "s" }[piece.mode];
         return `\u{2}${numberOf(piece.name)}${mode}${encode(branches.length, 1)}${branches.join("")}`;

@@ -1,0 +1,86 @@
+name: published
+
+# When a release is out: the image for Docker is made from its archive, and the action from action.yml is tried on it.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The tag of a release that is out, such as v3.0.0
+        required: true
+
+permissions: {}
+
+env:
+  TAG: ${{ inputs.tag || github.event.release.tag_name }}
+
+jobs:
+  action:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./
+        id: syndrom
+        with:
+          version: ${{ env.TAG }}
+      - name: A new project passes its test
+        env:
+          VERSION: ${{ steps.syndrom.outputs.version }}
+        run: |
+          test "v$VERSION" = "$TAG"
+          cd "$RUNNER_TEMP" && synd new hello && cd hello
+          synd test
+          synd run
+
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      IMAGE: ghcr.io/aperturesyndicate/syndrom
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The archive of a release that is out
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh release view "$TAG" --json isDraft -q .isDraft)" = false
+          name="syndrom-${TAG#v}-linux-x64.tar.gz"
+          gh release download "$TAG" --pattern "$name"
+          digest=$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq ".assets[] | select(.name == \"$name\") | .digest")
+          test "$digest" = "sha256:$(sha256sum "$name" | cut -d ' ' -f 1)"
+          mkdir syndrom && tar -xzf "$name" -C syndrom --strip-components 1
+      - run: docker build --label "org.opencontainers.image.source=https://github.com/$GH_REPO" --label "org.opencontainers.image.version=${TAG#v}" --label org.opencontainers.image.licenses=MIT -t "$IMAGE:${TAG#v}" .
+      - name: A program is built and run in it
+        run: |
+          mkdir try && printf 'main\n\tprint "hello"\n' > try/hello.synd
+          test "$(docker run --rm -v "$PWD/try:/src" "$IMAGE:${TAG#v}" synd run hello.synd)" = hello
+      # An older version that is tried once more must not become the newest one.
+      - name: Out with the names 3.0.0, 3.0, 3 and latest
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          version=${TAG#v}
+          docker push "$IMAGE:$version"
+          test "$(gh release view --json tagName -q .tagName)" = "$TAG" || exit 0
+          for name in "${version%.*}" "${version%%.*}" latest; do
+            docker tag "$IMAGE:$version" "$IMAGE:$name"
+            docker push "$IMAGE:$name"
+          done

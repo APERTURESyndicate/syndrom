@@ -4,9 +4,9 @@ import type { Fn } from "../sema/defs.ts";
 import type { Body, Hir, HirOf, Label, Local } from "../sema/hir.ts";
 import { derefType, unitType, type Type } from "../sema/types.ts";
 import { builtinOf, fillIn, whyNotCalled } from "./builtins.ts";
-import { isBuffer, isResource, isTexture, itemOf, rejectType, scalarOf, vectorOf, type ShaderTypes } from "./types.ts";
+import { isBuffer, isResource, isTexture, itemOf, rejectType, scalarOf, vectorOf, wordsOf, type ShaderTypes } from "./types.ts";
 
-// One `fn:shader` after type checking, written as a function of HLSL. Whatever is not known here is refused.
+// One `fn:shader` after type checking, written as a function of HLSL or GLSL. Whatever is not known here is refused.
 
 const notInShader: Partial<Record<Hir["kind"], string>> = {
   str: "strings",
@@ -27,7 +27,7 @@ function refuse(hir: Hir): never {
   fail("E6001", hir.span, `a shader has no ${notInShader[hir.kind] ?? "such an operation"}`);
 }
 
-// A place that `break` of HLSL leaves. `gone` are the labels further out that somebody inside jumps to.
+// A place that `break` of a shader leaves. `gone` are the labels further out that somebody inside jumps to.
 type Nest = { label: Label | undefined; gone: Set<Label> };
 
 const int32 = { min: -(2n ** 31n), max: 2n ** 31n - 1n };
@@ -38,13 +38,16 @@ export class FnWriter {
   private readonly flags = new Map<Label, string>();
   private readonly names = new Map<Local, string>();
   private count = 0;
+  private readonly isGlsl: boolean;
   // Other shaders that this one calls.
   readonly calls = new Map<Fn, Span>();
 
   constructor(
     private readonly types: ShaderTypes,
     private readonly fn: Fn,
-  ) {}
+  ) {
+    this.isGlsl = types.language === "glsl";
+  }
 
   write({ params, value }: Body): string {
     const { fn, types } = this;
@@ -52,14 +55,18 @@ export class FnWriter {
     const list = params.map((local, at) => {
       const what = `the parameter \`${local.name}\``;
       const isMut = fn.params[at]?.passing === "mut";
-      if (isTexture(local.type)) return `Texture2D ${nameOf(local)}, bool ${nameOf(local)}_smooth`;
-      if (isBuffer(local.type)) return `${isMut ? "RW" : ""}StructuredBuffer<${types.nameOf(itemOf(local.type), what, local.span)}> ${nameOf(local)}`;
+      if (isTexture(local.type)) return this.isGlsl ? `sampler2D ${nameOf(local)}` : `Texture2D ${nameOf(local)}, bool ${nameOf(local)}_smooth`;
+      if (isBuffer(local.type)) {
+        const item = types.nameOf(itemOf(local.type), what, local.span);
+        // A function of GLSL takes no buffers: it is told the number of one.
+        return this.isGlsl ? `int ${nameOf(local)}` : `${isMut ? "RW" : ""}StructuredBuffer<${item}> ${nameOf(local)}`;
+      }
       return `${isMut ? "inout " : ""}${types.nameOf(local.type, what, local.span)} ${nameOf(local)}`;
     });
     const ret = fn.ret === unitType ? "void" : types.nameOf(fn.ret, "the result", fn.span);
     this.stmt(value);
     // The compiler of the card does not see that a loop always returns.
-    if (fn.ret !== unitType && !this.lines.at(-1)?.startsWith("return ")) this.lines.push(`return (${ret})0;`);
+    if (fn.ret !== unitType && !this.lines.at(-1)?.startsWith("return ")) this.lines.push(`return ${types.zero(fn.ret, ret)};`);
     return [`${ret} ${types.fnName(fn)}(${list.join(", ")})`, "{", ...this.lines, "}"].join("\n");
   }
 
@@ -108,10 +115,10 @@ export class FnWriter {
     // What is wrong with the value says more than its type.
     const value = init && this.value(init);
     const type = this.types.nameOf(local.type, `\`${local.name}\``, local.span);
-    this.lines.push(`${type} ${this.nameOf(local)} = ${value ?? `(${type})0`};`);
+    this.lines.push(`${type} ${this.nameOf(local)} = ${value ?? this.types.zero(local.type, type)};`);
   }
 
-  // HLSL has no `goto`: a jump further out sets a flag and leaves one place after another.
+  // A shader has no `goto`: a jump further out sets a flag and leaves one place after another.
   private nest(body: Hir, label: Label | undefined): void {
     if (label && label.type !== unitType) fail("E6001", body.span, "a shader has no `recover` or `on_fail`: nothing fails there");
     const isLoop = body.kind === "loop";
@@ -173,6 +180,8 @@ export class FnWriter {
       case "compare": {
         if (!scalarOf(derefType(hir.left.type))) fail("E6001", hir.span, "only numbers are compared in a shader: compare vectors part by part");
         const [left, right] = this.all([hir.left, hir.right]);
+        // There `%` knows no floats and promises nothing about numbers below zero.
+        if (this.isGlsl && hir.op === "%" && !isUnsigned(derefType(hir.left.type))) return `syn_mod(${left}, ${right})`;
         return `(${left} ${hir.op} ${right})`;
       }
       case "both":
@@ -243,19 +252,20 @@ export class FnWriter {
 
   private convert({ arg, type, span }: HirOf<"convert">): string {
     const value = this.value(arg);
-    if (type.kind === "float") return arg.type.kind === "float" ? value : `((float)${value})`;
-    if (type.kind !== "int" || type.bits < 32) rejectType(type, "a conversion", span);
-    return type.isSigned ? `((int)${value})` : `((uint)${value})`;
+    if (type.kind === "float" && arg.type.kind === "float") return value;
+    if (type.kind !== "float" && (type.kind !== "int" || type.bits < 32)) rejectType(type, "a conversion", span);
+    const word = type.kind === "float" ? "float" : type.isSigned ? "int" : "uint";
+    return this.isGlsl ? `${word}(${value})` : `((${word})${value})`;
   }
 
   private call({ fn, args, span }: HirOf<"call">): string {
-    const shape = builtinOf(fn);
+    const shape = builtinOf(fn, this.types.language);
     if (shape) return fillIn(shape, this.all(args));
     if (fn.module.path === "std/gpu" && fn.owner) return this.ofResource(fn, args, span);
     if (!fn.markers.has("shader")) fail("E6001", span, whyNotCalled(fn));
     if (fn.markers.has("compute")) fail("E6001", span, `\`${fn.name}\` is \`:shader:compute\`: \`gpu.dispatch\` runs it, not another shader`);
     if (!this.calls.has(fn)) this.calls.set(fn, span);
-    const given = this.all(args).map((value, at) => (args[at] && isTexture(args[at].type) ? `${value}, ${value}_smooth` : value));
+    const given = this.all(args).map((value, at) => (!this.isGlsl && args[at] && isTexture(args[at].type) ? `${value}, ${value}_smooth` : value));
     const text = `${this.types.fnName(fn)}(${given.join(", ")})`;
     if (fn.ret === unitType || !fn.params.some((param) => param.passing === "mut")) return text;
     // It changes something, so what stands after it has to see that.
@@ -266,6 +276,7 @@ export class FnWriter {
   private ofResource(fn: Fn, args: Hir[], span: Span): string {
     const { name } = fn;
     const [resource = "", ...rest] = this.all(args);
+    if (this.isGlsl) return this.inGlsl(fn, args[0], resource, rest, span);
     if (name === "sample") return `syn_sample(${resource}, ${resource}_smooth, ${rest[0]})`;
     if (name === "get") return `${resource}[${rest[0]}]`;
     if (name === "set") return `${resource}[${rest[0]}] = ${rest[1]}`;
@@ -273,6 +284,16 @@ export class FnWriter {
     const [first, second] = [this.fresh("wide"), this.fresh("high")];
     this.lines.push(`uint ${first}, ${second};`, `${resource}.GetDimensions(${first}, ${second});`);
     return name === "len" ? `((int)${first})` : `float2(${first}, ${second})`;
+  }
+
+  private inGlsl(fn: Fn, of: Hir | undefined, resource: string, rest: string[], span: Span): string {
+    const { name } = fn;
+    if (name === "sample") return `syn_sample(${resource}, ${rest[0]})`;
+    if (name === "size") return `vec2(textureSize(${resource}, 0))`;
+    if (!of || (name !== "get" && name !== "set" && name !== "len")) fail("E6001", span, whyNotCalled(fn));
+    const item = itemOf(of.type);
+    if (name === "len") return `(syn_len(${resource}) / ${wordsOf(item)})`;
+    return `syn_${name}_${this.types.itemName(item, "the value", span)}(${[resource, ...rest].join(", ")})`;
   }
 
   // Values that stand side by side: when one of them needs lines of its own, those before it are computed first.
@@ -309,7 +330,7 @@ export class FnWriter {
     return `${name}${this.count++}`;
   }
 
-  // Letters of other alphabets do not go into HLSL, so a name is a number.
+  // Letters of other alphabets do not go into a shader, so a name is a number.
   private nameOf(local: Local): string {
     const name = this.names.get(local) ?? `v${this.names.size}`;
     this.names.set(local, name);
@@ -317,8 +338,10 @@ export class FnWriter {
   }
 }
 
+const isUnsigned = (type: Type): boolean => type.kind === "int" && !type.isSigned;
+
 function intText({ value, type, span }: HirOf<"int">): string {
-  if (type.kind === "int" && !type.isSigned) return `${value}u`;
+  if (isUnsigned(type)) return `${value}u`;
   if (value < int32.min || value > int32.max) fail("E6001", span, `number \`${value}\` does not fit in 32 bits, and a shader has no wider integers`);
   // There is no literal for the least number: a minus stands in front of a positive one.
   return value === int32.min ? "(-2147483647 - 1)" : `(${value})`;

@@ -12,6 +12,9 @@ mkdir -p "$home/conformance" && cp -r "$root/conformance/run" "$home/conformance
 ln -s "$home/synd" "$home/bin/synd"
 export PATH="$home/bin:$PATH" TMPDIR="$home/tmp" SYND_HOME="$home/own"
 unset SYNDROM_HOME SYNDROM_LLVM
+# The processor draws, and nobody hears the sound.
+printf 'pcm.!default { type null }\n' > "$home/asound.conf"
+export SYNDROM_GPU=warp LP_NUM_THREADS=1 ALSA_CONFIG_PATH="$home/asound.conf"
 
 # ---- Programs: the code for two systems, and what they do when they are built here ----
 

@@ -1,4 +1,5 @@
 // The memory of the machine that computes at build time. An address is a plain number; 0 is no address.
+import type { StaticData } from "./static.ts";
 
 const stackStart = 16;
 const heapStart = 8 << 20;
@@ -17,6 +18,7 @@ export class Memory {
   readonly stackStart = stackStart;
   readonly stackEnd = heapStart;
   private top = heapStart;
+
   private readonly free = new Map<number, number[]>();
   private readonly texts = new Map<string, number>();
   private readonly textRanges: { from: number; to: number }[] = [];
@@ -56,6 +58,30 @@ export class Memory {
 
   copy(to: number, from: number, size: number): void {
     if (size > 0) this.bytes.copyWithin(to, from, from + size);
+  }
+
+  // 0 when the bytes are equal, otherwise the sign of the first difference.
+  compare(a: number, b: number, size: number): bigint {
+    const { bytes } = this;
+    for (let at = 0; at < size; at++) {
+      const [x = 0, y = 0] = [bytes[a + at], bytes[b + at]];
+      if (x !== y) return x < y ? -1n : 1n;
+    }
+    return 0n;
+  }
+
+  private readonly placed = new WeakMap<StaticData, number>();
+
+  // Data that does not come from this memory, such as a file that `embed_file` has taken: it is copied here once.
+  static(data: StaticData): number {
+    if (data.at >= 0) return data.at;
+    const known = this.placed.get(data);
+    if (known !== undefined) return known;
+    const at = this.alloc(data.bytes.length, data.align);
+    this.bytes.set(data.bytes, at);
+    for (const link of data.links) this.setPointer(at + link.at, this.static(link.to));
+    this.placed.set(data, at);
+    return at;
   }
 
   pointer(at: number): number {

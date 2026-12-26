@@ -9,6 +9,7 @@ use sema/defs as d
 use sema/notes
 use sema/program as p
 use sema/reader
+use sema/sizes
 use sema/types as t
 
 fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
@@ -53,6 +54,10 @@ fn other_name name(str) -> option<str>
 		"dict" -> ret some "map"
 		"usize" -> ret some "int"
 		"char" -> ret some "str"
+		"generator" -> ret some "gen"
+		"Generator" -> ret some "gen"
+		"iterator" -> ret some "gen"
+		"Iterator" -> ret some "gen"
 		_ -> ret none
 
 // Raw memory: in a module without `!unsafe` these words belong to the program.
@@ -113,7 +118,8 @@ fn:pub member defs(d.Defs) module(int) name(ast.Ident) from(int) -> result<int, 
 					ret err (wrong "E2001" name.span "`{name.name}` is private to the module {one.path}: open it with the `:pub` marker")
 				ret ok id
 		none -> pass
-	if (closest.is_added_by one.path name.name) or (one.path == "std/math" and (habits.is_of_number name.name))
+	isOfCore (one.path == "std/math" and (habits.is_of_number name.name)) or (one.path == "std/text" and (habits.is_of_text name.name))
+	if (closest.is_added_by one.path name.name) or isOfCore
 		ret err (wrong "E2001" name.span "`{name.name}` is a method and goes after the value: `x.{name.name}`")
 	names(list<str>) []
 	for known, _ in one.scope
@@ -237,6 +243,7 @@ fn named_type<R:reader.Reader> r(R):mut defs(d.Defs) it(ast.TypeExpr) path(list<
 		match scope.params.(last)
 			some param
 				r.meet (table.at path 0).span (notes.What.TypeParam param)
+				r.link:pass defs sizes.TYPE_PLACE (t.Type.Param param) "" it.span
 				ret ok (t.Type.Param param)
 			none -> pass
 		if (is_built last)
@@ -253,12 +260,14 @@ fn named_type<R:reader.Reader> r(R):mut defs(d.Defs) it(ast.TypeExpr) path(list<
 					if !isShort
 						expect_args:pass it.span last args.len decl.params.len
 					types args_of:pass r:mut defs args scope
+					link_all:pass r:mut defs decl.params types name args
 					if isShort
 						types add (d.lang_type defs "error" [])
 					ret ok (d.adt_type decl types:own)
 				d.DefKind.Alias type params
 					expect_args:pass it.span last args.len params.len
 					given args_of:pass r:mut defs args scope
+					link_all:pass r:mut defs params given name args
 					ret ok (t.substitute type (t.subst_of params given))
 				d.DefKind.Trait _
 					ret err (wrong "E2101" it.span "`{name}` is a contract, not a type: write `dyn<{name}>` or a parameter `<T:{name}>`")
@@ -320,13 +329,29 @@ fn args_of<R:reader.Reader> r(R):mut defs(d.Defs) args(list<ast.TypeArg>) scope(
 		types add (type_arg:pass r:mut defs arg scope)
 	ret ok types
 
+fn link_all<R:reader.Reader> r(R):mut defs(d.Defs) params(list<int>) types(list<t.Type>) owner(str) args(list<ast.TypeArg>) -> result<unit, diag.Wrong>
+	for at, type:ref in types
+		r.link:pass defs (table.at params at) type owner (span_of (table.at args at))
+	ret ok
+
+fn span_of arg(ast.TypeArg) -> diag.Span
+	match arg
+		ast.TypeArg.Value _ span -> ret span
+		ast.TypeArg.Type type -> ret type.span
+
+// `N` alone may be a type and may be a number: whoever asks knows what it has to be.
 fn:pub type_arg<R:reader.Reader> r(R):mut defs(d.Defs) arg(ast.TypeArg) scope(p.TypeScope) -> result<t.Type, diag.Wrong>
 	match arg
 		ast.TypeArg.Value value _ -> ret ok (t.Type.Count (value.to_int or 9223372036854775807))
 		ast.TypeArg.Type type
 			match type.kind
 				ast.TypeKind.Name path args
-					if args.len == 0 and !(scope.params has (path_text path))
+					if args.len == 0
+						match scope.params.(path_text path)
+							some param
+								r.meet type.span (notes.What.TypeParam param)
+								ret ok (t.Type.Param param)
+							none -> pass
 						match (path_def:pass r:mut defs path scope.module)
 							some id
 								match (d.def_at defs id).kind
@@ -344,8 +369,11 @@ fn:pub trait_ref<R:reader.Reader> r(R):mut defs(d.Defs) it(ast.TypeExpr) scope(p
 					match (d.def_at defs id).kind
 						d.DefKind.Trait found
 							name (table.at path (path.len - 1)).name clone
-							expect_count:pass it.span "a contract" name args.len (d.trait_at defs found).params.len
-							ret ok (t.TraitRef found (args_of:pass r:mut defs args scope))
+							params(ref list<int>) (d.trait_at defs found).params
+							expect_count:pass it.span "a contract" name args.len params.len
+							types args_of:pass r:mut defs args scope
+							link_all:pass r:mut defs params types (source it) args
+							ret ok (t.TraitRef found types:own)
 						_ -> pass
 				none -> pass
 		_ -> pass
@@ -367,6 +395,10 @@ fn built_type<R:reader.Reader> r(R):mut defs(d.Defs) name(str) it(ast.TypeExpr) 
 			none -> pass
 		ret err (wrong "E2101" it.span "`dyn<…>` expects a contract")
 	types args_of:pass r:mut defs args scope
+	for at, type:ref in types
+		isSize name == "array" and at == 1
+		if !isSize or (t.is_param type)
+			r.link:pass defs (sizes.SIZE_PLACE if isSize else sizes.TYPE_PLACE) type "" (span_of (table.at args at))
 	if name == "tuple"
 		ret ok (t.tuple_of types:own)
 	if name == "func"

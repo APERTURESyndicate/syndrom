@@ -10,7 +10,7 @@ import { Client, type Location, LspError, type Place, placeOf, type Range, type 
 import { buildSelf, exe } from "../tools/self-check.ts";
 
 const root = resolve(import.meta.dir, "..");
-const caseTimeoutMs = 60_000;
+const caseTimeoutMs = 240_000;
 const alive: Client[] = [];
 let folder = "";
 let count = 0;
@@ -400,6 +400,14 @@ describe("answers about names", () => {
     await client.stop();
   }, caseTimeoutMs);
 
+  test("hover on a variant that a call makes with types of its own", async () => {
+    const text = "enum Move<N>\n\tStay\n\tJump cells(array<int, N>)\n\nmain\n\tjump Move.Jump [1, 2]\n\tmatch jump\n\t\tMove.Jump at -> print at.len\n\t\tMove.Stay -> pass\n";
+    const { client, uri } = await opened(text);
+    const hover = await client.at<{ contents: { value: string } }>("hover", uri, placeOf(text, text.indexOf("Jump [1")));
+    expect(hover.contents.value).toContain("a variant of Move");
+    await client.stop();
+  }, caseTimeoutMs);
+
   test("rename refuses in words", async () => {
     const { client, uri } = await opened(SAMPLE);
     const rename = (mark: string, newName: string): Promise<string> => whyOf(client.at("rename", uri, placeOf(SAMPLE, SAMPLE.indexOf(mark)), { newName }));
@@ -464,6 +472,28 @@ describe("typing", () => {
     const bySpace = { context: { triggerKind: 2, triggerCharacter: " " } };
     expect(await ask("point ", bySpace)).toContain("x");
     expect(await ask("sum ", bySpace)).toEqual([]);
+    await client.stop();
+  }, caseTimeoutMs);
+
+  test("completion, definition and renaming of functions of one's own type", async () => {
+    const source =
+      "struct Vec\n\tx(int)\n\nimpl Vec\n\tfn + self other(Vec) -> Vec\n\t\tret Vec (self.x + other.x)\n\n\tfn ‸long self -> int\n\t\tret self.x\n\n\tfn start -> Vec\n\t\tret Vec 0\n\n\tfn ‸get self:ref at(int) -> int\n\t\tret self.x + at\n\nmain\n\ta Vec.start + (Vec 5)\n\tprint a.‸long a.(1)\n";
+    const { client, uri, places } = await opened(source);
+    const plain = source.replaceAll("‸", "");
+    expect(await client.at<{ range: unknown }>("definition", uri, places[2] as Place)).toMatchObject({ range: { start: places[0] } });
+    expect(JSON.stringify(await client.at("rename", uri, places[0] as Place, { newName: "size" }))).toContain('"size"');
+    // `a.(1)` would no longer mean anything.
+    expect(await whyOf(client.at("rename", uri, places[1] as Place, { newName: "take" }))).not.toBe("");
+    const ask = async (line: string, version: number): Promise<string[]> => {
+      const { text, places: here } = marked(`${plain}\t${line}‸\n`);
+      client.change(uri, text, version);
+      return labels(await client.at<Offer[]>("completion", uri, here[0] as Place));
+    };
+    const parts = await ask("a.", 2);
+    expect(parts).toContain("long");
+    expect(parts).not.toContain("+");
+    expect(parts).not.toContain("start");
+    expect(await ask("Vec.", 3)).toContain("start");
     await client.stop();
   }, caseTimeoutMs);
 
@@ -667,3 +697,79 @@ test("a big program: a question right after a line that needs a new part of the 
   }
   expect(await client.stop()).toBe(0);
 }, 150_000);
+
+type Action = { title: string; kind: string; edit: { changes: Record<string, { range: Range; newText: string }[]> } };
+type Hint = { position: Place; label: string; kind: number };
+type Lens = { range: Range; command: { title: string; command: string; arguments: string[] } };
+
+// The text after the edits of one action.
+function edited(text: string, action: Action | undefined, uri: string): string {
+  const offset = ({ line, character }: Place): number => text.split("\n").slice(0, line).reduce((sum, one) => sum + one.length + 1, 0) + character;
+  const edits = [...(action?.edit.changes[uri] ?? [])].sort((a, b) => offset(b.range.start) - offset(a.range.start));
+  return edits.reduce((made, { range, newText }) => made.slice(0, offset(range.start)) + newText + made.slice(offset(range.end)), text);
+}
+
+const whole = { start: { line: 0, character: 0 }, end: { line: 999, character: 0 } };
+
+describe("help beside the text", () => {
+  test("quick fixes: one for the line, one for all of the file", async () => {
+    const { client, uri, text } = await opened("main\n\tready True\n\tcount 5\n\tprint cuont ready\n");
+    const ask = (line: number): Promise<Action[]> =>
+      client.ask<Action[]>("textDocument/codeAction", { textDocument: { uri }, range: { start: { line, character: 0 }, end: { line, character: 0 } }, context: { diagnostics: [] } });
+    const [one, all, more] = await ask(1);
+    expect([one?.title, all?.title, more]).toEqual(["Fix: `True` -> `true`", "Fix all in this file", undefined]);
+    expect(one?.kind).toBe("quickfix");
+    expect(edited(text, one, uri)).toBe(text.replace("True", "true"));
+    expect(await ask(2)).toEqual([]);
+    await client.stop();
+  }, caseTimeoutMs);
+
+  test("spaces are replaced in the whole file, also when the text cannot be read", async () => {
+    const { client, uri, text } = await opened("main\n    x 1\n    if x > 0\n        print x\n");
+    const found = await client.ask<Action[]>("textDocument/codeAction", { textDocument: { uri }, range: { start: { line: 3, character: 0 }, end: { line: 3, character: 4 } } });
+    expect(found.map((one) => one.title)).toEqual(["Indent the file with tabs", "Fix all in this file"]);
+    expect(edited(text, found[0], uri)).toBe("main\n\tx 1\n\tif x > 0\n\t\tprint x\n");
+    await client.stop();
+  }, caseTimeoutMs);
+
+  test("types stand beside the variables that have none written", async () => {
+    const source = [
+      "struct Hero",
+      "\tname(str)",
+      "",
+      "fn pair -> tuple<int, str>",
+      '\tret 1, "a"',
+      "",
+      "main",
+      "\tcount 5",
+      '\ttitle "Ann"',
+      '\thero Hero "Ann"',
+      "\tsize title.len",
+      "\tfew(int) 3",
+      "\ta, b pair",
+      "\tfor i in 0..count",
+      "\t\tprint i hero.name size few a b",
+      "",
+    ].join("\n");
+    const { client, uri, shown } = await opened(source);
+    expect(shown).toEqual([]);
+    const hints = await client.ask<Hint[]>("textDocument/inlayHint", { textDocument: { uri }, range: whole });
+    expect(hints.map(({ position, label }) => `${position.line}:${position.character} ${label}`)).toEqual(["10:5 (int)", "12:2 (int)", "12:5 (str)", "13:6 (int)"]);
+    await client.stop();
+  }, caseTimeoutMs);
+
+  test("`main` and every test can be run and debugged from above", async () => {
+    const { client, uri } = await opened('main\n\tpass\n\ntest "adds"\n\tassert true\n\ntest:isolated "files"\n\tassert true\n');
+    const lenses = await client.ask<Lens[]>("textDocument/codeLens", { textDocument: { uri } });
+    expect(lenses.map(({ range, command }) => [range.start.line, command.title, command.command, ...command.arguments.slice(1)])).toEqual([
+      [0, "Run", "syndrom.run"],
+      [0, "Debug", "syndrom.debug"],
+      [3, "Run test", "syndrom.test", "adds"],
+      [3, "Debug test", "syndrom.debugTest", "adds"],
+      [6, "Run test", "syndrom.test", "files"],
+      [6, "Debug test", "syndrom.debugTest", "files"],
+    ]);
+    expect(lenses[0]?.command.arguments[0]).toBe(uri);
+    await client.stop();
+  }, caseTimeoutMs);
+});

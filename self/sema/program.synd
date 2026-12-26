@@ -2,13 +2,16 @@
 // middle form, the machine for build time and the writer of the code, always as `s`.
 use diag
 use table
+use wide
 use interp/machine
 use locales/catalog
 use parse/ast
 use sema/defs as d
 use sema/hir
+use sema/loaded
 use sema/notes
 use sema/reader
+use sema/sizes
 use sema/solve
 use sema/types as t
 use sir/sir as mid
@@ -36,6 +39,11 @@ struct:pub:json StaticData
 struct:pub:json:copy Link
 	at(int):pub
 	to(int):pub
+
+// A line that `synd test --coverage` counts: the file by its number.
+struct:pub CoverPlace
+	file(int):pub
+	line(int):pub
 
 struct:pub:json ProfilePlace
 	name(str):pub
@@ -95,13 +103,21 @@ struct:pub Owner
 	isMain(bool):pub
 	// A test: an error that goes up from it makes it fail.
 	isTest(bool):pub
+	// A `bench`: what its last expression gives has to be made.
+	isBench(bool):pub
+	// Its lines are not those that `synd test --coverage` counts: a test, a `bench`, a shader.
+	isUncounted(bool):pub
 	// One value and no lines, `<.age or 0>`, a default, a constant: there is nothing to leave.
 	isValue(bool):pub
+	// A lambda with lines under it and nobody to tell what it gives: its first `ret` does.
+	isOpen(bool):pub
 	// A handler of `server`: what stands after `ret` becomes an answer.
 	answers(Answers):pub
 	// A handler in `ui`: `ret` leaves this and not the function around it.
 	end(option<int>):pub
 	limit(option<shared<t.Limit>>):pub
+	// A function that gives values out with `yield`: their type.
+	yields(option<t.Type>):pub none
 
 // Where a type is read: its module, the type parameters in force and what `Self` means.
 struct:pub TypeScope
@@ -118,6 +134,50 @@ struct:pub:copy Children
 struct:pub LoopPart
 	name(str):pub
 	frame(int):pub
+
+// What check/bounds knows of the numbers and the lists of a function.
+enum:pub:copy FactKind
+	// index + size < the length
+	Below
+	// the length >= size
+	Long
+	// index == size
+	Is
+	// index >= size
+	Low
+	// `for index, item in list`
+	Walk
+	// index <= size
+	High
+
+// `list` is a variable with the numbers of the fields that lead to the list, "12.0", or empty; `index` is a variable
+// or -1. `from` are the facts that this one was made of.
+struct:pub Fact
+	kind(FactKind):pub
+	list(str):pub
+	index(int):pub
+	size(wide.Wide):pub
+	from(list<int>):pub
+
+// A write that has relied on these facts.
+struct:pub Use
+	facts(list<int>):pub
+	span(diag.Span):pub
+	name(str):pub
+
+// The body of a loop: the number of the first fact learned in it, those that it has lost, and the writes in it.
+struct:pub Turn
+	start(int):pub
+	dead(list<int>):pub
+	uses(list<Use>):pub
+
+struct:pub Bounds
+	all(list<Fact>):pub
+	// The numbers of those that hold, in their order.
+	live(list<int>):pub
+	turns(list<Turn>):pub
+	// Changes now leave the length of a list as it is, or make the list longer.
+	isCalm(bool):pub
 
 // The state of checking one body: of a function, a test, `main` or a constant.
 struct:pub Cx
@@ -156,8 +216,11 @@ struct:pub Cx
 	loopPart(option<LoopPart>):pub
 	// Inside the text of a message for the log.
 	isMessage(bool):pub
-	// The left side of an assignment is being read.
-	isWriting(bool):pub
+	// What stands on the left of `=`, while it is being read.
+	written(option<shared<ast.Expr>>):pub
+	bounds(Bounds):pub
+	// For every scope the first fact that is learned in it.
+	marks(list<int>):pub
 	// Within `f x or y`, where the `or` is that of the call and not of its argument.
 	isBeforeOr(bool):pub
 	// In a component: how many elements of a kind, or components of a name, the parent has already.
@@ -220,6 +283,16 @@ struct:pub Program
 	cx(Cx):pub
 	late(shared<Late>):pub
 	notes(notes.Notes):pub
+	sizes(sizes.Sizes):pub
+	// The lines that have a probe, and the number of each by its file and line.
+	coverPlaces(list<CoverPlace>):pub
+	coverNumbers(map<str, int>):pub
+	// What `embed_…` has taken, files and folders: whoever watches the program watches them too.
+	embedded(list<str>):pub []
+	// These are as in `loaded.Loaded`.
+	isWasm(bool):pub false
+	lib(option<loaded.LibraryName>):pub none
+	isGlsl(bool):pub false
 
 // What the lower parts of the compiler ask of the upper ones: a module cannot name one that uses it.
 struct:pub Late
@@ -267,6 +340,9 @@ impl reader.Reader for Program
 	fn meet self:mut span(diag.Span) what(notes.What):own
 		notes.add self.notes:mut span what:own
 
+	fn link self:mut defs(d.Defs) param(int) arg(t.Type) owner(str) span(diag.Span) -> result<unit, diag.Wrong>
+		ret sizes.link self.sizes:mut defs param arg owner span
+
 	fn const_of self:mut _defs(d.Defs) id(int) -> result<option<t.Scalar>, diag.Wrong>
 		value const_value:pass self:mut id
 		match value.kind
@@ -291,6 +367,10 @@ fn:pub sir_of s(Program):mut fn_id(int) -> result<shared<mid.SirFn>, diag.Wrong>
 
 // Computes an expression of the given module while the program is being built.
 fn:pub evaluate s(Program):mut it(hir.Hir) module(int) -> result<hir.Hir, diag.Wrong>
+	defs s.defs clone
+	// The machine cannot count with a type; the mistake itself is told at the end of the check.
+	if (sizes.wrong s.sizes:mut defs).len > 0
+		ret err (diag.quiet it.span)
 	late s.late clone
 	ret late.evaluate s:mut it module
 
@@ -322,14 +402,14 @@ fn:pub no_scope module(int) -> TypeScope
 	ret TypeScope module params none
 
 fn:pub plain_owner name(str) -> Owner
-	ret Owner (name clone) t.Type.Unit t.Type.Unit false false false false Answers.None none none
+	ret Owner (name clone) t.Type.Unit t.Type.Unit false false false false false false false Answers.None none none
 
 fn:pub new_cx types(TypeScope):own owner(Owner):own fn_id(option<int>) -> Cx
 	unknown(set<str>)
 	names(map<str, int>)
 	sites(map<int, int>)
 	meant(map<int, str>)
-	ret Cx types:own owner:own fn_id [] [] [(new_frame none)] 0 [(Scope names)] [] none [] 0 0 0 none none false unknown [] none none none false false false sites:own meant:own []
+	ret Cx types:own owner:own fn_id [] [] [(new_frame none)] 0 [(Scope names)] [] none [] 0 0 0 none none false unknown [] none none none false none (Bounds [] [] [] false) [] false sites:own meant:own []
 
 fn:pub new_frame parent(option<int>) -> Frame
 	ret Frame parent [] [] none
@@ -351,8 +431,9 @@ fn:pub new_program defs(shared<d.Defs>):own facts(solve.Facts):own files(diag.Fi
 	shaders(map<int, shared<hir.Body>>)
 	cardShaders(map<int, option<shared<CardShader>>>)
 	makers(map<MakerKey, shared<d.Fn>>)
+	numbers(map<str, int>)
 	cx new_cx (no_scope 0) (plain_owner "") none
-	ret Program defs:own facts:own files:own trees:own [] 0 none [] [] states bodies shaders cardShaders sirs [] 0 consts readConsts [] [] used makers [] machine.new_machine [] catalog.no_messages cx (shared late:own) (notes.Notes false [])
+	ret Program defs:own facts:own files:own trees:own [] 0 none [] [] states bodies shaders cardShaders sirs [] 0 consts readConsts [] [] used makers [] machine.new_machine [] catalog.no_messages cx (shared late:own) (notes.Notes false []) (sizes.new_sizes) [] numbers
 
 // Runs what may give up and keeps the mistake for the report.
 fn:pub keep<T> s(Program):mut got(result<T, diag.Wrong>):own -> option<T>

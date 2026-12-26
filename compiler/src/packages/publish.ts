@@ -1,5 +1,5 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { gzipSync } from "node:zlib";
 import { lockName, manifestName, ProjectError, readManifest } from "../driver/project.ts";
@@ -64,13 +64,24 @@ function expectReady(root: string): { name: string; version: string } {
   return { name, version };
 }
 
-// `check` compiles the package: one that does not build helps nobody.
-export async function publish(root: string, isDryRun: boolean, check: () => void): Promise<void> {
+// What `embed_…` takes from the package has to travel with it.
+function expectTravels(root: string, embedded: string[], files: PackedFile[]): void {
+  const names = new Set(files.map((file) => file.name));
+  for (const path of embedded) {
+    const name = relative(resolve(root), resolve(path)).replaceAll("\\", "/");
+    if (name.startsWith("../") || !statSync(path, { throwIfNoEntry: false })?.isFile() || names.has(name)) continue;
+    refuse(`${name} is built into the program with \`embed_…\`, but the package leaves it out: move or rename it`);
+  }
+}
+
+// `check` compiles the package: one that does not build helps nobody. It answers with what \`embed_…\` has taken.
+export async function publish(root: string, isDryRun: boolean, check: () => string[]): Promise<void> {
   const { name, version } = expectReady(root);
   const registry = new Registry();
   const token = isDryRun ? "" : tokenFor(registry);
-  check();
+  const embedded = check();
   const { files, leftOut } = collect(root);
+  expectTravels(root, embedded, files);
   if (!files.some((file) => file.name === "README.md") || !files.some((file) => file.name === manifestName)) refuse(`README.md and ${manifestName} are written in small and capital letters just so`);
   const archive = gzipSync(packTar(files), { level: 9 });
   if (archive.length > mostPacked) refuse(`the archive has ${archive.length} bytes, and the registry takes up to ${megabytes(mostPacked)}`);

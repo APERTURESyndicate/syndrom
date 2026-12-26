@@ -92,6 +92,7 @@ describe("highlighting", () => {
     expect(scopeAt("fn:pub:safe read path(str) -> str", ":pub")).toStartWith("storage.modifier");
     expect(scopeAt("fn:pub:safe read path(str) -> str", "path")).toStartWith("variable.parameter");
     expect(scopeAt("fn:pub:safe read path(str) -> str", "str")).toStartWith("support.type");
+    expect(scopeAt("\tfn + self other(Vec) -> Vec", "+")).toStartWith("entity.name.function");
     expect(scopeAt("struct:json Hero", "Hero")).toStartWith("entity.name.type");
     expect(scopeAt("use std/fs as files", "std")).toStartWith("entity.name.namespace");
     expect(scopeAt("\tundo hero, shop", "undo")).toStartWith("keyword.operator.word");

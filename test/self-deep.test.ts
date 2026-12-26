@@ -61,7 +61,7 @@ test("one error with its place for code that is too deep", () => {
       if (name === "blocks" && count > 2000) continue;
       const [ts, self] = check(name, make(count));
       expect([name, count, self]).toEqual([name, count, ts]);
-      expect(ts).toMatch(/^1 \S+:\d+:\d+: error\[E1101\]: .* no more than 1000 [^\n]*$/);
+      expect(ts).toMatch(/^1 \S+:\d+:\d+: error\[E1101\]: .* no more than 1000 [^\n]*(?:\n  [^\n]*){0,2}$/);
     }
   }
 }, 120_000);

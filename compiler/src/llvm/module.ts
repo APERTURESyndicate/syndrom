@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
+import type { Family } from "../../../std/index.ts";
+import type { LibraryName } from "../check/library.ts";
 import type { Span } from "../diag.ts";
+import { writeBindings, writeHeader, type Library } from "../driver/c-glue.ts";
 import type { StaticData } from "../interp/static.ts";
 import { fail } from "../parse/cursor.ts";
 import type { Program } from "../sema/collect.ts";
@@ -12,17 +15,20 @@ import {
   type TypeOf,
 } from "../sema/types.ts";
 import { findClean } from "../sir/clean.ts";
-import { describeExport, makeExport, type Exported } from "../sir/export.ts";
+import { describeExport, exportedFns, makeExport, type Exported } from "../sir/export.ts";
 import { makeGlue, makeShim, type Glue } from "../sir/glue.ts";
+import { describeLib, makeLib } from "../sir/lib.ts";
 import { resolveCall } from "../sir/resolve.ts";
 import type { SirStore } from "../sir/store.ts";
 import type { SirFn } from "../sir/sir.ts";
 import type { System } from "../system.ts";
 import { Cuts } from "./cuts.ts";
+import { DebugInfo } from "./debug.ts";
 import { Deep } from "./deep.ts";
 import { emitFn, returnType } from "./fn.ts";
 import { hash64, hotFns, hotName, hotShape } from "./hot.ts";
 import { Layouts } from "./layout.ts";
+import { libOwn, libThunk } from "./lib.ts";
 
 // A function as it is called: with all types known.
 export type Signature = {
@@ -47,7 +53,10 @@ type Instance = { sir: SirFn; typeArgs: Type[]; symbol: string; signature: Signa
 
 // What JavaScript sees of a WebAssembly program.
 export type Host = { functions: Exported[]; hasMain: boolean };
-export type Output = { ll: string; imports: Map<string, Set<string>>; host?: Host; hot?: Hot };
+// `blobs`: large data that is not written into the text: the assembler reads each from a file that the linking writes.
+export type Output = { ll: string; imports: Map<string, Set<string>>; blobs: Map<string, Uint8Array>; host?: Host; hot?: Hot; lib?: Library; debug?: Debugging };
+// Only of a program for a debugger: what the linker of Windows puts into the .pdb.
+export type Debugging = { natvis: string };
 // For `--hot`: whether this is the program or a module of it, and what stands in the program besides its functions
 // `:hot`, to see whether that has changed.
 export type HotRole = "program" | "module";
@@ -58,7 +67,10 @@ export class ModuleEmitter {
   readonly layouts = new Layouts();
   // Nothing in a program without tasks.
   readonly cuts: Cuts | undefined;
+  hasGens = false;
   readonly deep = new Deep();
+  // Only with `--debug`.
+  readonly debug: DebugInfo | undefined;
   // Names of foreign functions by library.
   readonly imports = new Map<string, Set<string>>();
   private readonly symbols = new Map<string, string>();
@@ -69,6 +81,7 @@ export class ModuleEmitter {
   private readonly strs = new Map<string, string>();
   private readonly tables = new Map<string, string>();
   private readonly statics = new Map<StaticData, string>();
+  private readonly blobs = new Map<string, Uint8Array>();
   private readonly declarations = new Map<string, string>();
   private readonly closureIds = new Map<SirFn, number>();
   private readonly parts: string[] = [];
@@ -86,15 +99,18 @@ export class ModuleEmitter {
   // Of the function that is being written.
   private home = "";
   private hot: Hot | undefined;
+  private isLib = false;
+  private lib: Library | undefined;
 
   constructor(
     readonly program: Program,
     readonly store: SirStore,
     readonly system: System,
     // The functions that the runtime already defines or declares.
-    private readonly runtime: string,
+    private runtime: string,
   ) {
     this.cuts = program.hasTasks || program.canQuit ? new Cuts() : undefined;
+    this.debug = program.isDebug ? new DebugInfo(system, this.layouts, program.modules.at(-1)?.file ?? "") : undefined;
     const heads = runtime.split("\n").filter((line) => line.startsWith("declare ") || line.startsWith("define "));
     this.known = new Set(heads.map((line) => /@([\w.]+)\(/.exec(`${line} `)?.[1] ?? ""));
   }
@@ -147,6 +163,34 @@ export class ModuleEmitter {
     }
     this.drain();
     this.host = { functions: fns.map((fn) => describeExport(this.program, fn)), hasMain };
+  }
+
+  // What a library gives to programs in other languages.
+  emitLibrary({ name, file, isForPython }: LibraryName): void {
+    this.isLib = true;
+    const fns = exportedFns(this.program);
+    const shapes = fns.map(describeLib);
+    const thunks = shapes.map((shape) => {
+      const sir = makeLib(this.program, shape);
+      const symbol = this.newSymbol(`library ${shape.fn.name}`, `${shape.fn.name}.export`, []);
+      this.ask(sir, [], symbol, this.signatureOf(sir, []));
+      return libThunk(shape, symbol, this.system, this.layouts);
+    });
+    const [free, lastError] = [this.instance(this.program.langFn("_lib_free"), []).symbol, this.instance(this.program.langFn("_lib_last_error"), []).symbol];
+    this.drain();
+    for (const fn of fns) this.freeName(fn);
+    this.parts.push("define internal i64 @syn_main() nounwind {\n  ret i64 0\n}", ...thunks, ...libOwn(name, free, lastError, this.system));
+    const names = [...fns.map((fn) => fn.name), `${name}_free`, `${name}_last_error`];
+    this.lib = { name, file, isForPython, names, header: writeHeader(name, shapes), python: writeBindings(shapes) };
+  }
+
+  // What the runtime calls so gives the name up. What comes from the system cannot.
+  private freeName({ name, span }: Fn): void {
+    const isForeign = this.runtime.split("\n").some((line) => line.startsWith("declare ") && line.includes(`@${name}(`));
+    if (isForeign || this.declarations.has(name) || [...this.imports.values()].some((names) => names.has(name))) {
+      fail("E1101", span, `the library itself calls a function \`${name}\` of the system: name this one differently`);
+    }
+    this.runtime = this.runtime.replace(new RegExp(`@${name}(?![\\w.])`, "g"), `@"own ${name}"`);
   }
 
   // From here on calls of functions `:hot` go through the table.
@@ -208,18 +252,27 @@ export class ModuleEmitter {
   }
 
   // The program of tests: each run of it does the one test whose number the runner gives it.
-  emitTests(tests: { sir: SirFn; isTried: boolean }[]): void {
+  emitTests(tests: { sir: SirFn; isTried: boolean; isBench: boolean }[]): void {
     const { symbol } = this.instance(this.program.stdFn("std/core/sys", "_test_start"), []);
     const isTried = tests.some((test) => test.isTried);
     const more = isTried ? this.instance(this.program.stdFn("std/core/_tries", "_try_more"), []).symbol : "";
-    const cases = tests.map(({ sir, isTried }, at) => {
+    const bench = (name: string): string => this.instance(this.program.stdFn("std/core/_bench", name), []).symbol;
+    const isBenched = tests.some((test) => test.isBench);
+    const [begin, again] = isBenched ? [bench("_bench_begin"), bench("_bench_more")] : ["", ""];
+    const cases = tests.map(({ sir, isTried, isBench }, at) => {
       this.ask(sir, [], `@test.${at}`, this.signatureOf(sir, []));
+      // The body is not put into the loop, so that what it computes is computed in every pass. What it prints is
+      // dropped, as in a program without stdout: millions of passes have no reader.
+      if (isBench) {
+        return `t${at}:\n  store i32 3, ptr @out_mode\n  call void ${begin}()\n  br label %loop${at}\nloop${at}:\n  call void @test.${at}() noinline\n  %more${at} = call i1 ${again}()\n  br i1 %more${at}, label %loop${at}, label %none`;
+      }
       if (!isTried) return `t${at}:\n  call void @test.${at}()\n  ret i64 0`;
       return `t${at}:\n  call void @test.${at}()\n  %more${at} = call i1 ${more}()\n  br i1 %more${at}, label %t${at}, label %none`;
     });
     const table = tests.map((_, at) => `i64 ${at}, label %t${at}`).join(" ");
+    const cover = this.program.isCovered ? `  call void ${this.instance(this.program.stdFn("std/core/_profile", "_cover_start"), []).symbol}()\n` : "";
     this.parts.push(
-      `define i64 @syn_main() {\n  %at = call i64 ${symbol}()\n  switch i64 %at, label %none [${table}]\n${cases.join("\n")}\nnone:\n  ret i64 0\n}`,
+      `define i64 @syn_main() {\n${cover}  %at = call i64 ${symbol}()\n  switch i64 %at, label %none [${table}]\n${cases.join("\n")}\nnone:\n  ret i64 0\n}`,
     );
     this.drain();
   }
@@ -240,33 +293,38 @@ export class ModuleEmitter {
     const head = `target triple = "${this.system.triple}"\nsource_filename = "program"`;
     const kinds = ["nounwind", "nounwind inlinehint", "nounwind cold noinline"];
     // Endless recursion ends in a trap with --release as well, not in an endless loop.
-    const common = `"disable-tail-calls"="true" ${this.system.attributes}`;
+    // Without the tables for unwinding a debugger on Windows does not find the callers.
+    const common = `${this.debug ? "uwtable " : ""}"disable-tail-calls"="true" ${this.system.attributes}`;
     const attributes = kinds.map((kind, at) => `attributes #${at} = { ${kind} ${common} }`).join("\n");
+    this.runtime = this.runtime.replace(this.hasGens ? /^;gen/gm : /^;gen.*$\n?/gm, "");
     const { runtime, parts } = this.markDeep(this.cuts?.apply(this.parts) ?? this.parts);
     const all = [
       head,
+      ...[...this.blobs].map(([name, bytes]) => blobAssembly(this.system.family, name, bytes.length)),
       runtime,
       [...this.declarations.values()].join("\n"),
       this.constants.join("\n"),
       ...parts,
       attributes,
+      ...(this.debug ? [this.debug.finish()] : []),
     ];
-    return { ll: `${all.join("\n\n")}\n`, imports: this.imports, ...(this.host && { host: this.host }), ...(this.hot && { hot: this.hot }) };
+    return { ll: `${all.join("\n\n")}\n`, imports: this.imports, blobs: this.blobs, ...(this.host && { host: this.host }), ...(this.hot && { hot: this.hot }), ...(this.lib && { lib: this.lib }), ...(this.debug && { debug: { natvis: this.debug.natvis() } }) };
   }
 
   // Functions that can use up the stack lie together, each behind a mark and the hash of its name in the table: see
-  // runtime/deep.ll. A program without them has nothing of that, nor has one that is replaced while it runs.
+  // runtime/deep.ll. A program without them has nothing of that, nor has one that is replaced while it runs, nor a library:
+  // the stack there belongs to somebody else.
   private markDeep(parts: string[]): { runtime: string; parts: string[] } {
     const { deepSection } = this.system;
     const isDeep = this.deep.settle();
     const rows = new Map<string, string>();
     const marked = parts.map((part, at) => {
       const owner = this.owners.get(at);
-      if (!deepSection || this.hot || !owner || !isDeep(owner.symbol)) return part;
+      if (!deepSection || this.hot || this.isLib || !owner || !isDeep(owner.symbol)) return part;
       const { title } = owner;
       const number = hash64(title);
       rows.set(title, `{ i64, ptr } { i64 ${number}, ptr ${this.namedConstant(`@"deep ${escapeText(title)}"`, sizedText(title))} }`);
-      return part.replace(" {\n", ` section "${deepSection}" prefix <{ i64, i64 }> <{ i64 ${deepMark}, i64 ${number} }> {\n`);
+      return part.replace(/( !dbg !\d+)? \{\n/, (_, info = "") => ` section "${deepSection}" prefix <{ i64, i64 }> <{ i64 ${deepMark}, i64 ${number} }>${info} {\n`);
     });
     if (rows.size === 0) return { runtime: this.runtime.split("\n").filter((line) => !line.startsWith(";deep")).join("\n"), parts };
     this.constants.push(`@syn_deep_names = private constant [${rows.size + 1} x { i64, ptr }] [${[...rows.values(), "{ i64, ptr } zeroinitializer"].join(", ")}]`);
@@ -310,6 +368,12 @@ export class ModuleEmitter {
     }
   }
 
+  // The program around a library is not ours to end.
+  expectNoExit({ name, module }: Fn, span: Span): void {
+    if (!this.isLib || name !== "exit" || module.path !== "std/core/sys") return;
+    fail("E6001", span, "`exit` would end the program that uses the library: return a `result` with an error instead");
+  }
+
   // Functions that JavaScript gives belong to modules, and two of these may have the same names.
   private foreignSymbol({ name, extern, module, span }: Fn): string {
     if (this.system.files === "plugin" && !module.isStd) {
@@ -337,11 +401,12 @@ export class ModuleEmitter {
     const signature = this.signatureOfFn(fn, typeArgs);
     const slot = this.slots.get(fn);
     if (slot !== undefined) return { kind: "symbol", symbol: this.slotOf(fn, slot), signature };
-    const isSoft = wantsSoft && this.canBeSoft(this.store.of(fn));
+    // The body of a generator runs later, and nobody knows for whom.
+    const isSoft = (wantsSoft || (fn.isGen && this.program.hasGuard)) && this.canBeSoft(this.store.of(fn));
     const key = `${isSoft ? "soft " : ""}${fn.id}<${typeArgs.map((type) => type.key).join(",")}>`;
     const known = this.symbols.get(key);
     if (known) return { kind: "symbol", symbol: known, signature };
-    const owner = fn.owner?.kind === "impl" ? `${showType(fn.owner.impl.self)}.` : "";
+    const owner = fn.owner?.kind === "impl" ? `${showType(fn.owner.impl.self)}.` : fn.owner ? `${fn.owner.trait.name}.` : "";
     const symbol = this.newSymbol(key, `${owner}${fn.name}`, typeArgs);
     this.ask(this.store.of(fn), typeArgs, symbol, signature, isSoft);
     return { kind: "symbol", symbol, signature };
@@ -395,6 +460,7 @@ export class ModuleEmitter {
     const key = `shim${fn.id}<${typeArgs.map((arg) => arg.key).join(",")}>`;
     const known = this.symbols.get(key);
     if (known) return known;
+    this.expectNoExit(fn, span);
     const symbol = this.newSymbol(key, `${fn.name}.value`, typeArgs);
     const sir = makeShim(this.program, fn, typeArgs, type.params, type.ret, span);
     this.ask(sir, [], symbol, this.signatureOf(sir, []), this.program.hasGuard);
@@ -449,7 +515,7 @@ export class ModuleEmitter {
   text(text: string): string {
     const known = this.texts.get(text);
     if (known) return known;
-    const name = this.constant("text", bytesIn(text.length > 0 ? text : "\0"));
+    const name = this.isLarge(text.length) ? this.blob(Buffer.from(text), 1) : this.constant("text", bytesIn(text.length > 0 ? text : "\0"));
     this.texts.set(text, name);
     return name;
   }
@@ -465,10 +531,25 @@ export class ModuleEmitter {
     return name;
   }
 
+  // LLVM takes long to read megabytes of `\XX`. A module for WebAssembly has no assembler for that, so it gets the text.
+  private isLarge(size: number): boolean {
+    return size >= largeData && this.system.family !== "wasm";
+  }
+
+  // Data that the assembler copies out of a file. The same bytes are in the program once.
+  private blob(bytes: Uint8Array, align: number): string {
+    const name = `blob.${createHash("sha256").update(bytes).digest("hex").slice(0, 32)}`;
+    if (this.blobs.has(name)) return `@${name}`;
+    this.blobs.set(name, bytes);
+    this.declarations.set(`@${name}`, `@${name} = external hidden constant [${bytes.length} x i8]`);
+    return `@${name}`;
+  }
+
   // A value that was computed at build time.
   static(data: StaticData): string {
     const known = this.statics.get(data);
     if (known) return known;
+    if (data.links.length === 0 && this.isLarge(data.bytes.length)) return this.blob(data.bytes, data.align);
     const parts: { type: string; value: string }[] = [];
     let from = 0;
     const plain = (to: number): void => {
@@ -494,6 +575,18 @@ export class ModuleEmitter {
   location(span: Span): string {
     const text = showPlace(span);
     return this.namedConstant(`@"at ${escapeText(text)}"`, sizedText(text));
+  }
+
+  // How a person calls a function.
+  title({ name, isClosure }: SirFn, symbol: string): string {
+    return isClosure ? `a function in ${name.replace(/(?:\.fn)+$/, "")}` : (this.titles.get(symbol) ?? name);
+  }
+
+  // The same in the path to a trap: nothing for `main` and for a test, where every path begins.
+  callName(sir: SirFn, symbol: string): string {
+    if (!sir.fn && !sir.isClosure) return "null";
+    const text = this.title(sir, symbol);
+    return this.namedConstant(`@"in ${escapeText(text)}"`, sizedText(text));
   }
 
   declare(name: string, line: string): void {
@@ -564,6 +657,18 @@ export const releaseKey = "release";
 
 // In front of every function that can use up the stack; no code has these bytes by chance. The same in runtime/deep.ll.
 const deepMark = "7381234906521773099";
+
+// From so many bytes on, data is read from a file by the assembler.
+const largeData = 1 << 16;
+
+// The symbol and the bytes of a blob. The linking writes the file and tells the assembler where to look.
+function blobAssembly(family: Family, name: string, size: number): string {
+  const symbol = family === "macos" ? `_${name}` : name;
+  const section = { windows: `.section .rdata,"dr"`, linux: `.section .rodata.${name},"a",@progbits`, macos: ".section __TEXT,__const", wasm: "" }[family];
+  const hidden = family === "linux" ? [`.hidden ${symbol}`, `.type ${symbol},@object`, `.size ${symbol}, ${size}`] : family === "macos" ? [`.private_extern ${symbol}`] : [];
+  const lines = [section, `.globl ${symbol}`, ...hidden, ".balign 16", `${symbol}:`, `.incbin "${name}"`];
+  return lines.map((line) => `module asm "${line.replaceAll('"', "\\22")}"`).join("\n");
+}
 
 const showPlace = ({ file, line, col }: Span): string => `${file}:${line}:${col}`;
 const sizedText = (text: string): string => `{ i64, ${arrayType(text)} } { i64 ${byteLength(text)}, ${bytesIn(text)} }`;

@@ -21,10 +21,11 @@ import { say } from "../voice.ts";
 import { dropDep, setDep } from "./edit.ts";
 import { packageFolder } from "./home.ts";
 import { Registry, type Release } from "./registry.ts";
-import { Resolver, type Asked, type Choice } from "./resolve.ts";
+import { Resolver, type Asked, type Choice, type Shelf } from "./resolve.ts";
+import { rememberProject } from "./shelf.ts";
 import { aliasOf, isPackageName, showNeed, whyNoAlias, type Fixed } from "./spec.ts";
 import { download, isHere } from "./store.ts";
-import { isInRange, isKnownLanguage, ownVersion, parseVersion } from "./version.ts";
+import { compareVersions, isInRange, isKnownLanguage, ownVersion, parseVersion } from "./version.ts";
 
 const refuse = (message: string): never => {
   throw new ProjectError(message);
@@ -34,10 +35,13 @@ type Releases = Map<string, Release[]>;
 
 // What the lock names and the cache does not have. Without the network when everything is there.
 export async function fetchLocked(root: string): Promise<void> {
-  const missing = [...readLock(root).fixed.values()].filter((one) => !isHere(one));
-  if (missing.length === 0) return;
-  const registry = new Registry();
-  for (const one of missing) await bring(registry, one);
+  const locked = [...readLock(root).fixed.values()];
+  const missing = locked.filter((one) => !isHere(one));
+  if (missing.length > 0) {
+    const registry = new Registry();
+    for (const one of missing) await bring(registry, one);
+  }
+  if (locked.length > 0) rememberProject(root);
 }
 
 // The manifest in the archive has the last word about a package, so it must say what the registry says.
@@ -86,14 +90,19 @@ function needsOf(one: Pick<Fixed, "name" | "version">): Asked[] {
   return deps.flatMap((dep) => ("need" in dep ? [{ ...dep.need, by: title }] : []));
 }
 
-async function choose(asked: Asked[], lock: Lock, registry: Registry, releases: Releases): Promise<Map<string, Fixed>> {
-  const shelf = async (name: string): Promise<Release[]> => {
+// What the registry has said is asked for once.
+function shelfOf(registry: Registry, releases: Releases): Shelf {
+  return async (name) => {
     const known = releases.get(name) ?? (await registry.releases(name));
     releases.set(name, known);
     return known;
   };
-  const kept = new Map([...lock.fixed].map(([name, { version }]) => [name, version]));
-  const choice = await new Resolver(shelf, kept).choose(asked);
+}
+
+const versionsOf = ({ fixed }: Lock): Map<string, string> => new Map([...fixed].map(([name, { version }]) => [name, version]));
+
+async function choose(asked: Asked[], lock: Lock, registry: Registry, releases: Releases): Promise<Map<string, Fixed>> {
+  const choice = await new Resolver(shelfOf(registry, releases), versionsOf(lock)).choose(asked);
   return bringChosen(choice, lock, registry);
 }
 
@@ -131,10 +140,11 @@ async function settle(root: string, manifest: Manifest, releases: Releases = new
 function writeLock(root: string, fixed: Fixed[], folders: Map<string, Folder>): string {
   const file = join(root, lockName);
   writeFileSync(file, lockText(fixed, folders));
+  if (fixed.length > 0) rememberProject(root);
   return file;
 }
 
-function showChanges({ before, fixed }: Settled): void {
+function showChanges({ before, fixed }: { before: Lock; fixed: Pick<Fixed, "name" | "version">[] }): void {
   const now = new Map(fixed.map((one) => [one.name, one.version]));
   for (const name of [...new Set([...before.fixed.keys(), ...now.keys()])].sort()) {
     const [old, fresh] = [before.fixed.get(name)?.version, now.get(name)];
@@ -157,6 +167,45 @@ export async function install(root: string): Promise<void> {
   showChanges(settled);
   const count = fixed.length === 1 ? "1 package is" : `${fixed.length} packages are`;
   say(fixed.length === 0 ? "the project uses no packages of the registry" : `${count} in place`);
+}
+
+// Takes the newest versions that `deps` allows, of everything or of one package.
+export async function update(root: string, name: string | undefined, isDryRun: boolean): Promise<void> {
+  const manifest = readManifest(root);
+  const asked = askedBy(manifest);
+  if (asked.length === 0) return say("the project uses no packages of the registry");
+  const before = readLock(root);
+  const direct = manifest.deps.flatMap((dep) => ("need" in dep ? [{ alias: dep.alias, ...dep.need }] : []));
+  let only: string | undefined;
+  if (name !== undefined) {
+    only = direct.find((dep) => dep.alias === name || dep.name === name)?.name ?? (before.fixed.has(name) ? name : undefined);
+    if (only === undefined) refuse(`the project uses no ${name} from the registry; it uses ${[...new Set([...asked.map((one) => one.name), ...before.fixed.keys()])].sort().join(", ")}`);
+  }
+  const held = versionsOf(before);
+  const kept = new Map(only === undefined ? [] : [...held].filter(([other]) => other !== only));
+  const registry = new Registry();
+  const releases: Releases = new Map();
+  const shelf = shelfOf(registry, releases);
+  const choice = await new Resolver(shelf, kept, held).choose(asked);
+  // Nothing is downloaded for a dry run: the registry says enough to choose.
+  let fixed: Pick<Fixed, "name" | "version">[] = [...choice].map(([other, { version }]) => ({ name: other, version: version.text }));
+  if (!isDryRun) {
+    const linked = linkProject(manifest, { ...before, fixed: await bringChosen(choice, before, registry) }).fixed;
+    writeLock(root, linked, before.folders);
+    fixed = linked;
+  }
+  showChanges({ before, fixed });
+  const isSame = fixed.length === before.fixed.size && fixed.every((one) => held.get(one.name) === one.version);
+  if (isSame) say("nothing to update: deps allows no newer version");
+  else if (isDryRun) say("a dry run: nothing has been changed");
+  for (const dep of direct) {
+    if (only !== undefined && dep.name !== only) continue;
+    const newest = (await shelf(dep.name)).find(({ version, language, isYanked }) => version.tag.length === 0 && isKnownLanguage(language) && !isYanked);
+    const now = parseVersion(fixed.find((one) => one.name === dep.name)?.version ?? "");
+    if (newest && now && !isInRange(newest.version, dep.range) && compareVersions(newest.version, now) > 0) {
+      say(`${dep.name} ${newest.version.text} is out, and deps allows ${dep.range.text}: synd add ${dep.name}`);
+    }
+  }
 }
 
 const readText = (root: string): string => readFileSync(join(root, manifestName), "utf8");

@@ -3,9 +3,9 @@ import type * as ast from "../parse/ast.ts";
 import { fail } from "../parse/cursor.ts";
 import type { Fn, Module } from "../sema/defs.ts";
 import type { Hir } from "../sema/hir.ts";
-import { derefType, fnOf, intType, isAdt, refOf, showType, unitType, type Type } from "../sema/types.ts";
+import { derefType, fnOf, intType, isAdt, refOf, showType, u8Type, unitType, type Type } from "../sema/types.ts";
 import { splitMark, type CallArg } from "./calls.ts";
-import { blockOf, leave, readLocal, type Owner } from "./cx.ts";
+import { blockOf, failQuietly, leave, readLocal, type Owner } from "./cx.ts";
 import { Tasks } from "./tasks.ts";
 
 // The block `server` with its routes. Everything that can be known about them is checked here; the work
@@ -17,7 +17,7 @@ type Part = { text: string; name?: string; isTail: boolean };
 type Route = { method: string; parts: Part[]; text: string; source: ast.ServerPart; span: Span };
 
 export abstract class Servers extends Tasks {
-  abstract body(stmts: ast.Stmt[], ret: Type, span: Span): Hir;
+  abstract body(stmts: ast.Stmt[], wanted: Type | undefined, span: Span): Hir;
   abstract block(stmts: ast.Stmt[], span: Span): Hir;
   abstract finish(value: Hir, span: Span): Hir;
 
@@ -72,6 +72,7 @@ export abstract class Servers extends Tasks {
     try {
       const routes: Route[] = [];
       for (const part of stmt.parts) {
+        if (part.files) continue;
         this.program.attempt(() => {
           if (part.route) routes.push(this.readRoute(part, part.route));
           else start.push(this.netCall(net, "before", [into(), this.answerer(net, part, "before", [])], part.span));
@@ -88,10 +89,35 @@ export abstract class Servers extends Tasks {
           start.push(made);
         });
       }
+      const served = new Map<string, Span>();
+      for (const part of stmt.parts) {
+        const { files } = part;
+        if (files) this.program.attempt(() => void start.push(this.folder(net, files, served, into(), part.span)));
+      }
     } finally {
       this.net = outer;
     }
     return blockOf([...start, this.netCall(net, "run", [into()], span)], undefined, span);
+  }
+
+  // `static "/assets" "public"`: a folder of the disk, or what `embed_dir` has put into the program.
+  private folder(net: Module, { address, source }: NonNullable<ast.ServerPart["files"]>, served: Map<string, Span>, plan: Hir, span: Span): Hir {
+    const written = address.kind === "str" && address.parts.every((part) => "text" in part) ? address.parts.map((part) => ("text" in part ? part.text : "")).join("") : undefined;
+    if (written === undefined || !written.startsWith("/") || /[?#{}%\s]/.test(written)) fail("E1101", address.span, 'the address of `static` is a plain path such as "/assets"');
+    const key = written.split("/").filter((piece) => piece !== "").join("/");
+    const other = served.get(key);
+    if (other) fail("E2001", address.span, `line ${other.line} already serves \`/${key}\``);
+    served.set(key, address.span);
+    const from = this.expr(source);
+    const type = derefType(from.type);
+    if (type.kind === "error") failQuietly();
+    const isDisk = isAdt(type, "str");
+    const isBuiltIn = isAdt(type, "map") && type.kind === "adt" && type.args[0] !== undefined && isAdt(type.args[0], "str") && type.args[1] !== undefined && isAdt(type.args[1], "buf") && type.args[1].kind === "adt" && type.args[1].args[0] === u8Type;
+    if (!isDisk && !isBuiltIn) fail("E2101", source.span, `\`static\` serves a folder of the disk, written as a text, or what \`embed_dir\` gives, and this is \`${showType(type)}\``);
+    const fn = this.hooks(net, "static")[isDisk ? 0 : 1];
+    if (!fn) throw new Error("server: std/net has no _server_static");
+    const str: Hir = { kind: "str", text: written, type: this.program.langType("str"), span: address.span };
+    return { kind: "call", fn, typeArgs: [], args: [plan, this.borrow(str, false), this.borrow(this.strip(from), false)], type: fn.ret, span };
   }
 
   private netModule(span: Span): Module {

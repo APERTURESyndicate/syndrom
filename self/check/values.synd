@@ -1,13 +1,16 @@
 // Values that are written down in the source: numbers, texts, lists and tuples; and the parts that are taken out of them.
+use std/text as texts
 use diag
 use table
 use wide
 use parse/ast
+use parse/cursor
 use sema/defs as d
 use sema/hir
 use sema/program as p
 use sema/secret
 use sema/types as t
+use check/bounds
 use check/calls
 use check/cx
 use check/limits
@@ -33,6 +36,18 @@ fn:pub call_of s(p.Program) id(int) typeArgs(list<t.Type>):own args(list<hir.Hir
 
 fn:pub call_hook s(p.Program) name(str) typeArgs(list<t.Type>):own args(list<hir.Hir>):own span(diag.Span) -> hir.Hir
 	ret call_of s (d.lang_fn s.defs name) typeArgs:own args:own span
+
+// A number that `calls.surely` has made, under `or`, `:pass`, `on_fail` or `match`: it is a result again, since older
+// programs ask for it.
+fn:pub as_result s(p.Program) it(hir.Hir):own -> hir.Hir
+	match it.kind
+		hir.HirKind.Call callee _ _
+			if callee != (d.lang_fn s.defs "_cast")
+				ret it:own
+		_ -> ret it:own
+	type cx.lang_type s "result" [(it.type clone), (cx.lang_type s "error" [])]
+	span it.span
+	ret hir.make (hir.HirKind.Make 0 [it:own]) type:own span
 
 // The same for a module of the library outside the prelude.
 fn:pub call_in s(p.Program) path(str) name(str) typeArgs(list<t.Type>):own args(list<hir.Hir>):own span(diag.Span) -> hir.Hir
@@ -71,10 +86,50 @@ fn is_small type(t.Type) -> bool
 		t.Type.Float bits -> ret bits == 32
 		_ -> ret false
 
+// Numbers of std/core/_decimal: `price(decimal) 19.99` keeps the digits of the source, and no float is made of them.
+MOST_DIGITS:const 18
+
+struct Digits
+	units(int)
+	places(int)
+
+// The digits of a literal, or nothing when it has more of them than fit. The sign is there only in data files.
+fn digits_of text(str) -> option<Digits>
+	parts ((text replace "_" "") lower) split "e"
+	number parts.0 or ""
+	isBelow number starts "-"
+	halves (number replace "-" "") split "."
+	part (halves.1 or "") clone
+	digits "{halves.0 or ""}{part}"
+	places part.bytes - ((parts.1 or "0") to_int or 0)
+	while digits starts "0"
+		digits = digits cut 1 digits.bytes or ""
+	if digits.is_empty
+		ret some (Digits 0 (places clamp 0 MOST_DIGITS))
+	while places > 0 and (digits ends "0") and (places > MOST_DIGITS or digits.bytes > MOST_DIGITS)
+		digits = digits cut 0 (digits.bytes - 1) or ""
+		places -= 1
+	while places < 0 and digits.bytes <= MOST_DIGITS
+		digits add "0"
+		places += 1
+	if digits.bytes > MOST_DIGITS or places > MOST_DIGITS
+		ret none
+	units digits to_int or 0
+	if isBelow
+		units = -units
+	ret some (Digits units places)
+
+fn decimal_of text(str) type(t.Type) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	match digits_of text
+		some it -> ret ok (hir.make (hir.HirKind.Make 0 [(cx.int_at it.units span), (cx.int_at it.places span)]) (type clone) span)
+		none -> ret err (wrong "E2101" span "number `{text}` does not fit in `decimal`: it has at most 18 digits")
+
 fn:pub int_of s(p.Program):mut value(wide.Wide) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	type t.int_type
 	match want
 		some wanted
+			if (t.is_decimal wanted)
+				ret decimal_of (wide.show value) wanted span
 			// In the standard library: the literal fits every number the parameter can stand for.
 			if (t.is_param wanted) and (cx.is_numeric s:mut wanted) and !(wide.less (wide.of 127) value)
 				ret ok (hir.make (hir.HirKind.Int value) (wanted clone) span)
@@ -100,6 +155,8 @@ fn:pub float_of s(p.Program):mut value(float) text(str) want(option<t.Type>) spa
 		type = t.Type.Float 32
 	match want
 		some wanted
+			if (t.is_decimal wanted)
+				ret decimal_of text wanted span
 			if (t.is_float wanted) or ((t.is_param wanted) and (cx.has s:mut wanted "_float"))
 				type = wanted clone
 		none -> pass
@@ -115,6 +172,9 @@ fn unit_size suffix(str) -> int
 		"us" -> ret 1000
 		"ms" -> ret 1_000_000
 		"s" -> ret 1_000_000_000
+		"min" -> ret 60_000_000_000
+		"h" -> ret 3_600_000_000_000
+		"d" -> ret 86_400_000_000_000
 		"kb" -> ret 1024
 		"mb" -> ret 1_048_576
 		"gb" -> ret 1_073_741_824
@@ -178,46 +238,74 @@ fn:pub text_of_parts s(p.Program):mut parts(list<ast.StrPart>) span(diag.Span) -
 				given add shown:own
 				work.body add (call_hook s "_str_put" [] given:own span)
 			ast.StrPart.Code inner _
-				step put_value:pass s:mut inner isMessage work span
-				work.body add step:own
+				put(list<hir.Hir>) put_value:pass s:mut inner isMessage work span
+				work.body add put:own
 	ret built s:mut work:own span
 
-fn put_value s(p.Program):mut it(ast.Expr) isMessage(bool) work(Building) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+fn put_value s(p.Program):mut it(ast.Expr) isMessage(bool) work(Building) span(diag.Span) -> result<list<hir.Hir>, diag.Wrong>
 	source shared (it clone)
-	digits(option<int>) none
+	shape(option<ast.Shape>) none
 	match it.kind
-		ast.ExprKind.Fixed value count
+		ast.ExprKind.Shaped value how
 			source = value clone
-			digits = some count
+			shape = some (how clone)
 		_ -> pass
 	found p.expr:pass s:mut source none
 	if isMessage and (secret.is_secret s found)
 		found = cx.str_at s "***" found.span
-		digits = none
+		shape = none
 	place cx.strip found:own
 	if (t.is_error place.type)
 		ret err (diag.quiet span)
-	match digits
-		some count
-			target into s:mut work span
-			ret put_fixed s:mut place:own count target:own
-		none -> pass
 	cx.reject_wrapped:pass s place "`{{…}}` needs the value itself"
+	match shape
+		some how
+			if how.digits >= 0
+				target into s:mut work span
+				step put_fixed:pass s:mut (hir.copy place) how.digits target:own
+				ret shaped s:mut place how work step:own
+		none -> pass
 	expect_value:pass place "`{{…}}`"
 	if !(cx.has s:mut place.type "display")
 		advice calls.bound_advice s place.type "Display"
-		if advice.is_empty
-			advice = calls.debug_advice s:mut place.type
 		ret err (wrong "E2101" span "`{{…}}` has a `{cx.show s place.type}` in it: this type does not implement Display{advice}")
-	type place.type clone
-	given [(cx.look s:mut place:own)]
+	given [(cx.look s:mut (hir.copy place))]
 	given add (into s:mut work span)
-	ret ok (hir.make (hir.HirKind.Call (d.lang_method s.defs "display" "fmt") [type:own] given:own) t.Type.Unit span)
+	step hir.make (hir.HirKind.Call (d.lang_method s.defs "display" "fmt") [(place.type clone)] given:own) t.Type.Unit span
+	match shape
+		some how -> ret shaped s:mut place how work step:own
+		none -> ret ok [step:own]
+
+// The value is put into the string as it is, and then the end of the string is made as wide as it has to be.
+fn shaped s(p.Program):mut place(hir.Hir) shape(ast.Shape) work(Building) step(hir.Hir):own -> result<list<hir.Hir>, diag.Wrong>
+	span place.span
+	isNumber (cx.is_numeric s:mut place.type) or (t.is_decimal place.type)
+	if !isNumber and (shape.isGrouped or shape.side == "zeros")
+		ret err (wrong "E2101" span "`:{shape.text}` is for a number, but this is `{cx.show s place.type}`")
+	if !shape.isGrouped and shape.width == 0
+		ret ok [step:own]
+	mark cx.hidden s:mut "from" t.int_type span
+	made [(cx.let_of mark (call_hook s "_str_mark" [] [(into s:mut work span)] span) span), step:own]
+	if shape.isGrouped
+		from cx.take:pass s:mut (cx.read_local s:mut mark span)
+		made add (call_hook s "_str_group" [] [(into s:mut work span), from:own] span)
+	if shape.width > 0
+		way 0
+		if shape.side == "zeros"
+			way = 2
+		elif shape.side == "right" or (shape.side == "" and isNumber)
+			way = 1
+		from cx.take:pass s:mut (cx.read_local s:mut mark span)
+		given [(into s:mut work span), from:own, (cx.int_at shape.width span), (cx.int_at way span)]
+		made add (call_hook s "_str_pad" [] given:own span)
+	ret ok made:own
 
 // `{price:.2}`
 fn put_fixed s(p.Program):mut place(hir.Hir):own digits(int) target(hir.Hir):own -> result<hir.Hir, diag.Wrong>
 	span place.span
-	cx.reject_wrapped:pass s place "`{{…}}` needs the value itself"
+	if (t.is_decimal place.type)
+		number cx.take:pass s:mut place:own
+		ret ok (call_hook s "_put_decimal" [] [target:own, number:own, (cx.int_at digits span)] span)
 	if !(t.is_float place.type)
 		why ""
 		if (t.is_int place.type)
@@ -228,7 +316,13 @@ fn put_fixed s(p.Program):mut place(hir.Hir):own digits(int) target(hir.Hir):own
 	given add (cx.int_at digits span)
 	ret ok (call_in s "std/text" "_put_float" [] given:own span)
 
-fn:pub list_of s(p.Program):mut items(list<shared<ast.Expr>>) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+fn:pub list_of s(p.Program):mut items(list<shared<ast.Expr>>) isPairs(bool) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	isMap isPairs
+	match want
+		some wanted -> isMap = isPairs or (items.is_empty and (t.is_adt wanted t.Lang.Map))
+		none -> pass
+	if isMap
+		ret map_of s:mut (pairs_of items) want span
 	lang "list"
 	item(option<t.Type>) none
 	match want
@@ -249,18 +343,82 @@ fn:pub list_of s(p.Program):mut items(list<shared<ast.Expr>>) want(option<t.Type
 	match item
 		some type -> values = typed:pass s:mut items type
 		none
-			values = same_typed:pass s:mut items span
+			partly(option<t.Type>) none
+			match want
+				some wanted -> partly = (t.args_of wanted) get_clone 0
+				none -> pass
+			values = same_typed:pass s:mut items span partly
 			if values.len > 0
 				item = some ((table.at values 0).type clone)
 	match item
 		some type -> ret collection s:mut lang type values:own span
-		none
-			match want
-				some wanted
-					if (t.is_adt wanted t.Lang.Map)
-						ret err (wrong "E2101" span "`[]` is a list, and an empty map is only its type: `name({cx.show s wanted})` in a declaration, `({cx.show s wanted})` elsewhere")
-				none -> pass
-			ret err (wrong "E2101" span "the type of an empty list cannot be inferred: declare it explicitly, for example `xs(list<int>) []`")
+		none -> ret err (wrong "E2101" span "the type of an empty list cannot be inferred: declare it explicitly, for example `xs(list<int>) []`")
+
+struct:pub Pair
+	key(shared<ast.Expr>):pub
+	value(shared<ast.Expr>):pub
+	span(diag.Span):pub
+
+// `["a" -> 1, "b" -> 2]` keeps its keys and values one after another.
+fn pairs_of items(list<shared<ast.Expr>>) -> list<Pair>
+	pairs(list<Pair>) []
+	for at in 0..(items.len / 2 - 1)
+		key table.at items (at * 2)
+		value table.at items (at * 2 + 1)
+		pairs add (Pair (key clone) (value clone) (cursor.join key.span value.span))
+	ret pairs
+
+// A key that is written as it is: two equal ones are a mistake.
+fn written_key it(ast.Expr) -> option<str>
+	match it.kind
+		ast.ExprKind.Int value -> ret some "\"{wide.show value}\""
+		ast.ExprKind.Str parts _
+			said ""
+			for part:ref in parts
+				match part
+					ast.StrPart.Text piece _ _ -> said add piece
+					_ -> said add "{{}}"
+			ret some "\"{said}\""
+		_ -> ret none
+
+fn:pub map_of s(p.Program):mut pairs(list<Pair>) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	types(list<t.Type>) []
+	match want
+		some wanted
+			if !(is_unclear wanted)
+				if !(t.is_adt wanted t.Lang.Map)
+					ret err (wrong "E2101" span "`key -> value` pairs make a map, not `{cx.show s wanted}`")
+				types = t.args_of wanted
+		none -> pass
+	if types.is_empty and pairs.len > 0
+		first(ref Pair) table.at pairs 0
+		name cx.settle:pass s:mut (p.expr:pass s:mut first.key none)
+		inside cx.settle:pass s:mut (p.expr:pass s:mut first.value none)
+		types = [(name.type clone), (inside.type clone)]
+	keyType types get_clone 0 or t.Type.Unit
+	valueType types get_clone 1 or t.Type.Unit
+	if (t.is_ref keyType) or (t.is_ref valueType)
+		ret err (wrong "E3002" span "a map owns its values: put a copy in with `… clone`")
+	expect_key:pass s:mut keyType span
+	types = [(keyType clone), (valueType clone)]
+	type cx.lang_type s "map" (types clone)
+	size cx.int_at pairs.len span
+	made call_hook s "_map_new" (types clone) [size:own] span
+	made.type = type:own
+	work start_building s:mut made:own span
+	seen(set<str>)
+	for pair:ref in pairs
+		match (written_key pair.key)
+			some name
+				if seen has name
+					ret err (wrong "E2001" pair.key.span "key `{name}` is repeated")
+				seen add name:own
+			none -> pass
+		given [(into s:mut work span)]
+		given add (calls.value_for:pass s:mut pair.key keyType "a key" none)
+		given add (calls.value_for:pass s:mut pair.value valueType "the value" none)
+		work.body add (call_hook s "_map_put" (types clone) given:own pair.span)
+	ret built s:mut work:own span
 
 fn array_of s(p.Program):mut items(list<shared<ast.Expr>>) wanted(t.Type) item(t.Type) size(t.Type) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	match size
@@ -271,7 +429,7 @@ fn array_of s(p.Program):mut items(list<shared<ast.Expr>>) wanted(t.Type) item(t
 	type item clone
 	fields(list<hir.Hir>) []
 	if (is_unclear item)
-		fields = same_typed:pass s:mut items span
+		fields = same_typed:pass s:mut items span (some (item clone))
 		type = t.Type.Unit
 		if fields.len > 0
 			type = (table.at fields 0).type clone
@@ -287,11 +445,18 @@ fn typed s(p.Program):mut items(list<shared<ast.Expr>>) type(t.Type) -> result<l
 	ret ok values
 
 // Elements without a prescribed type: the first one that is not a bare literal decides.
-fn same_typed s(p.Program):mut items(list<shared<ast.Expr>>) span(diag.Span) -> result<list<hir.Hir>, diag.Wrong>
+// `[[1, 2], [3, 4]]` where arrays are wanted and their size is not known yet: `partly` says that much.
+fn same_typed s(p.Program):mut items(list<shared<ast.Expr>>) span(diag.Span) partly(option<t.Type>) -> result<list<hir.Hir>, diag.Wrong>
 	if items.len == 0
 		ret ok []
 	main_ main_item s items
-	found p.expr:pass s:mut (table.at items main_) none
+	wish(option<t.Type>) none
+	match partly
+		some type
+			if (t.is_array type)
+				wish = some (type clone)
+		none -> pass
+	found p.expr:pass s:mut (table.at items main_) wish
 	first cx.settle:pass s:mut found:own
 	expect_value:pass first "a list element"
 	if (t.is_ref first.type)
@@ -369,6 +534,185 @@ fn:pub tuple_item s(p.Program) place(hir.Hir):own at(int) span(diag.Span) -> res
 		some type -> ret ok (hir.make (hir.HirKind.Field (shared (cx.in_place place:own)) 0 at) type:own span)
 		none -> ret err (wrong "E2201" span "`{cx.show s place.type}` has no element {at}: the last one is {types.len - 1}")
 
+// How the source writes a place, for messages.
+fn:pub path_text it(ast.Expr) -> str
+	match it.kind
+		ast.ExprKind.Name name -> ret name clone
+		ast.ExprKind.Field base name -> ret "{path_text base}.{name.name}"
+		ast.ExprKind.Index base at -> ret "{path_text base}.{at}"
+		ast.ExprKind.At base _ -> ret "{path_text base}.(…)"
+		_ -> ret "…"
+
+fn:pub base_of it(ast.Expr) -> option<shared<ast.Expr>>
+	match it.kind
+		ast.ExprKind.Index base _ -> ret some (base clone)
+		ast.ExprKind.At base _ -> ret some (base clone)
+		ast.ExprKind.Field base _ -> ret some (base clone)
+		_ -> ret none
+
+fn is_element it(ast.Expr) -> bool
+	match it.kind
+		ast.ExprKind.Index _ _ -> ret true
+		ast.ExprKind.At _ _ -> ret true
+		_ -> ret false
+
+// `i` of `xs.(i)`, as far as it is short to say.
+fn:pub source_of_index it(ast.Expr) -> str
+	match it.kind
+		ast.ExprKind.Index _ at -> ret "{at}"
+		ast.ExprKind.At _ key
+			match key.kind
+				ast.ExprKind.Name name -> ret name clone
+				_ -> ret "index"
+		_ -> ret "index"
+
+// `grid.(y)` of `grid.(y).cells`.
+fn element_in it(shared<ast.Expr>) -> option<shared<ast.Expr>>
+	match (base_of it)
+		some base
+			inner element_in base
+			if inner.is_some or !(is_element it)
+				ret inner
+			ret some (it clone)
+		none -> ret none
+
+// What stands on the left of `=`, when `it` is that or a part of it.
+fn written_with s(p.Program) it(ast.Expr) -> option<shared<ast.Expr>>
+	target s.cx.written clone
+	loop
+		match target
+			some one
+				if one.span == it.span and (is_element one)
+					ret s.cx.written clone
+				target = base_of one
+			none -> ret none
+
+// The value of a type of one's own with this method, `grid` of `grid.(x, y)`; it may lie in a `shared` or the like.
+fn:pub owner_of s(p.Program):mut place(hir.Hir) name(str) -> option<hir.Hir>
+	owner hir.copy place
+	while (t.is_boxed owner.type) and !(t.is_adt owner.type t.Lang.Atomic)
+		owner = cx.unbox s:mut owner:own
+	match (d.adt_of s.defs owner.type)
+		some adt
+			if !adt.isStd and (calls.has_method s:mut owner.type name)
+				ret some owner:own
+		none -> pass
+	ret none
+
+// `x, y` of `grid.(x, y)` are two arguments, unless the method takes a tuple. `rest` is how many it has besides.
+fn:pub keys_of s(p.Program):mut type(t.Type) name(str) key(shared<ast.Expr>) rest(int) -> list<shared<ast.Expr>>
+	match key.kind
+		ast.ExprKind.Tuple items
+			for one:ref in (calls.methods_named s:mut type name)
+				if one.params.len == items.len + rest
+					ret items clone
+		_ -> pass
+	ret [(key clone)]
+
+// Whether `get_mut` of the type gives the place itself: then a part of an element can be written too.
+fn:pub lends_place s(p.Program):mut type(t.Type) -> bool
+	for one:ref in (calls.methods_named s:mut type "get_mut")
+		if (t.is_mut_ref one.gives)
+			ret true
+	ret false
+
+// `grid.(x, y)` of a type of one's own is its `get x y`.
+fn:pub own_element s(p.Program):mut it(ast.Expr) place(hir.Hir) key(shared<ast.Expr>) -> result<option<hir.Hir>, diag.Wrong>
+	name "get"
+	owner(option<hir.Hir>) none
+	if (written_with s it).is_some
+		match (owner_of s:mut place "get_mut")
+			some lender
+				if (lends_place s:mut lender.type)
+					name = "get_mut"
+					owner = some lender:own
+			none -> pass
+	if owner.is_none
+		owner = owner_of s:mut place name
+	match owner:own
+		some value
+			args(list<calls.CallArg>) []
+			for one:ref in (keys_of s:mut value.type name key 1)
+				args add (calls.split_mark (ast.Arg none (one clone)))
+			site calls.plain_site name args:own it.span
+			site.receiver = some (calls.Receiver value:own "")
+			found calls.call_method:pass s:mut site:own it.span
+			if name == "get"
+				ret ok (some found:own)
+			ret ok (some (cx.strip found:own))
+		none -> ret ok none
+
+// `xs.(i) = 5` and `heroes.(i).hp -= 1`: on the left of `=` an element of a list is a place when its index is proved.
+fn:pub slot_at s(p.Program):mut it(ast.Expr) place(hir.Hir) key(hir.Hir) -> result<option<hir.Hir>, diag.Wrong>
+	whole(shared<ast.Expr>) written_with s it or ret ok none
+	items hir.copy place
+	while (t.is_boxed items.type) and !(t.is_adt items.type t.Lang.Atomic)
+		items = cx.unbox s:mut items:own
+	if !(t.is_int (t.deref_type key.type))
+		ret ok none
+	types(list<t.Type>) []
+	hook "_list_slot"
+	match items.type
+		t.Type.Array item size
+			if (is_told s key size)
+				ret ok none
+			hook = "_array_slot"
+			types = [(t.copy item), (t.copy size)]
+		_
+			if !(t.is_adt items.type t.Lang.List)
+				ret ok none
+			types = t.args_of items.type
+	span it.span
+	index cx.fit:pass s:mut (hir.copy key) t.int_type "an index"
+	base base_of it or ret ok none
+	name path_text base
+	answer bounds.proves s:mut items index span name
+	if answer != "yes"
+		ret err (not_proved it base name answer (whole.span == span))
+	wasCalm s.cx.bounds.isCalm
+	s.cx.bounds.isCalm = true
+	lent(result<hir.Hir, diag.Wrong>) cx.lend_mut s:mut items:own span
+	s.cx.bounds.isCalm = wasCalm
+	given [lent:pass, index:own]
+	ret ok (some (cx.strip (call_hook s hook types:own given:own span)))
+
+// Whether `element_at` can tell itself that the index is right or wrong.
+fn is_told s(p.Program) key(hir.Hir) size(t.Type) -> bool
+	match size
+		t.Type.Count count
+			match (limits.interval_of s key)
+				some known
+					last wide.of (count - 1)
+					if (wide.is_negative known.max) or (wide.less last known.min)
+						ret true
+					ret !(wide.is_negative known.min) and !(wide.less last known.max)
+				none -> ret false
+		_ -> ret false
+
+fn not_proved it(ast.Expr) base(shared<ast.Expr>) name(str) answer(str) isTarget(bool) -> diag.Wrong
+	span it.span
+	match (element_in base)
+		some holder
+			outer path_text (base_of holder or (holder clone))
+			ret wrong "E2101" span "the index is not proven, and an element has no name to ask about: take it with `match ({outer} get_mut {source_of_index holder})` and write into it"
+		none -> pass
+	if answer == "walk"
+		ret wrong "E2101" span "`{name}` is busy while the loop goes over it: change the items themselves, `for item:mut in {name}`, or go by number, `for i in 0..({name}.len - 1)`"
+	at source_of_index it
+	floor "{at} >= 0 and "
+	match it.kind
+		ast.ExprKind.Index _ _
+			if answer != "low"
+				floor = ""
+		_ -> pass
+	ask "ask first, `if {floor}{at} < {name}.len`"
+	other "take the element with `match ({name} get_mut {at})`"
+	if isTarget
+		other = "write `{name} set_at:safe {at} value`"
+	if answer == "low"
+		ret wrong "E2101" span "the index may be below zero: {ask}, or {other}"
+	ret wrong "E2101" span "the index is not proven: go over the list with `for i in 0..({name}.len - 1)`, {ask}, or {other}"
+
 // `items.(i)`: a place when the index is proved, otherwise an option.
 fn:pub element_at s(p.Program):mut place(hir.Hir):own key(hir.Hir):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	if (t.is_error place.type) or (t.is_error key.type)
@@ -388,7 +732,13 @@ fn:pub element_at s(p.Program):mut place(hir.Hir):own key(hir.Hir):own span(diag
 		_ -> pass
 	cx.reject_wrapped:pass s place "indexing needs the value itself"
 	if !(calls.has_method s:mut type "get")
-		ret err (wrong "E2101" span "`{cx.show s type}` has no elements")
+		advice ""
+		match (d.adt_of s.defs type)
+			some adt
+				if !adt.isStd
+					advice = ": `fn get self:ref key(…) -> …` in `impl {adt.name}` gives them"
+			none -> pass
+		ret err (wrong "E2101" span "`{cx.show s type}` has no elements{advice}")
 	site calls.plain_site "get" [(calls.given key:own)] span
 	site.receiver = some (calls.Receiver place:own "")
 	ret calls.call_method s:mut site:own span

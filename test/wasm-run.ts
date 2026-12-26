@@ -12,6 +12,7 @@ async function run(env: Record<string, string>): Promise<WasmRun> {
   const program = await load({
     env,
     stdin: "",
+    files: {},
     stdout: (text: string) => void (said.stdout += text),
     stderr: (text: string) => void (said.stderr += text),
   });

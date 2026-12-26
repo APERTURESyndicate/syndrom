@@ -164,6 +164,8 @@ export function emitIntrinsic(e: FnEmitter, name: string, typeArgs: Type[], args
       return e.line(`call void @syn_put(ptr ${value(0)}, i64 ${value(1)})`);
     case "_stdout_flush":
       return e.line("call void @syn_flush()");
+    case "_stdout_mute":
+      return e.line(`store i32 ${e.temp(`select i1 ${value(0)}, i32 3, i32 0`)}, ptr @out_mode`);
     case "_stderr_put":
       return e.line(`call void @syn_put_error(ptr ${value(0)}, i64 ${value(1)})`);
     case "_quit":
@@ -221,6 +223,12 @@ export function emitIntrinsic(e: FnEmitter, name: string, typeArgs: Type[], args
       return flag(e.module.program.hasGuard);
     case "_is_profiled":
       return flag(e.module.program.isProfiled);
+    case "_is_traced":
+      return flag(e.module.program.isTraced);
+    case "_calls":
+      return give(e.temp("load ptr, ptr @syn_calls, align 8"));
+    case "_set_calls":
+      return e.line(`store ptr ${value(0)}, ptr @syn_calls, align 8`);
     case "_at_build":
       return flag(false);
     case "_cycles":
@@ -236,6 +244,15 @@ export function emitIntrinsic(e: FnEmitter, name: string, typeArgs: Type[], args
       return give(e.temp(`call i1 @syn_run(ptr ${value(0)})`));
     case "_begin":
       return give("@syn_begin");
+    case "_gen_start":
+      return give(e.startGen());
+    case "_yield":
+      return give(e.giveOut(arg(0)));
+    case "_gen_ask": {
+      e.module.declare("llvm.coro.promise", "declare ptr @llvm.coro.promise(ptr, i32, i1)");
+      const gen = e.load("ptr", { base: value(0), offset: 8, align: 8 });
+      return e.line(`store ptr ${value(1)}, ptr ${e.temp(`call ptr @llvm.coro.promise(ptr ${gen}, i32 8, i1 false)`)}, align 8`);
+    }
     case "_ask_proc":
       return give("@syn_ask_proc");
     case "_breaker":

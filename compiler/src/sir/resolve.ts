@@ -24,6 +24,8 @@ export function resolveCall(program: Program, fn: Fn, typeArgs: Type[]): Resolve
   const proof = program.solver.prove(self, trait, args);
   if (proof?.kind === "impl") {
     const own = proof.impl.methods.get(fn.name)?.[0];
+    // The body that stands in the contract itself.
+    if (!own && fn.decl) return { kind: "fn", fn, typeArgs };
     if (!own) throw new Error(`resolve: ${trait.name} for ${showType(self)} has no ${fn.name}`);
     return { kind: "fn", fn: own, typeArgs: [...proof.args, ...rest] };
   }

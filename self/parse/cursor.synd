@@ -108,6 +108,10 @@ fn:pub ident p(Cursor) token(tok.Token) -> ast.Ident
 fn:pub is_word code(tok.Code) token(tok.Token) word(str) -> bool
 	ret token.kind == tok.TokenKind.Id and (table.at code.names token.value) == word
 
+// The words that write values down and give nothing back.
+fn:pub is_showing code(tok.Code) token(tok.Token) -> bool
+	ret (is_word code token "print") or (is_word code token "dbg")
+
 // The tokens as they are written, with one space wherever there was any.
 fn:pub source code(tok.Code) from(int) to(int) -> str
 	out ""
@@ -200,11 +204,11 @@ fn:pub expect_nothing p(Cursor) message(str) -> result<unit, diag.Wrong>
 	if extra.sign == tok.Sign.Colon and before.kind == tok.TokenKind.Id and after.kind == tok.TokenKind.Id
 		ret err (diag.wrong "E1101" extra.span "a type goes in parentheses: `{text p before}({text p after})`")
 	if extra.sign == tok.Sign.Colon and after.kind == tok.TokenKind.Int
-		ret err (diag.wrong "E1101" extra.span "a width is set by `pad_left` from std/text; the digits after the point are written `{{x:.2}}`")
+		ret err (diag.wrong "E1101" extra.span "how wide a value is written is said in a string: `\"{{x:>8}}\"`")
 	if extra.sign == tok.Sign.Colon and p.pos + 1 == p.to
 		ret err (diag.wrong "E1101" extra.span "no colon goes before a block: a block is indentation")
-	if extra.sign == tok.Sign.Comma and p.from < p.to and (is_word p.code (table.at p.code.tokens p.from) "print")
-		ret err (diag.wrong "E1101" extra.span "`print` prints one value: print \"{{a}} {{b}}\"")
+	if extra.sign == tok.Sign.Comma and p.from < p.to and (is_showing p.code (table.at p.code.tokens p.from))
+		ret err (diag.wrong "E1101" extra.span "values are printed without commas, one after another: `{text p (table.at p.code.tokens p.from)} a b`")
 	if extra.sign == tok.Sign.Assign
 		ret err (diag.wrong "E1101" extra.span "`==` checks equality")
 	if (extra.sign == tok.Sign.Gives or extra.sign == tok.Sign.Arrow) and message starts "unexpected `"
@@ -250,6 +254,40 @@ fn:pub is_marker p(Cursor) -> bool
 		ret false
 	kind (peek p 1).kind
 	ret kind == tok.TokenKind.Id or kind == tok.TokenKind.Kw
+
+// The variables of a loop: `item`, `i, item`, `(name, age)` or `i, (name, age)`.
+fn:pub read_bindings p(Cursor):mut shape(str) -> result<list<ast.Binding>, diag.Wrong>
+	first read_binding:pass p:mut shape
+	if !(take p:mut tok.Sign.Comma)
+		ret ok [first:own]
+	if !first.parts.is_empty
+		ret err (diag.wrong "E1101" first.name.span "only the item is taken apart, and it goes last: `for at, (name, age) in people`")
+	second read_binding:pass p:mut shape
+	ret ok [first:own, second:own]
+
+fn read_binding p(Cursor):mut shape(str) -> result<ast.Binding, diag.Wrong>
+	open peek p 0
+	if !(take p:mut tok.Sign.Open)
+		name read_ident:pass p:mut shape
+		markers read_markers:pass p:mut
+		if markers.len > 1
+			ret err (diag.wrong "E1101" (table.at markers 1).span "a loop variable has one marker")
+		ret ok (ast.Binding name:own (markers pop) [])
+	from p.pos
+	parts(list<ast.Ident>) []
+	loop
+		if (peek p 0).kind == tok.TokenKind.Id
+			parts add (read_ident:pass p:mut shape)
+		if !(take p:mut tok.Sign.Comma)
+			break
+	close peek p 0
+	if !(take p:mut tok.Sign.Close) or parts.len < 2
+		ret err (diag.wrong "E1101" open.span "a loop has no parentheses: `for i in 0..10`; they only take a tuple apart: `for (name, age) in people`")
+	marker peek p 0
+	if marker.sign == tok.Sign.Colon
+		ret err (diag.wrong "E1101" marker.span "a marker goes with what the loop walks: `for (name, age) in people:mut`")
+	whole ast.Ident (source p.code (from - 1) p.pos) (join open.span close.span)
+	ret ok (ast.Binding whole:own none parts:own)
 
 fn:pub read_markers p(Cursor):mut -> result<list<ast.Marker>, diag.Wrong>
 	markers(list<ast.Marker>) []
@@ -359,8 +397,15 @@ fn:pub read_type_args p(Cursor):mut advice(str) -> result<list<ast.TypeArg>, dia
 			break
 	if (is_constraint p)
 		ret err (diag.wrong "E1101" (peek p 0).span "a bound `<…>` goes on a variable, field or parameter, not inside a type")
+	reject_size_math:pass p 0
 	close_angle:pass p:mut open.span advice
 	ret ok args
+
+// `array<int, W * H>`.
+fn:pub reject_size_math p(Cursor) at(int) -> result<unit, diag.Wrong>
+	match (sign p at)
+		tok.Sign.Plus, tok.Sign.Minus, tok.Sign.Times, tok.Sign.Over, tok.Sign.Rest -> ret err (diag.wrong "E1101" (peek p at).span "a size is one number or one name: name the result, `CELLS:const 4 * 4`, or nest the arrays, `array<array<T, W>, H>`")
+		_ -> ret ok
 
 fn:pub close_angle p(Cursor):mut open(diag.Span) advice(str) -> result<unit, diag.Wrong>
 	if take p:mut tok.Sign.More

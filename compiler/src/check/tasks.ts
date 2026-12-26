@@ -17,8 +17,8 @@ const quiet: ReadonlySet<Hir["kind"]> = new Set([
 
 // Parts of the library that only work out values.
 const plainModules: ReadonlySet<string> = new Set([
-  "std/core/_derive", "std/core/_intrinsics", "std/core/_names", "std/core/_traits", "std/core/_words", "std/core/array", "std/core/float",
-  "std/core/list", "std/core/map", "std/core/num", "std/core/result", "std/core/str", "std/math", "std/text",
+  "std/core/_derive", "std/core/_intrinsics", "std/core/_names", "std/core/_show", "std/core/_traits", "std/core/_words", "std/core/array",
+  "std/core/float", "std/core/list", "std/core/map", "std/core/num", "std/core/result", "std/core/str", "std/math", "std/text",
 ]);
 
 // `task`, `await` and the tasks without a name. The scheduler is in std/core/_task.synd.

@@ -22,6 +22,8 @@ export type SystemName = "windows-x64" | "linux-x64" | "macos-arm64" | "wasm" | 
 // What programs are built for.
 export type System = {
   name: SystemName;
+  // What messages call it, if that is not the name.
+  title?: string;
   family: Family;
   // Which parts of the standard library it takes.
   files: FileSet;
@@ -115,6 +117,14 @@ export const systems: Record<SystemName, System> = {
       sqlite: "?libsqlite3.so.0|libsqlite3.so",
       libssl: "?libssl.so.3|libssl.so.1.1",
       libcrypto: "?libcrypto.so.3|libcrypto.so.1.1",
+      libX11: "?libX11.so.6",
+      libXrandr: "?libXrandr.so.2",
+      libEGL: "?libEGL.so.1",
+      libGL: "?libOpenGL.so.0|libGL.so.1",
+      libasound: "?libasound.so.2",
+      libfreetype: "?libfreetype.so.6",
+      libfontconfig: "?libfontconfig.so.1",
+      libdbus: "?libdbus-1.so.3",
     },
   },
   "macos-arm64": {
@@ -161,6 +171,9 @@ function findHost(): System {
 }
 
 export const hostSystem: System = findHost();
+
+// What `--target` takes.
+export const targetNames: string[] = ["native", ...Object.keys(systems)];
 
 // The system by the name in `--target` and in project.synx.
 export function findSystem(name: string): System {

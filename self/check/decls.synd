@@ -12,6 +12,7 @@ use sema/limits as bounds
 use sema/program as p
 use sema/secret
 use sema/types as t
+use check/bounds as proofs
 use check/calls
 use check/cx
 use check/flow
@@ -103,7 +104,7 @@ fn declared s(p.Program):mut head(Head) tail(ast.Tail) -> result<list<hir.Hir>, 
 	match tail.onFail
 		some handler
 			match init:own
-				some made -> init = some (flow.handled:pass s:mut made:own handler span)
+				some made -> init = some (flow.handled:pass s:mut made:own handler false span)
 				_ -> ret err (wrong "E1101" handler.span "`on_fail` goes below the call")
 		none -> pass
 	value cx.unit_at span
@@ -146,8 +147,18 @@ fn declared s(p.Program):mut head(Head) tail(ast.Tail) -> result<list<hir.Hir>, 
 	local cx.declare:pass s:mut head.name own:own more:own
 	if !(name starts "_")
 		s.cx.declared add local
+	proofs.declared s:mut local checked (length_of head tail)
 	made add (cx.let_of local checked:own span)
 	ret ok made:own
+
+// How many items a list has that is written down, or -1.
+fn length_of head(Head) tail(ast.Tail) -> int
+	match head.init
+		some it
+			match it.kind
+				ast.ExprKind.List items _ -> ret items.len
+				_ -> ret -1
+		none -> ret tail.block.len
 
 fn marks_of s(p.Program) head(Head) -> result<list<str>, diag.Wrong>
 	marks(list<str>) []
@@ -266,10 +277,15 @@ fn initial_value s(p.Program):mut head(Head) tail(ast.Tail) marks(list<str>) typ
 	maker maker_in marks
 	if (marks has "regex") or (marks has "sql")
 		ret ok (some (marked_literal:pass s:mut head tail marks))
-	if marks has "input"
+	asked asked_in s:mut head tail type limit
+	if (marks has "input") or asked.is_some
 		if (cx.is_build_time s)
-			ret err (wrong "E4001" span "`{head.name.name}`: there is no keyboard input at build time, and everything here is computed at build time")
-		ret ok (some (input:pass s:mut head type limit))
+			ret err (wrong "E4001" span "`{head.name.name}`: {calls.NO_KEYBOARD}")
+		prompt head.init clone
+		match asked:own
+			some said -> prompt = said:own
+			_ -> pass
+		ret ok (some (input:pass s:mut prompt (type clone or (cx.str_type s)) limit span))
 	if maker == "words"
 		ret ok (some (words:pass s:mut head))
 	if tail.block.is_empty
@@ -292,16 +308,49 @@ fn initial_value s(p.Program):mut head(Head) tail(ast.Tail) marks(list<str>) typ
 		some it -> ret err (wrong "E1101" it.span "a value or a block below, not both")
 		none -> pass
 	if entries.len > 0 and (number_of (table.at entries 0)) == 1
-		ret ok (some (map_of:pass s:mut entries type span))
+		pairs(list<values.Pair>) []
+		for entry:ref in entries
+			match entry.kind
+				parser.EntryKind.Pair key value -> pairs add (values.Pair (key clone) (value clone) entry.span)
+				_ -> pass
+		ret ok (some (values.map_of:pass s:mut pairs (values.bare_wish type) span))
 	items(list<shared<ast.Expr>>) []
 	for entry:ref in entries
 		match entry.kind
 			parser.EntryKind.Item value -> items add (value clone)
 			_ -> pass
-	whole ast.Expr span (ast.ExprKind.List items:own) false
+	whole ast.Expr span (ast.ExprKind.List items:own false) false
 	if maker == "set"
 		ret ok (some (set_of:pass s:mut whole type))
 	ret ok (some (p.expr:pass s:mut whole type))
+
+// `age(int) input "Age: "` is the same as `age(int):input "Age: "`: the answer is read as the type says. What is given
+// back is the question, if there is one.
+fn asked_in s(p.Program):mut head(Head) tail(ast.Tail) wanted(option<t.Type>) limit(option<shared<t.Limit>>) -> option<option<shared<ast.Expr>>>
+	type wanted clone or ret none
+	if !tail.block.is_empty or ((t.is_str type) and limit.is_none)
+		ret none
+	first head.init clone or ret none
+	said(option<shared<ast.Expr>>) none
+	match first.kind
+		ast.ExprKind.Seq inner args
+			if args.len > 1
+				ret none
+			for arg:ref in args
+				if arg.tag.is_some
+					ret none
+				said = some (arg.value clone)
+			first = inner clone
+		_ -> pass
+	match first.kind
+		ast.ExprKind.Name name
+			if name != "input" or (cx.lookup s name).is_some
+				ret none
+			def cx.find s:mut name or ret none
+			if (calls.is_question s name def)
+				ret some said:own
+		_ -> pass
+	ret none
 
 fn number_of entry(parser.Entry) -> int
 	match entry.kind
@@ -322,7 +371,13 @@ fn plain_value s(p.Program):mut head(Head) maker(str) type(option<t.Type>) -> re
 	span head.span
 	if maker == "map"
 		match head.init
-			some it -> ret err (wrong "E1101" it.span "the entries of a map go in a block on the lines below: \"key\" -> value")
+			some it
+				match it.kind
+					ast.ExprKind.List items isPairs
+						if isPairs
+							ret ok (some (values.list_of:pass s:mut items true (values.bare_wish type) it.span))
+					_ -> pass
+				ret err (wrong "E1101" it.span "the entries of a map go in brackets, `[\"key\" -> value]`, or in a block on the lines below: \"key\" -> value")
 			none -> pass
 		if type.is_none
 			ret err (wrong "E2101" span "the type of an empty map cannot be inferred: write `scores(map<str, int>)`")
@@ -331,7 +386,9 @@ fn plain_value s(p.Program):mut head(Head) maker(str) type(option<t.Type>) -> re
 		match head.init
 			some it
 				match it.kind
-					ast.ExprKind.List _ -> ret ok (some (set_of:pass s:mut it type))
+					ast.ExprKind.List _ isPairs
+						if !isPairs
+							ret ok (some (set_of:pass s:mut it type))
 					_ -> pass
 			none -> pass
 		ret err (wrong "E1101" span "a set is written as a list: tags:set [\"a\", \"b\"]")
@@ -359,19 +416,19 @@ fn marked_literal s(p.Program):mut head(Head) tail(ast.Tail) marks(list<str>) ->
 
 fn items_in it(ast.Expr) -> list<shared<ast.Expr>>
 	match it.kind
-		ast.ExprKind.List items -> ret items clone
+		ast.ExprKind.List items _ -> ret items clone
 		_ -> ret []
 
 fn set_of s(p.Program):mut whole(ast.Expr) type(option<t.Type>) -> result<hir.Hir, diag.Wrong>
 	items items_in whole
 	if type.is_some
-		ret values.list_of s:mut items (values.bare_wish type) whole.span
+		ret values.list_of s:mut items false (values.bare_wish type) whole.span
 	made p.expr:pass s:mut whole none
 	item t.arg_at made.type 0
 	if (t.is_error item)
 		ret err (diag.quiet whole.span)
 	wanted cx.lang_type s "set" [item:own]
-	ret values.list_of s:mut items (some wanted:own) whole.span
+	ret values.list_of s:mut items false (some wanted:own) whole.span
 
 fn field_block s(p.Program):mut head(Head) entries(list<parser.Entry>) type(option<t.Type>) -> result<hir.Hir, diag.Wrong>
 	match head.init
@@ -396,67 +453,14 @@ fn field_block s(p.Program):mut head(Head) entries(list<parser.Entry>) type(opti
 			whole ast.Expr init.span (ast.ExprKind.Seq first:own args:own) false
 			ret p.expr s:mut whole type
 
-// A key that is written as it is: two equal ones are a mistake.
-fn written_key it(ast.Expr) -> option<str>
-	match it.kind
-		ast.ExprKind.Int value -> ret some "\"{wide.show value}\""
-		ast.ExprKind.Str parts _
-			said ""
-			for part:ref in parts
-				match part
-					ast.StrPart.Text piece _ _ -> said add piece
-					_ -> said add "{{}}"
-			ret some "\"{said}\""
-		_ -> ret none
-
-fn map_of s(p.Program):mut entries(list<parser.Entry>) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
-	types(list<t.Type>) []
-	match want
-		some wanted
-			if !(t.is_adt wanted t.Lang.Map)
-				ret err (wrong "E2101" span "`key -> value` pairs make a map, not `{cx.show s wanted}`")
-			types = t.args_of wanted
-		none
-			match (table.at entries 0).kind
-				parser.EntryKind.Pair key value
-					name cx.settle:pass s:mut (p.expr:pass s:mut key none)
-					inside cx.settle:pass s:mut (p.expr:pass s:mut value none)
-					types = [(name.type clone), (inside.type clone)]
-				_ -> pass
-	keyType types get_clone 0 or t.Type.Unit
-	valueType types get_clone 1 or t.Type.Unit
-	if (t.is_ref keyType) or (t.is_ref valueType)
-		ret err (wrong "E3002" span "a map owns its values: put a copy in with `… clone`")
-	values.expect_key:pass s:mut keyType span
-	type cx.lang_type s "map" (types clone)
-	local cx.hidden s:mut "literal" (type clone) span
-	size cx.int_at entries.len span
-	body [(cx.let_of local (values.call_hook s "_map_new" (types clone) [size:own] span) span)]
-	seen(set<str>)
-	for entry:ref in entries
-		match entry.kind
-			parser.EntryKind.Pair key value
-				match (written_key key)
-					some name
-						if seen has name
-							ret err (wrong "E2001" key.span "key `{name}` is repeated")
-						seen add name:own
-					none -> pass
-				place cx.read_local s:mut local span
-				into hir.make (hir.HirKind.Ref (shared place:own) true none) (t.ref_of (type clone) true) span
-				name calls.value_for:pass s:mut key keyType "a key" none
-				inside calls.value_for:pass s:mut value valueType "the value" none
-				body add (values.call_hook s "_map_put" (types clone) [into:own, name:own, inside:own] entry.span)
-			_ -> pass
-	taken cx.take:pass s:mut (cx.read_local s:mut local span)
-	ret ok (hir.make (hir.HirKind.Block body:own (some (shared taken:own))) type:own span)
-
 fn words s(p.Program):mut head(Head) -> result<hir.Hir, diag.Wrong>
 	found(option<list<shared<ast.Expr>>>) none
 	match head.init
 		some it
 			match it.kind
-				ast.ExprKind.List items -> found = some (items clone)
+				ast.ExprKind.List items isPairs
+					if !isPairs
+						found = some (items clone)
 				_ -> pass
 		none -> pass
 	match found
@@ -477,16 +481,12 @@ fn word_in it(ast.Expr) -> option<str>
 		_ -> ret none
 
 // Asks again until the answer can be read and fits the limit.
-fn input s(p.Program):mut head(Head) wanted(option<t.Type>) limit(option<shared<t.Limit>>) -> result<hir.Hir, diag.Wrong>
-	span head.span
-	type (wanted clone) or t.Type.Error
-	if wanted.is_none
-		ret err (wrong "E2101" span "an input needs a type: `{head.name.name}(int):input \"…\"`")
+fn input s(p.Program):mut question_(option<shared<ast.Expr>>) type(t.Type) limit(option<shared<t.Limit>>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	if !(cx.has s:mut type "parse")
 		ret err (wrong "E2101" span "`{cx.show s type}` cannot be read from a line of input")
 	str_ cx.str_type s
 	said cx.str_at s "" span
-	match head.init
+	match question_
 		some it -> said = p.expr:pass s:mut it (some (str_ clone))
 		none -> pass
 	prompt cx.hidden s:mut "prompt" (str_ clone) span
@@ -495,7 +495,7 @@ fn input s(p.Program):mut head(Head) wanted(option<t.Type>) limit(option<shared<
 	ask values.call_hook s "_input" [(type clone)] [question:own] span
 	ask.type = type clone
 	match limit
-		none -> ret ok (hir.make (hir.HirKind.Block [start:own] (some (shared ask:own))) type:own span)
+		none -> ret ok (hir.make (hir.HirKind.Block [start:own] (some (shared ask:own))) (type clone) span)
 		some one
 			label cx.new_label s:mut (type clone)
 			answer cx.hidden s:mut "answer" (type clone) span
@@ -507,7 +507,7 @@ fn input s(p.Program):mut head(Head) wanted(option<t.Type>) limit(option<shared<
 			round flow.steps [(cx.let_of answer ask:own span), test_:own] span
 			endless hir.make (hir.HirKind.Loop (shared round:own)) t.Type.Never span
 			value cx.label_of label endless:own (type clone) span
-			ret ok (hir.make (hir.HirKind.Block [start:own] (some (shared value:own))) type:own span)
+			ret ok (hir.make (hir.HirKind.Block [start:own] (some (shared value:own))) (type clone) span)
 
 fn scalar_at value(t.Scalar) type(t.Type) span(diag.Span) -> hir.Hir
 	match value

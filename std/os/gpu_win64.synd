@@ -29,7 +29,6 @@ extern "com"
 	fn:slot<20> _d3d_new_blend it(ptr<u8>) about(ptr<u32>) made(ptr<u8>):mut -> i32
 	fn:slot<22> _d3d_new_raster it(ptr<u8>) about(ptr<u32>) made(ptr<u8>):mut -> i32
 	fn:slot<23> _d3d_new_sampler it(ptr<u8>) about(ptr<u32>) made(ptr<u8>):mut -> i32
-	fn:slot<39> _d3d_lost_why it(ptr<u8>) -> i32
 	// ID3D11DeviceContext
 	fn:slot<7> _d3d_vertex_constants it(ptr<u8>) from(u32) count(u32) all(ptr<ptr<u8>>)
 	fn:slot<8> _d3d_pixel_views it(ptr<u8>) from(u32) count(u32) all(ptr<ptr<u8>>)
@@ -72,18 +71,92 @@ extern "com"
 	fn:slot<31> _dxgi_latency it(ptr<u8>) frames(u32) -> i32
 	fn:slot<33> _dxgi_signal it(ptr<u8>) -> ptr<u8>
 
+// What every shader of quads begins with. Colors are light multiplied by opacity from here to the screen.
+_OS_GPU_HEAD:const raw """
+struct Point
+{
+	float4 at : SV_Position;
+	float2 uv : UV;
+	nointerpolation float4 shape : SHAPE;
+	nointerpolation float4 tint : TINT;
+	nointerpolation uint kind : KIND;
+};
+Texture2D syn_picture : register(t0);
+Texture2D syn_letters : register(t1);
+SamplerState syn_how : register(s0);
+SamplerState syn_smooth : register(s1);
+
+float syn_cover(Point p)
+{
+	float pixel = max(length(ddx(p.uv)), 0.000001);
+	float2 q = abs(p.uv) - p.shape.xy + p.shape.z;
+	float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - p.shape.z;
+	if (p.shape.w > 0.0) d = abs(d + p.shape.w * 0.5) - p.shape.w * 0.5;
+	return saturate(0.5 - d / pixel);
+}
+"""
+
+_OS_GPU_QUADS:const raw """
+cbuffer Scale : register(b0) { float2 syn_scale; };
+
+struct Quad
+{
+	float2 at : AT;
+	float4 axes : AXES;
+	float4 uv : UV;
+	float4 shape : SHAPE;
+	float4 tint : TINT;
+	uint kind : KIND;
+	uint corner : SV_VertexID;
+};
+
+Point quad_vertex(Quad q)
+{
+	Point p;
+	float2 side = float2(q.corner & 1, q.corner >> 1) * 2.0 - 1.0;
+	float2 at = q.at + q.axes.xy * side.x + q.axes.zw * side.y;
+	p.at = float4(at * syn_scale + float2(-1.0, 1.0), 0.0, 1.0);
+	p.uv = lerp(q.uv.xy, q.uv.zw, side * 0.5 + 0.5);
+	p.shape = q.shape;
+	float3 light = q.tint.rgb <= 0.04045 ? q.tint.rgb / 12.92 : pow(abs((q.tint.rgb + 0.055) / 1.055), 2.4);
+	p.tint = float4(light, q.tint.a);
+	p.kind = q.kind;
+	return p;
+}
+
+float4 quad_pixel(Point p) : SV_Target
+{
+	float4 tint = float4(p.tint.rgb * p.tint.a, p.tint.a);
+	float cover = syn_cover(p);
+	float4 picture = syn_picture.Sample(syn_how, p.uv);
+	float letter = syn_letters.Sample(syn_smooth, p.uv).r;
+	if (p.kind == 0) return float4(picture.rgb * p.tint.rgb, picture.a) * p.tint.a;
+	return tint * (p.kind == 1 ? cover : letter);
+}
+"""
+
 _D3D_DYNAMIC:const 2
 _D3D_STAGING:const 3
 // Pixels of eight bits: as they are, and as sRGB that the device turns into light by itself.
 _D3D_BYTES:const 28
-_D3D_COLORS:const 29
-_D3D_ALPHA:const 61
+_OS_GPU_COLORS:const 29
+_OS_GPU_ALPHA:const 61
 
 // Lets go of a COM object and forgets it.
 fn _com_drop place(ptr<u8>):mut
 	if !(_is_null place)
 		_com_release place
 		place = _null<u8>
+
+// What std/gpu and std/ui do with the pictures and buffers that they keep an eye on.
+fn:inline _os_gpu_hold view(ptr<u8>)
+	_com_hold view
+
+fn:inline _os_gpu_release view(ptr<u8>)
+	_com_release view
+
+fn:inline _os_gpu_drop place(ptr<u8>):mut
+	_com_drop place:mut
 
 // A GUID as it lies in memory.
 fn _com_id first(u64) second(u64) -> array<u64, 2>
@@ -183,6 +256,13 @@ impl Drop for _OsSwap
 		if !(_is_null self.signal)
 			CloseHandle self.signal
 
+// DXGI_ERROR_DEVICE_REMOVED; three more say the same in other words.
+_OS_GPU_LOST(i32):const -2005270523
+
+fn _os_gpu_is_lost code(i32) -> bool
+	bits _bit_cast<u32, i32> code
+	ret code == _OS_GPU_LOST or bits == 0x887A0006 or bits == 0x887A0007 or bits == 0x887A0020
+
 fn:cold _os_gpu_error what(str):ref code(i32) -> Error
 	ret _os_error what (_bit_cast<u32, i32> code)
 
@@ -191,7 +271,7 @@ fn:safe _os_gpu_must what(str):ref code(i32)
 		fail _os_gpu_error what code
 
 // `isSoft`: the processor draws instead of a card. It does so as well where there is no card that can.
-fn:safe _os_gpu_new isSoft(bool) quadShader(str):ref -> _OsGpu
+fn:safe _os_gpu_new isSoft(bool) -> _OsGpu
 	nothing _null<u8>
 	made _OsGpu nothing nothing nothing nothing nothing nothing nothing nothing nothing nothing 0 nothing nothing 0
 	code(i32) -1
@@ -200,7 +280,7 @@ fn:safe _os_gpu_new isSoft(bool) quadShader(str):ref -> _OsGpu
 	if code < 0
 		code = made._open 5
 	_os_gpu_must:pass "Direct3D 11 did not start" code
-	made._set_up:pass quadShader
+	made._set_up:pass "{_OS_GPU_HEAD}{_OS_GPU_QUADS}"
 	ret made
 
 fn:safe _os_gpu_sampler device(ptr<u8>) filter(int) to(ptr<u8>):mut
@@ -301,13 +381,10 @@ impl _OsGpu
 		if code < 0 and self.wrong >= 0
 			self.wrong = code
 
-	fn _take_wrong self:mut -> int
+	fn _take_wrong self:mut -> i32
 		code self.wrong
 		self.wrong = 0
-		ret _cast<int, u32> (_bit_cast<u32, i32> code)
-
-	fn _lost_why self:ref -> int
-		ret _cast<int, u32> (_bit_cast<u32, i32> (_d3d_lost_why self.device))
+		ret code
 
 	// `format`: colors or one byte of opacity. With `hasMips` smaller copies are made for drawing from afar.
 	fn:safe _new_picture self:ref width(int) height(int) format(int) canDraw(bool) hasMips(bool) -> _OsPicture
@@ -353,7 +430,7 @@ impl _OsGpu
 		_store (_at about._first 1) (_to_u32 from.height)
 		_store (_at about._first 2) 1
 		_store (_at about._first 3) 1
-		_store (_at about._first 4) (_to_u32 _D3D_COLORS)
+		_store (_at about._first 4) (_to_u32 _OS_GPU_COLORS)
 		_store (_at about._first 5) 1
 		_store (_at about._first 7) (_to_u32 _D3D_STAGING)
 		_store (_at about._first 9) 0x20000
@@ -462,7 +539,7 @@ impl _OsGpu
 			done += part
 
 	fn:safe _new_pixel_shader self:ref text(str):ref -> _OsShader
-		code _os_gpu_compile:pass text "main" "ps_5_0"
+		code _os_gpu_compile:pass "{_OS_GPU_HEAD}{text}" "main" "ps_5_0"
 		made _OsShader (_null<u8>)
 		_os_gpu_must:pass "the shader was not created" (_d3d_new_pixel self.device (_blob_data code.blob) (_blob_size code.blob) (_null<u8>) made.shader:mut)
 		ret made
@@ -562,7 +639,7 @@ impl _OsGpu
 		ret made
 
 	// Shows the picture; the size of the two is the same.
-	fn _present self:mut swap(_OsSwap):ref picture(_OsPicture):ref isVsync(bool)
+	fn _present self:mut swap(_OsSwap):mut picture(_OsPicture):ref isVsync(bool)
 		_d3d_copy self.context swap.back picture.texture
 		interval(u32) 0
 		if isVsync

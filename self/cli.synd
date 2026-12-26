@@ -1,34 +1,48 @@
 // The commands of `synd`.
 use std/fs
 use std/io
+use std/mem
 use std/proc
+use std/repl as repl_console
 use std/text as strings
 use std/time
 use args
 use check/analyze
+use completions
 use diag
+use fix
 use table
+use driver/bind
 use driver/bytes
 use driver/changes
+use driver/coverage
+use driver/fixing
 use driver/hot
 use driver/inspect
 use driver/library as lib
 use driver/link
 use driver/listing
 use driver/load
+use driver/new
 use driver/package
 use driver/paths
 use driver/profile
 use driver/project
+use driver/repl
+use driver/resources
 use driver/systems
 use driver/target
 use driver/temp
 use driver/tests
 use driver/trouble
+use frame
+use llvm/output as made
 use lsp/server
 use packages/commands
 use packages/publish as publishing
+use packages/shelf
 use parts
+use sema/defs as d
 use sema/loaded
 use sema/program as p
 use system as sys
@@ -61,11 +75,23 @@ impl Drop for End
 		exit self.code
 
 fn report diags(list<diag.Diag>) files(diag.Files) common(args.Common)
-	for one:ref in diags
+	page frame.blank
+	edits(list<list<fix.Fix>>) []
+	if common.isJson
+		nothing(map<str, str>)
+		edits = fixing.edits_of diags files nothing
+	for at, one:ref in diags
 		if common.isJson
-			voice.complain (diag.to_json_line one files)
+			shown(list<diag.Edit>) []
+			match edits.(at)
+				some found
+					for edit:ref in found
+						shown add (diag.Edit edit.line edit.col edit.len (edit.text clone))
+				none -> pass
+			voice.complain (diag.to_json_line one files shown)
 		else
-			voice.complain (diag.render one files)
+			name(str) files.names get_clone one.span.file or ""
+			voice.complain "{diag.render one files}{frame.under page:mut one.span name}"
 
 fn complain why(trouble.Trouble) common(args.Common)
 	match why
@@ -137,11 +163,17 @@ fn check s(Session) loader(load.Loader):mut found(target.Target) purpose(analyze
 			questions questions_of all
 			entry entry_of all
 			checked s.parts.check:pass all:own site.system purpose
+			sources add (checked.state.embedded clone):own
+			sources = sources unique
 			ret ok (Taken checked:own sources:own questions:own entry:own)
 		err diags -> ret err (trouble.Trouble.Mistakes diags:own (loader.files clone))
 
 PLAIN(analyze.Purpose):const analyze.Purpose false false false
 TESTED(analyze.Purpose):const analyze.Purpose true false false
+
+// To run: a trap in a build without --release says which calls have led to it.
+fn built_for isTest(bool) isRelease(bool) -> analyze.Purpose
+	ret analyze.Purpose isTest false false !isRelease
 
 // The system with the text of its runtime, for those who write code.
 fn whole_system loader(load.Loader) system(sys.System) -> result<sys.System, trouble.Trouble>
@@ -208,7 +240,7 @@ fn run s(Session):own found(target.Target):own asked(args.Run) -> result<int, tr
 	if isHot
 		ret run_hot s:own found:own isRelease asked.args
 	loader new_loader:pass
-	taken check:pass s loader:mut found PLAIN
+	taken check:pass s loader:mut found (built_for false isRelease)
 	warn s:mut taken
 	system whole_system:pass loader found.site.system
 	output s.parts.emit:pass taken.checked:mut system
@@ -296,7 +328,8 @@ fn show_test it(tests.Result)
 		mark = "ok  "
 	print "{mark} {it.title} ({strings.format_float it.ms 0} ms)"
 	if !it.isOk
-		print "     {it.file}:{it.line}\n     {it.output replace "\n" "\n     "}"
+		page frame.blank
+		print "     {it.file}:{it.line}\n     {"{it.output}{frame.under_trap page:mut it.output}" replace "\n" "\n     "}"
 
 // The entry, and without a file in the command everything in the folder `tests` of the project.
 fn test_files found(target.Target) isProject(bool) -> result<list<str>, trouble.Trouble>
@@ -316,17 +349,20 @@ fn test_files found(target.Target) isProject(bool) -> result<list<str>, trouble.
 		none -> pass
 	ret ok files
 
-fn has_tests text(str) -> bool
+fn has_blocks text(str) isBench(bool) -> bool
 	for line in text.lines
-		if (line starts "test \"") or (line starts "test:isolated \"")
+		if isBench
+			if line starts "bench \""
+				ret true
+		elif (line starts "test \"") or (line starts "test:isolated \"")
 			ret true
 	ret false
 
-// Files of the project itself with tests in them, wherever they lie.
-fn files_with_tests root(str) -> result<list<str>, trouble.Trouble>
+// Files of the project itself with tests or benches in them, wherever they lie.
+fn files_with_blocks root(str) isBench(bool) -> result<list<str>, trouble.Trouble>
 	files(list<str>) []
 	for path:ref in trouble.kept:pass (listing.files_at:safe root [".synd"])
-		if !(has_tests (trouble.kept:pass (listing.read_text:safe path)))
+		if !(has_blocks (trouble.kept:pass (listing.read_text:safe path)) isBench)
 			next
 		match trouble.kept:pass (project.find_root:safe (fs.parent path))
 			some owner
@@ -346,28 +382,36 @@ fn run_tests s(Session):mut found(target.Target):own asked(args.Tests) -> result
 		some owner
 			folder = owner.root clone
 			if asked.file.is_none
-				files add (files_with_tests:pass owner.root)
+				files add (files_with_blocks:pass owner.root false)
 		none -> pass
-	settings tests.Settings (system clone) asked.isRelease folder:own asked.seed
+	settings tests.Settings (system clone) asked.isRelease folder:own asked.seed false
 	known(set<str>)
 	total 0
 	failed 0
 	read(set<str>)
+	seen coverage.new_coverage
 	for at, file:own in files:own
 		// The first ones lead to others; the rest are read only when nothing has led to them.
 		if at >= given and read has (load.key_of file)
 			next
 		found.file = file:own
-		taken check:pass s loader:mut found TESTED
+		why built_for true asked.isRelease
+		why.isCovered = asked.coverage.is_some
+		taken check:pass s loader:mut found why
 		for one:ref in loader.asked
 			read add (load.key_of one)
 		warn s:mut taken
 		output s.parts.emit_tests:pass taken.checked:mut system
-		cases tests.choose taken.checked.tests asked.filter known:mut
+		cases tests.choose taken.checked.tests asked.filter false known:mut
 		total += cases.len
+		places(ref list<p.CoverPlace>) taken.checked.state.coverPlaces
+		names(ref list<str>) taken.checked.state.files.names
+		// A file whose tests have all been run before, or that has none, has lines all the same.
+		nothing(list<u8>) []
+		coverage.add seen:mut places names nothing
 		// Ctrl+C reaches the tests by itself; `synd` stays to remove their folder.
 		proc.outlive_break true
-		failed += tests.run:pass loader.library output cases settings show_test
+		failed += tests.run:pass loader.library output cases settings show_test (places clone) (names clone) seen:mut
 		proc.outlive_break false
 		expect_no_warnings:pass s
 	filter asked.filter clone or ""
@@ -377,6 +421,90 @@ fn run_tests s(Session):mut found(target.Target):own asked(args.Tests) -> result
 		print "there are no tests"
 	else
 		print "there are no tests with `{filter}` in their name"
+	match asked.coverage
+		some how -> drop (show_coverage:pass seen found (how == "lcov"))
+		none -> pass
+	if failed > 0 or (total == 0 and !filter.is_empty)
+		ret ok 1
+	ret ok 0
+
+// The files of the program itself: not those of the library and not those of packages.
+fn show_coverage seen(coverage.Coverage) found(target.Target) isLcov(bool) -> result<bool, trouble.Trouble>
+	folder fixing.folder_of found.file
+	base folder clone
+	root ""
+	match found.project
+		some owner
+			base = owner.root clone
+			root = fixing.root_of owner.root
+		none -> pass
+	full fs.absolute:safe base or (base clone)
+	files coverage.report seen full root folder
+	print ""
+	for line:ref in (coverage.coverage_lines files)
+		voice.say line
+	if isLcov
+		out fs.join [base clone, "out", "coverage.lcov"]
+		trouble.kept:pass (fs.mkdir:safe (fs.parent out))
+		trouble.kept:pass (write_file:safe out (coverage.lcov_text files))
+		voice.say "written to {(paths.from_here out out) replace "\\" "/"}"
+	ret ok isLcov
+
+// ---- Benches ----
+
+fn show_bench it(tests.Result) width(int)
+	if it.isOk
+		voice.say "{it.title}{(" ").repeat ((width - it.title.len) max 0)}  {it.output}"
+		ret
+	page frame.blank
+	print "FAIL {it.title}\n     {it.file}:{it.line}\n     {"{it.output}{frame.under_trap page:mut it.output}" replace "\n" "\n     "}"
+
+fn bench_all s(Session):mut found(target.Target):own asked(args.Bench) -> result<int, trouble.Trouble>
+	expect_host:pass found
+	files test_files:pass found asked.file.is_none
+	given files.len
+	loader new_loader:pass
+	system whole_system:pass loader found.site.system
+	folder ""
+	match found.project
+		some owner
+			folder = owner.root clone
+			if asked.file.is_none
+				files add (files_with_blocks:pass owner.root true)
+		none -> pass
+	settings tests.Settings (system clone) true folder:own none true
+	known(set<str>)
+	// The names are lined up, so those of a file are all measured before its first result.
+	width 0
+	total 0
+	failed 0
+	read(set<str>)
+	for at, file:own in files:own
+		if at >= given and read has (load.key_of file)
+			next
+		found.file = file:own
+		taken check:pass s loader:mut found (built_for true true)
+		for one:ref in loader.asked
+			read add (load.key_of one)
+		warn s:mut taken
+		output s.parts.emit_tests:pass taken.checked:mut system
+		cases tests.choose taken.checked.tests asked.filter true known:mut
+		total += cases.len
+		for one:ref in cases
+			width = width max one.title.len
+		show fn capture [width:own] result(ref tests.Result) => show_bench result width
+		proc.outlive_break true
+		nothing(list<p.CoverPlace>) []
+		unused coverage.new_coverage
+		failed += tests.run:pass loader.library output cases settings show nothing [] unused:mut
+		proc.outlive_break false
+		expect_no_warnings:pass s
+	filter asked.filter clone or ""
+	if total == 0
+		if filter.is_empty
+			print "there are no benches"
+		else
+			print "there are no benches with `{filter}` in their name"
 	if failed > 0 or (total == 0 and !filter.is_empty)
 		ret ok 1
 	ret ok 0
@@ -449,6 +577,49 @@ fn print_ir s(Session):mut found(target.Target) -> result<int, trouble.Trouble>
 	io.write output.text
 	ret ok 0
 
+// One file has many paths: other letter case, `..`, a hard link.
+fn expect_other_file out(str) file(str) -> result<unit, trouble.Trouble>
+	if fs.is_same:safe out file or false
+		ret err (trouble.misused "{out} is the source itself, and the program would overwrite it: give another file in --out")
+	ret ok unit
+
+fn build_library s(Session):own found(target.Target):own asked(args.Build) name(str) system(sys.System) -> result<int, trouble.Trouble>
+	to args.library_out name asked.out system asked.isForPython
+		on_fail why
+			ret err (trouble.refused why:own)
+	expect_other_file:pass to.out found.file
+	found.site.lib = some (to.lib clone)
+	loader new_loader:pass
+	taken check:pass s loader:mut found (built_for false true)
+	warn s:mut taken
+	whole whole_system:pass loader system
+	output s.parts.emit:pass taken.checked:mut whole
+	expect_no_warnings:pass s
+	make_folder_of:pass to.out
+	// The files on the way are in a folder that has to be removed.
+	proc.outlive_break true
+	link.link:pass loader.library output to.out (link.plain_options whole true)
+	drop (End 0)
+	ret ok 0
+
+// Leaves the program with one test of the file. Like all of them it asks for the number of the test, which is 0.
+fn keep_test it(parts.Checked):mut title(str) file(str) -> result<unit, trouble.Trouble>
+	entry (d.module_at it.state.defs (d.entry_of it.state.defs)).file
+	own (table.at it.state.files.names entry) clone
+	at it.tests position (fn one(ref tests.Case) => one.title == title and one.file == own) or -1
+	if at < 0
+		ret err (trouble.refused "there is no test \"{title}\" in {file}")
+	it.tests = [((table.at it.tests at) clone)]
+	it.testSirs = ((mem.take it.testSirs:mut):own skip at):own take 1
+	ret ok unit
+
+fn emit_for parts_(parts.Parts) it(parts.Checked):mut system(sys.System) test_(option<str>) file(str) -> result<made.Output, trouble.Trouble>
+	match test_
+		some title
+			keep_test:pass it:mut title file
+			ret parts_.emit_tests it:mut system
+		none -> ret parts_.emit it:mut system
+
 fn build s(Session):own found(target.Target):own asked(args.Build) -> result<int, trouble.Trouble>
 	system found.site.system clone
 	match asked.system
@@ -464,6 +635,8 @@ fn build s(Session):own found(target.Target):own asked(args.Build) -> result<int
 				name = owner.name clone
 				plugin = some (package.PluginInfo (owner.name clone) (owner.version clone) (owner.plugin.needs clone) (owner.root clone) (owner.plugin.files clone))
 			none -> pass
+	if asked.isLib
+		ret build_library s:own found:own asked name system
 	usual args.usual_out name system
 	isModule asked.hot == args.Hot.Module
 	out asked.out clone or ""
@@ -471,10 +644,10 @@ fn build s(Session):own found(target.Target):own asked(args.Build) -> result<int
 		out = usual clone
 		if isModule
 			out = "{usual cut 0 (usual.bytes - system.exe.bytes) or ""}{hot.ending_of system}"
-	// One file has many paths: other letter case, `..`, a hard link.
-	if fs.is_same:safe out found.file or false
-		ret err (trouble.misused "{out} is the source itself, and the program would overwrite it: give another file in --out")
-	isRelease is_release found asked.isRelease
+	expect_other_file:pass out found.file
+	if asked.isDebug and system.family == sys.Family.Wasm
+		ret err (trouble.refused "--debug does not work with the target {system.name}: debuggers read programs for Windows, Linux and macOS")
+	isRelease !asked.isDebug and (is_release found asked.isRelease)
 	if asked.hot != args.Hot.Nothing
 		it new_hot:pass s:own found:own
 		fresh make_hot:pass it:mut
@@ -487,18 +660,281 @@ fn build s(Session):own found(target.Target):own asked(args.Build) -> result<int
 			link.link:pass it.loader.library fresh.build.program out (link.plain_options it.system isRelease)
 		ret ok 0
 	loader new_loader:pass
-	taken check:pass s loader:mut found PLAIN
+	purpose built_for asked.test_.is_some isRelease
+	purpose.isDebug = asked.isDebug
+	taken check:pass s loader:mut found purpose
 	warn s:mut taken
 	whole whole_system:pass loader system
-	output s.parts.emit:pass taken.checked:mut whole
+	output emit_for:pass s.parts taken.checked:mut whole asked.test_ found.file
 	expect_no_warnings:pass s
 	make_folder_of:pass out
 	how link.plain_options whole isRelease
 	how.plugin = plugin:own
+	// The icon and the version are those of the program of the project, not of another file in it.
+	match found.project
+		some owner
+			if system.family == sys.Family.Windows and (fs.is_same:safe found.file (fs.join [owner.root clone, owner.entry clone]) or false)
+				how.resources = trouble.kept:pass (resources.windows_resources:safe owner (fs.file_name out))
+		none -> pass
 	// The files on the way are in a folder that has to be removed.
 	proc.outlive_break true
 	link.link:pass loader.library output out how
 	drop (End 0)
+	ret ok 0
+
+// ---- Fixing ----
+
+// A check may show the next mistake only when the one before it is gone, but not forever.
+MOST_ROUNDS(int):const 20
+
+// One line of what was done: all the places of a file where the same was done.
+struct Done
+	file(int)
+	line(int)
+	note(str)
+	count(int)
+
+// Lines that were put into a file above others.
+struct:copy Inserted
+	line(int)
+	count(int)
+
+// The key of the project of a file, empty without one, and the folder of the file that was checked.
+struct Home
+	root(str)
+	folder(str)
+
+struct Seen
+	diags(list<diag.Diag>)
+	// The files that may be changed, by their keys.
+	own(map<str, Home>)
+
+// The line after the errors of `check`, `run` and `build`, when some of them name their own cure.
+fn offer_fix diags(list<diag.Diag>) files(diag.Files) file(option<str>)
+	folder "."
+	match file
+		some said -> folder = fixing.folder_of said
+		none -> pass
+	root fixing.root_of folder
+	nothing(map<str, str>)
+	edits fixing.edits_of diags files nothing
+	count 0
+	for at, one:ref in diags
+		match edits.(at)
+			some found
+				name(str) files.names get_clone one.span.file or ""
+				if !found.is_empty and (fixing.is_own name root folder)
+					count += 1
+			none -> pass
+	if count == 0
+		ret
+	named ""
+	match file
+		some said
+			named = " {said}"
+			if said has " " or said has "\t"
+				named = " \"{said}\""
+		none -> pass
+	voice.complain "`synd fix{named}` will fix {count} of them"
+
+fn is_of_project path(str) root(str) -> bool
+	ret (fixing.root_of (fs.parent path)) == (fixing.root_of root)
+
+// The files that `synd fix` looks through; a module that an earlier one leads to is not checked again.
+fn files_to_fix given(list<str>) -> result<list<str>, trouble.Trouble>
+	files(list<str>) []
+	if given.is_empty
+		found target.find:pass none
+		files add (found.file clone)
+		match found.project
+			some owner
+				for path:ref in trouble.kept:pass (listing.files_at:safe owner.root [".synd"])
+					if (is_of_project path owner.root)
+						files add (paths.from_here path path)
+			none -> pass
+		ret ok files
+	for path:ref in given
+		if !(fs.is_dir:safe path or false)
+			files add (path clone)
+			next
+		manifest fs.join [path clone, "main.synd"]
+		if fs.exists:safe (fs.join [path clone, "project.synx"]) or false
+			owner trouble.kept:pass (project.read:safe path false)
+			manifest = fs.join [path clone, owner.entry clone]
+		inner trouble.kept:pass (listing.files_at:safe path [".synd"])
+		wanted load.key_of manifest
+		for one:ref in inner
+			if (load.key_of one) == wanted
+				files add (one clone)
+		for one:ref in inner
+			if (load.key_of one) != wanted
+				files add (one clone)
+	ret ok files
+
+// The messages about all the files, with the texts in `opened` in place of those on the disk.
+fn check_all s(Session):mut loader(load.Loader):mut files(list<str>) -> result<Seen, trouble.Trouble>
+	seen(set<str>)
+	said(set<str>)
+	all(list<diag.Diag>) []
+	own(map<str, Home>)
+	for file:ref in files
+		if seen has (load.key_of file)
+			next
+		found target.find:pass (some (file clone))
+		diags(list<diag.Diag>) []
+		match check s loader:mut found TESTED
+			ok taken -> diags = taken.checked.state.warnings clone
+			err why
+				match why
+					trouble.Trouble.Mistakes wrong _ -> diags = wrong clone
+					_ -> ret err why:own
+		for one:ref in diags
+			place one.span
+			if (said add "{place.file} {place.line} {place.col} {one.code} {one.message}")
+				all add (one clone)
+		asked loader.asked clone
+		asked add (found.file clone)
+		folder fixing.folder_of found.file
+		root fixing.root_of folder
+		for one:ref in asked
+			seen add (load.key_of one)
+			if (fixing.is_own one root folder)
+				own set (load.key_of one) (Home (root clone) (folder clone))
+	ret ok (Seen all:own own:own)
+
+fn line_before inserted(list<Inserted>) line(int) -> int
+	at line
+	i inserted.len - 1
+	while i >= 0
+		match inserted.(i)
+			some more
+				if at >= more.line + more.count
+					at -= more.count
+			none -> pass
+		i -= 1
+	ret at
+
+fn shown_path file(str) -> str
+	shown(str) fs.relative:safe file "." or (file clone)
+	ret shown replace "\\" "/"
+
+fn errors_in diags(list<diag.Diag>) -> int
+	count 0
+	for one:ref in diags
+		if !(one.code starts "W")
+			count += 1
+	ret count
+
+// Checks, puts in every edit that does not get in the way of another, and checks again while there is something to do.
+fn fix_files s(Session):mut given(list<str>) isDryRun(bool) -> result<int, trouble.Trouble>
+	files files_to_fix:pass given
+	loader new_loader:pass
+	// The names of the files that have been changed, by their keys.
+	changed(map<str, str>)
+	done(list<Done>) []
+	known(map<str, int>)
+	added(map<str, list<Inserted>>)
+	// The order in which the files appear in what is printed.
+	names(list<str>) []
+	total 0
+	errors 0
+	homes(map<str, Home>)
+	foreign(list<str>) []
+	round 0
+	loop
+		seen check_all:pass s:mut loader:mut files
+		errors = errors_in seen.diags
+		if round == MOST_ROUNDS
+			break
+		round += 1
+		edits fixing.edits_of seen.diags loader.files loader.opened
+		keys(list<str>) []
+		wanted(map<str, list<fix.Fix>>)
+		shown(map<str, str>)
+		for at, one:ref in seen.diags
+			name(str) loader.files.names get_clone one.span.file or ""
+			key load.key_of name
+			match edits.(at)
+				some found
+					if found.is_empty
+						next
+					match seen.own get key
+						some home -> homes set (key clone) (Home (home.root clone) (home.folder clone))
+						none
+							outside shown_path name
+							if foreign !has outside
+								foreign add outside:own
+							next
+					if !(wanted has key)
+						wanted set (key clone) []
+						keys add (key clone)
+						shown set (key clone) (name clone)
+					match wanted get_mut key
+						some list_
+							for edit:ref in found
+								list_ add (edit clone)
+						none -> pass
+				none -> pass
+		if keys.is_empty
+			break
+		for key:ref in keys
+			name(str) shown get_clone key or ""
+			chosen fix.apart (wanted get_clone key or [])
+			inserted(list<Inserted>) added get_clone key or []
+			index names index_of name or -1
+			if index < 0
+				index = names.len
+				names add (name clone)
+			for edit:ref in chosen
+				line line_before inserted edit.line
+				same "{index}\n{edit.note}"
+				match known get_clone same
+					some at
+						entry table.edit done:mut at
+						entry.count += 1
+					none
+						known set (same clone) done.len
+						done add (Done index line (edit.note clone) 1)
+			for edit:ref in chosen
+				if edit.text has "\n"
+					inserted add (Inserted edit.line ((edit.text split "\n").len - 1))
+			added set (key clone) inserted:own
+			total += chosen.len
+			text fix.applied (fixing.text_of name loader.opened) chosen
+			loader.opened set (key clone) text:own
+			changed set (key clone) name:own
+	// A link may have been put in the way while the files were checked, so each is looked at again.
+	isRefused false
+	if !isDryRun
+		for key, name:ref in changed
+			isOwn false
+			match homes get key
+				some home -> isOwn = (fs.exists:safe name or false) and (fixing.is_own name home.root home.folder)
+				none -> pass
+			if isOwn
+				trouble.kept:pass (write_file:safe name (loader.opened get_clone key or ""))
+			else
+				foreign add (shown_path name)
+				isRefused = true
+	order(list<tuple<int, int, int>>) []
+	for at, one:ref in done
+		order add (one.file, one.line, at)
+	order sort
+	for key in order
+		one(ref Done) table.at done key.2
+		name(str) names get_clone one.file or ""
+		places ""
+		if one.count > 1
+			places = " ({one.count} places)"
+		voice.say "{shown_path name}:{one.line}: {one.note}{places}"
+	for name:ref in foreign
+		voice.say "{name}: left as it is: it is not a file of the project"
+	if isDryRun
+		voice.say "to fix: {total}, errors left after that: {errors}; nothing is written"
+	else
+		voice.say "fixed: {total}, errors left: {errors}"
+	if errors > 0 or isRefused
+		ret ok 1
 	ret ok 0
 
 // ---- The text of programs ----
@@ -627,6 +1063,7 @@ fn change_packages s(Session):mut work(args.Work) -> result<int, trouble.Trouble
 				args.Work.Add it -> trouble.kept:pass (commands.add:safe root it)
 				args.Work.Remove name -> trouble.kept:pass (commands.remove:safe root name)
 				args.Work.Install -> trouble.kept:pass (commands.install:safe root)
+				args.Work.Update name isDryRun -> trouble.kept:pass (commands.update:safe root name isDryRun)
 				args.Work.Publish isDryRun -> publish:pass s:mut root isDryRun
 				_ -> pass
 			ret ok 0
@@ -640,21 +1077,67 @@ fn publish s(Session):mut root(str) isDryRun(bool) -> result<unit, trouble.Troub
 	taken check:pass s loader:mut found TESTED
 	warn s:mut taken
 	expect_no_warnings:pass s
-	trouble.kept:pass (publishing.finish:safe ready)
+	trouble.kept:pass (publishing.finish:safe ready taken.checked.state.embedded)
 	ret ok unit
+
+fn shelve action(str) isDryRun(bool) -> result<int, trouble.Trouble>
+	if action == "open"
+		trouble.kept:pass (shelf.open_packages:safe)
+	elif action == "clean"
+		if !(trouble.kept:pass (shelf.clean_packages:safe isDryRun))
+			ret ok 1
+	else
+		trouble.kept:pass (shelf.list_packages:safe)
+	ret ok 0
+
+// The module goes beside the sources of the project, and without one into the current folder.
+fn bind_header asked(args.Bind) -> result<int, trouble.Trouble>
+	header ""
+	match bind.find_header asked.header asked.includes
+		some found -> header = found clone
+		none -> ret err (trouble.refused "there is no file {asked.header}")
+	system systems.host
+	file "{bind.module_name header}.synd"
+	out file clone
+	match trouble.kept:pass (project.find_root:safe ".")
+		some root
+			found trouble.kept:pass (project.read:safe root false)
+			system = found.system clone
+			out = paths.from_here (fs.join [root clone, "src", file clone]) (fs.join ["src", file:own])
+		none -> pass
+	match asked.system
+		some said -> system = said clone
+		none -> pass
+	match asked.out
+		some said -> out = said clone
+		none -> pass
+	expect_other_file:pass out header
+	lines bind.bind:pass (bind.Options header:own (asked.library clone) out:own system:own (asked.includes clone) (asked.defines clone) (asked.prefix clone) asked.isForced)
+	for line:ref in lines
+		voice.say line
+	ret ok 0
 
 fn execute s(Session):own work(args.Work) -> result<int, trouble.Trouble>
 	match work
+		args.Work.Bind asked -> ret bind_header asked
+		args.Work.Fix given isDryRun -> ret fix_files s:mut given isDryRun
 		args.Work.Fmt given isCheck -> ret format s given isCheck
 		args.Work.Lint given -> ret lint s:mut given
 		args.Work.Doc subject out -> ret describe s subject out
+		args.Work.New name template
+			new.create:pass name template
+			ret ok 0
 		args.Work.Login
 			trouble.kept:pass (publishing.login:safe)
 			ret ok 0
 		args.Work.Logout
 			trouble.kept:pass (publishing.logout:safe)
 			ret ok 0
+		args.Work.Packages action isDryRun -> ret shelve action isDryRun
 		args.Work.Lsp -> ret ok (server.run (trouble.kept:pass (lib.open:safe)))
+		args.Work.Completions shell
+			io.write (voice.clean_lines (completions.script:pass shell))
+			ret ok 0
 		args.Work.Check asked
 			found target.find:pass asked.file
 			match asked.name
@@ -672,12 +1155,45 @@ fn execute s(Session):own work(args.Work) -> result<int, trouble.Trouble>
 		args.Work.Run asked -> ret run s:own (target.find:pass asked.file) asked
 		args.Work.Profile asked -> ret profiled s:mut (target.find:pass asked.file) asked
 		args.Work.Test asked -> ret run_tests s:mut (target.find:pass asked.file) asked
+		args.Work.Bench asked -> ret bench_all s:mut (target.find:pass asked.file) asked
 		args.Work.Build asked -> ret build s:own (target.find:pass asked.file) asked
 		_ -> ret change_packages s:mut work
+
+// `synd` with nothing after it is a session in a console. The variable lets the tests type through a pipe.
+fn is_session given(list<str>):ref -> bool
+	if !given.is_empty
+		ret false
+	ret (env "SYNDROM_REPL") == (some "1") or repl_console.has_console
+
+fn session_site -> result<load.Site, trouble.Trouble>
+	match trouble.kept:pass (project.find_root:safe ".")
+		some root
+			trouble.kept:pass (commands.fetch_locked:safe root)
+			found trouble.kept:pass (project.read:safe root false)
+			ret ok (load.Site (found.root clone) (found.packages clone) (found.system clone) false)
+		none
+			packages(map<str, load.Package>)
+			here trouble.kept:pass (fs.absolute:safe ".")
+			ret ok (load.Site here (shared packages:own) ((systems.host) clone) false)
+
+fn begin_session all(parts.Parts):own -> result<int, trouble.Trouble>
+	site session_site:pass
+	loader new_loader:pass
+	ret repl.run_session all:own loader:own site:own args.VERSION
+
+fn session all(parts.Parts):own -> int
+	match begin_session all:own
+		ok code -> ret code
+		err why
+			common args.Common false false
+			complain why common
+			ret code_of why
 
 // The answer is the exit code of `synd`.
 fn:pub run_command given(list<str>) all(parts.Parts):own -> int
 	name given get_clone 0 or ""
+	if is_session given
+		ret session all:own
 	match args.help_for given
 		some text
 			print text
@@ -686,16 +1202,31 @@ fn:pub run_command given(list<str>) all(parts.Parts):own -> int
 	if name == "--version"
 		print args.VERSION
 		ret 0
-	if args.is_planned name
-		voice.complain "synd: the command {name} is planned but not implemented yet"
-		ret 1
 	match args.read given
 		ok command
 			s Session all:own command.common 0
+			// The commands after whose errors `synd fix` is offered, with the file that was named.
+			isOffering false
+			named(option<str>) none
+			match command.work
+				args.Work.Check asked
+					isOffering = true
+					named = asked.file clone
+				args.Work.Run asked
+					isOffering = true
+					named = asked.file clone
+				args.Work.Build asked
+					isOffering = true
+					named = asked.file clone
+				_ -> pass
 			match execute s:own command.work
 				ok code -> ret code
 				err why
 					complain why command.common
+					if isOffering and !command.common.isJson
+						match why
+							trouble.Trouble.Mistakes diags files -> offer_fix diags files named
+							_ -> pass
 					ret code_of why
 		err refused
 			if !refused.isUsage

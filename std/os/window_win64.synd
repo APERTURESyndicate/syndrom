@@ -32,61 +32,6 @@ extern "c" "kernel32.dll"
 fn:inline _os_thread_number -> int
 	ret _cast<int, u32> GetCurrentThreadId
 
-// What has happened to a window. `code` is a key, a button or a character.
-struct:copy _GpuEvent
-	kind(int)
-	code(int)
-	x(f32)
-	y(f32)
-
-// Kinds of events; compiler/src/check/frames.ts knows them by these numbers.
-_GPU_KEY_PRESS:const 1
-_GPU_KEY_REPEAT:const 2
-_GPU_KEY_RELEASE:const 3
-_GPU_MOUSE_CLICK:const 4
-_GPU_MOUSE_RELEASE:const 5
-_GPU_MOUSE_MOVE:const 6
-_GPU_MOUSE_WHEEL:const 7
-_GPU_TEXT:const 8
-_GPU_RESIZE:const 9
-_GPU_CLOSE:const 10
-
-// What the window needs to know of itself while the system calls it.
-struct:racy _GpuWindow
-	handle(ptr<u8>)
-	width(int)
-	height(int)
-	isHidden(bool)
-	isVsync(bool)
-	isResizable(bool)
-	isFullscreen(bool)
-	isMinimized(bool)
-	// Somebody has asked to close it.
-	isLeaving(bool)
-	// By the codes of keys and by the numbers of buttons.
-	keys(array<bool, 256>)
-	buttons(array<bool, 8>)
-	mouseX(f32)
-	mouseY(f32)
-	// Where the mouse was at the last event that has been handled.
-	heardX(f32)
-	heardY(f32)
-	// The first half of a character that comes in two messages.
-	half(int)
-	events(list<_GpuEvent>)
-	// How many of the events have been handled.
-	seen(int)
-	// Where the window was before it took the whole screen.
-	place(array<i32, 4>)
-
-struct:copy _GpuWindowLook
-	width(int)
-	height(int)
-	isResizable(bool)
-	isFullscreen(bool)
-	isVsync(bool)
-	isHidden(bool)
-
 _OS_WINDOW_DATA(i32):const -21
 _OS_WINDOW_STYLE(i32):const -16
 
@@ -129,10 +74,7 @@ fn:safe _os_window_new title(str):ref look(_GpuWindowLook) -> ptr<_GpuWindow>
 	handle CreateWindowExW 0 name.items.data text.items.data (_cast<u32, int> style) usual usual 100 100 nobody nobody (GetModuleHandleW (_null<u16>)) nobody
 	if _is_null handle
 		fail _os_error "window `{title}` did not open" GetLastError
-	keys(array<bool, 256>)
-	buttons(array<bool, 8>)
-	place(array<i32, 4>)
-	made _new (_GpuWindow handle look.width look.height look.isHidden look.isVsync look.isResizable false false false keys buttons 0.0 0.0 0.0 0.0 0 [] 0 place)
+	made _new (_gpu_window_new handle look)
 	SetWindowLongPtrW handle _OS_WINDOW_DATA (_bit_cast<int, ptr<_GpuWindow>> made)
 	window _ref_mut made
 	window._put_in_middle look.width look.height
@@ -155,13 +97,7 @@ fn:inline _low_word value(int) -> int
 		ret word - 0x10000
 	ret word
 
-fn:inline _to_f32 value(int) -> f32
-	ret _cast<f32, int> value
-
 impl _GpuWindow
-	fn _is_open self:ref -> bool
-		ret !(_is_null self.handle)
-
 	fn _leave self:mut
 		if !self._is_open
 			ret
@@ -190,6 +126,10 @@ impl _GpuWindow
 		bottom _load (_at area._first 3)
 		// Nobody is asked (0x400): otherwise Windows makes the window wide enough for its buttons.
 		SetWindowPos self.handle (_null<u8>) (_cast<i32, int> x) (_cast<i32, int> y) (right - left) (bottom - top) (_cast<u32, int> (_or<int> flags 0x400))
+
+	// The place stays, the size changes.
+	fn _resize self:mut width(int) height(int)
+		self._set_size width height 0 0 0x16
 
 	// Work area of the monitor first, the whole of it otherwise: left, top, right, bottom.
 	fn _monitor self:ref isWhole(bool) -> array<i32, 4>
@@ -235,8 +175,7 @@ impl _GpuWindow
 	fn _measure self:mut
 		area(array<i32, 4>)
 		GetClientRect self.handle area._first
-		self.width = (_cast<int, i32> (_load (_at area._first 2))) max 1
-		self.height = (_cast<int, i32> (_load (_at area._first 3))) max 1
+		self._sized (_cast<int, i32> (_load (_at area._first 2))) (_cast<int, i32> (_load (_at area._first 3)))
 
 	// A hidden window has no place in the taskbar to go to: it only hears about it.
 	fn _minimize self:mut isDown(bool)
@@ -251,97 +190,18 @@ impl _GpuWindow
 		text _os_wide title
 		SetWindowTextW self.handle text.items.data
 
-	fn _tell self:mut kind(int) code(int) x(f32) y(f32)
-		last self.events.len - 1
-		event _GpuEvent kind code x y
-		// Only where the mouse and the borders are now matters.
-		if last >= self.seen and (kind == _GPU_MOUSE_MOVE or kind == _GPU_RESIZE)
-			place _at self.events.data last
-			if (_ref place).kind == kind
-				_store place event
-				ret
-		self.events._push event
-
-	fn _next_event self:mut -> option<_GpuEvent>
-		if self.seen >= self.events.len
-			self.events clear
-			self.seen = 0
-			ret none
-		event _load (_at self.events.data self.seen)
-		self.seen += 1
-		if event.kind == _GPU_MOUSE_CLICK or event.kind == _GPU_MOUSE_RELEASE or event.kind == _GPU_MOUSE_MOVE
-			self.heardX = event.x
-			self.heardY = event.y
-		ret some event
-
-	// Whether an event is being handled after which more has already happened.
-	fn _is_behind self:ref -> bool
-		ret self.seen > 0 and self.seen < self.events.len
-
-	// Whether a key or a button was held at the moment of the event that is being handled: the first thing that is still
-	// to be heard of it says how it was before. `press` is the kind of the event that begins the holding.
-	fn _was_held self:ref code(int) press(int) release(int) isHeld(bool) -> bool
-		if !self._is_behind
-			ret isHeld
-		at self.seen
-		while at < self.events.len
-			event _load (_at self.events.data at)
-			if event.code == code and event.kind >= press and event.kind <= release
-				ret event.kind != press
-			at += 1
-		ret isHeld
-
-	fn _key self:mut code(int) isDown(bool)
-		place _at self.keys._first (_and<int> code 255)
-		wasDown _load place
-		_store place isDown
-		if !isDown
-			if wasDown
-				self._tell _GPU_KEY_RELEASE code 0.0 0.0
-		elif wasDown
-			self._tell _GPU_KEY_REPEAT code 0.0 0.0
-		else
-			self._tell _GPU_KEY_PRESS code 0.0 0.0
-
 	fn _button self:mut code(int) isDown(bool) point(int)
-		_store (_at self.buttons._first code) isDown
 		self._mouse point
-		if isDown
-			// The release is heard even when it happens outside.
-			if !self.isHidden
-				SetCapture self.handle
-			self._tell _GPU_MOUSE_CLICK code self.mouseX self.mouseY
-			ret
-		self._tell _GPU_MOUSE_RELEASE code self.mouseX self.mouseY
-		if !self._holds_mouse
+		// The release is heard even when it happens outside.
+		if isDown and !self.isHidden
+			SetCapture self.handle
+		self._press code isDown
+		if !isDown and !self._holds_mouse
 			ReleaseCapture
-
-	fn _holds_mouse self:ref -> bool
-		at 0
-		while at < 8
-			if _load (_at self.buttons._first at)
-				ret true
-			at += 1
-		ret false
 
 	fn _mouse self:mut point(int)
 		self.mouseX = _to_f32 (_low_word point)
 		self.mouseY = _to_f32 (_low_word (_shr<int> point 16))
-
-	// Nobody will say when the keys are released once the window has lost the keyboard.
-	fn _let_all_go self:mut
-		at 0
-		while at < 256
-			if _load (_at self.keys._first at)
-				self._key at false
-			at += 1
-		at = 0
-		while at < 8
-			place _at self.buttons._first at
-			if _load place
-				_store place false
-				self._tell _GPU_MOUSE_RELEASE at self.mouseX self.mouseY
-			at += 1
 
 	fn _char self:mut word(int)
 		if word >= 0xD800 and word < 0xDC00
@@ -353,19 +213,13 @@ impl _GpuWindow
 				ret
 			code = 0x10000 + (self.half - 0xD800) * 1024 + (word - 0xDC00)
 		self.half = 0
-		// Enter, Backspace and their like are keys, not text.
-		if code >= 32 and code != 127
-			self._tell _GPU_TEXT code 0.0 0.0
+		self._letter code
 
 	fn _size self:mut how(int)
 		self.isMinimized = how == 1
 		if self.isMinimized
 			ret
-		width self.width
-		height self.height
 		self._measure
-		if width != self.width or height != self.height
-			self._tell _GPU_RESIZE 0 (_to_f32 self.width) (_to_f32 self.height)
 
 	// Returns whether nothing is left to do for the system.
 	fn _hear self:mut message(int) first(int) second(int) -> bool

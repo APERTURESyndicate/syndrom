@@ -25,13 +25,15 @@ Whatever is missing either answers with the error `E6001` at build time or is na
 ## Systems
 
 - macOS arm64: the tests of the language and of the library pass on a real Mac with macOS 15. There is no ready compiler for a Mac: programs for it are built on Windows or Linux with `--target macos-arm64`.
-- `std/audio`, `std/gpu`, `std/ui` are Windows only. Tasks, the network and files are not available on WebAssembly.
+- `std/audio`, `std/gpu`, `std/ui` work on Windows and Linux x64, not on macOS and WebAssembly. On Linux a window needs an X server: under Wayland that is XWayland. Tasks, the network and `std/fs` are not available on WebAssembly; `read_file`, `write_file` and `load_synx` work there with the files that the page gives: `load({ files: { "save.synx": text } })`.
 - Hot reload works on Windows and Linux.
+- A library for other languages (`synd build --lib`) has no tasks, no network, no sound and no databases, and its functions run one after another; [what it takes and gives back](clib.md). Libraries for macOS are built and looked at from outside, but nobody has called one on a Mac yet.
 - Programs for Windows are not signed: Defender now and then takes a fresh `.exe` for a virus (`Bearfoos.A!ml`) and deletes it. Signing cures this.
 - In the `.d.ts` for a web page, an `enum` and structs with type parameters appear as `unknown`: the values themselves arrive correctly.
 
 ## The library
 
+- A `decimal` out of JSON or `.synx`: 15 digits of a bare number come through for certain. A number with more has to stand there as a text, `"1234567890123.45678"`; that is how Syndrom writes such ones itself.
 - `std/db` for PostgreSQL: no `COPY`, no `LISTEN` notifications, no Unix sockets and no client certificates; a response is read whole, up to 256 MiB.
 - `std/zip` and `std/tar` keep the whole archive in memory, `std/zip` up to 2 GB; `std/crypto` does not export keys.
 - `std/time` has no time zone database; `std/i18n` writes dates of an unknown language as ISO.

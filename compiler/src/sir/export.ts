@@ -1,4 +1,5 @@
 import { fail } from "../parse/cursor.ts";
+import { fitsC } from "../check/library.ts";
 import type { Program } from "../sema/collect.ts";
 import type { Fn, ParamDef } from "../sema/defs.ts";
 import { boolType, hasPart, intOf, ptrOf, refOf, showLimit, showType, u8Type, unitType, type Limit, type Type } from "../sema/types.ts";
@@ -41,28 +42,38 @@ function kindOf(program: Program, type: Type): ExportKind | undefined {
   return !hasPart(type, isClosed) && program.solver.has(type, "_data") ? "json" : undefined;
 }
 
-export function checkExports(program: Program): void {
+// What does not depend on who is going to call the function.
+export function checkExported(fn: Fn, known: Map<string, Fn>): void {
+  const other = known.get(fn.name);
+  if (other) fail("E2001", fn.span, `another function is already exported as \`${fn.name}\`: ${other.span.file}:${other.span.line}`);
+  known.set(fn.name, fn);
+  if (fn.owner || fn.typeParams.length > 0) fail("E1101", fn.span, "only an ordinary function can be exported: without `<T>` and not from an `impl`");
+  const changed = fn.params.find(({ passing }) => passing === "mut");
+  if (changed) fail("E1101", changed.span, "whoever calls from outside gives copies of values and has nothing to change: return the new value instead of `:mut`");
+}
+
+// A program that is not built for WebAssembly may be meant for it, or for a library: its functions have to suit one of them.
+export function checkExports(program: Program, isWasm: boolean): void {
   const known = new Map<string, Fn>();
   for (const fn of exportedFns(program)) {
     program.attempt(() => {
-      const other = known.get(fn.name);
-      if (other) fail("E2001", fn.span, `another function is already exported as \`${fn.name}\`: ${other.span.file}:${other.span.line}`);
-      known.set(fn.name, fn);
+      checkExported(fn, known);
+      if (!isWasm && fitsC(fn)) return;
       if (fn.name === "memory") fail("E1101", fn.span, "the name `memory` is taken by the memory of the program: name the function differently");
       if (fn.name === "then") fail("E1101", fn.span, "JavaScript would take a module with a `then` function for a Promise: name it differently");
-      if (fn.owner || fn.typeParams.length > 0) fail("E1101", fn.span, "only an ordinary function can be exported: without `<T>` and not from an `impl`");
-      for (const param of fn.params) checkPart(program, param.type, param, fn);
-      checkPart(program, fn.ok, undefined, fn);
+      for (const param of fn.params) checkPart(program, param.type, param, fn, isWasm);
+      checkPart(program, fn.ok, undefined, fn, isWasm);
     });
   }
 }
 
-function checkPart(program: Program, type: Type, param: ParamDef | undefined, fn: Fn): void {
-  const span = param?.span ?? fn.span;
-  if (param?.passing === "mut") fail("E1101", span, "JavaScript gets copies of values and has nothing to change: return the new value instead of `:mut`");
+function checkPart(program: Program, type: Type, param: ParamDef | undefined, fn: Fn, isWasm: boolean): void {
   if (kindOf(program, type) !== undefined && !(param && type.kind === "unit")) return;
   const what = param ? `the parameter \`${param.name}\`` : "the result";
-  fail("E2101", span, `${what} of type \`${showType(type)}\` cannot be passed to JavaScript: numbers, bool, str, buf<u8>, lists and \`:json\` structs work`);
+  const lack = isWasm
+    ? "cannot be passed to JavaScript: numbers, bool, str, buf<u8>, lists and `:json` structs work"
+    : "cannot be passed outside: numbers, bool, str, buf<u8> and lists of numbers work, and also `:json` structs for JavaScript and `:repr_c` structs for C";
+  fail("E2101", param?.span ?? fn.span, `${what} of type \`${showType(type)}\` ${lack}`);
 }
 
 export function describeExport(program: Program, fn: Fn): Exported {
@@ -87,9 +98,28 @@ function variantOf(place: Place, name: string): number {
 }
 
 // What a variant of an option or a result holds.
-const partOf = (place: Place, name: string, type: Type): Place => ({ ...place, proj: [{ kind: "field", variant: variantOf(place, name), index: 0, type }], type });
+export const partOf = (place: Place, name: string, type: Type): Place => ({ ...place, proj: [{ kind: "field", variant: variantOf(place, name), index: 0, type }], type });
 
-class ExportMaker extends Builder {
+// What the wrappers for JavaScript and for C are made of.
+export class Border extends Builder {
+  protected hook(name: string, typeArgs: Type[], args: Operand[], to: Place): void {
+    this.call(to, this.program.langFn(name), typeArgs, args);
+  }
+
+  protected release(places: Place[]): void {
+    for (const place of places) if (this.program.solver.needsDrop(place.type)) this.push({ kind: "drop", place });
+  }
+
+  protected isVariant(place: Place, name: string): Operand {
+    const [tag, answer] = [this.local(tagType), this.local(boolType)];
+    this.set(tag, { kind: "tag", place });
+    const wanted = { kind: "const" as const, value: BigInt(variantOf(place, name)), type: tagType };
+    this.set(answer, { kind: "compare", op: "==", left: { kind: "copy", place: tag, type: tagType }, right: wanted });
+    return { kind: "copy", place: answer, type: boolType };
+  }
+}
+
+class ExportMaker extends Border {
   constructor(
     program: Program,
     private readonly target: Fn,
@@ -97,10 +127,6 @@ class ExportMaker extends Builder {
   ) {
     const params = shape.params.flatMap(({ kind, type }) => (isBlock(kind) ? [bytesType, u32Type] : [kind === "bool" ? i32Type : type]));
     super(program, shape.name, params, shape.isSafe || isBlock(shape.ret) ? bytesType : shape.retType, target.span);
-  }
-
-  private hook(name: string, typeArgs: Type[], args: Operand[], to: Place): void {
-    this.call(to, this.program.langFn(name), typeArgs, args);
   }
 
   // The function of the library for this kind, with the types it takes.
@@ -154,18 +180,6 @@ class ExportMaker extends Builder {
     this.release(given);
     this.end({ kind: "goto", to: last }, last);
     return this.done();
-  }
-
-  private release(places: Place[]): void {
-    for (const place of places) if (this.program.solver.needsDrop(place.type)) this.push({ kind: "drop", place });
-  }
-
-  private isVariant(place: Place, name: string): Operand {
-    const [tag, answer] = [this.local(tagType), this.local(boolType)];
-    this.set(tag, { kind: "tag", place });
-    const wanted = { kind: "const" as const, value: BigInt(variantOf(place, name)), type: tagType };
-    this.set(answer, { kind: "compare", op: "==", left: { kind: "copy", place: tag, type: tagType }, right: wanted });
-    return { kind: "copy", place: answer, type: boolType };
   }
 
   // Traps unless the text is one of those that the parameter allows.

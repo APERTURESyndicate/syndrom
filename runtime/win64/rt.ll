@@ -31,20 +31,45 @@ define void @syn_start() noreturn nounwind {
   store i32 65536, ptr %guarantee
   %guaranteed = call i32 @SetThreadStackGuarantee(ptr %guarantee)
   %handler = call ptr @AddVectoredExceptionHandler(i32 1, ptr @syn_seh)
+  %seed = call i64 @syn_prepare()
+  call void @syn_go(i64 %seed)
+  unreachable
+}
+
+define internal i64 @syn_prepare() nounwind {
+  %here = alloca i32
   %process_heap = call ptr @GetProcessHeap()
   store ptr %process_heap, ptr @heap
   %cycles = call i64 @syn_cycles()
-  %stack = ptrtoint ptr %guarantee to i64
+  %stack = ptrtoint ptr %here to i64
   %mixed = mul i64 %cycles, u0x9E3779B97F4A7C15
   ; The system mixes a random number of its own, one for each process, into the pointer.
-  %coded_stack = call ptr @EncodePointer(ptr %guarantee)
+  %coded_stack = call ptr @EncodePointer(ptr %here)
   %coded = ptrtoint ptr %coded_stack to i64
   %spread = mul i64 %coded, u0xD6E8FEB86659FD93
   %random = xor i64 %mixed, %spread
   %seed = xor i64 %random, %stack
-  call void @syn_go(i64 %seed)
-  unreachable
+  ret i64 %seed
 }
+
+;libdeclare dllimport void @AcquireSRWLockExclusive(ptr)
+;libdeclare dllimport void @ReleaseSRWLockExclusive(ptr)
+;lib@lib_lock = internal global ptr null
+;lib; What tells Windows about thread_local variables, usually a part of the CRT.
+;lib@_tls_index = global i32 0
+;lib@_tls_start = global i8 0, section ".tls"
+;lib@_tls_end = global i8 0, section ".tls$ZZZ"
+;lib@_tls_used = constant { ptr, ptr, ptr, ptr, i32, i32 } { ptr @_tls_start, ptr @_tls_end, ptr @_tls_index, ptr null, i32 0, i32 0 }, section ".rdata$T", align 8
+;lib
+;libdefine internal void @syn_lib_lock() nounwind {
+;lib  call void @AcquireSRWLockExclusive(ptr @lib_lock)
+;lib  ret void
+;lib}
+;lib
+;libdefine internal void @syn_lib_unlock() nounwind {
+;lib  call void @ReleaseSRWLockExclusive(ptr @lib_lock)
+;lib  ret void
+;lib}
 
 ; The console outlives the program and gets its code page back.
 define internal void @leave(i32 %status) noreturn nounwind cold {
@@ -105,7 +130,11 @@ define internal i64 @write_some(i32 %which, ptr %text, i64 %len) nounwind {
   %handle = call ptr @GetStdHandle(i32 %name)
   %chunk = call i64 @llvm.umin.i64(i64 %len, i64 1073741824)
   %chunk32 = trunc i64 %chunk to i32
+;lib  ; The console belongs to the program around the library: it gets its code page back right after the text.
+;lib  %cp = call i32 @GetConsoleOutputCP()
+;lib  %cp_set = call i32 @SetConsoleOutputCP(i32 65001)
   %ok = call i32 @WriteFile(ptr %handle, ptr %text, i32 %chunk32, ptr %written, ptr null)
+;lib  %cp_back = call i32 @SetConsoleOutputCP(i32 %cp)
   %failed = icmp eq i32 %ok, 0
   %count32 = load i32, ptr %written
   %count = zext i32 %count32 to i64
