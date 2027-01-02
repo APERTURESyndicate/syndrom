@@ -8,6 +8,12 @@ const whole = { int: 64, i64: 64, i32: 32, i16: 16, i8: 8, u8: -8, u16: -16, u32
 type Whole = keyof typeof whole;
 const wholes = Object.keys(whole).filter((type) => type !== "i64") as Whole[];
 const isWhole = (type: string): type is Whole => type in whole;
+// Every number of the one is a number of the other, so there is nothing to ask.
+const isInside = (from: string, to: Whole): boolean => {
+  if (!isWhole(from)) return false;
+  const [had, has] = [whole[from], whole[to]];
+  return had > 0 ? has >= had : Math.abs(has) > -had || has === had;
+};
 const copied = new Set([...wholes, "float", "f32", "bool", "Spot", "Mood", "array<int, 4>"]);
 const types = [...wholes, "int", "int", "float", "f32", "bool", "str", "str", "Spot", "Mood", "Shape", "Shape", "Bag", "list<int>", "list<int>", "list<str>", "list<Shape>", "option<int>", "option<str>", "array<int, 4>", "map<str, int>", "shared<int>"];
 
@@ -17,9 +23,9 @@ type Param = { name: string; type: string; isMut: boolean };
 type Made = { name: string; params: Param[]; gives: string; isSafe: boolean };
 
 export const shared = `struct:copy Spot
-	x(int):pub
-	y(i32):pub
-	isOn(bool):pub
+	x(int)
+	y(i32)
+	isOn(bool)
 
 enum Mood
 	Calm
@@ -33,10 +39,10 @@ enum Shape
 	Word text(str) spot(Spot)
 
 struct Bag
-	name(str):pub
-	items(list<int>):pub
-	spot(Spot):pub
-	shape(Shape):pub
+	name(str)
+	items(list<int>)
+	spot(Spot)
+	shape(Shape)
 
 // What the checker has proved about a number has to hold: neither it nor the program looks again.
 fn confirm value(int) low(int) high(int)
@@ -285,7 +291,7 @@ class Maker {
     }
     if (isWhole(type) && dice.is(50)) return this.line(`${name} ${dice.of(["+=", "-=", "*="])} ${this.value(type, 2)}`);
     if ((type === "float" || type === "f32") && dice.is(50)) return this.line(`${name} ${dice.of(["+=", "-=", "*=", "/="])} ${this.value(type, 2)}`);
-    if (type === "str" && dice.is(50)) return this.line(`${name} add ${this.value("str", 2)}`);
+    if (type === "str" && dice.is(50)) return this.line(`${name} add (short ${this.value("str", 2)})`);
     if (type === "Spot" && dice.is(60)) {
       const [field, inside] = dice.of([["x", "int"], ["y", "i32"], ["isOn", "bool"]] as const);
       return this.line(`${name}.${field} = ${this.value(inside, 2)}`);
@@ -373,7 +379,7 @@ class Maker {
     this.line(`${sum}(int) ${dice.below(5)}`);
     this.vars.push({ name: sum, type: "int", isFixed: false, depth: this.depth, loops: this.loops, isRef: false });
     const place = (): string => dice.of([at, at, at, `(${at} + ${dice.below(4)})`, `(${at} - ${dice.below(4)})`, `(${sum} % 12)`]);
-    const item = (): string => `(${dice.of(lists)}.(${place()}) or ${dice.below(9)})`;
+    const item = (): string => `(${dice.of(lists)} get ${place()} or ${dice.below(9)})`;
     this.line(dice.is(70) ? `for ${at} in ${dice.of([0, 0, 0, 2, -3])}..${dice.below(16)}` : `for ${at} in 0..(${dice.of(lists)}.len - 1)`);
     this.inner(() => {
       const step = (): string =>
@@ -507,7 +513,7 @@ class Maker {
       case "array<int, 4>":
         return `[${Array.from({ length: 4 }, () => this.value("int", depth - 1)).join(", ")}]`;
       case "shared<int>":
-        return `(shared ((${this.value("int", depth - 1)}).to_int or 0))`;
+        return `(shared ((${this.value("int", depth - 1)}).to_int))`;
       default:
         return this.list(type.slice(5, -1), depth);
     }
@@ -552,28 +558,27 @@ class Maker {
         () => `((${own.name} ${dice.of(["checked_add", "checked_sub", "checked_mul", "checked_div", "checked_rem"])}:safe ${next()}) or ${this.literal(type)})`,
       );
     }
-    if (other.length > 0) ways.push(() => `(${dice.of(other).name}.to_${type} or ${this.literal(type)})`);
+    if (other.length > 0) ways.push(() => this.converted(dice.of(other), type));
     if (type === "int") {
       const add = (kind: string, make: (name: string) => string): void => {
         const one = this.known(kind);
         if (one) ways.push(() => make(one.name));
       };
       add("list<int>", (name) => `${name}.len`);
-      add("list<int>", (name) => `(${name}.(${next()}) or ${this.literal(type)})`);
+      add("list<int>", (name) => this.element(name, next(), this.literal(type)));
       add("list<int>", (name) => `((${name} index_of ${next()}) or -1)`);
       add("list<int>", (name) => `(${name} fold<int> ${this.literal(type)} (fn w(int) q(int) => (w wrapping_mul 31) wrapping_add q))`);
       add("list<int>", (name) => `(${name} count ${next()})`);
       add("array<int, 4>", (name) => `${name}.${dice.below(4)}`);
-      // The variable of a loop or a limit may be known to stay inside, and then there is nothing to fall back on.
-      const index = this.live("int").find((one) => !one.isFixed && !one.limit);
-      if (index) add("array<int, 4>", (name) => `(${name}.(${index.name}) or ${this.literal(type)})`);
+      const index = this.known("int");
+      if (index) add("array<int, 4>", (name) => this.element(name, index.name, this.literal(type)));
       add("array<int, 4>", (name) => `(${name} sum)`);
       add("str", (name) => `${name}.${dice.of(["len", "bytes"])}`);
       add("Spot", (name) => `${name}.x`);
       add("Bag", (name) => `${name}.spot.x`);
       add("Bag", (name) => `${name}.items.len`);
       add("option<int>", (name) => `(${name} or ${next()})`);
-      add("map<str, int>", (name) => `(${name}.(${this.value("str", depth - 1)}) or ${this.literal(type)})`);
+      add("map<str, int>", (name) => this.element(name, this.value("str", depth - 1), this.literal(type)));
       add("shared<int>", (name) => `(${name} owners)`);
       add("str", (name) => `((${name} to_int:safe) or ${this.literal(type)})`);
       add("float", (name) => `(${name}.to_int or ${this.literal(type)})`);
@@ -622,7 +627,7 @@ class Maker {
   private sided(type: string, depth: number): string {
     if (type === "int" || type === "float" || type === "str") return this.value(type, depth);
     const from = this.live().find((one) => isWhole(one.type));
-    return this.known(type)?.name ?? (from ? `(${from.name}.to_${type} or ${this.literal(type as Whole)})` : `((${this.dice.below(100)}).to_${type} or 0)`);
+    return this.known(type)?.name ?? (from ? this.converted(from, type as Whole) : `((${this.dice.below(100)}).to_${type} or 0)`);
   }
 
   private text(depth: number): string {
@@ -645,12 +650,21 @@ class Maker {
         () => `((${name} slice ${this.small()} ${this.small()}) or ${literal()})`,
         () => `(short (${name} replace "a" ${literal()}))`,
         () => `(short (${name} repeat ${dice.below(4)}))`,
-        () => `(${name}.(${this.small()}) or ${literal()})`,
+        () => this.element(name, this.small(), literal()),
       );
     }
     const list = this.known("list<str>");
     if (list) ways.push(() => `(short (${list.name} join ${literal()}))`);
     return dice.of(ways)();
+  }
+
+  // What may not be there is mostly asked for; the element itself stops the program when there is none.
+  private converted(from: { name: string; type: string }, type: Whole): string {
+    return isInside(from.type, type) ? `(${from.name}.to_${type})` : `(${from.name}.to_${type} or ${this.literal(type)})`;
+  }
+
+  private element(name: string, place: string, other: string): string {
+    return this.dice.is(1) ? `${name}.(${place})` : `(${name} get ${place} or ${other})`;
   }
 
   private about(name: string, type: string): string {

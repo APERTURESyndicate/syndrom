@@ -1,6 +1,10 @@
 // The calls to Windows that the core of the library needs.
 extern "c" "kernel32.dll"
 	fn GetStdHandle which(i32) -> ptr<u8>
+	fn SetStdHandle which(i32) file(ptr<u8>) -> i32
+	fn GetFileType file(ptr<u8>) -> u32
+	fn AttachConsole process(u32) -> i32
+	fn CreateFileA path(ptr<u8>) access(u32) share(u32) security(ptr<u8>) mode(u32) flags(u32) like(ptr<u8>) -> ptr<u8>
 	fn GetConsoleMode file(ptr<u8>) mode(u32):mut -> i32
 	fn ReadConsoleW file(ptr<u8>) to(ptr<u16>) size(u32) got(u32):mut control(ptr<u8>) -> i32
 	fn ReadFile file(ptr<u8>) to(ptr<u8>) size(u32) got(u32):mut order(ptr<u8>) -> i32
@@ -164,6 +168,32 @@ fn _os_is_absent file(ptr<u8>) -> bool
 	address _bit_cast<u64, ptr<u8>> file
 	ret address == 0 or address == 0xFFFFFFFFFFFFFFFF
 
+// A program without a terminal of its own that was started from one writes there. A file or a pipe that it has been given
+// stays. The runtime calls this first of all: there is no heap yet.
+fn _share_console
+	input _own_stream (-10)
+	output _own_stream (-11)
+	errors _own_stream (-12)
+	isShared ((_os_is_absent output) or (_os_is_absent errors)) and (AttachConsole 0xFFFFFFFF) != 0
+	_set_stream (-10) input "CONIN$\u{0}" isShared
+	_set_stream (-11) output "CONOUT$\u{0}" isShared
+	_set_stream (-12) errors "CONOUT$\u{0}" isShared
+
+// Explorer leaves things there that are no files.
+fn _own_stream which(i32) -> ptr<u8>
+	file GetStdHandle which
+	if (_os_is_absent file) or (GetFileType file) == 0
+		ret _null<u8>
+	ret file
+
+fn _set_stream which(i32) own(ptr<u8>) name(str):ref isShared(bool)
+	file own
+	if isShared and (_os_is_absent own)
+		file = CreateFileA name.data 0xC0000000 3 (_null<u8>) 3 0 (_null<u8>)
+		if _os_is_absent file
+			file = _null<u8>
+	drop (SetStdHandle which file)
+
 // Fills the block from the input; zero at its end.
 fn _os_read_input to(ptr<u8>) size(int) -> int
 	got(u32) 0
@@ -229,7 +259,8 @@ fn:safe _os_read_now path(str):ref -> buf<u8>
 		if made.items.cap == made.items.len
 			made.items._reserve (made.items.len max 65536)
 		got(u32) 0
-		room (made.items.cap - made.items.len) min 1073741824
+		// By parts of 4 MB: a file that is not in memory yet is read ahead while the last part is being copied.
+		room (made.items.cap - made.items.len) min 4194304
 		end _at made.items.data made.items.len
 		if (ReadFile file end (_cast<u32, int> room) got:mut (_null<u8>)) == 0
 			code GetLastError

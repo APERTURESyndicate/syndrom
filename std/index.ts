@@ -1,5 +1,6 @@
 // The standard library is embedded in the compiler: `synd` works from any folder.
 // Modules `_os…` are the calls to one system: std/os.
+import rights from "./rights.synx" with { type: "text" };
 import tables from "./core/_tables.synd" with { type: "text" };
 import intrinsics from "./core/_intrinsics.synd" with { type: "text" };
 import words from "./core/_words.synd" with { type: "text" };
@@ -13,6 +14,7 @@ import str from "./core/str.synd" with { type: "text" };
 import list from "./core/list.synd" with { type: "text" };
 import map from "./core/map.synd" with { type: "text" };
 import array from "./core/array.synd" with { type: "text" };
+import grid from "./core/grid.synd" with { type: "text" };
 import gen from "./core/gen.synd" with { type: "text" };
 import sys from "./core/sys.synd" with { type: "text" };
 import line from "./core/_line.synd" with { type: "text" };
@@ -63,6 +65,7 @@ import log from "./log.synd" with { type: "text" };
 import osProc from "./os/proc_win64.synd" with { type: "text" };
 import proc from "./proc.synd" with { type: "text" };
 import math from "./math.synd" with { type: "text" };
+import rulesMath from "./rules/math.synd" with { type: "text" };
 import unicode from "./core/_unicode.synd" with { type: "text" };
 import letters from "./_letters.synd" with { type: "text" };
 import text from "./text.synd" with { type: "text" };
@@ -72,7 +75,14 @@ import regex from "./regex.synd" with { type: "text" };
 import cli from "./cli.synd" with { type: "text" };
 import data from "./core/data.synd" with { type: "text" };
 import decimal from "./core/_decimal.synd" with { type: "text" };
+import fx from "./core/_fx.synd" with { type: "text" };
+import fxDecimal from "./core/_fx_decimal.synd" with { type: "text" };
+import fxTried from "./core/_fx_tried.synd" with { type: "text" };
+import decimalTried from "./core/_decimal_tried.synd" with { type: "text" };
 import derive from "./core/_derive.synd" with { type: "text" };
+import poolData from "./core/_pool_data.synd" with { type: "text" };
+import pack from "./core/_pack.synd" with { type: "text" };
+import game from "./core/_game.synd" with { type: "text" };
 import show from "./core/_show.synd" with { type: "text" };
 import synxStatic from "./core/_synx_static.synd" with { type: "text" };
 import json from "./json.synd" with { type: "text" };
@@ -135,12 +145,18 @@ import image from "./image.synd" with { type: "text" };
 import gpuWindow from "./core/_gpu_window.synd" with { type: "text" };
 import gpu from "./gpu.synd" with { type: "text" };
 import shader from "./_shader.synd" with { type: "text" };
+import mesh from "./_mesh.synd" with { type: "text" };
 import wasmModule from "./core/_wasm.synd" with { type: "text" };
 import wasmRun from "./core/_wasm_run.synd" with { type: "text" };
 import plugin from "./plugin.synd" with { type: "text" };
 import osPlugin from "./os/plugin_win64.synd" with { type: "text" };
 import posixPlugin from "./os/posix_plugin.synd" with { type: "text" };
 import osUi from "./os/ui_win64.synd" with { type: "text" };
+import pageGpu from "./os/gpu_page.synd" with { type: "text" };
+import pageWindow from "./os/window_page.synd" with { type: "text" };
+import pageGlyphs from "./os/glyphs_page.synd" with { type: "text" };
+import pageAudio from "./os/audio_page.synd" with { type: "text" };
+import pageUi from "./os/ui_page.synd" with { type: "text" };
 import uiTree from "./core/_ui_tree.synd" with { type: "text" };
 import uiTags from "./core/_ui_tags.synd" with { type: "text" };
 import uiHook from "./core/_ui_hook.synd" with { type: "text" };
@@ -152,8 +168,9 @@ import uiPaint from "./core/_ui_paint.synd" with { type: "text" };
 import ui from "./ui.synd" with { type: "text" };
 
 export type Family = "windows" | "linux" | "macos" | "wasm";
-// The library is not quite the same for every program of a family: a plugin asks its host for files.
-export type FileSet = Family | "plugin";
+// The library is not quite the same for every program of a family: a plugin asks its host for files, and rules have no
+// fractions but the exact ones.
+export type FileSet = Family | "plugin" | "rules";
 
 const windowsFiles: Record<string, string> = {
   "std/core/_os": win64,
@@ -233,6 +250,16 @@ const wasmFiles: Record<string, string> = {
   "std/core/_os_task": wasmTask,
 };
 
+// What a page has and a plugin does not.
+const pageFiles: Record<string, string> = {
+  "std/core/_os_gpu": pageGpu,
+  "std/core/_os_window": pageWindow,
+  "std/core/_os_wic": linuxWic,
+  "std/core/_os_glyphs": pageGlyphs,
+  "std/core/_os_ui": pageUi,
+  "std/core/_os_audio": pageAudio,
+};
+
 // What is the same everywhere.
 const sharedFiles: Record<string, string> = {
   "std/core/_tables": tables,
@@ -248,6 +275,7 @@ const sharedFiles: Record<string, string> = {
   "std/core/list": list,
   "std/core/map": map,
   "std/core/array": array,
+  "std/core/grid": grid,
   "std/core/gen": gen,
   "std/core/sys": sys,
   "std/core/_line": line,
@@ -283,7 +311,14 @@ const sharedFiles: Record<string, string> = {
   "std/core/_synxl": synxl,
   "std/core/synx": coreSynx,
   "std/core/_decimal": decimal,
+  "std/core/_fx": fx,
+  "std/core/_fx_decimal": fxDecimal,
+  "std/core/_fx_tried": fxTried,
+  "std/core/_decimal_tried": decimalTried,
   "std/core/_derive": derive,
+  "std/core/_pool_data": poolData,
+  "std/core/_pack": pack,
+  "std/core/_game": game,
   "std/core/_synx_static": synxStatic,
   "std/synx": synx,
   "std/_names": names,
@@ -313,6 +348,7 @@ const sharedFiles: Record<string, string> = {
   "std/core/_gpu_window": gpuWindow,
   "std/gpu": gpu,
   "std/_shader": shader,
+  "std/_mesh": mesh,
   "std/core/_wasm": wasmModule,
   "std/core/_wasm_run": wasmRun,
   "std/plugin": plugin,
@@ -327,13 +363,23 @@ const sharedFiles: Record<string, string> = {
   "std/ui": ui,
 };
 
+// What the library reaches outside the program: compiler/src/check/needs.ts.
+export const rightsTable: string = rights;
+
+// What rules take in place of the same modules, also where they are tested.
+export const rulesFiles: Record<string, string> = { "std/math": rulesMath };
+
+// What a game has and its rules have not.
+const ofGame = "fs io net proc db gpu ui audio image plugin cli log i18n crypto zip sync repl simd mem".split(" ").map((name) => `std/${name}`);
+
 // Modules that would only give errors on a system, though all their parts are there.
-export const absentFrom: Record<FileSet, string[]> = { windows: [], linux: [], macos: [], wasm: ["std/fs"], plugin: ["std/fs"] };
+export const absentFrom: Record<FileSet, string[]> = { windows: [], linux: [], macos: [], wasm: ["std/fs"], plugin: ["std/fs"], rules: ofGame };
 
 export const stdFiles: Record<FileSet, Record<string, string>> = {
   windows: { ...windowsFiles, ...sharedFiles },
   linux: { ...linuxFiles, ...sharedFiles },
   macos: { ...macosFiles, ...sharedFiles },
-  wasm: { ...wasmFiles, ...sharedFiles },
+  wasm: { ...wasmFiles, ...pageFiles, ...sharedFiles },
   plugin: { ...wasmFiles, ...sharedFiles },
+  rules: { ...wasmFiles, ...sharedFiles, ...rulesFiles },
 };

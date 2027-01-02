@@ -1,0 +1,181 @@
+// A file in two parts: the bodies of its functions and tests, and everything else, its outline. Whoever uses the file sees
+// only the outline, so an edit inside a body asks for that body to be checked and for nothing more.
+use std/crypto
+use std/text
+use table
+use driver/words
+use lex/token as tok
+use parse/ast
+
+struct:pub Piece
+	// The line that the function or the test begins with.
+	line(int)
+	// Its body in bytes, from the first word to the last one, and the lines of these.
+	from(int)
+	to(int)
+	first(int)
+	last(int)
+	// Of the body; of a test together with its head, for nobody else sees that.
+	sum(str)
+	isTest(bool)
+	// Others look into the body, or a check looks at all such functions together: it is always checked.
+	isShared(bool)
+	// The check had nothing at all to say about the body, and has not looked into other bodies for that; the same for its
+	// middle form.
+	isTyped(bool)
+	isOwned(bool)
+
+struct:pub Outline
+	sum(str)
+	pieces(list<Piece>)
+	// The lines of everything else, in the order of the text. Two texts with the same `sum` have as many.
+	rows(list<int>)
+
+// What is computed while the program is built, copied into its callers or sent to the card.
+SHARED:const "comptime inline shader compute"
+
+enum:copy Kind
+	Fn
+	Shared
+	Test
+	Main
+
+fn note_fn heads(map<int, Kind>):mut it(ast.FnDecl)
+	kind Kind.Fn
+	for marker:ref in it.markers
+		if (SHARED split " ") has marker.name
+			kind = Kind.Shared
+	heads set it.span.line kind
+
+fn heads_of tree(ast.Program) -> map<int, Kind>
+	heads(map<int, Kind>)
+	for item:ref in tree.items
+		match item
+			ast.Item.Fn it -> note_fn heads:mut it
+			ast.Item.Impl it
+				for method:ref in it.methods
+					note_fn heads:mut method
+			ast.Item.Trait it
+				for method:ref in it.methods
+					note_fn heads:mut method
+			ast.Item.Test it -> heads set it.span.line Kind.Test
+			_ -> pass
+	match tree.startSpan
+		some span -> heads set span.line Kind.Main
+		none -> pass
+	ret heads
+
+// The number of the token after the block that is opened by the token `at`.
+fn after_block code(tok.Code) at(int) -> int
+	depth 1
+	next_ at + 1
+	while next_ < code.count and depth > 0
+		kind (table.at code.tokens next_).kind
+		if kind == tok.TokenKind.Indent
+			depth += 1
+		elif kind == tok.TokenKind.Dedent
+			depth -= 1
+		next_ += 1
+	ret next_
+
+fn is_word token(tok.Token) -> bool
+	match token.kind
+		tok.TokenKind.Line -> ret false
+		tok.TokenKind.Indent -> ret false
+		tok.TokenKind.Dedent -> ret false
+		tok.TokenKind.End -> ret false
+		_ -> ret true
+
+fn text_between code(tok.Code) from(int) to(int) -> str
+	ret code.src.cut from to or ""
+
+fn short text(str) -> str
+	ret (crypto.sha256 text) cut 0 32 or ""
+
+// `from` is the first token of the body and `to` the one after it.
+fn piece_of code(tok.Code) from(int) to(int) head(str) line(int) kind(Kind) -> Piece
+	first from
+	while first < to - 1 and !(is_word (table.at code.tokens first))
+		first += 1
+	last to - 1
+	while last > first and !(is_word (table.at code.tokens last))
+		last -= 1
+	isShared kind == Kind.Shared
+	for at in first..last
+		// A function with `yield` is another kind of function.
+		if (table.at code.tokens at).sign == tok.Sign.Yield
+			isShared = true
+	begin table.at code.tokens first
+	start begin.from
+	end (table.at code.tokens last).to
+	body text_between code start end
+	said body clone
+	if kind == Kind.Test
+		said = "{head}\n{body}"
+	breaks (body split "\n").len - 1
+	ret Piece line start end begin.span.line (begin.span.line + breaks) (short said) (kind == Kind.Test) isShared false false
+
+// `said` is what the whole text speaks of: by that the loader chooses parts of the library.
+fn:pub outline_of tree(ast.Program) said(words.Words) -> Outline
+	code(ref tok.Code) tree.code
+	heads heads_of tree
+	pieces(list<Piece>) []
+	rest ["{said}"]
+	rows(list<int>) []
+	isScript tree.isScript or tree.loose.is_some
+	depth 0
+	from 0
+	at 0
+	while at < code.count
+		token table.at code.tokens at
+		at += 1
+		match token.kind
+			tok.TokenKind.Indent
+				depth += 1
+				from = at
+			tok.TokenKind.Dedent
+				depth -= 1
+				from = at
+			tok.TokenKind.Line
+				first from
+				from = at
+				if at - 1 <= first
+					next
+				begin table.at code.tokens first
+				head text_between code begin.from (table.at code.tokens (at - 2)).to
+				hasBlock (at < code.count) and (table.at code.tokens at).kind == tok.TokenKind.Indent
+				kind heads get_clone begin.span.line
+				match kind
+					some found
+						// A script runs its lines one after another together with the constants among them.
+						if hasBlock and !isScript
+							after after_block code at
+							if found == Kind.Main
+								rest add "main"
+							else
+								made piece_of code at after head begin.span.line found
+								// The library makes the values of a test, and waits at once in `test:instant`: the whole program knows of those.
+								if found != Kind.Test or at - 1 - first > 2
+									rest add "{depth} {head} {made.isShared}"
+								pieces add made
+							at = after
+							from = after
+							next
+					none -> pass
+				rest add "{depth} {head}"
+				rows add begin.span.line
+			_ -> pass
+	ret Outline (short (rest join "\n")) pieces rows
+
+// The text without the bodies of the functions that begin in these lines. Everything else stays in its lines and columns.
+fn:pub hollow text(str) pieces(list<Piece>) lines(set<int>) -> str
+	parts(list<str>) []
+	from 0
+	for one:ref in pieces
+		if lines has one.line
+			parts add (text cut from one.from or "")
+			parts add "pass"
+			parts add ("\n" repeat (one.last - one.first))
+			from = one.to
+	parts add (text cut from text.bytes or "")
+	ret parts join ""

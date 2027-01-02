@@ -34,7 +34,7 @@ const statements: Table = [
   ["puts echo println printf", '`print` prints: `print "{a}"`'],
   ["async", "a task is written `job task f x`, and its answer is `await job`"],
   ["del delete free", "a value is freed by itself at the end of its block"],
-  ["type typedef alias", "a type has no second name: your own type is a `struct` with one field"],
+  ["typedef alias", "a second name of a type is written `type Act func<int, bool>`"],
   ["global", "there are no global variables: pass the value as a parameter"],
   ["public private static export pub", "a marker opens a function to other files: `fn:pub name`"],
   ["wait", "`sleep 10_ms` waits"],
@@ -76,11 +76,16 @@ const functions: Table = [
   ["raw_input readline gets scanf", 'input from the keyboard: `name input "Name: "`'],
   ["puts echo println printf", "`print` prints"],
   ["format sprintf", 'values go right into the string: "{x}"'],
+  ["hex bin", 'a whole number in another base is written in a string: "{n:x}" or "{n:b}"'],
+  ["htmlspecialchars html_escape escape", "`text.escape_html` from std/text prepares a text for a page"],
+  ["format_size human_size filesize filesizeformat naturalsize", "`text.format_bytes` from std/text writes a size for people"],
   ["sum", "on a list it is a method: `xs.sum`"],
   ["sorted", "a method gives a sorted copy, `xs.sorted`, and `xs.sort` sorts the list itself"],
   ["reversed", "a method gives a reversed copy, `xs.reversed`, and `xs.reverse` turns the list itself"],
   ["from", "a generator gives out the values of another one in a loop: `for x in xs`, and below it `yield x`"],
   ["open", "`io.open` from std/io opens a file, `read_file` reads it whole"],
+  ["load load_json read_json", 'a file is read right into a type: `Best:load "best.synx"`'],
+  ["save_json write_json", '`save "best.json" best` writes a value into a file'],
   ["panic", "`exit` stops the program, `fail` returns an error, `assert` checks a condition"],
   ["typeof type_of", "`synd check --var name file` shows the type"],
   ["random", "a random number is `rand_float`, from 0 to 1, or `rand (1..6)`"],
@@ -121,12 +126,20 @@ const methods: Table = [
   ["rjust zfill pad_start", "pad_left"],
   ["ljust pad_end", "pad_right"],
   ["center", "pad_center"],
+  ["html_escape to_html", "escape_html"],
   ["isdigit isnumeric isdecimal is_numeric is_number", "is_digit"],
   ["isalpha is_alpha is_alphabetic", "is_letter"],
   ["isupper is_uppercase", "is_upper"],
   ["islower is_lowercase", "is_lower"],
   ["title_case to_title", "title"],
   ["substring substr sub", "slice"],
+  ["subarray subspan subview as_slice", "view"],
+  ["ensure_capacity set_capacity with_capacity", "reserve"],
+  ["set_len set_length", "truncate"],
+  ["neighbors neighbours adjacent around get_neighbors get_neighbours", "near"],
+  ["cols columns get_width", "width"],
+  ["get_height", "height"],
+  ["in_bounds is_inside is_valid inside", "has"],
   ["starts_with startswith has_prefix", "starts"],
   ["ends_with endswith has_suffix", "ends"],
   ["index position find find_index search index_of", "index_of position"],
@@ -134,6 +147,9 @@ const methods: Table = [
   ["reduce inject", "fold"],
   ["choice sample random", "pick"],
   ["mean avg", "average"],
+  ["wrap_add", "wrapping_add"],
+  ["wrap_sub", "wrapping_sub"],
+  ["wrap_mul", "wrapping_mul"],
   ["chunk batched in_groups_of", "chunks"],
   ["flat", "flatten"],
   ["groupby", "group_by"],
@@ -156,6 +172,9 @@ const methods: Table = [
   ["is_nil is_null", "is_none"],
   ["parse to_i to_integer", "to_int"],
   ["to_f to_double", "to_float"],
+  ["floor_to_int", "floor_int"],
+  ["round_to_int lround", "round_int"],
+  ["ceil_to_int", "ceil_int"],
 ];
 
 // `toUpperCase` is looked for as `to_upper_case`.
@@ -186,9 +205,15 @@ const endings: Table = [["cancel abort kill stop", "`drop` cancels a task: `drop
 // What others do with a value that may be absent without opening it.
 const chains: Table = [["map and_then flat_map map_or map_or_else filter then", "`if :x value` opens it, and `match` answers for both cases"]];
 
+const cells: Table = [
+  ["set set_at set_cell put", "a cell is written `field.(x, y) = 5`"],
+  ["at cell cell_at get_cell get_at", "a cell is read `field.(x, y)`"],
+  ["len length size count", "a grid has a `width` and a `height`, and `field.cells.len` is how many cells there are"],
+];
+
 // For methods that are not methods here; `kind` names the type in the library.
 export const methodAdvice = (name: string, kind: string): string | undefined =>
-  find(loops, inSnake(name)) ?? (kind === "task" ? find(endings, inSnake(name)) : kind === "option" || kind === "result" ? find(chains, inSnake(name)) : undefined);
+  find(loops, inSnake(name)) ?? (kind === "task" ? find(endings, inSnake(name)) : kind === "grid" ? find(cells, inSnake(name)) : kind === "option" || kind === "result" ? find(chains, inSnake(name)) : undefined);
 
 const modules = "audio cli crypto db fs gpu i18n image io json log math mem net plugin proc regex simd sync synx tar text time ui zip".split(" ");
 

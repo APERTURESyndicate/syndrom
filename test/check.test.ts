@@ -186,8 +186,19 @@ describe("ownership", () => {
     expect(script("fn f xs(list<int>):own", "\tys xs", "\tprint xs", "\tprint ys")).toEqual(["E3001:4"]);
   });
 
-  test("the `:own` marker is required", () => {
-    expect(script("fn eat xs(list<int>):own", "\tprint xs", "xs [1]", "eat xs")).toEqual(["E3001:5"]);
+  test("the last use of a variable gives it away", () => {
+    const eat = ["fn eat xs(list<int>):own", "\tprint xs", "xs [1]"];
+    expect(script(...eat, "eat xs")).toEqual([]);
+    expect(script(...eat, "eat xs", "print xs")).toEqual(["E3001:6"]);
+    expect(script(...eat, "for i in 0..1", "\teat xs")).toEqual(["E3001:6"]);
+    expect(script(...eat, "if xs.len > 5", "\teat xs", "else", "\teat xs")).toEqual([]);
+  });
+
+  test("what only looks at a value cannot give it away", () => {
+    const eat = ["fn eat xs(list<int>):own", "\tprint xs"];
+    expect(script(...eat, "fn show xs(list<int>)", "\teat xs")).toEqual(["E3001:5"]);
+    expect(script(...eat, "rows [[1], [2]]", "for row:ref in rows", "\teat row")).toEqual(["E3001:6"]);
+    expect(script(...eat, "struct Bag", "\txs(list<int>)", "bag Bag [1]", "eat bag.xs")).toEqual(["E3001:7"]);
   });
 });
 

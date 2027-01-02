@@ -252,6 +252,8 @@ export function item(i: Item): string {
       const fields = list(i.fields, (f) => param(f), "; ");
       return `struct${markers(i.markers)} ${i.name.name}${generics(i.generics)} { ${fields} }`;
     }
+    case "alias":
+      return `type${markers(i.markers)} ${i.name.name}${generics(i.generics)} ${type(i.type)}`;
     case "enum": {
       const variants = list(i.variants, (v) => [v.name.name, ...v.params.map(param)].join(" "), "; ");
       return `enum${markers(i.markers)} ${i.name.name}${generics(i.generics)} { ${variants} }`;

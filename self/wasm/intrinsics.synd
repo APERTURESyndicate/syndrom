@@ -1,0 +1,505 @@
+// The operations of `std/core/_intrinsics.synd`.
+use diag
+use table
+use parse/ast
+use sema/defs as d
+use sema/program as p
+use sema/types as t
+use sir/sir as mid
+use wasm/code as c
+use wasm/helpers as h
+use wasm/module as m
+use wasm/numbers as n
+use wasm/value as v
+
+// Where a function with `yield` gives the word back.
+fn:pub is_pausing name(str) -> bool
+	ret name == "_gen_start" or name == "_yield"
+
+struct Asked
+	name(str)
+	type(t.Type)
+	other(t.Type)
+	size(int)
+	align(int)
+	bits(int)
+	isSigned(bool)
+	span(diag.Span)
+
+fn whole_operation name(str) -> option<int>
+	match name
+		"_wrap_add" -> ret some c.I64_ADD
+		"_wrap_sub" -> ret some c.I64_SUB
+		"_wrap_mul" -> ret some c.I64_MUL
+		"_and" -> ret some c.I64_AND
+		"_or" -> ret some c.I64_OR
+		"_xor" -> ret some c.I64_XOR
+		"_shl" -> ret some c.I64_SHL
+		_ -> ret none
+
+fn fraction_operation name(str) -> option<int>
+	match name
+		"_sqrt" -> ret some c.F32_SQRT
+		"_floor" -> ret some c.F32_FLOOR
+		"_ceil" -> ret some c.F32_CEIL
+		"_round" -> ret some c.F32_NEAREST
+		"_trunc" -> ret some c.F32_TRUNC
+		"_abs" -> ret some c.F32_ABS
+		"_copysign" -> ret some c.F32_COPYSIGN
+		_ -> ret none
+
+fn arg_of args(list<mid.Operand>) at(int) -> mid.Operand:ref<args>
+	ret table.at args at
+
+fn all_of e(m.Module):mut s(p.Program):mut args(list<mid.Operand>)
+	for one:ref in args
+		v.value e:mut s:mut one
+
+// How many bytes so many items take: a number of 32 bits.
+fn bytes_of e(m.Module):mut s(p.Program):mut count(mid.Operand) size(int)
+	v.value e:mut s:mut count
+	v.op e:mut c.I32_WRAP
+	if size != 1
+		c.with_small e.w.code:mut size c.I32_MUL
+
+fn:pub write e(m.Module):mut s(p.Program):mut name(str) typeArgs(list<t.Type>) args(list<mid.Operand>) dest(mid.Place) span(diag.Span)
+	type typeArgs get_clone 0 or t.Type.Unit
+	layout t.copy type
+	bits 64
+	isSigned false
+	match type
+		t.Type.Count _ -> layout = t.Type.Unit
+		t.Type.Int width sign
+			bits = width
+			isSigned = sign
+		t.Type.Float width -> bits = width
+		_ -> pass
+	known m.layout_of e:mut s layout
+	match (m.known_flag s:mut name type)
+		some answer
+			v.give_small e:mut s:mut dest (1 if answer else 0)
+			ret
+		none -> pass
+	it Asked (name clone) type (typeArgs get_clone 1 or t.Type.Unit) known.size known.align bits isSigned span
+	if (write_number e:mut s:mut it args dest)
+		ret
+	if (write_memory e:mut s:mut it args dest)
+		ret
+	if (write_system e:mut s:mut it args dest)
+		ret
+	v.halt e:mut "`{name}` is not available here" span
+	match (m.kind_of e:mut s (v.mono e dest.type))
+		some kind -> zero e.w.code:mut kind
+		none -> pass
+	v.op e:mut c.UNREACHABLE
+
+fn:pub zero code(c.Code):mut kind(c.Kind)
+	match kind
+		c.Kind.I32 -> c.small code:mut 0
+		c.Kind.I64 -> c.whole code:mut 0
+		c.Kind.F32 -> c.fraction code:mut 0.0 32
+		c.Kind.F64 -> c.fraction code:mut 0.0 64
+
+// The answer of one operation of the machine.
+fn give_by e(m.Module):mut s(p.Program):mut args(list<mid.Operand>) dest(mid.Place) operation(int)
+	goal v.goal_of e:mut s:mut dest
+	all_of e:mut s:mut args
+	v.op e:mut operation
+	v.reach e:mut goal
+
+fn write_number e(m.Module):mut s(p.Program):mut it(Asked) args(list<mid.Operand>) dest(mid.Place) -> bool
+	name it.name clone
+	isInt t.is_int it.type
+	if isInt
+		if :operation whole_operation name
+			goal v.goal_of e:mut s:mut dest
+			all_of e:mut s:mut args
+			v.op e:mut operation
+			if !(name == "_and" or name == "_or" or name == "_xor")
+				n.wrap_to e:mut it.bits it.isSigned
+			v.reach e:mut goal
+			ret true
+		match name
+			"_over_add" -> overflowing e:mut s:mut it ast.BinaryOp.Add false args dest
+			"_over_sub" -> overflowing e:mut s:mut it ast.BinaryOp.Sub false args dest
+			"_over_mul" -> overflowing e:mut s:mut it ast.BinaryOp.Mul false args dest
+			"_sat_add" -> overflowing e:mut s:mut it ast.BinaryOp.Add true args dest
+			"_sat_sub" -> overflowing e:mut s:mut it ast.BinaryOp.Sub true args dest
+			_ -> pass
+		if name starts "_over_" or name starts "_sat_"
+			ret true
+	elif (t.is_float it.type)
+		if :operation fraction_operation name
+			give_by e:mut s:mut args dest (operation if it.bits == 32 else operation + c.TO_F64)
+			ret true
+	match name
+		"_leading_zeros" -> give_by e:mut s:mut args dest c.I64_CLZ
+		"_trailing_zeros" -> give_by e:mut s:mut args dest c.I64_CTZ
+		"_count_ones" -> give_by e:mut s:mut args dest c.I64_POPCNT
+		"_ref", "_ref_mut", "_addr", "_addr_mut", "_ptr_cast"
+			goal v.goal_of e:mut s:mut dest
+			all_of e:mut s:mut args
+			v.reach e:mut goal
+		"_calls", "_noted", "_noted_all", "_profile_breaker", "_break_note", "_begin", "_ask_proc", "_breaker", "_window_proc", "_null"
+			v.give_small e:mut s:mut dest 0
+		"_abs"
+			got v.local e:mut c.Kind.I64
+			goal v.goal_of e:mut s:mut dest
+			v.value e:mut s:mut (arg_of args 0)
+			v.put_in e:mut got
+			c.whole e.w.code:mut 0
+			v.get e:mut got
+			v.op e:mut c.I64_SUB
+			v.get e:mut got
+			v.get e:mut got
+			c.with_whole e.w.code:mut 0 c.I64_LT_S
+			v.op e:mut c.SELECT
+			if it.isSigned
+				n.wrap_to e:mut it.bits true
+			elif isInt
+				v.op e:mut c.DROP
+				v.get e:mut got
+			v.reach e:mut goal
+			c.release e.w.code:mut c.Kind.I64 got
+		"_fma"
+			goal v.goal_of e:mut s:mut dest
+			all_of e:mut s:mut args
+			if (t.is_float it.type) and it.bits == 32
+				v.call_host e:mut "fmaf" [c.Kind.F32, c.Kind.F32, c.Kind.F32] [c.Kind.F32]
+			else
+				v.call_host e:mut "fma" [c.Kind.F64, c.Kind.F64, c.Kind.F64] [c.Kind.F64]
+			v.reach e:mut goal
+		"_shr" -> give_by e:mut s:mut args dest (c.I64_SHR_S if it.isSigned else c.I64_SHR_U)
+		"_mul_high"
+			goal v.goal_of e:mut s:mut dest
+			all_of e:mut s:mut args
+			v.call_helper e:mut s:mut "mulHigh"
+			v.reach e:mut goal
+		"_cast"
+			goal v.goal_of e:mut s:mut dest
+			all_of e:mut s:mut args
+			n.convert e:mut s it.other it.type
+			v.reach e:mut goal
+		"_bit_cast"
+			goal v.goal_of e:mut s:mut dest
+			all_of e:mut s:mut args
+			bit_cast e:mut s it.other it.type
+			v.reach e:mut goal
+		_ -> ret false
+	ret true
+
+fn write_memory e(m.Module):mut s(p.Program):mut it(Asked) args(list<mid.Operand>) dest(mid.Place) -> bool
+	match it.name
+		"_alloc"
+			goal v.goal_of e:mut s:mut dest
+			v.value e:mut s:mut (arg_of args 0)
+			v.small e:mut it.size
+			v.small e:mut it.align
+			v.call_helper e:mut s:mut "allocItems"
+			v.reach e:mut goal
+		"_realloc"
+			goal v.goal_of e:mut s:mut dest
+			all_of e:mut s:mut args
+			v.small e:mut it.size
+			v.small e:mut it.align
+			v.call_helper e:mut s:mut "realloc"
+			v.reach e:mut goal
+		"_free"
+			v.value e:mut s:mut (arg_of args 0)
+			bytes_of e:mut s:mut (arg_of args 1) it.size
+			v.small e:mut it.align
+			v.call_helper e:mut s:mut "free"
+		"_at"
+			goal v.goal_of e:mut s:mut dest
+			v.value e:mut s:mut (arg_of args 0)
+			bytes_of e:mut s:mut (arg_of args 1) it.size
+			v.op e:mut c.I32_ADD
+			v.reach e:mut goal
+		"_ptr_diff"
+			if it.size == 0
+				v.give_whole e:mut s:mut dest 0
+				ret true
+			goal v.goal_of e:mut s:mut dest
+			v.value e:mut s:mut (arg_of args 1)
+			v.value e:mut s:mut (arg_of args 0)
+			c.ops e.w.code:mut [c.I32_SUB, c.I64_EXTEND_S]
+			c.with_whole e.w.code:mut it.size c.I64_DIV_S
+			v.reach e:mut goal
+		"_is_null" -> give_by e:mut s:mut args dest c.I32_EQZ
+		"_cell_load", "_cell_load_monotonic", "_cell_load_acquire", "_load" -> write_load e:mut s:mut it args dest
+		"_cell_store", "_cell_store_monotonic", "_cell_store_release", "_store" -> write_store e:mut s:mut it args
+		"_drop_at"
+			at hold_value e:mut s:mut (arg_of args 0)
+			v.release e:mut s:mut (v.Spot at 0) it.type
+			c.release e.w.code:mut c.Kind.I32 at
+		// The way out after `_raise` is laid by the function around it.
+		"_forget", "_stdout_flush", "_fence", "_set_calls", "_raise" -> pass
+		"_copy_mem"
+			v.value e:mut s:mut (arg_of args 0)
+			v.value e:mut s:mut (arg_of args 1)
+			bytes_of e:mut s:mut (arg_of args 2) it.size
+			c.copy_memory e.w.code:mut
+		"_zero_mem"
+			v.value e:mut s:mut (arg_of args 0)
+			v.small e:mut 0
+			bytes_of e:mut s:mut (arg_of args 1) it.size
+			c.fill_memory e.w.code:mut
+		"_compare_mem"
+			goal v.goal_of e:mut s:mut dest
+			all_of e:mut s:mut args
+			v.op e:mut c.I32_WRAP
+			v.call_helper e:mut s:mut "compareMemory"
+			v.reach e:mut goal
+		"_load64", "_atomic_load"
+			goal v.goal_of e:mut s:mut dest
+			all_of e:mut s:mut args
+			c.memory e.w.code:mut c.I64_LOAD 0
+			v.reach e:mut goal
+		"_atomic_store"
+			all_of e:mut s:mut args
+			c.memory e.w.code:mut c.I64_STORE 0
+		"_atomic_add", "_atomic_put" -> exchange e:mut s:mut it t.int_type args dest
+		"_cell_put", "_cell_add", "_cell_add_monotonic", "_cell_sub" -> exchange e:mut s:mut it it.type args dest
+		"_atomic_swap" -> swap e:mut s:mut t.int_type args dest
+		"_cell_swap" -> swap e:mut s:mut it.type args dest
+		_ -> ret false
+	ret true
+
+fn write_load e(m.Module):mut s(p.Program):mut it(Asked) args(list<mid.Operand>) dest(mid.Place)
+	if it.size == 0
+		ret
+	if (m.kind_of e:mut s it.type).is_some
+		goal v.goal_of e:mut s:mut dest
+		v.value e:mut s:mut (arg_of args 0)
+		v.load e:mut s it.type 0
+		v.reach e:mut goal
+		ret
+	from hold_value e:mut s:mut (arg_of args 0)
+	to v.hold e:mut s:mut dest
+	v.copy_over e:mut to (v.Spot from 0) it.size
+	v.let_go e:mut to
+	c.release e.w.code:mut c.Kind.I32 from
+
+fn write_store e(m.Module):mut s(p.Program):mut it(Asked) args(list<mid.Operand>)
+	if it.size == 0
+		ret
+	if (m.kind_of e:mut s it.type).is_some
+		all_of e:mut s:mut args
+		v.store e:mut s it.type 0
+		ret
+	at hold_value e:mut s:mut (arg_of args 0)
+	v.put e:mut s:mut (v.Spot at 0) (arg_of args 1)
+	c.release e.w.code:mut c.Kind.I32 at
+
+fn write_system e(m.Module):mut s(p.Program):mut it(Asked) args(list<mid.Operand>) dest(mid.Place) -> bool
+	match it.name
+		"_size_of" -> v.give_whole e:mut s:mut dest it.size
+		"_bits_of" -> v.give_whole e:mut s:mut dest (it.size * 8)
+		"_type_name"
+			to v.hold e:mut s:mut dest
+			name mid.Operand (d.lang_type s.defs "str" []) (mid.OperandKind.Str (d.show s.defs it.type))
+			v.put e:mut s:mut to name
+			v.let_go e:mut to
+		"_count"
+			match it.type
+				t.Type.Count count -> v.give_whole e:mut s:mut dest count
+				_ -> _ v.lost "not a size"
+		"_trap", "_trap_at"
+			text v.hold_operand e:mut s:mut (arg_of args 0)
+			v.get e:mut text.base
+			c.memory e.w.code:mut c.I32_LOAD text.offset
+			v.get e:mut text.base
+			c.memory e.w.code:mut c.I32_LOAD (text.offset + 8)
+			v.let_go e:mut text
+			if it.name == "_trap"
+				v.push_place e:mut it.span
+			else
+				v.value e:mut s:mut (arg_of args 1)
+			v.call_host e:mut "trap" [c.Kind.I32, c.Kind.I32, c.Kind.I32] []
+			v.op e:mut c.UNREACHABLE
+		"_place"
+			goal v.goal_of e:mut s:mut dest
+			v.push_place e:mut it.span
+			v.reach e:mut goal
+		"_stdout_put", "_stderr_put"
+			v.small e:mut (1 if it.name == "_stdout_put" else 2)
+			all_of e:mut s:mut args
+			v.op e:mut c.I32_WRAP
+			v.call_host e:mut "write" [c.Kind.I32, c.Kind.I32, c.Kind.I32] []
+		"_quit"
+			if s.defs.canQuit
+				// Where nobody may leave, the program ends at once.
+				c.get_global e.w.code:mut m.SHIELDS
+				c.open e.w.code:mut c.IF
+				write_exit e:mut s:mut args
+				c.close e.w.code:mut
+				all_of e:mut s:mut args
+				v.op e:mut c.I32_WRAP
+				c.put_global e.w.code:mut m.STATUS
+				v.small e:mut 1
+				c.put_global e.w.code:mut m.CUT
+			else
+				write_exit e:mut s:mut args
+		"_exit" -> write_exit e:mut s:mut args
+		"_abort"
+			v.small e:mut 134
+			v.call_host e:mut "exit" [c.Kind.I32] []
+			v.op e:mut c.UNREACHABLE
+		"_globals" -> give_words e:mut s:mut dest 64
+		// One thread, which takes a free lock as a task that nothing else runs beside.
+		"_words" -> give_words e:mut s:mut dest 8
+		"_run" -> v.give_small e:mut s:mut dest 0
+		"_hash_seed", "_cycles" -> v.give_whole e:mut s:mut dest 0
+		"_gen_start" -> v.pause e:mut s:mut dest none
+		"_yield" -> v.pause e:mut s:mut dest (some (arg_of args 0))
+		"_gen_ask"
+			v.value e:mut s:mut (arg_of args 0)
+			c.memory e.w.code:mut c.I32_LOAD 8
+			v.value e:mut s:mut (arg_of args 1)
+			c.memory e.w.code:mut c.I32_STORE h.GEN_SLOT
+		_ -> ret false
+	ret true
+
+fn give_words e(m.Module):mut s(p.Program):mut dest(mid.Place) count(int)
+	goal v.goal_of e:mut s:mut dest
+	at m.words_of e:mut count
+	v.small e:mut at
+	v.reach e:mut goal
+
+fn hold_value e(m.Module):mut s(p.Program):mut arg(mid.Operand) -> int
+	at v.local e:mut c.Kind.I32
+	v.value e:mut s:mut arg
+	v.put_in e:mut at
+	ret at
+
+fn write_exit e(m.Module):mut s(p.Program):mut args(list<mid.Operand>)
+	all_of e:mut s:mut args
+	v.op e:mut c.I32_WRAP
+	v.call_host e:mut "exit" [c.Kind.I32] []
+	v.op e:mut c.UNREACHABLE
+
+// Whether the result fits, or the nearest one that does.
+fn overflowing e(m.Module):mut s(p.Program):mut it(Asked) operation(ast.BinaryOp) isNearest(bool) args(list<mid.Operand>) dest(mid.Place)
+	a v.local e:mut c.Kind.I64
+	b v.local e:mut c.Kind.I64
+	made v.local e:mut c.Kind.I64
+	goal v.goal_of e:mut s:mut dest
+	v.value e:mut s:mut (arg_of args 0)
+	v.put_in e:mut a
+	v.value e:mut s:mut (arg_of args 1)
+	v.put_in e:mut b
+	isSum operation == ast.BinaryOp.Add
+	v.get e:mut a
+	v.get e:mut b
+	if operation == ast.BinaryOp.Mul
+		if it.bits == 64
+			v.call_helper e:mut s:mut ("mulOver" if it.isSigned else "mulOverU")
+		else
+			v.op e:mut c.I64_MUL
+			n.outside e:mut it.bits it.isSigned
+	else
+		v.op e:mut (c.I64_ADD if isSum else c.I64_SUB)
+		v.put_in e:mut made
+		if it.bits == 64
+			n.over e:mut isSum it.isSigned a b made
+		else
+			v.get e:mut made
+			n.outside e:mut it.bits it.isSigned
+	if isNearest
+		wrong v.local e:mut c.Kind.I32
+		v.put_in e:mut wrong
+		most n.most it.bits it.isSigned
+		// Without a sign only a sum is too big and only a difference is too small.
+		if !it.isSigned
+			c.whole e.w.code:mut (most if isSum else 0)
+		else
+			c.whole e.w.code:mut (n.least it.bits true)
+			c.whole e.w.code:mut most
+			v.get e:mut a
+			if isSum
+				c.whole e.w.code:mut 0
+			else
+				v.get e:mut b
+			c.ops e.w.code:mut [c.I64_LT_S, c.SELECT]
+		v.get e:mut made
+		v.get e:mut wrong
+		v.op e:mut c.SELECT
+		c.release e.w.code:mut c.Kind.I32 wrong
+	v.reach e:mut goal
+	for one in [a, b, made]
+		c.release e.w.code:mut c.Kind.I64 one
+
+// One thread cannot disturb itself: what lay there is taken, and the new value takes its place.
+fn exchange e(m.Module):mut s(p.Program):mut it(Asked) type(t.Type) args(list<mid.Operand>) dest(mid.Place)
+	kind m.kind_of e:mut s type or c.Kind.I32
+	at hold_value e:mut s:mut (arg_of args 0)
+	before v.local e:mut kind
+	after v.local e:mut kind
+	v.value e:mut s:mut (arg_of args 1)
+	v.put_in e:mut after
+	v.get e:mut at
+	v.load e:mut s type 0
+	v.put_in e:mut before
+	v.get e:mut at
+	if it.name ends "_put"
+		v.get e:mut after
+	else
+		v.get e:mut before
+		v.get e:mut after
+		v.op e:mut (c.I64_SUB if it.name == "_cell_sub" else c.I64_ADD)
+		n.wrap_type e:mut type
+	v.store e:mut s type 0
+	goal v.goal_of e:mut s:mut dest
+	v.get e:mut before
+	v.reach e:mut goal
+	c.release e.w.code:mut kind before
+	c.release e.w.code:mut kind after
+	c.release e.w.code:mut c.Kind.I32 at
+
+fn swap e(m.Module):mut s(p.Program):mut type(t.Type) args(list<mid.Operand>) dest(mid.Place)
+	at hold_value e:mut s:mut (arg_of args 0)
+	isSame v.local e:mut c.Kind.I32
+	v.get e:mut at
+	v.load e:mut s type 0
+	v.value e:mut s:mut (arg_of args 1)
+	n.compare e:mut s ast.BinaryOp.Eq type
+	c.keep e.w.code:mut isSame
+	c.open e.w.code:mut c.IF
+	v.get e:mut at
+	v.value e:mut s:mut (arg_of args 2)
+	v.store e:mut s type 0
+	c.close e.w.code:mut
+	goal v.goal_of e:mut s:mut dest
+	v.get e:mut isSame
+	v.reach e:mut goal
+	c.release e.w.code:mut c.Kind.I32 at
+	c.release e.w.code:mut c.Kind.I32 isSame
+
+fn bit_cast e(m.Module):mut s(p.Program) from(t.Type) to(t.Type)
+	match from
+		t.Type.Float bits
+			if (t.is_float to)
+				ret
+			if bits == 64
+				v.op e:mut c.I64_OF_F64
+			else
+				c.ops e.w.code:mut [c.I32_OF_F32, c.I64_EXTEND_U]
+			n.wrap_type e:mut to
+			ret
+		_ -> pass
+	match to
+		t.Type.Float bits
+			if bits == 64
+				v.op e:mut c.F64_OF_I64
+			else
+				c.ops e.w.code:mut [c.I32_WRAP, c.F32_OF_I32]
+			ret
+		_ -> pass
+	a m.kind_of e:mut s from
+	b m.kind_of e:mut s to
+	if a == (some c.Kind.I32) and b == (some c.Kind.I64)
+		v.op e:mut c.I64_EXTEND_U
+	elif a == (some c.Kind.I64) and b == (some c.Kind.I32)
+		v.op e:mut c.I32_WRAP
+	else
+		n.wrap_type e:mut to

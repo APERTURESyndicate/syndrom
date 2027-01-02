@@ -53,8 +53,8 @@ ${reports.join("")}
 fn compare name(str) early(list<str>) late(list<str>)
 	assert early.len == late.len and early.len > 10
 	for at, line in early
-		if line != (late.(at) or "")
-			print "{name} {at}: {line} | {late.(at) or ""}"
+		if line != (late get at or "")
+			print "{name} {at}: {line} | {late get at or ""}"
 
 ${types.map((type) => `${type.toUpperCase()}:const ${type}_report`).join("\n")}
 

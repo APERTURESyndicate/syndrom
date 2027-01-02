@@ -153,9 +153,10 @@ struct:racy _mix_Voice
 	following(int)
 	// The task that waits for the end.
 	waiter(int)
-	// What is wanted of it, see `_mix_wish`; the pitch is the bits of a fraction.
+	// What is wanted of it, see `_mix_wish`; the pitch and the side are the bits of fractions.
 	volume(int)
 	pitch(int)
+	pan(int)
 	// The last volume it was given, as the bits of a fraction.
 	said(int)
 	isPaused(int)
@@ -176,7 +177,9 @@ struct:racy _mix_Voice
 	part(int)
 	loud(_mix_Ramp)
 	gate(_mix_Ramp)
+	side(_mix_Ramp)
 	seenVolume(int)
+	seenPan(int)
 	seenEnding(int)
 	isHeld(bool)
 	isStarved(bool)
@@ -230,10 +233,10 @@ fn _mix_new -> ptr<_mix_Mixer>
 	voices _alloc<_mix_Voice> _MIX_VOICES
 	at 0
 	while at < _MIX_VOICES
-		_store (_at voices at) (_mix_Voice 0 0 0 0 0 0 0 0 0 0 none (_null<_mix_Ring>) (_null<f32>) (_null<f32>) 0 0 false 0 0 0 (_mix_ramp 0.0) (_mix_ramp 0.0) 0 0 false false false 0)
+		_store (_at voices at) (_mix_Voice 0 0 0 0 0 0 0 0 0 0 0 none (_null<_mix_Ring>) (_null<f32>) (_null<f32>) 0 0 false 0 0 0 (_mix_ramp 0.0) (_mix_ramp 0.0) (_mix_ramp 0.0) 0 0 0 false false false 0)
 		at += 1
 	buses _alloc<_mix_Bus> _MIX_BUSES
-	made _new (_mix_Mixer 48000 voices buses 0 0 0 (_list_new<int> _MIX_VOICES) (_audio_zeros<f32> (_MIX_BUSES * 2 * _MIX_BLOCK)) (_audio_zeros<f32> (2 * _MIX_BLOCK)) (_audio_zeros<f32> (2 * _MIX_SPAN)) (_audio_zeros<f32> _MIX_BLOCK) _mix_kernels _MIX_EDGE_LEVEL false)
+	made _new (_mix_Mixer 48000 voices buses 0 0 0 (_list_new<int> _MIX_VOICES) (_audio_zeros<f32> (_MIX_BUSES * 2 * _MIX_BLOCK)) (_audio_zeros<f32> (2 * _MIX_BLOCK)) (_audio_zeros<f32> (2 * _MIX_SPAN)) (_audio_zeros<f32> (2 * _MIX_BLOCK)) _mix_kernels _MIX_EDGE_LEVEL false)
 	mixer _ref_mut made
 	drop (mixer._bus "master")
 	ret made
@@ -380,6 +383,8 @@ impl _mix_Mixer
 		voice.seenVolume = wish
 		voice.loud = _mix_ramp (_mix_wished wish)
 		voice.gate = _mix_ramp 0.0
+		voice.seenPan = _atomic_load (_addr voice.pan)
+		voice.side = _mix_ramp (_bit_cast<float, int> voice.seenPan)
 		voice.seenEnding = 0
 		voice.isHeld = false
 		voice.hasTurned = false
@@ -404,6 +409,10 @@ impl _mix_Mixer
 		if wish != voice.seenVolume
 			voice.seenVolume = wish
 			voice.loud._go (_mix_wished wish) (self._frames_of (_and wish 0x7FFFFFFF))
+		pan _atomic_load (_addr voice.pan)
+		if pan != voice.seenPan
+			voice.seenPan = pan
+			voice.side._go (_bit_cast<float, int> pan) _MIX_RAMP
 		ending _atomic_load (_addr voice.ending)
 		if ending != voice.seenEnding
 			voice.seenEnding = ending
@@ -497,6 +506,17 @@ impl _mix_Mixer
 			while at < frames
 				_store (_at gains at) (voice.loud._next * voice.gate._next)
 				at += 1
+		// What the right side gets; in the middle it is the same.
+		others gains
+		if voice.side.left != 0 or voice.side.value != 0.0
+			others = _at gains _MIX_BLOCK
+			at = 0
+			while at < frames
+				pan voice.side._next
+				gain _load (_at gains at)
+				_store (_at others at) (gain * ((1.0 + pan) min 1.0))
+				_store (_at gains at) (gain * ((1.0 - pan) min 1.0))
+				at += 1
 		bus _ref_mut (_at self.buses voice.bus)
 		left _at self.rows.data (voice.bus * 2 * _MIX_BLOCK)
 		if !bus.isUsed
@@ -510,11 +530,11 @@ impl _mix_Mixer
 			_mix_add left source gains frames
 			if isWide
 				source = _at source _MIX_SPAN
-			_mix_add right source gains frames
+			_mix_add right source others frames
 		elif isWide
-			_mix_bend_two kernel span left right gains frames voice.part step
+			_mix_bend_two kernel span left right gains others frames voice.part step
 		else
-			_mix_bend_one kernel span left right gains frames voice.part step
+			_mix_bend_one kernel span left right gains others frames voice.part step
 		passed voice.part + frames * step
 		voice.at += passed / _MIX_ONE
 		voice.part = _and passed 0xFFFFFFFF
@@ -698,7 +718,7 @@ fn _mix_kernels -> list<_mix_Kernel>
 				_store (_at rows.data at) ((_load (_at rows.data at)) / (_cast<f32, float> total))
 				at += 1
 			phase += 1
-		made._push (_mix_Kernel taps (_cast<int, float> (scale * 1.03 * 4294967296.0)) rows:own)
+		made._push (_mix_Kernel taps (_cast<int, float> (scale * 1.03 * 4294967296.0)) rows)
 	ret made
 
 fn _mix_weight x(float) half(float) cut(float) -> float
@@ -723,7 +743,7 @@ fn _mix_bessel x(float) -> float
 	ret sum
 
 // Four sums side by side fit the registers of the processor.
-fn _mix_bend_one kernel(_mix_Kernel):ref span(ptr<f32>) left(ptr<f32>) right(ptr<f32>) gains(ptr<f32>) count(int) part(int) step(int)
+fn _mix_bend_one kernel(_mix_Kernel):ref span(ptr<f32>) left(ptr<f32>) right(ptr<f32>) gains(ptr<f32>) others(ptr<f32>) count(int) part(int) step(int)
 	taps kernel.taps
 	rows kernel.rows.data
 	source span
@@ -744,15 +764,15 @@ fn _mix_bend_one kernel(_mix_Kernel):ref span(ptr<f32>) left(ptr<f32>) right(ptr
 			c += (_load (_at source (k + 2))) * (_mix_between low high (k + 2) mix)
 			d += (_load (_at source (k + 3))) * (_mix_between low high (k + 3) mix)
 			k += 4
-		value ((a + b) + (c + d)) * (_load (_at gains at))
-		_store (_at left at) ((_load (_at left at)) + value)
-		_store (_at right at) ((_load (_at right at)) + value)
+		value (a + b) + (c + d)
+		_store (_at left at) ((_load (_at left at)) + value * (_load (_at gains at)))
+		_store (_at right at) ((_load (_at right at)) + value * (_load (_at others at)))
 		rest += step
 		source = _at source (_shr rest 32)
 		rest = _and rest 0xFFFFFFFF
 		at += 1
 
-fn _mix_bend_two kernel(_mix_Kernel):ref span(ptr<f32>) left(ptr<f32>) right(ptr<f32>) gains(ptr<f32>) count(int) part(int) step(int)
+fn _mix_bend_two kernel(_mix_Kernel):ref span(ptr<f32>) left(ptr<f32>) right(ptr<f32>) gains(ptr<f32>) others(ptr<f32>) count(int) part(int) step(int)
 	taps kernel.taps
 	rows kernel.rows.data
 	source span
@@ -786,9 +806,8 @@ fn _mix_bend_two kernel(_mix_Kernel):ref span(ptr<f32>) left(ptr<f32>) right(ptr
 			g += (_load (_at other (k + 2))) * three
 			h += (_load (_at other (k + 3))) * four
 			k += 4
-		gain _load (_at gains at)
-		_store (_at left at) ((_load (_at left at)) + ((a + b) + (c + d)) * gain)
-		_store (_at right at) ((_load (_at right at)) + ((e + f) + (g + h)) * gain)
+		_store (_at left at) ((_load (_at left at)) + ((a + b) + (c + d)) * (_load (_at gains at)))
+		_store (_at right at) ((_load (_at right at)) + ((e + f) + (g + h)) * (_load (_at others at)))
 		rest += step
 		source = _at source (_shr rest 32)
 		other = _at other (_shr rest 32)

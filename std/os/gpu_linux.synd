@@ -50,6 +50,12 @@ extern "c" "libGL"
 	fn glFramebufferTexture2D where(u32) at(u32) kind(u32) name(u32) level(i32)
 	fn glCheckFramebufferStatus where(u32) -> u32
 	fn glBlitFramebuffer x0(i32) y0(i32) x1(i32) y1(i32) toX0(i32) toY0(i32) toX1(i32) toY1(i32) what(u32) filter(u32)
+	fn glGenRenderbuffers count(i32) to(ptr<u32>)
+	fn glDeleteRenderbuffers count(i32) names(ptr<u32>)
+	fn glBindRenderbuffer where(u32) name(u32)
+	fn glRenderbufferStorageMultisample where(u32) samples(i32) format(u32) width(i32) height(i32)
+	fn glFramebufferRenderbuffer where(u32) at(u32) kind(u32) name(u32)
+	fn glDepthFunc what(u32)
 	fn glGenBuffers count(i32) to(ptr<u32>)
 	fn glDeleteBuffers count(i32) names(ptr<u32>)
 	fn glBindBuffer where(u32) name(u32)
@@ -153,8 +159,14 @@ void main()
 {
 	vec2 side = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.0 - 1.0;
 	vec2 place = at + axes.xy * side.x + axes.zw * side.y;
-	gl_Position = vec4(place * syn_scale - 1.0, 0.0, 1.0);
 	p.uv = mix(uv.xy, uv.zw, side * 0.5 + 0.5);
+	if (kind == 3u)
+	{
+		// The fourth corner is the third one once more.
+		place = gl_VertexID == 0 ? at : gl_VertexID == 1 ? axes.xy : axes.zw;
+		p.uv = vec2(gl_VertexID == 0 ? uv.x : gl_VertexID == 1 ? uv.y : uv.z);
+	}
+	gl_Position = vec4(place * syn_scale - 1.0, 0.0, 1.0);
 	p.shape = shape;
 	vec3 light = mix(pow((tint.rgb + 0.055) / 1.055, vec3(2.4)), tint.rgb / 12.92, lessThanEqual(tint.rgb, vec3(0.04045)));
 	p.tint = vec4(light, tint.a);
@@ -170,7 +182,99 @@ void main()
 	vec4 picture = texture(syn_picture, p.uv);
 	float letter = texture(syn_letters, p.uv).r;
 	if (p.kind == 0u) syn_shown = vec4(picture.rgb * p.tint.rgb, picture.a) * p.tint.a;
-	else syn_shown = tint * (p.kind == 1u ? cover : letter);
+	else syn_shown = tint * (p.kind == 1u ? cover : p.kind == 2u ? letter : p.uv.x);
+}
+"""
+
+// Solids of a 3D scene. Places are counted from the camera, so that those far from zero do not tremble, and the depth is
+// the nearest distance divided by the distance: this way the picture needs no farthest one.
+_OS_GPU_SOLID_VERTEX:const raw """
+#version 430 core
+layout(std140, binding = 0) uniform Scene
+{
+	vec4 syn_eye;
+	vec4 syn_right;
+	vec4 syn_up;
+	vec4 syn_ahead;
+	vec4 syn_sun;
+	vec4 syn_light;
+};
+layout(location = 0) in vec3 at;
+layout(location = 1) in vec3 across;
+layout(location = 2) in vec2 uv;
+layout(location = 3) in vec4 paint;
+layout(location = 4) in vec4 x;
+layout(location = 5) in vec4 y;
+layout(location = 6) in vec4 z;
+layout(location = 7) in vec4 tint;
+layout(location = 8) in float tile;
+out Seen
+{
+	vec3 place;
+	vec3 normal;
+	vec2 uv;
+	vec4 tint;
+} s;
+
+vec4 syn_as_light(vec4 c)
+{
+	return vec4(mix(pow((c.rgb + 0.055) / 1.055, vec3(2.4)), c.rgb / 12.92, lessThanEqual(c.rgb, vec3(0.04045))), c.a);
+}
+
+void main()
+{
+	vec3 place = vec3(dot(x.xyz, at), dot(y.xyz, at), dot(z.xyz, at)) + (vec3(x.w, y.w, z.w) - syn_eye.xyz);
+	float far = dot(syn_ahead.xyz, place);
+	gl_Position = vec4(dot(syn_right.xyz, place), -dot(syn_up.xyz, place), 2.0 * syn_eye.w - far, far);
+	s.place = place;
+	// Across the surface also when the solid is stretched.
+	s.normal = vec3(dot(cross(y.xyz, z.xyz), across), dot(cross(z.xyz, x.xyz), across), dot(cross(x.xyz, y.xyz), across));
+	s.uv = uv;
+	if (tile > 0.0)
+	{
+		vec3 size = vec3(length(vec3(x.x, y.x, z.x)), length(vec3(x.y, y.y, z.y)), length(vec3(x.z, y.z, z.z)));
+		s.uv *= (abs(across.x) > 0.5 ? size.zy : abs(across.y) > 0.5 ? size.xz : size.xy) / tile;
+	}
+	s.tint = syn_as_light(paint) * syn_as_light(tint);
+}
+"""
+
+_OS_GPU_SOLID_PIXEL:const raw """
+#version 430 core
+layout(std140, binding = 0) uniform Scene
+{
+	vec4 syn_eye;
+	vec4 syn_right;
+	vec4 syn_up;
+	vec4 syn_ahead;
+	vec4 syn_sun;
+	vec4 syn_light;
+};
+in Seen
+{
+	vec3 place;
+	vec3 normal;
+	vec2 uv;
+	vec4 tint;
+} s;
+layout(location = 0) out vec4 syn_shown;
+layout(binding = 0) uniform sampler2D syn_picture;
+
+void main()
+{
+	vec4 picture = texture(syn_picture, s.uv);
+	vec3 side = cross(dFdx(s.place), dFdy(s.place));
+	if (dot(side, s.place) > 0.0) side = -side;
+	// The side that is seen is the one that the light falls on.
+	vec3 normal = normalize(s.normal);
+	if (dot(normal, side) < 0.0) normal = -normal;
+	float opacity = picture.a * s.tint.a;
+	if (opacity < 0.002) discard;
+	float shade = syn_sun.w;
+	// Of two sides in the shade the one that looks down is a little darker.
+	shade *= 1.0 - (1.0 - shade) * (0.15 - 0.15 * normal.y);
+	vec3 light = shade + (1.0 - shade) * clamp(dot(normal, syn_sun.xyz), 0.0, 1.0) * syn_light.rgb;
+	syn_shown = vec4(picture.rgb * s.tint.rgb * light * s.tint.a, opacity);
 }
 """
 
@@ -195,6 +299,9 @@ _GL_PICTURE:const 0
 _GL_BUFFER:const 1
 _GL_PROGRAM:const 2
 _GL_TARGET:const 3
+_GL_SAMPLES:const 4
+_GL_CORNERS:const 5
+_GL_SAMPLER:const 6
 
 // A picture, a buffer or a program in the memory of the card, and how many hold it.
 struct:racy _GlThing
@@ -234,6 +341,12 @@ fn _os_gpu_release view(ptr<u8>)
 			glDeleteBuffers 1 name._first
 		elif thing.kind == _GL_TARGET
 			glDeleteFramebuffers 1 name._first
+		elif thing.kind == _GL_SAMPLES
+			glDeleteRenderbuffers 1 name._first
+		elif thing.kind == _GL_CORNERS
+			glDeleteVertexArrays 1 name._first
+		elif thing.kind == _GL_SAMPLER
+			glDeleteSamplers 1 name._first
 		else
 			glDeleteProgram thing.name
 	_gl_leave_card thing.card
@@ -253,11 +366,43 @@ struct:racy _OsPicture
 	height(int)
 	// Bytes in one pixel.
 	depth(int)
+	// Where a 3D scene is drawn before it gets here; null until there is one.
+	layer(ptr<_OsLayer>)
 
 impl Drop for _OsPicture
 	fn drop self:mut
+		if !(_is_null self.layer)
+			_drop_at self.layer
+			_free self.layer 1
 		_os_gpu_drop self.target:mut
 		_os_gpu_drop self.view:mut
+
+// Four samples for every pixel, so that edges are smooth, how far each of them is, and the picture made of them.
+struct:racy _OsLayer
+	colors(ptr<u8>)
+	far(ptr<u8>)
+	target(ptr<u8>)
+	picture(_OsPicture)
+
+impl Drop for _OsLayer
+	fn drop self:mut
+		_os_gpu_drop self.target:mut
+		_os_gpu_drop self.far:mut
+		_os_gpu_drop self.colors:mut
+
+// What solids are drawn with.
+struct:racy _OsStage
+	program(ptr<u8>)
+	corners(ptr<u8>)
+	smooth(ptr<u8>)
+	sharp(ptr<u8>)
+
+impl Drop for _OsStage
+	fn drop self:mut
+		_os_gpu_drop self.sharp:mut
+		_os_gpu_drop self.smooth:mut
+		_os_gpu_drop self.corners:mut
+		_os_gpu_drop self.program:mut
 
 // Both are the same buffer.
 struct:racy _OsBuffer
@@ -268,6 +413,9 @@ impl Drop for _OsBuffer
 	fn drop self:mut
 		_os_gpu_drop self.access:mut
 		_os_gpu_drop self.view:mut
+
+fn _os_no_buffer -> _OsBuffer
+	ret _OsBuffer (_null<u8>) (_null<u8>)
 
 // A linked program.
 struct:racy _OsShader
@@ -309,7 +457,9 @@ struct:racy _OsGpu
 	wrong(i32)
 
 _OS_GPU_RING:const 16384
+// A quad and a solid take the same room.
 _OS_GPU_QUAD:const 64
+_OS_GPU_CORNER:const 36
 _OS_GPU_PARAMS:const 1024
 
 impl Drop for _OsGpu
@@ -603,7 +753,7 @@ impl _OsGpu
 		drop _gl_wrong
 		one(array<u32, 1>)
 		glGenTextures 1 one._first
-		made _OsPicture (_gl_thing self.card _GL_PICTURE (_load one._first)) (_null<u8>) width height 4
+		made _OsPicture (_gl_thing self.card _GL_PICTURE (_load one._first)) (_null<u8>) width height 4 (_null<_OsLayer>)
 		if format == _OS_GPU_ALPHA
 			made.depth = 1
 		levels 1
@@ -705,39 +855,182 @@ impl _OsGpu
 					isSmooth = (_and<int> flags (_shl<int> 1 (at - 1))) != 0
 				self._use_view view at (at - 2) isSmooth
 			at += 1
-		glBindBuffer _GL_QUADS self.ring
 		done 0
 		while done < count
-			// What the card may still be drawing is never written over: a full ring is replaced.
-			how(u32) 0x26
-			if self.ringAt >= _OS_GPU_RING or self.ringAt == 0
-				self.ringAt = 0
-				how = 0x0A
-			part (count - done) min (_OS_GPU_RING - self.ringAt)
-			size part * _OS_GPU_QUAD
-			to glMapBufferRange _GL_QUADS (self.ringAt * _OS_GPU_QUAD) size how
-			if _is_null to
-				self._note _gl_wrong
+			part self._put_ring quads done count
+			if part == 0
 				ret
-			_copy_mem to (_at quads (done * _OS_GPU_QUAD)) size
-			glUnmapBuffer _GL_QUADS
-			glDrawArraysInstancedBaseInstance 5 0 4 (_to_i32 part) (_to_u32 self.ringAt)
-			self.ringAt += part
+			glDrawArraysInstancedBaseInstance 5 0 4 (_to_i32 part) (_to_u32 (self.ringAt - part))
 			done += part
+
+	// Puts as many of them into the ring as there is room for, and tells how many.
+	fn _put_ring self:mut all(ptr<u8>) from(int) count(int) -> int
+		glBindBuffer _GL_QUADS self.ring
+		// What the card may still be drawing is never written over: a full ring is replaced.
+		how(u32) 0x26
+		if self.ringAt >= _OS_GPU_RING or self.ringAt == 0
+			self.ringAt = 0
+			how = 0x0A
+		part (count - from) min (_OS_GPU_RING - self.ringAt)
+		size part * _OS_GPU_QUAD
+		to glMapBufferRange _GL_QUADS (self.ringAt * _OS_GPU_QUAD) size how
+		if _is_null to
+			self._note _gl_wrong
+			ret 0
+		_copy_mem to (_at all (from * _OS_GPU_QUAD)) size
+		glUnmapBuffer _GL_QUADS
+		self.ringAt += part
+		ret part
+
+	// Solids: std/gpu.synd, `_GpuScene`.
+
+	fn:safe _new_stage self:ref -> _OsStage
+		nothing _null<u8>
+		made _OsStage nothing nothing nothing nothing
+		vertex _gl_compile:pass 0x8B31 _OS_GPU_SOLID_VERTEX
+		made.program = self._link:pass _OS_GPU_SOLID_PIXEL 0x8B30 vertex
+		glDeleteShader vertex
+		one(array<u32, 1>)
+		glGenVertexArrays 1 one._first
+		made.corners = _gl_thing self.card _GL_CORNERS (_load one._first)
+		made.smooth = self._wrapping 0x2601
+		made.sharp = self._wrapping 0x2600
+		// The ground goes far away under a small angle. Where the card cannot do this, it stays as it was.
+		glSamplerParameteri (_gl_name made.smooth) 0x84FE 8
+		drop _gl_wrong
+		glBindVertexArray (_load one._first)
+		glBindBuffer _GL_QUADS self.ring
+		row _to_i32 _OS_GPU_QUAD
+		glVertexAttribPointer 4 4 0x1406 0 row 0
+		glVertexAttribPointer 5 4 0x1406 0 row 16
+		glVertexAttribPointer 6 4 0x1406 0 row 32
+		glVertexAttribPointer 7 4 0x1401 1 row 48
+		glVertexAttribPointer 8 1 0x1406 0 row 52
+		at(u32) 0
+		while at < 9
+			glEnableVertexAttribArray at
+			if at > 3
+				// One for every solid.
+				glVertexAttribDivisor at 1
+			at += 1
+		glBindVertexArray self.corners
+		_gl_must:pass "could not prepare drawing"
+		ret made
+
+	// Outside of a picture is the same picture again.
+	fn _wrapping self:ref near(i32) -> ptr<u8>
+		name _gl_sampler near
+		glSamplerParameteri name 0x2802 0x2901
+		glSamplerParameteri name 0x2803 0x2901
+		ret _gl_thing self.card _GL_SAMPLER name
+
+	fn:safe _new_layer self:ref width(int) height(int) -> _OsLayer
+		what "could not create a {width}×{height} picture for a 3D scene"
+		nothing _null<u8>
+		made _OsLayer nothing nothing nothing (self._new_picture:pass width height _OS_GPU_COLORS true false)
+		one(array<u32, 1>)
+		glGenRenderbuffers 1 one._first
+		made.colors = _gl_thing self.card _GL_SAMPLES (_load one._first)
+		glBindRenderbuffer 0x8D41 (_load one._first)
+		glRenderbufferStorageMultisample 0x8D41 4 (_to_u32 _OS_GPU_COLORS) (_to_i32 width) (_to_i32 height)
+		glGenRenderbuffers 1 one._first
+		made.far = _gl_thing self.card _GL_SAMPLES (_load one._first)
+		glBindRenderbuffer 0x8D41 (_load one._first)
+		glRenderbufferStorageMultisample 0x8D41 4 0x8CAC (_to_i32 width) (_to_i32 height)
+		_gl_must:pass what
+		glGenFramebuffers 1 one._first
+		made.target = _gl_thing self.card _GL_TARGET (_load one._first)
+		glBindFramebuffer _GL_SHOWN (_load one._first)
+		glFramebufferRenderbuffer _GL_SHOWN 0x8CE0 0x8D41 (_gl_name made.colors)
+		glFramebufferRenderbuffer _GL_SHOWN 0x8D00 0x8D41 (_gl_name made.far)
+		state glCheckFramebufferStatus _GL_SHOWN
+		if state != 0x8CD5
+			fail _os_gpu_error what (_bit_cast<i32, u32> state)
+		ret made
+
+	fn _clear_layer self:ref layer(_OsLayer):ref isFresh(bool)
+		empty(array<f32, 4>)
+		glBindFramebuffer _GL_SHOWN (_gl_name layer.target)
+		glDisable _GL_SCISSOR
+		glClearBufferfv 0x1800 0 empty._first
+		if isFresh
+			glClearBufferfv 0x1801 0 empty._first
+		glEnable _GL_SCISSOR
+
+	// Everything that stays the same while solids are drawn: six rows of numbers of the shader, and the part of the picture
+	// that the camera fills.
+	fn _begin_solids self:mut stage(_OsStage):ref layer(_OsLayer):ref rows(ptr<f32>) left(int) top(int) width(int) height(int)
+		_gl_fill self.params (_ptr_cast<u8, f32> rows) 96
+		glBindFramebuffer _GL_SHOWN (_gl_name layer.target)
+		glViewport (_to_i32 left) (_to_i32 top) (_to_i32 width) (_to_i32 height)
+		glEnable _GL_SCISSOR
+
+	// The same corners for every solid.
+	fn _draw_solids self:mut stage(_OsStage):ref corners(_OsBuffer):ref first(int) size(int) solids(ptr<u8>) count(int) view(ptr<u8>) isSmooth(bool)
+		glUseProgram (_gl_name stage.program)
+		glActiveTexture 0x84C0
+		glBindTexture _GL_TEXTURE (_gl_name view)
+		how stage.sharp
+		if isSmooth
+			how = stage.smooth
+		glBindSampler 0 (_gl_name how)
+		// What is as near or nearer wins: the nearer, the larger the number.
+		glEnable 0x0B71
+		glDepthFunc 0x0206
+		glBindVertexArray (_gl_name stage.corners)
+		glBindBuffer _GL_QUADS (_gl_name corners.view)
+		row _to_i32 _OS_GPU_CORNER
+		glVertexAttribPointer 0 3 0x1406 0 row 0
+		glVertexAttribPointer 1 3 0x1406 0 row 12
+		glVertexAttribPointer 2 2 0x1406 0 row 24
+		glVertexAttribPointer 3 4 0x1401 1 row 32
+		done 0
+		while done < count
+			part self._put_ring solids done count
+			if part == 0
+				break
+			glDrawArraysInstancedBaseInstance 4 (_to_i32 first) (_to_i32 size) (_to_i32 part) (_to_u32 (self.ringAt - part))
+			done += part
+		glDisable 0x0B71
+		glBindVertexArray self.corners
+
+	// Makes one picture of all the samples.
+	fn _finish_layer self:ref layer(_OsLayer):ref
+		picture _ref (_addr layer.picture)
+		wide _to_i32 picture.width
+		high _to_i32 picture.height
+		glBindFramebuffer _GL_READ (_gl_name layer.target)
+		glBindFramebuffer _GL_SHOWN (_gl_name picture.target)
+		glDisable _GL_SCISSOR
+		glBlitFramebuffer 0 0 wide high 0 0 wide high 0x4000 0x2600
+		glEnable _GL_SCISSOR
+
+	fn:safe _new_corners self:ref data(ptr<u8>) size(int) -> _OsBuffer
+		drop _gl_wrong
+		name _gl_buffer
+		view _gl_thing self.card _GL_BUFFER name
+		_os_gpu_hold view
+		made _OsBuffer view view
+		glBindBuffer _GL_COPY name
+		glBufferData _GL_COPY size data 0x88E4
+		_gl_must:pass "could not create a buffer"
+		ret made
 
 	// Shaders.
 
 	// Puts the text together with the shader of corners, unless it is one that computes.
 	fn:safe _program self:ref text(str):ref isCompute(bool) -> ptr<u8>
-		kind(u32) 0x8B30
 		if isCompute
-			kind = 0x91B9
+			ret self._link:pass text 0x91B9 0
+		ret self._link:pass text 0x8B30 self.vertex
+
+	fn:safe _link self:ref text(str):ref kind(u32) vertex(u32) -> ptr<u8>
 		shader _gl_compile:pass kind text
 		name glCreateProgram
 		made _OsShader (_gl_thing self.card _GL_PROGRAM name)
 		glAttachShader name shader
-		if !isCompute
-			glAttachShader name self.vertex
+		if vertex != 0
+			glAttachShader name vertex
 		glLinkProgram name
 		glDetachShader name shader
 		glDeleteShader shader

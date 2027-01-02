@@ -12,11 +12,13 @@ use completions
 use diag
 use fix
 use table
+use driver/again
 use driver/bind
 use driver/bytes
 use driver/changes
 use driver/coverage
 use driver/fixing
+use driver/game_glue
 use driver/hot
 use driver/inspect
 use driver/library as lib
@@ -25,9 +27,11 @@ use driver/listing
 use driver/load
 use driver/new
 use driver/package
+use driver/passed
 use driver/paths
 use driver/profile
 use driver/project
+use driver/reached
 use driver/repl
 use driver/resources
 use driver/systems
@@ -61,9 +65,6 @@ struct Taken
 	checked(parts.Checked)
 	// Everything on the disk that the program is made of.
 	sources(list<str>)
-	// The lines `//? check name` of the entry, and its name.
-	questions(list<inspect.Question>)
-	entry(str)
 
 // Ends the process on the spot, with all that a command still holds: the system takes the memory of a process back at
 // once, and to release a large program piece by piece takes much longer.
@@ -83,7 +84,7 @@ fn report diags(list<diag.Diag>) files(diag.Files) common(args.Common)
 	for at, one:ref in diags
 		if common.isJson
 			shown(list<diag.Edit>) []
-			match edits.(at)
+			match edits get at
 				some found
 					for edit:ref in found
 						shown add (diag.Edit edit.line edit.col edit.len (edit.text clone))
@@ -120,53 +121,19 @@ fn expect_no_warnings s(Session) -> result<unit, trouble.Trouble>
 
 fn new_loader -> result<load.Loader, trouble.Trouble>
 	library trouble.kept:pass (lib.open:safe)
-	ret ok (load.new_loader (shared library:own))
-
-fn sources_of file(str) all(loaded.Loaded) -> list<str>
-	sources(list<str>) [file clone]
-	locales(list<str>) []
-	for module:ref in all.modules
-		if module.isStd
-			next
-		sources add ((table.at all.files.names module.file) clone)
-		match module.data
-			some data
-				match data.locales
-					some found
-						for one:ref in found.files
-							locales add (one.file clone)
-					none -> pass
-			none -> pass
-	sources add locales:own
-	ret sources unique
-
-fn questions_of all(loaded.Loaded) -> list<inspect.Question>
-	questions(list<inspect.Question>) []
-	match all.trees.(all.trees.len - 1)
-		some tree
-			for one:ref in tree.code.inspects
-				questions add (inspect.Question (one.name clone) (some one.span.line))
-		none -> pass
-	ret questions
-
-fn entry_of all(loaded.Loaded) -> str
-	match all.modules.(all.modules.len - 1)
-		some module -> ret (table.at all.files.names module.file) clone
-		none -> ret ""
+	ret ok (load.new_loader (shared library))
 
 fn check s(Session) loader(load.Loader):mut found(target.Target) purpose(analyze.Purpose) -> result<Taken, trouble.Trouble>
 	site found.site clone
 	site.isHot = purpose.isHot
 	match load.load loader:mut found.file site
 		ok all
-			sources sources_of found.file all
-			questions questions_of all
-			entry entry_of all
-			checked s.parts.check:pass all:own site.system purpose
+			sources again.sources_of found.file all
+			checked s.parts.check:pass all site.system purpose
 			sources add (checked.state.embedded clone):own
 			sources = sources unique
-			ret ok (Taken checked:own sources:own questions:own entry:own)
-		err diags -> ret err (trouble.Trouble.Mistakes diags:own (loader.files clone))
+			ret ok (Taken checked sources)
+		err diags -> ret err (trouble.Trouble.Mistakes diags (loader.files clone))
 
 PLAIN(analyze.Purpose):const analyze.Purpose false false false
 TESTED(analyze.Purpose):const analyze.Purpose true false false
@@ -188,6 +155,19 @@ fn is_release found(target.Target) isAsked(bool) -> bool
 		some owner -> ret owner.isRelease
 		none -> ret false
 
+fn console_of found(target.Target) isDebug(bool) -> d.Console
+	match found.project
+		some owner
+			match owner.console
+				some true -> ret d.Console.Always
+				some false -> ret d.Console.Never
+				none -> pass
+		none -> pass
+	// Under a debugger people read what the program prints.
+	if isDebug
+		ret d.Console.Always
+	ret d.Console.Auto
+
 fn make_folder_of file(str) -> result<unit, trouble.Trouble>
 	above fs.parent file
 	if above.is_empty
@@ -200,7 +180,15 @@ fn expect_host found(target.Target) -> result<unit, trouble.Trouble>
 	here systems.host
 	if found.site.system.name == here.name
 		ret ok unit
+	if found.site.system.files == "rules"
+		ret err (trouble.refused "rules are run by their game: `synd test` tries them here, and `synd build` makes the file for the game")
 	ret err (trouble.refused "project.synx names the target {found.site.system.name}, but this machine is {here.name}: such a program can be built but not run")
+
+// Rules are tested on this machine, where other functions stand in for those of the game.
+fn test_here found(target.Target):mut
+	if found.site.system.files == "rules"
+		found.site.system = systems.host
+		found.site.isRules = true
 
 // Every run has a folder of its own: programs with the same file name must not replace each other, and Windows does not
 // let go of the .exe while it is running. Ctrl+C reaches the whole console: from here on the tools and the program end by
@@ -208,7 +196,7 @@ fn expect_host found(target.Target) -> result<unit, trouble.Trouble>
 fn own_folder -> result<temp.Folder, trouble.Trouble>
 	proc.outlive_break true
 	folder trouble.kept:pass (temp.new_folder:safe "syndrom-run-")
-	ret ok folder:own
+	ret ok folder
 
 fn exe_in folder(temp.Folder) found(target.Target) -> str
 	ret fs.join [folder.path clone, "{paths.stem found.file}{systems.host.exe}"]
@@ -217,7 +205,7 @@ fn exe_in folder(temp.Folder) found(target.Target) -> str
 fn start exe(str) args(list<str>) env(map<str, str>):own -> result<int, trouble.Trouble>
 	how proc.options
 	how.timeout = 0_ms
-	how.env = env:own
+	how.env = env
 	trouble.go_on:pass
 	child trouble.kept:pass (proc.attach:safe exe args how)
 	code trouble.kept:pass (child.wait:safe)
@@ -238,7 +226,7 @@ fn run s(Session):own found(target.Target):own asked(args.Run) -> result<int, tr
 				isHot = true
 		none -> pass
 	if isHot
-		ret run_hot s:own found:own isRelease asked.args
+		ret run_hot s found isRelease asked.args
 	loader new_loader:pass
 	taken check:pass s loader:mut found (built_for false isRelease)
 	warn s:mut taken
@@ -249,7 +237,7 @@ fn run s(Session):own found(target.Target):own asked(args.Run) -> result<int, tr
 	exe exe_in folder found
 	link.link:pass loader.library output exe (link.plain_options system isRelease)
 	env(map<str, str>)
-	ret start exe asked.args env:own
+	ret start exe asked.args env
 
 // What a compilation for `--hot` needs, again and again.
 struct Hot
@@ -267,20 +255,20 @@ fn new_hot s(Session):own found(target.Target):own -> result<Hot, trouble.Troubl
 	expect_hot:pass found.site.system
 	loader new_loader:pass
 	system whole_system:pass loader found.site.system
-	ret ok (Hot s:own loader:own found:own system:own)
+	ret ok (Hot s loader found system)
 
 fn make_hot it(Hot):mut -> result<hot.Fresh, trouble.Trouble>
 	taken check:pass it.session it.loader:mut it.found (analyze.Purpose false false true)
 	warn it.session:mut taken
 	emitted it.session.parts.emit_hot:pass taken.checked:mut it.system it.loader.library
-	ret ok (hot.Fresh emitted:own (taken.sources clone))
+	ret ok (hot.Fresh emitted (taken.sources clone))
 
 fn run_hot s(Session):own found(target.Target):own isRelease(bool) given(list<str>) -> result<int, trouble.Trouble>
 	common s.common
 	// What the work is given lives longer than its state, which might keep it.
 	hear fn why(ref trouble.Trouble) => complain why common
 	say fn text(ref str) => voice.complain "hot: {text}"
-	it new_hot:pass s:own found:own
+	it new_hot:pass s found
 	from time.now
 	running make_hot:pass it:mut
 	expect_no_warnings:pass it.session
@@ -309,7 +297,7 @@ fn profiled s(Session):mut found(target.Target) asked(args.Profile) -> result<in
 	trouble.kept:pass (bytes.write_file:safe counters (profile.counter_file places.len))
 	env(map<str, str>)
 	env set "SYNDROM_PROFILE" (counters clone)
-	code start:pass exe asked.args env:own
+	code start:pass exe asked.args env
 	counted trouble.kept:pass (package.read_bytes:safe counters)
 	match profile.read counted places taken.checked.state.files
 		some seen
@@ -322,14 +310,18 @@ fn profiled s(Session):mut found(target.Target) asked(args.Profile) -> result<in
 
 // ---- Tests ----
 
-fn show_test it(tests.Result)
+fn show_test it(tests.Result) showsOutput(bool)
 	mark "FAIL"
 	if it.isOk
 		mark = "ok  "
 	print "{mark} {it.title} ({strings.format_float it.ms 0} ms)"
+	if it.isOk and (!showsOutput or it.output.is_empty)
+		ret
+	page frame.blank
+	said "{it.output}{frame.under_trap page:mut it.output}" replace "\n" "\n     "
 	if !it.isOk
-		page frame.blank
-		print "     {it.file}:{it.line}\n     {"{it.output}{frame.under_trap page:mut it.output}" replace "\n" "\n     "}"
+		print "     {it.file}:{it.line}"
+	print "     {said}"
 
 // The entry, and without a file in the command everything in the folder `tests` of the project.
 fn test_files found(target.Target) isProject(bool) -> result<list<str>, trouble.Trouble>
@@ -349,34 +341,80 @@ fn test_files found(target.Target) isProject(bool) -> result<list<str>, trouble.
 		none -> pass
 	ret ok files
 
+// Only the word is looked for: a mistake in the rest of the line has to be told, not to leave the whole file out without
+// a word.
 fn has_blocks text(str) isBench(bool) -> bool
+	word "test"
+	if isBench
+		word = "bench"
 	for line in text.lines
-		if isBench
-			if line starts "bench \""
-				ret true
-		elif (line starts "test \"") or (line starts "test:isolated \"")
+		if (line starts word) and !(continues_name (line.byte word.len))
 			ret true
 	ret false
+
+fn continues_name code(option<u8>) -> bool
+	ret match code
+		some it -> (it >= 97 and it <= 122) or (it >= 65 and it <= 90) or (it >= 48 and it <= 57) or it == 95
+		none -> false
 
 // Files of the project itself with tests or benches in them, wherever they lie.
 fn files_with_blocks root(str) isBench(bool) -> result<list<str>, trouble.Trouble>
 	files(list<str>) []
-	for path:ref in trouble.kept:pass (listing.files_at:safe root [".synd"])
-		if !(has_blocks (trouble.kept:pass (listing.read_text:safe path)) isBench)
-			next
-		match trouble.kept:pass (project.find_root:safe (fs.parent path))
-			some owner
-				if (load.key_of owner) == (load.key_of root)
-					files add (paths.from_here path path)
-			none -> pass
+	for path:own in files_of:pass root root
+		if has_blocks (trouble.kept:pass (listing.read_text:safe path)) isBench
+			files add path
 	ret ok files
 
+// The files in a folder of a project, without those of a project inside of it.
+fn files_of root(str) folder(str) -> result<list<str>, trouble.Trouble>
+	files(list<str>) []
+	wanted load.key_of root
+	// By the folder: all its files are of one project.
+	known(map<str, bool>)
+	for path:ref in trouble.kept:pass (listing.files_at:safe folder [".synd"])
+		place fs.parent path
+		isOwn known get_clone place
+		if isOwn.is_none
+			isOwn = some false
+			match trouble.kept:pass (project.find_root:safe place)
+				some owner -> isOwn = some ((load.key_of owner) == wanted)
+				none -> pass
+			known set place (isOwn or false)
+		if isOwn or false
+			files add (paths.from_here path path)
+	ret ok files
+
+struct Tally
+	total(int)
+	failed(int)
+	unchanged(int)
+
+// Only when nothing at all has changed for the program: then it is not even checked. False when some test has to run.
+fn is_all_known s(Session):mut before(passed.Passed) asked(args.Tests) known(set<str>):mut read(reached.Reached):mut tally(Tally):mut -> bool
+	if !(passed.is_same before)
+		ret false
+	trial known clone
+	cases tests.choose (passed.cases_of before) asked.filter false trial:mut
+	for one:ref in cases
+		if !(passed.has before one)
+			ret false
+	warnings, files passed.warnings_of before
+	s.warned += warnings.len
+	report warnings files s.common
+	known = trial
+	reached.come read:mut (passed.asked_of before)
+	tally.unchanged += cases.len
+	tally.total += cases.len
+	ret true
+
 fn run_tests s(Session):mut found(target.Target):own asked(args.Tests) -> result<int, trouble.Trouble>
+	test_here found:mut
 	expect_host:pass found
 	files test_files:pass found asked.file.is_none
 	given files.len
 	loader new_loader:pass
 	system whole_system:pass loader found.site.system
+	calm lib.calm_names loader.library system.family
 	folder ""
 	match found.project
 		some owner
@@ -384,47 +422,70 @@ fn run_tests s(Session):mut found(target.Target):own asked(args.Tests) -> result
 			if asked.file.is_none
 				files add (files_with_blocks:pass owner.root false)
 		none -> pass
-	settings tests.Settings (system clone) asked.isRelease folder:own asked.seed false
+	settings tests.Settings (system clone) asked.isRelease folder asked.seed false
 	known(set<str>)
-	total 0
-	failed 0
-	read(set<str>)
+	tally Tally 0 0 0
+	read reached.nothing
 	seen coverage.new_coverage
 	for at, file:own in files:own
 		// The first ones lead to others; the rest are read only when nothing has led to them.
-		if at >= given and read has (load.key_of file)
+		if at >= given and reached.has_come read:mut file
 			next
-		found.file = file:own
+		found.file = file
 		why built_for true asked.isRelease
 		why.isCovered = asked.coverage.is_some
+		before passed.open loader.library.root found.file found.site why asked.seed
+		if asked.isChanged and is_all_known s:mut before asked known:mut read:mut tally:mut
+			expect_no_warnings:pass s
+			next
+		again.look loader:mut
 		taken check:pass s loader:mut found why
-		for one:ref in loader.asked
-			read add (load.key_of one)
+		reached.come read:mut loader.asked
 		warn s:mut taken
 		output s.parts.emit_tests:pass taken.checked:mut system
+		// With `--coverage` the text counts the lines as well, so it is another program.
+		if !why.isCovered
+			state(ref p.Program) taken.checked.state
+			passed.learn before:mut output.text taken.checked.tests calm
+			passed.note before:mut [loader.eyes, state.eyes] loader.asked state.warnings state.files
 		cases tests.choose taken.checked.tests asked.filter false known:mut
-		total += cases.len
+		tally.total += cases.len
+		if asked.isChanged
+			all cases.len
+			cases = cases filter (fn one => !(passed.has before one))
+			tally.unchanged += all - cases.len
 		places(ref list<p.CoverPlace>) taken.checked.state.coverPlaces
 		names(ref list<str>) taken.checked.state.files.names
 		// A file whose tests have all been run before, or that has none, has lines all the same.
 		nothing(list<u8>) []
 		coverage.add seen:mut places names nothing
+		showsOutput asked.showsOutput
+		show fn capture [showsOutput:own] result(ref tests.Result) => show_test result showsOutput
 		// Ctrl+C reaches the tests by itself; `synd` stays to remove their folder.
 		proc.outlive_break true
-		failed += tests.run:pass loader.library output cases settings show_test (places clone) (names clone) seen:mut
+		failed tests.run:pass loader.library output cases settings show (places clone) (names clone) seen:mut
 		proc.outlive_break false
+		tally.failed += failed.len
+		if !why.isCovered
+			for one:ref in cases
+				passed.hear before:mut one (!(failed has one.at))
+			passed.save before
 		expect_no_warnings:pass s
 	filter asked.filter clone or ""
-	if total > 0
-		print "\npassed: {total - failed}, failed: {failed}"
-	elif filter.is_empty
+	if tally.total > tally.unchanged
+		print "\npassed: {tally.total - tally.unchanged - tally.failed}, failed: {tally.failed}"
+	elif tally.total == 0 and filter.is_empty
 		print "there are no tests"
-	else
+	elif tally.total == 0
 		print "there are no tests with `{filter}` in their name"
+	if tally.unchanged == 1
+		print "1 test has not changed"
+	elif tally.unchanged > 1
+		print "{tally.unchanged} tests have not changed"
 	match asked.coverage
 		some how -> drop (show_coverage:pass seen found (how == "lcov"))
 		none -> pass
-	if failed > 0 or (total == 0 and !filter.is_empty)
+	if tally.failed > 0 or (tally.total == 0 and !filter.is_empty)
 		ret ok 1
 	ret ok 0
 
@@ -460,6 +521,7 @@ fn show_bench it(tests.Result) width(int)
 	print "FAIL {it.title}\n     {it.file}:{it.line}\n     {"{it.output}{frame.under_trap page:mut it.output}" replace "\n" "\n     "}"
 
 fn bench_all s(Session):mut found(target.Target):own asked(args.Bench) -> result<int, trouble.Trouble>
+	test_here found:mut
 	expect_host:pass found
 	files test_files:pass found asked.file.is_none
 	given files.len
@@ -472,7 +534,7 @@ fn bench_all s(Session):mut found(target.Target):own asked(args.Bench) -> result
 			if asked.file.is_none
 				files add (files_with_blocks:pass owner.root true)
 		none -> pass
-	settings tests.Settings (system clone) true folder:own none true
+	settings tests.Settings (system clone) true folder none true
 	known(set<str>)
 	// The names are lined up, so those of a file are all measured before its first result.
 	width 0
@@ -482,7 +544,7 @@ fn bench_all s(Session):mut found(target.Target):own asked(args.Bench) -> result
 	for at, file:own in files:own
 		if at >= given and read has (load.key_of file)
 			next
-		found.file = file:own
+		found.file = file
 		taken check:pass s loader:mut found (built_for true true)
 		for one:ref in loader.asked
 			read add (load.key_of one)
@@ -496,7 +558,7 @@ fn bench_all s(Session):mut found(target.Target):own asked(args.Bench) -> result
 		proc.outlive_break true
 		nothing(list<p.CoverPlace>) []
 		unused coverage.new_coverage
-		failed += tests.run:pass loader.library output cases settings show nothing [] unused:mut
+		failed += (tests.run:pass loader.library output cases settings show nothing [] unused:mut).len
 		proc.outlive_break false
 		expect_no_warnings:pass s
 	filter asked.filter clone or ""
@@ -521,19 +583,68 @@ fn answer s(Session) found(target.Target) name(str) -> result<int, trouble.Troub
 		voice.say (inspect.show one)
 	ret ok 0
 
-fn check_once s(Session):mut found(target.Target) -> result<int, trouble.Trouble>
+// The entry, and with `isWhole` also the files next to it that nothing has led to.
+fn check_once s(Session):mut found(target.Target):own isWhole(bool) -> result<int, trouble.Trouble>
 	loader new_loader:pass
-	taken check:pass s loader:mut found TESTED
-	warn s:mut taken
-	for question:ref in taken.questions
-		answers s.parts.inspect:pass taken.checked:mut question
-		if answers.is_empty
-			voice.say "{taken.entry}:{question.line or 0}: there is no variable `{question.name}`"
-		for one:ref in answers
-			voice.say (inspect.show one)
+	files(list<str>) [found.file clone]
+	match found.project
+		some owner
+			if isWhole
+				files add (files_beside:pass owner.root found.file)
+		none -> pass
+	read reached.nothing
+	// The program itself stays as it is until `End`.
+	kept(list<again.Outcome>) []
+	for at, file:own in files:own
+		if at > 0 and reached.has_come read:mut file
+			next
+		found.file = file
+		seen check_file:pass s:mut loader:mut found
+		reached.come read:mut seen.asked
+		if at == 0
+			kept add seen
 	expect_no_warnings:pass s
 	drop (End 0)
 	ret ok 0
+
+// Those of the folder `tests` are for `synd test`.
+fn files_beside root(str) entry(str) -> result<list<str>, trouble.Trouble>
+	beside fs.join [root clone, "tests", ""]
+	files(list<str>) files_of:pass root (fs.parent (trouble.kept:pass (fs.absolute:safe entry)))
+	if !(fs.exists:safe beside or true)
+		ret ok files
+	aside load.key_of beside
+	others(list<str>) []
+	for path:own in files:own
+		if !((load.key_of path) starts aside)
+			others add path
+	ret ok others
+
+fn check_file s(Session):mut loader(load.Loader):mut found(target.Target) -> result<again.Outcome, trouble.Trouble>
+	seen again.check loader:mut found.file found.site TESTED
+	show_outcome:pass s:mut seen
+	match seen.checked:mut
+		some checked
+			tree table.at checked.state.trees (checked.state.defs.loaded - 1)
+			entry(str) (table.at checked.state.files.names tree.file) clone
+			for one:ref in (tree.code.inspects clone)
+				question inspect.Question (one.name clone) (some one.span.line)
+				answers s.parts.inspect:pass checked:mut question
+				if answers.is_empty
+					voice.say "{entry}:{one.span.line}: there is no variable `{one.name}`"
+				for answer_:ref in answers
+					voice.say (inspect.show answer_)
+		none -> pass
+	ret ok seen
+
+fn show_outcome s(Session):mut seen(again.Outcome) -> result<unit, trouble.Trouble>
+	if (env "SYNDROM_AGAIN") == (some "show")
+		voice.complain "check: {seen.how}"
+	if !seen.isFine
+		ret err (trouble.Trouble.Mistakes (seen.diags clone) (seen.files clone))
+	s.warned += seen.diags.len
+	report seen.diags seen.files s.common
+	ret ok
 
 fn watch s(Session):mut found(target.Target) -> result<int, trouble.Trouble>
 	loader new_loader:pass
@@ -542,26 +653,24 @@ fn watch s(Session):mut found(target.Target) -> result<int, trouble.Trouble>
 		from time.now
 		before changes.times_of files
 		// Some editors delete a file and write it again.
-		if (before.0 or none).is_none
+		if (before get 0 or none).is_none
 			voice.complain "synd: there is no file {found.file}"
 			while (changes.times_of files) == before
 				sleep 200
 			next
-		match check s loader:mut found TESTED
-			ok taken
-				warn s:mut taken
+		seen again.check loader:mut found.file found.site TESTED
+		match (show_outcome s:mut seen):own
+			ok _
 				now time.now
 				here now.local
 				print "{here format "HH:mm:ss"} no errors"
-				if files != taken.sources
-					files = taken.sources clone
+				if files != seen.sources
+					files = seen.sources clone
 					before = changes.times_of files
 			err why
-				match why
-					trouble.Trouble.Mistakes diags wrong -> report diags wrong s.common
-					_ -> ret err why:own
+				complain why s.common
 				// The check has not come to every file, so those of the last good one are watched too.
-				changes.watch_more files:mut before:mut loader.asked from
+				changes.watch_more files:mut before:mut seen.asked from
 		io.flush
 		while (changes.times_of files) == before
 			sleep 200
@@ -577,6 +686,29 @@ fn print_ir s(Session):mut found(target.Target) -> result<int, trouble.Trouble>
 	io.write output.text
 	ret ok 0
 
+// The Rust side of a game for the functions that a file declares under `extern host`.
+fn write_game s(Session):mut found(target.Target) out(option<str>) -> result<int, trouble.Trouble>
+	loader new_loader:pass
+	taken check:pass s loader:mut found PLAIN
+	warn s:mut taken
+	state(ref p.Program) taken.checked.state
+	hasGame state.defs.gameFns any <game != d.GAME_BEFORE>
+	if !state.defs.isRules or !(hasGame or (has_types state.defs))
+		ret err (trouble.refused "the file declares nothing for a game: its functions are written under `extern host \"game\"`")
+	text game_glue.write_rust state (fs.file_name found.file)
+	expect_no_warnings:pass s
+	match out
+		some file -> trouble.kept:pass (write_file:safe file text)
+		none -> io.write text
+	ret ok 0
+
+fn has_types defs(d.Defs) -> bool
+	entry d.entry_of defs
+	for adt:ref in defs.adts
+		if adt.module == entry
+			ret true
+	ret false
+
 // One file has many paths: other letter case, `..`, a hard link.
 fn expect_other_file out(str) file(str) -> result<unit, trouble.Trouble>
 	if fs.is_same:safe out file or false
@@ -586,7 +718,7 @@ fn expect_other_file out(str) file(str) -> result<unit, trouble.Trouble>
 fn build_library s(Session):own found(target.Target):own asked(args.Build) name(str) system(sys.System) -> result<int, trouble.Trouble>
 	to args.library_out name asked.out system asked.isForPython
 		on_fail why
-			ret err (trouble.refused why:own)
+			ret err (trouble.refused why)
 	expect_other_file:pass to.out found.file
 	found.site.lib = some (to.lib clone)
 	loader new_loader:pass
@@ -620,6 +752,21 @@ fn emit_for parts_(parts.Parts) it(parts.Checked):mut system(sys.System) test_(o
 			ret parts_.emit_tests it:mut system
 		none -> ret parts_.emit it:mut system
 
+// Without LLVM: there at once, and slower than `--release`.
+fn build_quick s(Session):own found(target.Target) system(sys.System) out(str) -> result<int, trouble.Trouble>
+	loader new_loader:pass
+	taken check:pass s loader:mut found (built_for false false)
+	warn s:mut taken
+	ready s.parts.make_quick:pass taken.checked:mut system
+	expect_no_warnings:pass s
+	make_folder_of:pass out
+	trouble.kept:pass (bytes.write_file:safe out (ready.bytes clone))
+	match ready.host
+		some host -> trouble.kept:pass (link.write_host:safe loader.library out host ready.imports)
+		none -> pass
+	drop (End 0)
+	ret ok 0
+
 fn build s(Session):own found(target.Target):own asked(args.Build) -> result<int, trouble.Trouble>
 	system found.site.system clone
 	match asked.system
@@ -636,7 +783,7 @@ fn build s(Session):own found(target.Target):own asked(args.Build) -> result<int
 				plugin = some (package.PluginInfo (owner.name clone) (owner.version clone) (owner.plugin.needs clone) (owner.root clone) (owner.plugin.files clone))
 			none -> pass
 	if asked.isLib
-		ret build_library s:own found:own asked name system
+		ret build_library s found asked name system
 	usual args.usual_out name system
 	isModule asked.hot == args.Hot.Module
 	out asked.out clone or ""
@@ -644,12 +791,19 @@ fn build s(Session):own found(target.Target):own asked(args.Build) -> result<int
 		out = usual clone
 		if isModule
 			out = "{usual cut 0 (usual.bytes - system.exe.bytes) or ""}{hot.ending_of system}"
+	// Whoever names the page means the page, and the module goes beside it.
+	if system.name == "wasm" and out ends ".html"
+		out = "{out cut 0 (out.bytes - 5) or ""}.wasm"
 	expect_other_file:pass out found.file
 	if asked.isDebug and system.family == sys.Family.Wasm
 		ret err (trouble.refused "--debug does not work with the target {system.name}: debuggers read programs for Windows, Linux and macOS")
-	isRelease !asked.isDebug and (is_release found asked.isRelease)
+	if asked.isQuick
+		if system.name != "wasm" and system.name != "wasm-rules"
+			ret err (trouble.refused "--quick works with the targets wasm and wasm-rules, not with {system.name}: add --target wasm")
+		ret build_quick s found system out
+	isRelease asked.isRelease or (!asked.isDebug and (is_release found false))
 	if asked.hot != args.Hot.Nothing
-		it new_hot:pass s:own found:own
+		it new_hot:pass s found
 		fresh make_hot:pass it:mut
 		expect_no_warnings:pass it.session
 		make_folder_of:pass out
@@ -661,7 +815,10 @@ fn build s(Session):own found(target.Target):own asked(args.Build) -> result<int
 		ret ok 0
 	loader new_loader:pass
 	purpose built_for asked.test_.is_some isRelease
-	purpose.isDebug = asked.isDebug
+	// With --release it is the code of the release, with names and lines for a profiler.
+	purpose.isNamed = asked.isDebug and isRelease
+	purpose.isDebug = asked.isDebug and !isRelease
+	purpose.console = console_of found purpose.isDebug
 	taken check:pass s loader:mut found purpose
 	warn s:mut taken
 	whole whole_system:pass loader system
@@ -669,7 +826,7 @@ fn build s(Session):own found(target.Target):own asked(args.Build) -> result<int
 	expect_no_warnings:pass s
 	make_folder_of:pass out
 	how link.plain_options whole isRelease
-	how.plugin = plugin:own
+	how.plugin = plugin
 	// The icon and the version are those of the program of the project, not of another file in it.
 	match found.project
 		some owner
@@ -720,7 +877,7 @@ fn offer_fix diags(list<diag.Diag>) files(diag.Files) file(option<str>)
 	edits fixing.edits_of diags files nothing
 	count 0
 	for at, one:ref in diags
-		match edits.(at)
+		match edits get at
 			some found
 				name(str) files.names get_clone one.span.file or ""
 				if !found.is_empty and (fixing.is_own name root folder)
@@ -787,7 +944,7 @@ fn check_all s(Session):mut loader(load.Loader):mut files(list<str>) -> result<S
 			err why
 				match why
 					trouble.Trouble.Mistakes wrong _ -> diags = wrong clone
-					_ -> ret err why:own
+					_ -> ret err why
 		for one:ref in diags
 			place one.span
 			if (said add "{place.file} {place.line} {place.col} {one.code} {one.message}")
@@ -800,13 +957,13 @@ fn check_all s(Session):mut loader(load.Loader):mut files(list<str>) -> result<S
 			seen add (load.key_of one)
 			if (fixing.is_own one root folder)
 				own set (load.key_of one) (Home (root clone) (folder clone))
-	ret ok (Seen all:own own:own)
+	ret ok (Seen all own)
 
 fn line_before inserted(list<Inserted>) line(int) -> int
 	at line
 	i inserted.len - 1
 	while i >= 0
-		match inserted.(i)
+		match inserted get i
 			some more
 				if at >= more.line + more.count
 					at -= more.count
@@ -854,7 +1011,7 @@ fn fix_files s(Session):mut given(list<str>) isDryRun(bool) -> result<int, troub
 		for at, one:ref in seen.diags
 			name(str) loader.files.names get_clone one.span.file or ""
 			key load.key_of name
-			match edits.(at)
+			match edits get at
 				some found
 					if found.is_empty
 						next
@@ -863,7 +1020,7 @@ fn fix_files s(Session):mut given(list<str>) isDryRun(bool) -> result<int, troub
 						none
 							outside shown_path name
 							if foreign !has outside
-								foreign add outside:own
+								foreign add outside
 							next
 					if !(wanted has key)
 						wanted set (key clone) []
@@ -898,11 +1055,11 @@ fn fix_files s(Session):mut given(list<str>) isDryRun(bool) -> result<int, troub
 			for edit:ref in chosen
 				if edit.text has "\n"
 					inserted add (Inserted edit.line ((edit.text split "\n").len - 1))
-			added set (key clone) inserted:own
+			added set (key clone) inserted
 			total += chosen.len
 			text fix.applied (fixing.text_of name loader.opened) chosen
-			loader.opened set (key clone) text:own
-			changed set (key clone) name:own
+			loader.opened set (key clone) text
+			changed set (key clone) name
 	// A link may have been put in the way while the files were checked, so each is looked at again.
 	isRefused false
 	if !isDryRun
@@ -1002,7 +1159,7 @@ fn lint s(Session):mut given(list<str>) -> result<int, trouble.Trouble>
 		if given.is_empty
 			folders add (default_folder:pass)
 		match taken:own
-			Taken all _ _ _ -> checked = some all:own
+			Taken all _ -> checked = some all
 	paths_(map<str, str>)
 	for path:ref in folders
 		for file:ref in trouble.kept:pass (listing.files_at:safe path [".synd"])
@@ -1011,7 +1168,7 @@ fn lint s(Session):mut given(list<str>) -> result<int, trouble.Trouble>
 	for full, file:ref in paths_
 		number diag.add_file files:mut file
 		source trouble.kept:pass (listing.read_text:safe file)
-		one parts.Suspect (files clone) number source:own (known get full)
+		one parts.Suspect (files clone) number source (known get full)
 		diags add (diag.sort_diags (s.parts.lint:pass checked one))
 	report diags files s.common
 	expect_no_warnings:pass s
@@ -1022,7 +1179,7 @@ fn lint s(Session):mut given(list<str>) -> result<int, trouble.Trouble>
 fn write_page page(str) out(option<str>) -> result<int, trouble.Trouble>
 	folder out clone or (fs.join ["out", "doc"])
 	trouble.kept:pass (fs.mkdir:safe folder)
-	to fs.join [folder:own, "index.html"]
+	to fs.join [folder, "index.html"]
 	trouble.kept:pass (write_file:safe to page)
 	print to
 	ret ok 0
@@ -1061,6 +1218,7 @@ fn change_packages s(Session):mut work(args.Work) -> result<int, trouble.Trouble
 			match work
 				args.Work.Lock -> trouble.kept:pass (commands.lock:safe root)
 				args.Work.Add it -> trouble.kept:pass (commands.add:safe root it)
+				args.Work.Allow name rights -> trouble.kept:pass (commands.allow:safe root name rights)
 				args.Work.Remove name -> trouble.kept:pass (commands.remove:safe root name)
 				args.Work.Install -> trouble.kept:pass (commands.install:safe root)
 				args.Work.Update name isDryRun -> trouble.kept:pass (commands.update:safe root name isDryRun)
@@ -1087,6 +1245,9 @@ fn shelve action(str) isDryRun(bool) -> result<int, trouble.Trouble>
 		if !(trouble.kept:pass (shelf.clean_packages:safe isDryRun))
 			ret ok 1
 	else
+		match trouble.kept:pass (project.find_root:safe ".")
+			some root -> commands.show_rights_of root
+			none -> pass
 		trouble.kept:pass (shelf.list_packages:safe)
 	ret ok 0
 
@@ -1103,7 +1264,7 @@ fn bind_header asked(args.Bind) -> result<int, trouble.Trouble>
 		some root
 			found trouble.kept:pass (project.read:safe root false)
 			system = found.system clone
-			out = paths.from_here (fs.join [root clone, "src", file clone]) (fs.join ["src", file:own])
+			out = paths.from_here (fs.join [root clone, "src", file clone]) (fs.join ["src", file])
 		none -> pass
 	match asked.system
 		some said -> system = said clone
@@ -1112,7 +1273,7 @@ fn bind_header asked(args.Bind) -> result<int, trouble.Trouble>
 		some said -> out = said clone
 		none -> pass
 	expect_other_file:pass out header
-	lines bind.bind:pass (bind.Options header:own (asked.library clone) out:own system:own (asked.includes clone) (asked.defines clone) (asked.prefix clone) asked.isForced)
+	lines bind.bind:pass (bind.Options header (asked.library clone) out system (asked.includes clone) (asked.defines clone) (asked.prefix clone) asked.isForced)
 	for line:ref in lines
 		voice.say line
 	ret ok 0
@@ -1145,18 +1306,24 @@ fn execute s(Session):own work(args.Work) -> result<int, trouble.Trouble>
 				none -> pass
 			if asked.isWatch
 				ret watch s:mut found
-			ret check_once s:mut found
+			ret check_once s:mut found asked.file.is_none
 		args.Work.Ir file system
 			found target.find:pass file
 			match system
 				some said -> found.site.system = said clone
 				none -> pass
 			ret print_ir s:mut found
-		args.Work.Run asked -> ret run s:own (target.find:pass asked.file) asked
+		args.Work.Rust file out
+			found target.find:pass file
+			match systems.find_system "wasm-rules"
+				ok rules -> found.site.system = rules
+				err why -> ret err (trouble.refused why)
+			ret write_game s:mut found out
+		args.Work.Run asked -> ret run s (target.find:pass asked.file) asked
 		args.Work.Profile asked -> ret profiled s:mut (target.find:pass asked.file) asked
 		args.Work.Test asked -> ret run_tests s:mut (target.find:pass asked.file) asked
 		args.Work.Bench asked -> ret bench_all s:mut (target.find:pass asked.file) asked
-		args.Work.Build asked -> ret build s:own (target.find:pass asked.file) asked
+		args.Work.Build asked -> ret build s (target.find:pass asked.file) asked
 		_ -> ret change_packages s:mut work
 
 // `synd` with nothing after it is a session in a console. The variable lets the tests type through a pipe.
@@ -1170,19 +1337,19 @@ fn session_site -> result<load.Site, trouble.Trouble>
 		some root
 			trouble.kept:pass (commands.fetch_locked:safe root)
 			found trouble.kept:pass (project.read:safe root false)
-			ret ok (load.Site (found.root clone) (found.packages clone) (found.system clone) false)
+			ret ok (load.Site (found.root clone) (found.packages clone) (found.system clone) false none (some (found.guests clone)))
 		none
 			packages(map<str, load.Package>)
 			here trouble.kept:pass (fs.absolute:safe ".")
-			ret ok (load.Site here (shared packages:own) ((systems.host) clone) false)
+			ret ok (load.Site here (shared packages) ((systems.host) clone) false)
 
 fn begin_session all(parts.Parts):own -> result<int, trouble.Trouble>
 	site session_site:pass
 	loader new_loader:pass
-	ret repl.run_session all:own loader:own site:own args.VERSION
+	ret repl.run_session all loader site args.VERSION
 
 fn session all(parts.Parts):own -> int
-	match begin_session all:own
+	match begin_session all
 		ok code -> ret code
 		err why
 			common args.Common false false
@@ -1193,7 +1360,7 @@ fn session all(parts.Parts):own -> int
 fn:pub run_command given(list<str>) all(parts.Parts):own -> int
 	name given get_clone 0 or ""
 	if is_session given
-		ret session all:own
+		ret session all
 	match args.help_for given
 		some text
 			print text
@@ -1204,7 +1371,7 @@ fn:pub run_command given(list<str>) all(parts.Parts):own -> int
 		ret 0
 	match args.read given
 		ok command
-			s Session all:own command.common 0
+			s Session all command.common 0
 			// The commands after whose errors `synd fix` is offered, with the file that was named.
 			isOffering false
 			named(option<str>) none
@@ -1219,7 +1386,7 @@ fn:pub run_command given(list<str>) all(parts.Parts):own -> int
 					isOffering = true
 					named = asked.file clone
 				_ -> pass
-			match execute s:own command.work
+			match execute s command.work
 				ok code -> ret code
 				err why
 					complain why command.common

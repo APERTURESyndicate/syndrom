@@ -7,6 +7,8 @@ export type Span = { file: string; line: number; col: number; len: number };
 export type Diag = { code: string; span: Span; message: string };
 
 // One line, whatever the names and the message have taken from the sources.
+export const showPlace = ({ file, line, col }: Span): string => `${file}:${line}:${col}`;
+
 export function renderDiag(d: Diag): string {
   const severity = d.code.startsWith("W") ? "warning" : "error";
   return clean(`${d.span.file}:${d.span.line}:${d.span.col}: ${severity}[${d.code}]: ${d.message}`);

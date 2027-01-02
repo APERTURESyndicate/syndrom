@@ -35,11 +35,21 @@ export class Client {
   private readonly watchers = new Set<() => void>();
   private rest = Buffer.alloc(0);
   private lastId = 0;
+  // One message goes after the other, each when the one before it has been taken.
+  private sending: Promise<unknown> = Promise.resolve();
+  private unsent = 0;
   isOver = false;
 
-  constructor(command: string[], cwd = process.cwd()) {
-    this.child = Bun.spawn(command, { cwd, stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+  // What the server says to the terminal goes to `hear`, if there is one.
+  constructor(command: string[], cwd = process.cwd(), env: Record<string, string | undefined> = process.env, hear?: (text: string) => void) {
+    this.child = Bun.spawn(command, { cwd, env, stdin: "pipe", stdout: "pipe", stderr: hear ? "pipe" : "inherit", windowsHide: true });
+    if (hear && this.child.stderr) void this.overhear(this.child.stderr, hear);
     void this.listen();
+  }
+
+  private async overhear(stream: ReadableStream<Uint8Array>, hear: (text: string) => void): Promise<void> {
+    const decoder = new TextDecoder();
+    for await (const chunk of stream) hear(decoder.decode(chunk, { stream: true }));
   }
 
   private async listen(): Promise<void> {
@@ -81,8 +91,15 @@ export class Client {
   }
 
   raw(bytes: string | Uint8Array): void {
-    void this.child.stdin.write(bytes);
-    void this.child.stdin.flush();
+    this.unsent += 1;
+    this.sending = this.sending
+      .then(async () => {
+        await this.child.stdin.write(bytes);
+        await this.child.stdin.flush();
+      })
+      // A server that has exited takes nothing more; `listen` tells about it.
+      .catch(() => undefined)
+      .then(() => (this.unsent -= 1));
   }
 
   private send(message: object): void {
@@ -124,7 +141,7 @@ export class Client {
     const end = performance.now() + ms;
     while (!check()) {
       const left = end - performance.now();
-      if (left <= 0 || this.isOver) throw new Error(`timed out waiting for: ${what}; said ${JSON.stringify([...this.shown])}`);
+      if (left <= 0 || this.isOver) throw new Error(`timed out waiting for: ${what}; ${this.unsent} messages not taken, the server ${this.isOver ? "has exited" : "is running"}; said ${JSON.stringify([...this.shown])}`);
       let wake = (): void => undefined;
       await Promise.race([new Promise<void>((resolve) => this.watchers.add((wake = resolve))), Bun.sleep(left)]);
       this.watchers.delete(wake);

@@ -13,7 +13,8 @@ import { spoiledWorldOf } from "./self-spoil.ts";
 import { stand, toJson, World, wrongWorldOf, type Shape } from "./self-world.ts";
 
 const root = join(import.meta.dir, "..");
-const folder = join(root, "out", "self", "sir");
+// `run` and `spoiled` go side by side and over the same programs, so each call has files of its own.
+const folder = join(root, "out", "self", "sir", (process.argv[2] ?? "run").replaceAll(/\W+/g, "-"));
 
 const inFolder = (name: string): string[] =>
   [...new Glob("*.synd").scanSync({ cwd: join(root, name) })]
@@ -26,7 +27,7 @@ function sourcesOfTests(names: string[]): string[] {
   const kept = "out/self/sources";
   rmSync(join(root, kept), { recursive: true, force: true });
   mkdirSync(join(root, kept), { recursive: true });
-  const files = names.map((name) => `test/${name}.test.ts`);
+  const files = names.map((name) => `./test/${name}.test.ts`);
   const child = Bun.spawnSync(["bun", "test", ...files], { cwd: root, env: { ...process.env, SYND_KEEP_SOURCES: join(root, kept) } });
   if (child.exitCode !== 0) throw new Error(child.stderr.toString());
   return [...new Glob("*/t.synd").scanSync({ cwd: join(root, kept) })].map((name) => `${kept}/${name.replaceAll("\\", "/")}`).sort();
@@ -60,6 +61,8 @@ interface Tables {
   sirs: unknown[];
   defs: {
     hasTasks: boolean;
+    hasInstant: boolean;
+    isRules: boolean;
     modules: { file: number; isStd: boolean; writtenFor?: number }[];
     fns: { module: number; markers: Record<string, unknown> | string[]; span: { line: number; col: number } }[];
   };
@@ -67,12 +70,13 @@ interface Tables {
 
 function forgetMet(world: Shape): void {
   const { files, bodies, sirs, defs } = world as unknown as Tables;
-  // The search for what is not allowed in `fn:comptime` goes into the library.
+  // The search for what is not allowed in the rules of a game and in `fn:comptime` goes into the library.
+  if (defs.isRules) return;
   if (defs.fns.some(({ module, markers }) => !defs.modules[module]?.isStd && JSON.stringify(markers).includes('"comptime"'))) return;
   for (const [at, { module, span }] of defs.fns.entries()) {
     const { isStd, writtenFor, file } = defs.modules[module] ?? { isStd: false, file: 0 };
     if (!isStd || writtenFor !== undefined || !sirs[at]) continue;
-    const key = `${files[file]}:${span.line}:${span.col} ${defs.hasTasks}`;
+    const key = `${files[file]}:${span.line}:${span.col} ${defs.hasTasks} ${defs.hasInstant}`;
     if (met.has(key)) bodies[at] = sirs[at] = null;
     met.add(key);
   }
@@ -184,5 +188,7 @@ if (import.meta.main) {
     console.log(`${kind}: programs ${paths.length}, ownership errors ${mistakes}, with mismatches ${wrong.length}`);
     if (paths.length === 0 || wrong.length > 0) isRight = false;
   }
+  // What both of them made takes gigabytes, and only a mistake needs it.
+  if (isRight) rmSync(folder, { recursive: true, force: true });
   process.exit(isRight ? 0 : 1);
 }

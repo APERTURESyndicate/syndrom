@@ -1,9 +1,10 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
-import { createInterface } from "node:readline";
 import { gzipSync } from "node:zlib";
 import { lockName, manifestName, ProjectError, readManifest } from "../driver/project.ts";
 import { complain, say } from "../voice.ts";
+import { readAnswer } from "./asking.ts";
+import { dropSection } from "./edit.ts";
 import { dropToken, readToken, writeToken } from "./home.ts";
 import { mostPacked, Registry, usualAddress } from "./registry.ts";
 import { isPackageName } from "./spec.ts";
@@ -39,7 +40,7 @@ export function collect(root: string): { files: PackedFile[]; leftOut: string[] 
       else if (isFolder) visit(name);
       else if (!entry.isFile()) refuse(`${name} is a link, and a package holds only plain files`);
       else {
-        const data = readFileSync(join(root, name));
+        const data = name === manifestName ? ownManifest(root) : readFileSync(join(root, name));
         size += data.length;
         files.push({ name, data });
         if (files.length > mostFiles) refuse(`the package has more than ${mostFiles} files`);
@@ -49,6 +50,16 @@ export function collect(root: string): { files: PackedFile[]; leftOut: string[] 
   };
   visit("");
   return { files, leftOut };
+}
+
+// What the author allows the packages in `deps` is an answer for this project: whoever takes the package gives their own.
+function ownManifest(root: string): Uint8Array {
+  const data = readFileSync(join(root, manifestName));
+  const { allow, title } = readManifest(root);
+  if (allow.size === 0) return data;
+  const text = dropSection(data.toString("utf8"), "allow");
+  if (readManifest(root, { text }).allow.size > 0) refuse(`${title}: cannot leave out the section allow: write it as a heading with a line for every package`);
+  return Buffer.from(text, "utf8");
 }
 
 // What the registry would refuse is told before anything is sent.
@@ -118,16 +129,6 @@ export async function login(): Promise<void> {
   const nickname = await registry.nameOf(token);
   writeToken({ text: token, registry: registry.address });
   say(`signed in as ${nickname}`);
-}
-
-async function readAnswer(): Promise<string> {
-  const lines = createInterface({ input: process.stdin });
-  try {
-    for await (const line of lines) return line;
-    return "";
-  } finally {
-    lines.close();
-  }
 }
 
 export function logout(): void {

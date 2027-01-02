@@ -30,6 +30,8 @@ export class DebugInfo {
     private readonly system: System,
     private readonly layouts: Layouts,
     entry: string,
+    // With `--release`: functions and lines for a profiler, and no variables.
+    private readonly isNamed: boolean,
   ) {
     this.entry = this.file(entry);
   }
@@ -48,6 +50,8 @@ export class DebugInfo {
   private file(path: string): string {
     const known = this.files.get(path);
     if (known) return known;
+    // What the compiler has made itself stands in no file.
+    if (path === "") return this.entry;
     const whole = resolve(path);
     const id = this.number(`file ${whole}`);
     this.nodes.push(`${id} = !DIFile(filename: "${escapeText(whole)}", directory: "")`);
@@ -177,7 +181,7 @@ export class DebugInfo {
       "!llvm.dbg.cu = !{!1}",
       "!llvm.module.flags = !{!2, !3}",
       // Debuggers read values and names by the rules of a language that they know.
-      `!1 = distinct !DICompileUnit(language: DW_LANG_C_plus_plus_14, file: ${this.entry}, producer: "synd", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug, nameTableKind: None)`,
+      `!1 = distinct !DICompileUnit(language: DW_LANG_C_plus_plus_14, file: ${this.entry}, producer: "synd", isOptimized: ${this.isNamed}, runtimeVersion: 0, emissionKind: ${this.isNamed ? "LineTablesOnly" : "FullDebug"}, nameTableKind: None)`,
       isWindows ? '!2 = !{i32 2, !"CodeView", i32 1}' : '!2 = !{i32 7, !"Dwarf Version", i32 4}',
       '!3 = !{i32 2, !"Debug Info Version", i32 3}',
       ...this.nodes,

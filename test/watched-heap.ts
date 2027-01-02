@@ -144,7 +144,8 @@ export function watchHeap(ll: string): string {
   if (own === ll) throw new Error("watchHeap: the runtime looks different");
   // No block is small: each goes through here on its way to the system and back.
   own = swap(own, "%is_small = icmp ule i64 %bytes, 512", "%is_small = icmp ugt i64 %bytes, -1");
-  own = swap(own, "big:\n  call void @raw_free(ptr %data)", "big:\n  call void @sized_free(ptr %data, i64 %bytes)");
+  own = swap(own, "%is_middle = icmp ule i64 %bytes, 16384", "%is_middle = icmp ugt i64 %bytes, -1");
+  own = swap(own, "back:\n  call void @raw_free(ptr %data)", "back:\n  call void @sized_free(ptr %data, i64 %bytes)");
   const start = "  %code = call i64 @syn_main()\n";
   own = swap(own, start, `${start}  call void @heap_report()\n`);
   return own + (own.includes("declare void @llvm.memset.p0.i64(") ? heap.replace(/^declare .*\n/m, "") : heap);

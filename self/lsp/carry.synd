@@ -1,0 +1,226 @@
+// A check of a big program after an edit inside bodies of functions. The program from before the edit is still in memory,
+// so the functions whose text and declarations are the same need not be read: what their names mean is carried over, in
+// the lines where they stand now. `driver/again` does the same between two commands and says what a body may depend on.
+use std/mem
+use check/functions
+use check/whole
+use diag
+use driver/again
+use driver/pieces
+use driver/words
+use interp/memory as ram
+use sema/loaded
+use sema/notes
+use sema/program as p
+use sema/defs as d
+use table
+
+struct:pub Reading
+	outline(pieces.Outline):private
+	// Functions of a package that `project.synx` speaks of are looked at together.
+	isOpen(bool):private
+
+// What is known of the files of a program itself, by their numbers.
+struct:pub Known
+	files(map<int, Reading>):private
+	// What the values computed for the functions that were left out had taken.
+	taken(int):private
+
+struct:pub Carried
+	plan(shared<loaded.Plan>)
+	known(Known):private
+	// By the number of a file, for every line of the text before: where it is now, and 0 if it has to be read.
+	lines(map<int, list<int>>):private
+	// The same for the lines outside of functions.
+	rows(map<int, map<int, int>>):private
+	// The functions that are left out, but nobody has looked for their owners yet: modules and lines.
+	late(list<str>):private
+
+fn is_own module(d.Module) -> bool
+	ret !module.isStd and module.data.is_none
+
+fn read_file state(p.Program) module(d.Module) -> Reading
+	tree table.at state.trees module.id
+	outline pieces.outline_of tree (words.words_of tree.code.src)
+	ret Reading outline (again.is_open state module (table.at state.files.names module.file))
+
+// Reads one file more while there is time for it; false when there is none left.
+fn:pub read_next known(Known):mut checked(whole.Checked) -> bool
+	state(ref p.Program) checked.state
+	for module:ref in state.defs.modules
+		if module.id >= state.defs.loaded
+			break
+		if (is_own module) and !(known.files has module.file)
+			known.files set module.file (read_file state module)
+			ret true
+	ret false
+
+fn texts_of data(option<shared<d.DataFile>>) -> list<str>
+	texts(list<str>) []
+	match data
+		some file
+			texts add (file.text clone)
+			match file.locales
+				some found
+					for one:ref in found.files
+						texts add "{one.tag}\n{one.text}"
+				none -> pass
+		none -> pass
+	ret texts
+
+fn put_lines lines(list<int>):mut before(pieces.Piece) now(pieces.Piece)
+	while lines.len <= before.last
+		lines add 0
+	for at in before.line..before.last
+		moved now.line - before.line
+		if at >= before.first
+			moved = now.first - before.first
+		table.put lines:mut at (at + moved)
+
+// None when more than bodies has changed.
+fn:pub plan_for checked(whole.Checked) known(Known):mut all(loaded.Loaded) -> option<Carried>
+	state(ref p.Program) checked.state
+	count state.defs.loaded
+	taken known.taken + (ram.taken state.machine.memory)
+	if !(again.is_settled state) or state.again.isBroken or state.defs.isRules or taken > again.MOST_TAKEN
+		ret none
+	if all.modules.len != count or (again.has_questions all) or (again.order_of all.files all.modules) != (again.order_of state.files (state.defs.modules take count))
+		ret none
+	changed(set<int>)
+	for id in 0..(count - 1)
+		module(ref d.Module) table.at all.modules id
+		old(ref d.Module) table.at state.defs.modules id
+		if (texts_of old.data) != (texts_of module.data)
+			ret none
+		if old.data.is_none and (table.at state.trees id).code.src != (table.at all.trees id).code.src
+			if module.isStd or !(table.at all.trees id).code.inspects.is_empty
+				ret none
+			changed add id
+	while (read_next known:mut checked)
+		pass
+	numbered again.functions_in state
+	files(map<int, Reading>)
+	skips(map<str, set<int>>)
+	lines(map<int, list<int>>)
+	rows(map<int, map<int, int>>)
+	late(list<str>) []
+	for id in 0..(count - 1)
+		module(ref d.Module) table.at all.modules id
+		if !(is_own module)
+			next
+		file module.file
+		name(ref str) table.at all.files.names file
+		reading known.files remove file or ret none
+		left(set<int>)
+		match state.plan
+			some plan -> left = plan.skips get_clone name or left
+			none -> pass
+		again.judge_pieces state id reading.outline.pieces:mut left numbered
+		now reading.outline clone
+		if changed has id
+			tree table.at all.trees id
+			now = pieces.outline_of tree (words.words_of tree.code.src)
+			if now.sum != reading.outline.sum or !(again.carry_over reading.outline.pieces now.pieces:mut)
+				ret none
+			moved(map<int, int>)
+			for at, line in reading.outline.rows
+				moved set line (now.rows get at or line)
+			rows set file moved
+		skipped(set<int>)
+		places(list<int>) []
+		// Functions go by their order, tests by what they say.
+		tests(map<str, int>)
+		numbers(list<int>) []
+		for at, one:ref in now.pieces
+			if one.isTest
+				tests set (one.sum clone) at
+			else
+				numbers add at
+		next_ 0
+		for before:ref in reading.outline.pieces
+			to -1
+			if before.isTest
+				to = tests get_clone before.sum or -1
+			else
+				to = numbers get next_ or -1
+				next_ += 1
+			if to < 0
+				next
+			one(ref pieces.Piece) table.at now.pieces to
+			// The owners in a test are found together with everything else, at the very end.
+			if !reading.isOpen or !one.isTyped or one.sum != before.sum or (one.isTest and !one.isOwned)
+				next
+			skipped add one.line
+			put_lines places:mut before one
+			if !one.isOwned
+				late add (p.test_key id (diag.Span 0 one.line 0 0))
+		if !skipped.is_empty
+			skips set (name clone) skipped
+		lines set file places
+		files set file (Reading now reading.isOpen)
+	nothing(set<str>)
+	ret some (Carried (shared (loaded.Plan skips nothing)) (Known files taken) lines rows late)
+
+// Whether the values of this check and of those that it leans on have taken so much that a check from the beginning could
+// say something else.
+fn:pub is_doubtful it(Carried) checked(whole.Checked) -> bool
+	taken it.known.taken + (ram.taken checked.state.machine.memory)
+	ret !(again.is_settled checked.state) or taken > again.MOST_TAKEN * 2
+
+fn now_at rows(map<int, int>) places(list<int>) at(diag.Span) -> diag.Span
+	line places get at.line or 0
+	if line == 0
+		line = rows get at.line or at.line
+	ret diag.Span at.file line at.col at.len
+
+// What the names mean in the functions that were left out. The program from before loses that.
+fn:pub bring_notes it(Carried) from(p.Program):mut to(p.Program):mut
+	known(set<tuple<int, int>>)
+	isOwn(set<int>)
+	for file, _ in it.lines
+		isOwn add file
+	for at, one:ref in to.notes.all
+		if at >= to.again.declared and !(isOwn has one.span.file)
+			known add (one.span.file, one.span.line)
+	declared from.again.declared
+	at 0
+	for one:own in (mem.take from.notes.all:mut)
+		at += 1
+		if at <= declared
+			next
+		file one.span.file
+		match it.lines get file
+			some places
+				if (places get one.span.line or 0) == 0
+					next
+				match it.rows get file
+					some rows
+						what one.what clone
+						match one.what
+							notes.What.Local where
+								if where.file == file
+									what = notes.What.Local (now_at rows places where)
+							_ -> pass
+						to.notes.all add (notes.Note (now_at rows places one.span) what (one.type clone))
+					none -> to.notes.all add one
+			none
+				// A function of the library that only the others call.
+				if !(known has (file, one.span.line))
+					to.notes.all add one
+
+fn:pub known_of it(Carried):own -> Known
+	match it:own
+		Carried _ known _ _ _ -> ret known
+
+fn:pub late_of it(Carried) state(p.Program) -> set<int>
+	numbered again.functions_in state
+	late(set<int>)
+	for key:ref in it.late
+		late add (numbered get_clone key or -1)
+	ret late
+
+// The function was left out, and now its owners have to be found.
+fn:pub read_late checked(whole.Checked):mut id(int)
+	checked.state.notes.isOn = false
+	functions.check_fn checked.state:mut id
+	checked.state.notes.isOn = true

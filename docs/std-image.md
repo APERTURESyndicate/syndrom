@@ -14,7 +14,7 @@ main
 	sheet.save:safe "sheet.png" or (exit 1)
 ```
 
-A pixel is red, green, blue and opacity, each from 0 to 255; `color` comes with `use std/image`. `x` goes right and `y` goes down, from the upper left corner.
+A pixel is red, green, blue and opacity, each from 0 to 255; `color` comes with `use std/image`, and so do `color "#4c8dff"` and the names `white black red green blue yellow orange purple pink gray cyan brown transparent` ([more](std-gpu.md#colors)). `x` goes right and `y` goes down, from the upper left corner.
 
 ## Making a picture
 

@@ -110,7 +110,7 @@ test.skipIf(!lldb)("a breakpoint, the chain of calls, variables and steps", () =
     // Over what the library does, to the next line of the program.
     expect(answer(said, "next")).toContain(`debugger.synd:${lineOf("ret text")}`);
     expect(answer(said, "next", 1)).toContain(`debugger.synd:${lineOf("labels add (label number)")}`);
-    expect(answer(said, "step")).toMatch(/all_kinds\(numbers=0x.*, factor=3\) at/);
+    expect(answer(said, "step")).toMatch(/all_kinds\(numbers=.*0x.*, factor=3\) at/);
     expect(answer(said, "step", 1)).toContain(`a function in all_kinds(n=2) at debugger.synd:${lineOf("apply fn n(int)")}`);
     expect(answer(said, "bt", 1)).toMatch(/a function in all_kinds.*\n.*all_kinds.*\n.*main at/);
     expect(answer(said, "frame variable", 1)).toMatch(/n = 2[^]*factor = [^]*3[^]*hero\.hp = [^]*5/);
@@ -125,7 +125,8 @@ test.skipIf(!hasScripts)("values are shown as the language writes them", () => {
     const said = ask(build(compiler), ["command script import editors/vscode/debugger/synd_lldb.py", stopAt("print hero.name"), "run", "frame variable"]);
     const seen = answer(said, "frame variable");
     for (const shown of [
-      "numbers = 0x",
+      // The LLDB of Apple looks through a pointer.
+      process.platform === "darwin" ? "numbers = len 3 {" : "numbers = 0x",
       "hp = 5",
       'pet = some "Rex"',
       "ages = len 2 {",
@@ -142,6 +143,25 @@ test.skipIf(!hasScripts)("values are shown as the language writes them", () => {
       'bad = err "no"',
     ])
       expect(seen).toContain(shown);
+  }
+}, caseTimeoutMs);
+
+test("with --release it is the code of the release, and a profiler finds its functions", () => {
+  const plain = compileProgram(source, undefined, { system: findSystem("linux-x64") }).ll;
+  const named = compileProgram(source, undefined, { system: findSystem("linux-x64"), isNamed: true }).ll;
+  const bare = (ll: string): string => ll.replace(/,? !dbg (?:!\d+|!DILocation\([^\n]*\))/g, "").replace(/ uwtable/g, "").replace(/^define hidden /gm, "define internal ").replace(/^!.*\n/gm, "").trimEnd();
+  expect(bare(named)).toBe(bare(plain));
+  expect(named).not.toContain("#dbg_declare");
+  // Those of the library have names here: the time may go there.
+  for (const part of named.split("\ndefine ").filter((one) => one.startsWith("internal"))) expect(part.split("\n", 1)[0]).toContain("!dbg");
+  for (const compiler of compilers) {
+    const exe = build(compiler, source, ["--release"]);
+    const said = Bun.spawnSync([exe]);
+    expect(said.exitCode).toBe(0);
+    if (!lldb) continue;
+    const found = Bun.spawnSync([lldb, "--no-lldbinit", "--batch", "-o", "image lookup -n main", exe], { env: environment(), stdin: "ignore" }).stdout.toString();
+    // The others have become a part of it.
+    expect(found).toMatch(/main at debugger\.synd:\d+/);
   }
 }, caseTimeoutMs);
 

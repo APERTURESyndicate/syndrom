@@ -1,0 +1,165 @@
+// What the packages of a project want to do, shown to whoever adds them, and the question whether they may.
+use std/fs
+use std/io
+use std/repl as console
+use check/analyze
+use check/needs
+use check/whole
+use diag
+use driver/library as lib
+use driver/load
+use driver/project
+use packages/allow
+use sema/loaded
+use table
+use voice
+
+// What could be found out about a package: its rights with a line about each. With a mistake in its main module they are
+// only those of the other ones, and nobody can say what else it does.
+struct:pub Insight
+	rights(list<str>)
+	// `  files     reads and writes files (src/lib.synd:3)`.
+	lines(list<str>)
+	mistake(str)
+
+fn place_of files(diag.Files) guest(loaded.Guest) need(needs.Need) -> str
+	file(str) files.names get_clone need.span.file or "?"
+	shown file clone
+	for folder:ref in guest.folders
+		way (fs.relative:safe file folder or "..") replace "\\" "/"
+		if way == ".." or (way starts "../") or (fs.is_absolute way)
+			next
+		shown = way
+		break
+	if !need.through.is_empty
+		shown = "{need.through}: {shown}"
+	ret "{shown}:{need.span.line}"
+
+// What `look` has found about every package that it was asked about, or the mistake that stands in the way.
+struct Seen
+	all(map<str, Insight>)
+	mistake(str)
+
+// A package and the modules of it that are to be looked at; an empty way is its main one.
+struct Part
+	alias(str)
+	ways(list<str>)
+
+// A program may take any module of a package, not only the one that `use pkg/name` means, so all of them are looked at.
+fn:pub:safe look_into found(project.Project) aliases(list<str>) -> map<str, Insight>
+	parts(list<Part>) []
+	for alias:ref in aliases
+		ways parts_of:pass found alias
+		drop (ways insert:safe 0 "")
+		parts add (Part (alias clone) ways)
+	if parts.is_empty
+		ret map<str, Insight>
+	seen look:pass found parts
+	if seen.mistake.is_empty
+		ret seen.all clone
+	// One with a mistake must not hide the others.
+	all(map<str, Insight>)
+	for part:ref in parts
+		all set (part.alias clone) (look_at:pass found part)
+	ret all
+
+fn:safe parts_of found(project.Project) alias(str) -> list<str>
+	ways(list<str>) []
+	match found.packages get alias
+		some one
+			entry one.entry clone
+			if entry ends ".synd"
+				entry = entry slice 0 (entry.len - 5) or ""
+			// The project itself may lie inside the package, as an example of it does.
+			own (fs.relative:safe found.root one.root or "..") replace "\\" "/"
+			for way:ref in project.sources_of:pass one.root
+				isOwn !own.is_empty and (way starts "{own}/")
+				if (way ends ".synd") and !isOwn
+					name way slice 0 (way.len - 5) or ""
+					if name != entry
+						ways add name
+		none -> pass
+	ret ways
+
+fn:safe look_at found(project.Project) part(Part) -> Insight
+	main_ look:pass found [(Part (part.alias clone) [""])]
+	all(list<Insight>) [(main_.all get_clone part.alias or (Insight [] [] ""))]
+	search:pass found part.alias (part.ways skip 1) all:mut
+	it Insight [] [] (main_.mistake clone)
+	for right in allow.RIGHTS split " "
+		for one:ref in all
+			at one.rights index_of (right clone) or -1
+			if at >= 0
+				it.rights add (right clone)
+				it.lines add ((table.at one.lines at) clone)
+				break
+	ret it
+
+// No program can use another module with a mistake, or one with `main` such as an example: it adds nothing.
+fn:safe search found(project.Project) alias(str) some_(list<str>) all(list<Insight>):mut
+	if some_.is_empty
+		ret
+	seen look:pass found [(Part (alias clone) (some_ clone))]
+	if seen.mistake.is_empty
+		all add (seen.all get_clone alias or (Insight [] [] ""))
+		ret
+	middle some_.len / 2
+	if middle == 0
+		ret
+	search:pass found alias (some_ take middle) all:mut
+	search:pass found alias (some_ skip middle) all:mut
+
+// The same check as that of a program that uses these modules and does nothing else.
+fn:safe look found(project.Project) parts(list<Part>) -> Seen
+	all(map<str, Insight>)
+	names(list<str>) []
+	for part:ref in parts
+		for way:ref in part.ways
+			names add ((part.alias clone) if way.is_empty else "{part.alias}/{way}")
+	lines(list<str>) []
+	for at, name:ref in names
+		lines add "use pkg/{name} as part{at}\n"
+	entry fs.join [found.root clone, "synd allow.synd"]
+	loader load.new_loader (shared (lib.open:pass:safe))
+	loader.opened set (load.key_of entry) "{lines join ""}main\n\tpass\n"
+	site load.Site (found.root clone) (found.packages clone) (found.system clone) false none (some (found.guests clone))
+	mistake ""
+	match load.load loader:mut entry site
+		ok program
+			made whole.check program (analyze.Purpose false false false)
+			if made.state.diags.is_empty
+				guests made.state.guests clone or (found.guests clone)
+				for guest:ref in guests.all
+					if (parts any (fn capture [guest:ref] part(ref Part) => part.alias == guest.alias))
+						all set (guest.alias clone) (insight_of made guest guests.table)
+				ret Seen all ""
+			mistake = diag.render (table.at made.state.diags 0) made.state.files
+		err diags -> mistake = diag.render (table.at diags 0) loader.files
+	ret Seen all mistake
+
+fn insight_of made(whole.Checked) guest(loaded.Guest) rights(map<str, list<str>>) -> Insight
+	it Insight [] [] ""
+	width 0
+	for right in allow.RIGHTS split " "
+		width = width max right.len
+	for need:ref in needs.needs_of made.state guest rights made.tests
+		it.rights add (need.right clone)
+		it.lines add "  {need.right pad_right width}  {allow.doing need.right} ({place_of made.state.files guest need})"
+	ret it
+
+// Whether somebody can answer. The variable lets the tests type through a pipe.
+fn can_answer -> bool
+	ret (env "SYNDROM_ASK") == (some "1") or console.has_console
+
+// Shows what is wanted and waits for a yes. `otherwise` is what to do where nobody can answer.
+fn:pub:safe expect_yes lines(list<str>) otherwise(list<str>)
+	if !(can_answer)
+		told lines clone
+		for line:ref in otherwise
+			told add "  {line}"
+		fail voice.wrong_lines told
+	voice.complain (lines join "\n")
+	voice.complain "allow it? y or n:"
+	answer ((io.read_line:pass:safe) or "").trim.lower
+	if answer != "y" and answer != "yes"
+		fail voice.wrong "nothing has been changed"

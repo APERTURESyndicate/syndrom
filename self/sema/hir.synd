@@ -3,29 +3,32 @@
 use diag
 use wide
 use parse/ast
+use sema/exact
 use sema/types as t
 
 // A variable. Expressions name it by its number in `Body.locals`.
 struct:pub:json Local
-	name(str):pub
-	type(t.Type):pub
-	limit(option<shared<t.Limit>>):pub
+	name(str)
+	type(t.Type)
+	limit(option<shared<t.Limit>>)
 	// `:const`, loop variables and the like cannot be written or borrowed as `:mut`.
-	isFixed(bool):pub
-	span(diag.Span):pub
+	isFixed(bool)
+	span(diag.Span)
 	// Names the compiler made up are not reported as unused.
-	isHidden(bool):pub
-	isRead(bool):pub
-	isWritten(bool):pub
+	isHidden(bool)
+	isRead(bool)
+	isWritten(bool)
 	// The function or closure it belongs to, a number in `Body.frames`: another one can only capture it.
-	frame(int):pub
+	frame(int)
 	// `:secret`: the log does not show it.
-	isSecret(bool):pub
+	isSecret(bool)
 	// The value of a `:const`, when it is known, and the bounds of a loop variable.
-	known(option<shared<Hir>>):pub
-	range(option<t.Bounds>):pub
+	known(option<shared<Hir>>)
+	range(option<t.Bounds>)
 	// Written `:name value`: nobody can take the value away.
-	isTemp(bool):pub
+	isTemp(bool)
+	// What a `for` goes over, looked at from the first turn to the last.
+	isWalk(bool) false
 
 enum:pub:copy:json CaptureMode
 	Copy
@@ -34,19 +37,24 @@ enum:pub:copy:json CaptureMode
 	Mut
 
 struct:pub:json:copy Capture
-	outer(int):pub
-	inner(int):pub
-	mode(CaptureMode):pub
-	span(diag.Span):pub
+	outer(int)
+	inner(int)
+	mode(CaptureMode)
+	span(diag.Span)
 
 struct:pub:json Frame
-	parent(option<int>):pub
-	captures(list<Capture>):pub
+	parent(option<int>)
+	captures(list<Capture>)
 
 struct:pub:json Hir
-	type(t.Type):pub
-	span(diag.Span):pub
-	kind(HirKind):pub
+	type(t.Type)
+	span(diag.Span)
+	kind(HirKind)
+
+// `isGrowing`: the one who gets the place adds one item and does nothing else, so no copy is needed.
+struct:pub:json Lent
+	limit(shared<t.Limit>)
+	isGrowing(bool)
 
 enum:pub:json HirKind
 	Int value(wide.Wide)
@@ -66,13 +74,15 @@ enum:pub:json HirKind
 	// Values.
 	Copy place(shared<Hir>)
 	Move place(shared<Hir>)
-	// `limit`: of the place, for an argument of a function that does not know it. The function gets a copy, and what it
-	// has left there is checked before it goes into the place.
-	Ref place(shared<Hir>) isMut(bool) limit(option<shared<t.Limit>>)
+	// `lent`: the place has a limit, and the function that gets it does not know it. The function gets a copy, and what
+	// it has left there is checked before it goes into the place.
+	Ref place(shared<Hir>) isMut(bool) lent(option<Lent>)
 	Call callee(int) typeArgs(list<t.Type>) args(list<Hir>)
 	Invoke callee(shared<Hir>) args(list<Hir>)
 	FnValue callee(int) typeArgs(list<t.Type>)
 	Make variant(int) fields(list<Hir>)
+	// `order`: the numbers of the fields as their values are written, when that is not the order of the fields.
+	MakeInOrder variant(int) fields(list<Hir>) order(list<int>)
 	Negate arg(shared<Hir>)
 	Not arg(shared<Hir>)
 	// `isProved`: the result is known to fit, as in the counter of a loop.
@@ -102,10 +112,10 @@ enum:pub:json HirKind
 	Trap reason(str)
 
 struct:pub:json Arm
-	pattern(Pattern):pub
-	guard(option<shared<Hir>>):pub
-	body(shared<Hir>):pub
-	span(diag.Span):pub
+	pattern(Pattern)
+	guard(option<shared<Hir>>)
+	body(shared<Hir>)
+	span(diag.Span)
 
 enum:pub:copy:json BindMode
 	Copy
@@ -113,9 +123,9 @@ enum:pub:copy:json BindMode
 	Own
 
 struct:pub:json Pattern
-	type(t.Type):pub
-	span(diag.Span):pub
-	kind(PatternKind):pub
+	type(t.Type)
+	span(diag.Span)
+	kind(PatternKind)
 
 enum:pub:json PatternKind
 	Any
@@ -129,14 +139,39 @@ enum:pub:json PatternKind
 	Either patterns(list<Pattern>)
 
 struct:pub:json Body
-	params(list<int>):pub
-	value(shared<Hir>):pub
-	locals(list<Local>):pub
+	params(list<int>)
+	value(shared<Hir>)
+	locals(list<Local>)
 	// The function itself has the frame 0.
-	frames(list<Frame>):pub
+	frames(list<Frame>)
 
 fn:pub make kind(HirKind):own type(t.Type):own span(diag.Span) -> Hir
-	ret Hir type:own span kind:own
+	ret Hir type span kind
+
+// The number of `Fx` or `decimal` that is written as a literal: a structure of the library.
+fn:pub exact_of it(Hir) -> option<exact.Exact>
+	if !(t.is_exact it.type)
+		ret none
+	match it.kind
+		HirKind.Make _ fields
+			isFx t.is_fx it.type
+			match (whole_at fields 0)
+				some units
+					if isFx
+						ret some (exact.Exact true units 0)
+					match (whole_at fields 1)
+						some places -> ret some (exact.Exact false units (wide.to_int places or 0))
+						none -> ret none
+				none -> ret none
+		_ -> ret none
+
+fn whole_at fields(list<Hir>) at(int) -> option<wide.Wide>
+	match fields get at
+		some field
+			match field.kind
+				HirKind.Int value -> ret some value
+				_ -> ret none
+		none -> ret none
 
 // A copy of a tree that lies in a `shared`; its parts stay common to both.
 fn:pub copy hir(Hir) -> Hir
@@ -161,6 +196,7 @@ fn:pub children_of hir(Hir) -> list<Hir>
 			all add (args clone)
 			ret all
 		HirKind.Make _ fields -> ret fields clone
+		HirKind.MakeInOrder _ fields _ -> ret fields clone
 		HirKind.Negate arg -> ret [copy arg]
 		HirKind.Not arg -> ret [copy arg]
 		HirKind.Convert arg -> ret [copy arg]
@@ -236,7 +272,7 @@ fn visit seen(Seen):mut hir(Hir) frames(list<Frame>)
 		HirKind.Closure frame params _
 			for param in params
 				seen.ours add param
-			match frames.(frame)
+			match frames get frame
 				some inside
 					for capture in inside.captures
 						seen.ours add capture.inner

@@ -37,7 +37,7 @@ export function writeProgram(folder: string, seed: number, count: number): { pat
   }
   const path = join(folder, "all.synd");
   const choice = cases.map(({ name }, at) => `\t${at === 0 ? "if" : "elif"} which == ${at}\n\t\tprint (${name} a b)\n`).join("");
-  const start = "main\n\tgiven args\n\twhich ((given.0 or \"\") to_int:safe) or -1\n\ta ((given.1 or \"\") to_int:safe) or 0\n\tb ((given.2 or \"\") to_int:safe) or 0\n";
+  const start = "main\n\tgiven args\n\twhich ((given get 0 or \"\") to_int:safe) or -1\n\ta ((given get 1 or \"\") to_int:safe) or 0\n\tb ((given get 2 or \"\") to_int:safe) or 0\n";
   writeFileSync(path, `${shared}\n${cases.map(({ text }) => text).join("\n")}\n${start}${choice}`);
   return { path, cases, refused };
 }

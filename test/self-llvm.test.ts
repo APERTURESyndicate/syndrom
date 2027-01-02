@@ -61,6 +61,7 @@ test("`:hot` and `:export` functions, a module for std/plugin", () => {
   expect(checkCode("test/self/hot.synd", { target: "linux-x64", mode: "hot" })).toEqual([]);
   expect(checkCode("conformance/wasm/export.synd", { target: "wasm" })).toEqual([]);
   expect(checkCode("conformance/plugin/kit/src/main.synd", { target: "wasm-plugin" })).toEqual([]);
+  expect(checkCode("hosts/rust/tests/small/rules.synd", { target: "wasm-rules" })).toEqual([]);
 }, 240_000);
 
 test("a plugin has no external functions", () => {

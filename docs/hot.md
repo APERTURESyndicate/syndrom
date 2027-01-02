@@ -54,4 +54,4 @@ A program started with `SYNDROM_HOT=<folder>` takes `1.dll`, `2.dll` and so on f
 
 Such a library is ordinary machine code with the rights of the program itself. It is no place for other people's code; for that there is [`std/plugin`](std-plugin.md).
 
-Works on Windows and Linux, not on WebAssembly.
+Works on Windows and Linux, not on macOS and WebAssembly.

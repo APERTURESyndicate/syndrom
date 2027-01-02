@@ -1,0 +1,108 @@
+use std/io
+
+struct Lump
+	at(int)
+	size(int)
+	name(str)
+
+fn:safe lumps wad(io.Reader):mut -> list<Lump>
+	kind wad.text:pass 4
+	if kind != "PWAD"
+		fail Error "wad" "not a WAD: {kind}"
+	count wad.u32:pass
+	wad.seek:pass wad.u32:pass
+	made(list<Lump>) []
+	for _ in 1..count
+		made add (Lump wad.u32:pass wad.u32:pass (wad.text:pass 8))
+	ret made
+
+fn wad_of names(list<str>) -> buf<u8>
+	out io.writer
+	out.text "PWAD"
+	out.u32 names.len
+	// The place of the table is known later.
+	out.u32 0
+	for name in names
+		out.text name
+	table out.position
+	for name in names
+		out.u32 12
+		out.u32 name.len
+		out.text name 8
+	out.seek 8
+	out.u32 table
+	ret out.to_buf
+
+test "a format with a table at its end"
+	wad io.reader (wad_of ["E1M1", "PLAYPAL8"])
+	found lumps:pass wad:mut
+	assert found.len == 2
+	assert (found.0).name == "E1M1" and (found.1).name == "PLAYPAL8"
+	assert (found.1).size == 8 and wad.left == 0
+
+test "every number comes back as it was written"
+	for order in ["little", "big"]
+		out io.writer order order
+		out.u8 255
+		out.i8 (-1)
+		out.u16 65535
+		out.i16 (-2)
+		out.u32 4294967295
+		out.i32 (-3)
+		out.u64 18446744073709551615
+		out.i64 (-4)
+		out.f32 1.5
+		out.f64 0.1
+		out.c_text "ёж"
+		out.skip 3
+		out.bytes ("abc" to_buf)
+		assert out.size == 42 + 5 + 3 + 3
+		back io.reader out.to_buf order order
+		assert back.u8:pass == 255 and back.i8:pass == -1
+		assert back.u16:pass == 65535 and back.i16:pass == -2
+		assert back.u32:pass == 4294967295 and back.i32:pass == -3
+		assert back.u64:pass == 18446744073709551615 and back.i64:pass == -4
+		assert back.f32:pass == 1.5 and back.f64:pass == 0.1
+		assert back.c_text:pass == "ёж"
+		back.skip:pass 3
+		assert back.left == 3
+		assert ((back.bytes:pass 3) to_text:pass) == "abc"
+
+test "the order of bytes"
+	data(buf<u8>) [1, 2, 3, 4]
+	assert (io.reader (data clone)).u32:pass == 0x04030201
+	assert (io.reader (data clone) order "big").u32:pass == 0x01020304
+	out io.writer order "big"
+	out.u16 258
+	assert out.to_buf == (data slice 0 2 or data)
+
+test "the end of the data is an error and moves nothing"
+	r io.reader (to_bytes [7, 8, 9])
+	assert r.u16:pass == 2055
+	match r.u32:safe
+		ok _ -> assert false
+		err wrong -> assert wrong.message == "the data has ended: u32 at byte 2 takes 4 bytes, only 1 left"
+	assert r.position == 2 and r.left == 1
+	assert (r.text:safe 2).is_err and (r.bytes:safe 2).is_err and r.c_text:safe.is_err
+	assert (r.bytes:safe (-1)).is_err
+	assert (r.seek:safe 4).is_err and (r.seek:safe (-1)).is_err
+	assert (r.skip:safe 2).is_err and (r.skip:safe (-3)).is_err
+	r.skip:pass (-2)
+	assert r.u8:pass == 7
+	r.seek:pass r.size
+	assert r.u8:safe.is_err
+
+fn to_bytes numbers(list<int>) -> buf<u8>
+	out io.writer
+	for number in numbers
+		out.u8 number
+	ret out.to_buf
+
+test "a text that is not UTF-8 is an error"
+	out io.writer
+	out.u8 200
+	out.u8 65
+	r io.reader out.to_buf
+	match r.text:safe 2
+		ok _ -> assert false
+		err wrong -> assert wrong.message == "the text at byte 0 is not UTF-8"

@@ -9,6 +9,7 @@ use lsp/positions
 use lsp/probe
 use lsp/words
 use sema/defs as d
+use sema/notes
 use sema/program as p
 use sema/scope as names
 use sema/solve
@@ -64,11 +65,12 @@ fn detail_of defs(d.Defs) def(d.Def) name(str) -> tuple<int, str>
 	match def.kind
 		d.DefKind.Fns set
 			ids(ref list<int>) table.at defs.overloads set
-			ret (FUNCTION, meaning.show_signature defs (d.fn_at defs (ids.0 or 0)))
+			ret (FUNCTION, meaning.show_signature defs (d.fn_at defs (ids get 0 or 0)))
 		d.DefKind.Adt id
 			if (d.adt_at defs id).isEnum
 				ret (ENUMERATION, "enum {name}")
 			ret (STRUCTURE, "struct {name}")
+		d.DefKind.Alias type _ -> ret (STRUCTURE, "type {name} {d.show defs type}")
 		d.DefKind.Trait _ -> ret (INTERFACE, "trait {name}")
 		d.DefKind.Const _ -> ret (CONSTANT, "const {name}")
 		d.DefKind.Module id -> ret (MODULE, (d.module_at defs id).path clone)
@@ -128,7 +130,7 @@ fn put_methods s(Offers):mut state(p.Program):mut type(t.Type) from(int)
 		// `+` of a type of one's own is not typed after a dot.
 		if !(letters.is_name_start (name.code 0 or 0))
 			next
-		match (calls.methods_named state:mut type name).0
+		match (calls.methods_named state:mut type name) get 0
 			some it
 				if it.hasSelf and (is_open_fn state.defs it from)
 					put s:mut name METHOD (meaning.show_signature state.defs it) 1
@@ -149,7 +151,9 @@ fn put_members s(Offers):mut state(p.Program):mut type(t.Type) from(int)
 	here t.deref_type type
 	put_fields s:mut state.defs here from
 	put_methods s:mut state:mut here from
-	if (t.is_boxed here) or (t.is_adt here t.Lang.Mutex)
+	if (t.is_boxed here)
+		put_members s:mut state:mut (d.inside_of state.defs here) from
+	elif (t.is_adt here t.Lang.Mutex)
 		put_members s:mut state:mut (t.arg_at here 0) from
 
 // The functions of a type that are called without a value, `World:from_json`, and the variants of an enumeration.
@@ -171,12 +175,12 @@ fn put_type s(Offers):mut state(p.Program):mut adt(int) from(int)
 // ---- Where the cursor is ----
 
 fn text_of source(str) words(list<words.Word>) at(int) -> str
-	match words.(at)
+	match words get at
 		some word -> ret source.cut word.from word.to or ""
 		none -> ret ""
 
 fn end_of all(list<words.Word>) at(int) -> int
-	match all.(at)
+	match all get at
 		some word -> ret word.to
 		none -> ret -1
 
@@ -185,14 +189,14 @@ fn:pub path_def defs(d.Defs) module(int) path(str) -> option<int>
 	found(option<int>) none
 	for at, part:ref in path split "."
 		if at == 0
-			found = (d.module_at defs module).scope.(part)
+			found = (d.module_at defs module).scope get part
 			if found.is_none
-				found = defs.prelude.(part)
+				found = defs.prelude get part
 			next
 		match found
 			some id
 				match (d.def_at defs id).kind
-					d.DefKind.Module inner -> found = (d.module_at defs inner).scope.(part)
+					d.DefKind.Module inner -> found = (d.module_at defs inner).scope get part
 					_ -> ret none
 			none -> ret none
 	ret found
@@ -217,7 +221,7 @@ fn is_value defs(d.Defs) look(probe.Look) text(str) module(int) -> bool
 				_ -> ret false
 		none -> ret text has "("
 
-fn put_after_dot s(Offers):mut good(desk.Good):mut look(probe.Look) path(str) module(int)
+fn put_after_dot s(Offers):mut good(desk.Good):mut doc(desk.Document) line(int) look(probe.Look) path(str) module(int)
 	state(mut p.Program) good.checked.state:mut
 	if !(is_seen look path)
 		match (path_def state.defs module path)
@@ -226,13 +230,14 @@ fn put_after_dot s(Offers):mut good(desk.Good):mut look(probe.Look) path(str) mo
 					d.DefKind.Module inner
 						put_module s:mut state.defs inner module
 						ret
-					d.DefKind.Adt adt
-						put_type s:mut state:mut adt module
-						ret
-					_ -> pass
+					_
+						adt d.adt_behind state.defs id
+						if adt >= 0
+							put_type s:mut state:mut adt module
+							ret
 			none -> pass
 	match look.type
-		some type -> put_members s:mut state:mut type module
+		some type -> put_members s:mut good.checked.state:mut type module
 		none -> pass
 
 fn put_seen s(Offers):mut defs(d.Defs) look(probe.Look)
@@ -282,7 +287,7 @@ fn is_type_place source(str) all(list<words.Word>) at(int) -> bool
 	// `name(` and `list<`: an open bracket right after a name.
 	open words.open_before all at
 	if open > 0
-		match all.(open)
+		match all get open
 			some bracket
 				sign text_of source all open
 				if (sign == "(" or sign == "<") and !bracket.hasSpace
@@ -301,7 +306,7 @@ fn:pub completion s(desk.Desk) good(desk.Good):mut doc(desk.Document) offset(int
 	module desk.module_of_document good doc
 	// The word that has been begun.
 	at all.len
-	match all.(all.len - 1)
+	match all get (all.len - 1)
 		some last
 			if last.to == offset and (last.kind == words.WordKind.Name or last.kind == words.WordKind.Number)
 				at = all.len - 1
@@ -309,7 +314,7 @@ fn:pub completion s(desk.Desk) good(desk.Good):mut doc(desk.Document) offset(int
 	first text_of source all 0
 	if first == "use" and all.len > 0
 		start offset
-		match all.1
+		match all get 1
 			some word -> start = word.from
 			none -> pass
 		put_paths offers:mut s good
@@ -322,7 +327,7 @@ fn:pub completion s(desk.Desk) good(desk.Good):mut doc(desk.Document) offset(int
 	line positions.line_of doc.text offset
 	before text_of source all (at - 1)
 	isGlued true
-	match all.(at)
+	match all get at
 		some word -> isGlued = !word.hasSpace
 		none -> isGlued = (end_of all (at - 1)) == offset
 	items words.items_before source all at
@@ -330,11 +335,11 @@ fn:pub completion s(desk.Desk) good(desk.Good):mut doc(desk.Document) offset(int
 		put_markers offers:mut first
 		ret shown offers
 	if isGlued and before == "."
-		match items.(items.len - 1)
+		match items get (items.len - 1)
 			some item
 				path(str) source.cut item.from ((end_of all (at - 1)) - 1) or ""
 				look probe.look_at good:mut doc line path
-				put_after_dot offers:mut good:mut look path module
+				put_after_dot offers:mut good:mut doc line look path module
 			none -> pass
 		ret shown offers
 	defs good.checked.state.defs clone
@@ -343,7 +348,7 @@ fn:pub completion s(desk.Desk) good(desk.Good):mut doc(desk.Document) offset(int
 		ret shown offers
 	asked ""
 	if items.len == 1
-		match items.0
+		match items get 0
 			some item -> asked = source.cut item.from item.to or ""
 			none -> pass
 	look probe.look_at good:mut doc line asked

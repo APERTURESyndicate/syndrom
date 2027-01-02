@@ -1,8 +1,12 @@
-# What test/self-linux.test.ts runs in Linux: the compiler of self/ there. The first argument is the repository, the second
-# one the folder that has the compiler and gets the answers.
+# What test/self-linux.test.ts runs in Linux and test/self-macos.test.ts on a Mac: the compiler of self/ there. The first
+# argument is the repository, the second one the folder that has the compiler and gets the answers. The bash of macOS is
+# 3.2, and its programs take other flags than those of GNU.
 root=$1
 out=$2
-home=$(mktemp -d)
+system=linux-x64
+if [ "$(uname -s)" = Darwin ]; then system=macos-arm64; fi
+# The folder for temporary files is behind a link on a Mac, and programs say where they really are.
+home=$(cd "$(mktemp -d)" && pwd -P)
 trap 'rm -rf "$home"' EXIT
 mkdir -p "$home/lib" "$home/bin" "$home/built" "$home/tmp" "$home/мой проект/src/deep" "$home/geo"
 cp "$out/synd" "$home/synd" && chmod +x "$home/synd"
@@ -11,6 +15,8 @@ mkdir -p "$home/conformance" && cp -r "$root/conformance/run" "$home/conformance
 # Started by its name through a link, it still finds the library beside itself.
 ln -s "$home/synd" "$home/bin/synd"
 export PATH="$home/bin:$PATH" TMPDIR="$home/tmp" SYND_HOME="$home/own"
+# An LLVM that is not in a usual place lies beside the compiler, as in a release.
+if [ -n "$SYNDROM_LLVM" ]; then ln -s "$SYNDROM_LLVM" "$home/llvm"; fi
 unset SYNDROM_HOME SYNDROM_LLVM
 # The processor draws, and nobody hears the sound.
 printf 'pcm.!default { type null }\n' > "$home/asound.conf"
@@ -18,21 +24,27 @@ export SYNDROM_GPU=warp LP_NUM_THREADS=1 ALSA_CONFIG_PATH="$home/asound.conf"
 
 # ---- Programs: the code for two systems, and what they do when they are built here ----
 
+sum() { if command -v sha256sum > /dev/null; then sha256sum; else shasum -a 256; fi; }
+# 30 seconds and not more.
+limited() { if command -v timeout > /dev/null; then timeout -k 2 30 "$@"; else perl -e 'alarm 30; exec @ARGV' "$@"; fi; }
+rights() { if [ $system = linux-x64 ]; then stat -c '%a' "$1"; else stat -f '%Lp' "$1"; fi; }
+
 one() {
   name=$1
   file=conformance/run/$name.synd
-  for system in linux-x64 windows-x64; do
-    synd build --emit ir --target $system "$file" 2> /dev/null | sha256sum | cut -d' ' -f1 > "$out/$name.$system"
+  for target in $system windows-x64; do
+    synd build --emit ir --target $target "$file" 2> /dev/null | sum | cut -d' ' -f1 > "$out/$name.$target"
   done
   grep -q "^$name$" "$out/built" || return 0
   synd build "$file" --out "$home/built/$name" 2> "$out/$name.said"
-  timeout -k 2 30 "$home/built/$name" > "$out/$name.out" 2> "$out/$name.err" < /dev/null
+  limited "$home/built/$name" > "$out/$name.out" 2> "$out/$name.err" < /dev/null
   echo $? > "$out/$name.code"
 }
-export -f one
-export out home
+export -f one sum limited
+export out home system
 cd "$home"
-xargs -P 4 -I '{}' bash -c 'one "$1"' _ '{}' < "$out/all"
+# The same bash: another one may not understand the functions that this one exports.
+xargs -P 4 -I '{}' "$BASH" -c 'one "$1"' _ '{}' < "$out/all"
 
 # ---- Commands ----
 
@@ -69,14 +81,14 @@ do_it synd check
 do_it synd fmt --check
 chmod 640 src/deep/tax.synd
 do_it synd fmt
-stat -c '%a' src/deep/tax.synd
+rights src/deep/tax.synd
 do_it synd lint
 do_it synd lock
 do_it synd run -- 'два слова'
 say synd test
 synd test | sed 's/ ([0-9]* ms)//'
 do_it synd build --release
-stat -c '%a %n' out/app
+echo "$(rights out/app) out/app"
 do_it out/app
 do_it synd doc
 do_it synd doc src/deep/tax.synd
@@ -90,12 +102,17 @@ cd "$home"
 hot() { printf 'use std/io\nfn:hot word -> str\n\tret "%s"\nmain\n\tloop\n\t\tprint word\n\t\tio.flush\n\t\tsleep 20\n' "$1" > hot.synd; }
 say run --hot
 hot first
-synd run --hot hot.synd > hot.out 2> hot.err &
-wait_for first hot.out
-hot second
-wait_for second hot.out
-press $!
-sed 's/in [0-9]* ms/in N ms/' hot.err
+if [ $system = linux-x64 ]; then
+  synd run --hot hot.synd > hot.out 2> hot.err &
+  wait_for first hot.out
+  hot second
+  wait_for second hot.out
+  press $!
+  sed 's/in [0-9]* ms/in N ms/' hot.err
+else
+  synd run --hot hot.synd
+  echo "exit $?"
+fi
 
 printf 'main\n\tprint "ready"\n\tloop\n\t\tsleep 10\n' > wait.synd
 say Ctrl+C: run
@@ -144,4 +161,5 @@ press $!
 cat waits.out
 say "temporary folders"
 ls -A "$TMPDIR"
-sed -i "s|$home|~|g" "$out/commands"
+exec > /dev/null 2>&1
+sed "s|$home|~|g" "$out/commands" > "$out/commands.short" && mv "$out/commands.short" "$out/commands"

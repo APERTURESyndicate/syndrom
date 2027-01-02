@@ -10,6 +10,7 @@ import { zip } from "../compiler/src/driver/package.ts";
 import { hostSystem, systems } from "../compiler/src/system.ts";
 import { stdFiles } from "../std/index.ts";
 import { parseExpect, saidByHost } from "./expect.ts";
+import { isMac } from "./host.ts";
 import { missingRun } from "./wasm-missing.ts";
 import { assemble, constant, f64, i32, i64, type ModuleParts, unsigned } from "./wasm-asm.ts";
 import { hasLinux, isLinux, linuxPath, readLines, runScript } from "./wsl.ts";
@@ -346,10 +347,10 @@ describe.skipIf(only !== undefined)("foreign and corrupt packages", () => {
       expect({ stderr, exit }).toEqual({ stderr: "", exit: wanted === "" ? 0 : 1 });
       expect(stdout).toContain(wanted);
       expect(ms).toBeLessThan(4000);
-      // Linux counts for a program what the process that has started it took before: here that would be the tests.
-      const peakKb = isLinux ? Number(readFileSync(peak, "utf8")) : child.resourceUsage()?.maxRSS;
+      // A Mac counts in bytes, the others in KB. Linux counts for a program what the process that has started it took before: here that would be the tests.
+      const peakKb = isLinux ? Number(readFileSync(peak, "utf8")) : (child.resourceUsage()?.maxRSS ?? 0) / (isMac ? 1024 : 1);
       expect(peakKb).toBeGreaterThan(0);
-      expect((peakKb ?? 0) / 1024).toBeLessThan(180);
+      expect(peakKb / 1024).toBeLessThan(180);
     },
     60_000,
   );

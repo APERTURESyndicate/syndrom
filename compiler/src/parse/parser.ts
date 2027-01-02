@@ -1,6 +1,7 @@
 import { DiagError, type Diag, type Span } from "../diag.ts";
 import { mostDeep, type Inspect, type Token } from "../lex/token.ts";
 import type {
+  AliasDecl,
   AssignOp,
   Binding,
   EnumDecl,
@@ -14,6 +15,7 @@ import type {
   Ident,
   ImplDecl,
   Item,
+  Marker,
   MatchArm,
   OnFail,
   Param,
@@ -29,11 +31,12 @@ import type {
   UseDecl,
 } from "./ast.ts";
 import { isCli, readCli } from "./cli.ts";
-import { fail, isKw, isOp, notValue, source } from "./cursor.ts";
+import { fail, isKw, isOp, notValue, findOuter, source } from "./cursor.ts";
 import { statementAdvice } from "../habits.ts";
 import { ExprParser, failTaskName, parseExpr } from "./expr.ts";
 import { buildLines, type Line } from "./lines.ts";
 import { stepAt, strangeOpener } from "./openers.ts";
+import { isSecondName } from "./second-name.ts";
 import { expectElement, isTreeLine, isUi, readDrawUi, readTreeLine } from "./ui.ts";
 
 const assignOps = new Set<string>(["=", "+=", "-=", "*=", "/=", "%="] satisfies AssignOp[]);
@@ -72,17 +75,6 @@ function isElseIf(line: Line | undefined): boolean {
   return isKw(line?.tokens[0], "else") && isKw(line?.tokens[1], "if");
 }
 
-// The index of the first token on the outer level that passes the test.
-function findOuter(tokens: Token[], test: (token: Token) => boolean): number {
-  let depth = 0;
-  return tokens.findIndex((token) => {
-    if (depth === 0 && test(token)) return true;
-    if (isOp(token, "(", "[")) depth++;
-    else if (isOp(token, ")", "]")) depth--;
-    return false;
-  });
-}
-
 export function isOnFail(line: Line | undefined): line is Line {
   return isKw(line?.tokens[0], "on_fail");
 }
@@ -118,12 +110,15 @@ function isStage(line: Line): boolean {
 class Parser {
   readonly diags: Diag[] = [];
   private readonly directives = new Set<string>();
+  private unsafeSpan: Span | undefined;
   // The file has `use std/ui`.
   private hasUi = false;
   // Neither `main` nor `!script`: lines that run may stand at the top.
   private isOpen = false;
   // The names whose first line at the top has been `x = 5`: the next one changes them.
   private readonly begun = new Set<string>();
+  // The structs and enums that the file declares.
+  private readonly ownTypes = new Set<string>();
   // The lines stand under `ui`, where `row gap 8` is an element.
   private isTree = false;
   // How deep the lines being read stand.
@@ -138,8 +133,10 @@ class Parser {
       const line = lines[at];
       if (!line) break;
       for (const token of line.tokens) {
-        if (token.kind === "directive") directives.add(token.text.slice(1));
-        else {
+        if (token.kind === "directive") {
+          directives.add(token.text.slice(1));
+          if (token.text === "!unsafe") this.unsafeSpan ??= token.span;
+        } else {
           this.attempt(() => fail("E1101", token.span, `unexpected \`${token.text}\` in the directive line`));
           break;
         }
@@ -148,7 +145,11 @@ class Parser {
     }
     const isScript = directives.has("script");
     this.hasUi = lines.some(({ tokens }) => isKw(tokens[0], "use") && source(tokens.slice(1)).split(" ")[0] === "std/ui");
-    const program: Program = { file, directives, isScript, items: [], main: [], consts: [], inspects };
+    for (const { tokens } of lines) {
+      const name = isKw(tokens[0], "struct", "enum") ? tokens.find((token) => token.kind === "id" && token.spaceBefore) : undefined;
+      if (name) this.ownTypes.add(name.text);
+    }
+    const program: Program = { file, directives, ...(this.unsafeSpan && { unsafeSpan: this.unsafeSpan }), isScript, items: [], main: [], consts: [], inspects };
     this.isOpen = !isScript && !lines.some(({ tokens }) => isKw(tokens[0], "main"));
     while (at < lines.length) at = this.readTopLine(lines, at, program);
     if (this.diags.length > 0) throw new DiagError(this.diags);
@@ -220,7 +221,7 @@ class Parser {
       this.readMain(line, program);
       return at + 1;
     }
-    if (isKw(first, ...itemWords) || isBenchLine(line)) {
+    if (isKw(first, ...itemWords) || isBenchLine(line) || this.isAlias(line, program.isScript)) {
       const item = this.readItem(line);
       if (item) program.items.push(item);
       return at + 1;
@@ -267,6 +268,13 @@ class Parser {
     return next;
   }
 
+  // Only a script may have a line `type make Hero` at the top: `type` is a variable there, and `make` a function.
+  private isAlias(line: Line, isScript: boolean): boolean {
+    const [first, name] = line.tokens;
+    if (!isScript && first?.kind === "id" && first.text === "type" && name?.kind === "id" && line.tokens.length > 2) return true;
+    return isSecondName(line, (one) => this.ownTypes.has(one));
+  }
+
   private readMain(line: Line, program: Program): void {
     const isSecond = program.mainSpan !== undefined;
     const read = this.readOpener(line, () => {
@@ -302,14 +310,17 @@ class Parser {
         return this.readImpl(line);
       case "extern":
         return this.readExtern(line);
+      case "type":
+        return this.readAlias(line);
       case "bench":
       case "test": {
         const isBench = word.text === "bench";
         const read = this.readOpener(line, () => {
           const cursor = new ExprParser(line.tokens.slice(1), line.span);
           const markers = cursor.readMarkers();
-          const odd = markers.find(({ name, args }) => name !== "isolated" || args.length > 0);
-          if (odd) fail("E1101", odd.span, `a test only has the \`:isolated\` marker, for a separate empty folder, but this is \`:${odd.name}\``);
+          const has = (wanted: string): boolean => markers.some(({ name }) => name === wanted);
+          const odd = markers.find(({ name, args }) => (name !== "isolated" && name !== "instant") || args.length > 0);
+          if (odd) fail("E1101", odd.span, `a test only has the markers \`:isolated\`, for a separate empty folder, and \`:instant\`, where waiting takes no time, but this is \`:${odd.name}\``);
           const title = cursor.atEnd() ? undefined : cursor.skip();
           const [part, more] = title?.parts ?? [];
           if (title?.kind !== "str" || more || part?.kind === "expr") {
@@ -318,7 +329,7 @@ class Parser {
           if (isBench && !cursor.atEnd()) fail("E1101", line.span, "a `bench` takes no values: write them in its body");
           const params: Param[] = [];
           while (!cursor.atEnd()) params.push(cursor.readParam());
-          return { title: part?.text ?? "", isIsolated: markers.length > 0, params };
+          return { title: part?.text ?? "", isIsolated: has("isolated"), isInstant: has("instant"), params };
         });
         return read.head && { kind: "test", isBench, ...read.head, body: read.body, span: line.span };
       }
@@ -476,7 +487,42 @@ class Parser {
       parser.expectEnd();
       return { name, type, ...(constraint && { constraint }), markers, ...(value && { default: value }), span: child.span };
     });
-    return head && { kind: "struct", ...head, fields };
+    return head && this.opened({ kind: "struct", ...head, fields });
+  }
+
+  // `struct:pub Point`: the other files see the struct and every field of it, but for a field with `:private`.
+  private opened(it: StructDecl): StructDecl {
+    const title = it.name.name;
+    const marked = (markers: Marker[], word: string): Marker | undefined => markers.find(({ name }) => name === word);
+    const without = (markers: Marker[], odd: Marker | undefined): Marker[] => markers.filter((one) => one !== odd);
+    const open = marked(it.markers, "open");
+    if (open) this.attempt(() => fail("E1101", open.span, `there is no \`:open\`: \`struct:pub ${title}\` opens the fields too`));
+    const isOpen = open !== undefined || marked(it.markers, "pub") !== undefined;
+    const fields = it.fields.map((field): Field => {
+      const [pub, closed] = [marked(field.markers, "pub"), marked(field.markers, "private")];
+      if (pub) this.attempt(() => fail("E1101", pub.span, `a field has no \`:pub\`: \`struct:pub ${title}\` opens them all, and \`:private\` closes one`));
+      if (closed && !isOpen) this.attempt(() => fail("E1101", closed.span, `a struct without \`:pub\` is closed to the other files as a whole: \`:private\` is for a field of \`struct:pub ${title}\``));
+      return { ...field, markers: without(field.markers, pub) };
+    });
+    return { ...it, markers: open ? [{ ...open, name: "pub" }, ...without(it.markers, open)] : it.markers, fields };
+  }
+
+  private readAlias(line: Line): AliasDecl | undefined {
+    this.rejectChildren(line.children);
+    return this.attempt(() => {
+      const parser = new ExprParser(line.tokens.slice(1), line.span);
+      const markers = parser.readMarkers();
+      const name = parser.readIdent("a second name of a type is written `type Act func<int, bool>`");
+      const generics = this.readGenerics(parser);
+      const [bound] = generics.flatMap(({ bounds }) => bounds);
+      if (bound) fail("E1101", bound.span, "a second name only hands its parameters on, so they have no contracts here: those of the type itself hold");
+      const sign = parser.peek();
+      if (sign && isOp(sign, "=")) fail("E1101", sign.span, `a second name of a type is written without \`=\`: \`type ${name.name} ${source(parser.rest().slice(1))}\``);
+      const type = parser.readType();
+      if (parser.isConstraint()) fail("E1101", parser.peek()?.span ?? line.span, `a bound \`<…>\` is not a part of a type and goes on a field, a parameter or a variable: \`value(${name.name})<1..5>\``);
+      parser.expectEnd();
+      return { kind: "alias", name, markers, generics, type, span: line.span };
+    });
   }
 
   private readEnum(line: Line): EnumDecl | undefined {
@@ -493,7 +539,9 @@ class Parser {
       while (!parser.atEnd()) params.push(parser.readParam());
       return { name, params, span: child.span };
     });
-    return head && { kind: "enum", ...head, variants };
+    const open = head?.markers.find(({ name }) => name === "open");
+    if (open) this.attempt(() => fail("E1101", open.span, `\`enum:pub ${head?.name.name}\` is enough: what is in an enum is seen wherever the enum is`));
+    return head && { kind: "enum", ...head, markers: head.markers.filter((one) => one !== open), variants };
   }
 
   private rejectBody([first]: Line[]): void {
@@ -536,7 +584,11 @@ class Parser {
         const [part, more] = token?.parts ?? [];
         return token?.kind === "str" && part?.kind === "text" && !more ? part.text : undefined;
       };
-      const name = text(abi);
+      const isHost = abi?.kind === "id" && abi.text === "host";
+      const name = isHost ? "host" : text(abi);
+      if (name === "host" && !(isHost && text(library))) fail("E1101", library?.span ?? abi?.span ?? line.span, 'the functions of a game are written `extern host "game"`');
+      // It goes into the module and into the code that is written for the game.
+      if (isHost && !/^[A-Za-z][\w.-]*$/.test(text(library) ?? "")) fail("E1101", library?.span ?? line.span, "the name of a game begins with a letter, and letters, digits, `_`, `-` and `.` follow");
       if (name === undefined) fail("E1101", abi?.span ?? line.span, 'external functions are written `extern "c" "user32.dll"`');
       if (extra) fail("E1101", extra.span, `unexpected \`${extra.text}\` in the line`);
       return { abi: name, ...(library && { library: text(library) ?? "" }) };
@@ -582,6 +634,10 @@ class Parser {
   private readIdStmt(line: Line, first: Token): Stmt | undefined {
     if (isCli(line)) return readCli(line, this);
     if (this.hasUi && first.text === "draw_ui" && line.tokens[1]?.spaceBefore) return readDrawUi(line, this);
+    if (isSecondName(line, () => true)) {
+      this.attempt(() => fail("E1101", line.span, "a second name of a type stands outside of functions, next to `struct`"));
+      return undefined;
+    }
     const count = repeated(line);
     if (count) {
       this.attempt(() => fail("E1101", first.span, `Syndrom has no \`repeat\`: a loop with a known number of rounds is \`for _ in 1..${count}\``));
@@ -988,12 +1044,13 @@ class Parser {
     const pattern = this.readPattern(shape, first);
     const guardWord = head[guardAt];
     const guard = guardAt < 0 || !guardWord ? undefined : this.readValue(head.slice(guardAt + 1), guardWord);
-    if (arrowAt < 0) {
+    const action = tokens.slice(arrowAt + 1);
+    // `some x ->` with the block below reads like `some x` with it.
+    if (arrowAt < 0 || (action.length === 0 && line.children.length > 0)) {
       if (isValue) fail("E1101", span, "a branch of `match` that gives a value is one line: `pattern -> value`");
       if (line.children.length === 0) fail("E1101", span, "the branch has no body: `-> action` or a block on the line below");
       return { pattern, ...(guard && { guard }), body: this.readBlock(line.children), span };
     }
-    const action = tokens.slice(arrowAt + 1);
     const [start] = action;
     if (!start) fail("E1101", tokens[arrowAt]?.span ?? span, "an action is expected after `->`");
     const last = action.at(-1) ?? start;
@@ -1273,6 +1330,7 @@ class Parser {
   ): StmtOf<"decl"> | undefined {
     const stmt = this.attempt((): StmtOf<"decl"> => {
       const markers = parser.readMarkers();
+      this.rejectTypeAfterMarkers(name, markers, parser.rest());
       parser.startValue();
       const init = parser.atEnd() ? undefined : parser.readRight();
       parser.expectEnd();
@@ -1291,9 +1349,30 @@ class Parser {
     return stmt;
   }
 
+  // `SIZE:const(f32) 40.0`
+  private rejectTypeAfterMarkers({ name }: Ident, markers: StmtOf<"decl">["markers"], tokens: Token[]): void {
+    const [open, type] = tokens;
+    if (!isOp(open, "(") || open?.spaceBefore || type?.kind !== "id" || !(typedNames.has(type.text) || /^[A-Z]/.test(type.text))) return;
+    const inside = tokens.slice(1);
+    const end = findOuter(inside, (token) => isOp(token, ")"));
+    if (end < 0 || end === inside.length - 1) return;
+    const marks = markers.map((marker) => `:${marker.name}`).join("");
+    fail("E1101", type.span, `the type goes right after the name, before the markers: \`${name}(${source(inside.slice(0, end))})${marks} ${source(inside.slice(end + 1))}\``);
+  }
+
+  // `(c, d) (3, 4)`
+  private rejectNamesInParens({ tokens, ...line }: Line): void {
+    const inside = tokens.slice(1);
+    const end = isOp(tokens[0], "(") ? findOuter(inside, (token) => isOp(token, ")")) : -1;
+    if (end < 3 || end === inside.length - 1 || isOp(inside[end + 1], ".") || inside[end + 1]?.spaceBefore === false) return;
+    if (!inside.slice(0, end).every((token, at) => (at % 2 === 0 ? token.kind === "id" : isOp(token, ",")))) return;
+    fail("E1101", inside[0]?.span ?? line.span, `names go without parentheses: \`${source(inside.slice(0, end))} ${source(inside.slice(end + 1))}\``);
+  }
+
   private readExprStmt(line: Line): Stmt | undefined {
     const parser = new ExprParser(line.tokens, line.span);
     const expr = this.attempt(() => {
+      this.rejectNamesInParens(line);
       const whole = parser.readWhole();
       parser.expectEnd();
       return whole;

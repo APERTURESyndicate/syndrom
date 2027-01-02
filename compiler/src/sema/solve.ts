@@ -126,17 +126,23 @@ export class Solver {
     const found: { fn: Fn; impl?: Impl }[] = [];
     for (const head of new Set([headOf(type), "any"])) {
       for (const impl of this.ownImpls.get(head) ?? []) {
-        // `abs` is not offered to a string: the operations of numbers belong to numbers alone.
-        const kind = head === "any" ? impl.params[0]?.bounds.find((bound) => bound.trait.name.startsWith("_")) : undefined;
-        if (kind && !this.has(type, kind.trait)) continue;
+        if (head === "any" && this.kindFor(type, impl) === false) continue;
         for (const fn of impl.methods.get(name) ?? []) found.push({ fn, impl });
       }
     }
     return found;
   }
 
+  // `abs` is not offered to a string: the operations of numbers belong to numbers alone.
+  private kindFor(type: Type, impl: Impl): boolean | undefined {
+    const kind = impl.params[0]?.bounds.find((bound) => bound.trait.name.startsWith("_"));
+    return kind && this.has(type, kind.trait);
+  }
+
   methodNames(type: Type): string[] {
-    const own = (this.ownImpls.get(headOf(type)) ?? []).flatMap((impl) => [...impl.methods.keys()]);
+    const head = headOf(type);
+    const ofNumbers = head === "any" ? [] : (this.ownImpls.get("any") ?? []).filter((impl) => this.kindFor(type, impl));
+    const own = [...(this.ownImpls.get(head) ?? []), ...ofNumbers].flatMap((impl) => [...impl.methods.keys()]);
     const traits = [...this.traitImpls.keys()].filter((trait) => this.has(type, trait));
     return [...new Set([...own, ...traits.flatMap((trait) => [...trait.methods.keys()])])];
   }
@@ -259,8 +265,9 @@ export class Solver {
       case "copy":
         return this.isCopyType(type);
       case "clone":
-        if (this.has(type, "copy")) return true;
-        return this.isPlain(type) && all(this.partsOf(type));
+        // A function that has captured something refuses when the program runs: its type does not show that.
+        if (type.kind === "fn" || this.has(type, "copy")) return true;
+        return this.isPlain(type, true) && all(this.partsOf(type));
       case "eq":
       case "hash":
         if (type.kind === "int" || type.kind === "bool" || type.kind === "unit") return true;
@@ -293,13 +300,15 @@ export class Solver {
   }
 
   // Structures and enumerations that own no resource of their own are compared and cloned part by part.
-  private isPlain(type: Type): boolean {
+  private isPlain(type: Type, withFns = false): boolean {
     if (type.kind === "tuple" || type.kind === "array") return true;
-    return type.kind === "adt" && !this.implsOf(this.trait("drop"), type).length && !this.hasPointer(type);
+    return type.kind === "adt" && !this.implsOf(this.trait("drop"), type).length && !this.hasPointer(type, withFns);
   }
 
-  private hasPointer(type: Type): boolean {
-    return this.partsOf(type).some((part) => part.kind === "ptr" || part.kind === "fn" || part.kind === "dyn");
+  private hasPointer(type: TypeOf<"adt">, withFns: boolean): boolean {
+    // What the library keeps in a function, as `gen` does, is at work, and a copy of it would be at work too.
+    const isHandle = withFns && type.def.module.isStd && type.def.variants.some(({ fields }) => fields.some((field) => this.keepsFns(field.type)));
+    return isHandle || this.partsOf(type).some((part) => part.kind === "ptr" || (part.kind === "fn" && !withFns) || part.kind === "dyn");
   }
 
   private isCopyType(type: Type): boolean {
@@ -640,9 +649,10 @@ const isTask = (type: Type): boolean => isAdt(type, "task") || isAdt(type, "_chi
 // A type parameter with a contract of the program: its functions may do anything with what they are given.
 const isForeign = (type: Type): boolean => type.kind === "param" && type.param.bounds.some(({ trait }) => !trait.module.isStd);
 
-// A value on the heap that is used like the value itself: `box<T>` and the read-only `shared<T>`.
+// A value on the heap that is used like the value itself: `box<T>` and the read-only `shared<T>`. A `view<T>` is used like
+// a list.
 export function isBoxed(type: Type): type is LangType {
-  return ["box", "shared", "locked", "atomic"].some((lang) => isAdt(type, lang));
+  return ["box", "shared", "locked", "atomic", "view"].some((lang) => isAdt(type, lang));
 }
 
 export function isOption(type: Type): type is LangType {

@@ -17,7 +17,7 @@ import wasmRuntime from "../../runtime/wasm/rt.ll" with { type: "text" };
 import type { Abi } from "./llvm/abi.ts";
 import type { Family, FileSet } from "../../std/index.ts";
 
-export type SystemName = "windows-x64" | "linux-x64" | "macos-arm64" | "wasm" | "wasm-plugin";
+export type SystemName = "windows-x64" | "linux-x64" | "macos-arm64" | "wasm" | "wasm-plugin" | "wasm-rules";
 
 // What programs are built for.
 export type System = {
@@ -158,6 +158,8 @@ export const systems: Record<SystemName, System> = {
   wasm: { ...wasmBase, name: "wasm", files: "wasm", attributes: wasmAttributes("+simd128"), exe: ".wasm" },
   // For the machine inside of a program that has std/plugin.
   "wasm-plugin": { ...wasmBase, name: "wasm-plugin", files: "plugin", attributes: wasmAttributes(), exe: ".syndp" },
+  // The rules of a game, which the game itself runs: nothing comes from outside but the functions that it gives.
+  "wasm-rules": { ...wasmBase, name: "wasm-rules", files: "rules", attributes: wasmAttributes(), exe: ".wasm" },
 };
 
 // Targets that are still to come.

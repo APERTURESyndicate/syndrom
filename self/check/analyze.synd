@@ -21,30 +21,33 @@ use sir/export
 use sir/lib as outside
 
 struct:pub Test
-	title(str):pub
-	isIsolated(bool):pub
+	title(str)
+	isIsolated(bool)
 	// It has values that the library makes, and runs many times.
-	isTried(bool):pub
-	isBench(bool):pub
-	module(int):pub
-	span(diag.Span):pub
-	body(shared<hir.Body>):pub
+	isTried(bool)
+	isBench(bool)
+	module(int)
+	span(diag.Span)
+	body(shared<hir.Body>)
 
 // `state.diags` has all the mistakes in the order in which people read the files; there may be none.
 struct:pub Analysis
-	state(p.Program):pub
-	main_(option<shared<hir.Body>>):pub
-	tests(list<Test>):pub
+	state(p.Program)
+	main_(option<shared<hir.Body>>)
+	tests(list<Test>)
 
 struct:pub:copy Purpose
-	isTest(bool):pub
-	isProfiled(bool):pub
-	isHot(bool):pub
+	isTest(bool)
+	isProfiled(bool)
+	isHot(bool)
 	// A build without --release: a trap says which calls have led to it.
-	isTraced(bool):pub false
+	isTraced(bool) false
 	// `--debug`: the program tells a debugger where its lines and variables are.
-	isDebug(bool):pub false
-	isCovered(bool):pub false
+	isDebug(bool) false
+	isCovered(bool) false
+	console(d.Console) d.Console.Always
+	// `--debug --release`: the code of a release, where a profiler finds the functions and lines.
+	isNamed(bool) false
 
 // `lower` has the parts that work on what has been checked: `sir_of` and `evaluate`.
 fn:pub late_of lower(p.Late):own -> p.Late
@@ -55,18 +58,30 @@ fn:pub late_of lower(p.Late):own -> p.Late
 	value fn s(mut p.Program) id(int) => functions.const_value s:mut id
 	leaving fn s(mut p.Program) it(ref ast.Expr) => steps.leaving s:mut it
 	match lower:own
-		p.Late _ _ _ _ _ _ sir_of evaluate -> ret p.Late expr:own block:own body:own leaving:own check_fn:own value:own sir_of:own evaluate:own
+		p.Late _ _ _ _ _ _ sir_of evaluate -> ret p.Late expr block body leaving check_fn value sir_of evaluate
 
 fn:pub analyze from(loaded.Loaded):own why(Purpose) late(p.Late):own -> Analysis
 	isWasm from.isWasm
 	isGlsl from.isGlsl
 	lib from.lib clone
-	s collect.program_of (collect.collect from:own why.isProfiled why.isHot why.isTraced why.isDebug why.isCovered) late:own
+	guests from.guests clone
+	plan from.plan clone
+	isSeen from.isSeen
+	collected collect.collect from why.isProfiled why.isHot why.isTraced why.isDebug why.isCovered why.console
+	collected.defs.isNamed = why.isNamed
+	s collect.program_of collected late
 	s.isWasm = isWasm
 	s.isGlsl = isGlsl
-	s.lib = lib:own
+	s.lib = lib
+	s.guests = guests
+	s.plan = plan
+	s.eyes.isOpen = isSeen
+	sizes.begin_bodies s.sizes:mut s.defs
+	plan_skips s:mut
 	data_files.open_all s:mut
 	embed.embed s:mut
+	s.again.isBroken = !s.diags.is_empty
+	s.again.declared = s.notes.all.len
 	last s.defs.loaded - 1
 	for module in 0..last
 		if (is_own s module)
@@ -74,7 +89,7 @@ fn:pub analyze from(loaded.Loaded):own why(Purpose) late(p.Late):own -> Analysis
 	for id in 0..(s.defs.fns.len - 1)
 		it d.fn_of s.defs id
 		if !it.isStd and it.owner != d.Owner.None
-			functions.check_fn s:mut id
+			functions.check_next s:mut id
 	tests(list<Test>) []
 	for module in 0..last
 		one d.module_at s.defs module
@@ -83,18 +98,23 @@ fn:pub analyze from(loaded.Loaded):own why(Purpose) late(p.Late):own -> Analysis
 	externs.check_externs s:mut
 	if s.lib.is_some
 		outside.check_library s:mut
+	elif s.defs.isRules
+		export.check_game_exports s:mut
 	else
 		export.check_exports s:mut
 	lack ""
-	if why.isTest or (has_export s)
+	if why.isTest or (has_export s) or !s.defs.gameFns.is_empty or s.defs.isInGame
 		pass
 	elif s.lib.is_some
 		lack = "a library needs functions `:export`, and there are none"
-	elif !(has_main s) and tests.is_empty
+	elif !(has_main s) and tests.is_empty and s.again.skippedTests == 0
 		lack = "the program has no `main` block"
 	if !lack.is_empty
 		span diag.Span (d.module_at s.defs last).file 1 1 1
-		p.report s:mut (diag.wrong "E2001" span lack:own)
+		p.report s:mut (diag.wrong "E2001" span lack)
+	if s.defs.isInGame and (has_main s)
+		span (table.at s.trees last).startSpan or (diag.Span (d.module_at s.defs last).file 1 1 1)
+		p.report s:mut (diag.wrong "E6001" span "rules have no `main` block: their game calls the functions `:export`")
 	main_(option<shared<hir.Body>>) none
 	if (has_main s)
 		main_ = functions.check_main s:mut last
@@ -109,7 +129,7 @@ fn:pub analyze from(loaded.Loaded):own why(Purpose) late(p.Late):own -> Analysis
 		if :at s.silent
 			s.diags add (diag.Diag "E1101" at "the compiler gave up this line and cannot say why; this is a mistake of the compiler, not of the program")
 	diags mem.take s.diags:mut
-	s.diags = once_per_file (in_order s.defs diags:own)
+	s.diags = once_per_file (in_order s.defs diags)
 	foreign(set<int>)
 	for one:ref in s.defs.modules
 		if one.id < s.defs.loaded and (d.is_from_registry one)
@@ -117,8 +137,8 @@ fn:pub analyze from(loaded.Loaded):own why(Purpose) late(p.Late):own -> Analysis
 	warnings mem.take s.warnings:mut
 	if !foreign.is_empty
 		warnings = warnings filter (fn capture [foreign:ref] one(ref diag.Diag) => !(foreign has one.span.file))
-	s.warnings = in_order s.defs warnings:own
-	ret Analysis s:own main_:own tests:own
+	s.warnings = in_order s.defs warnings
+	ret Analysis s main_ tests
 
 // One line `use` at the top answers for the whole file: only the first place that needs it is shown.
 fn once_per_file diags(list<diag.Diag>):own -> list<diag.Diag>
@@ -126,13 +146,42 @@ fn once_per_file diags(list<diag.Diag>):own -> list<diag.Diag>
 	kept(list<diag.Diag>) []
 	for one in diags:own
 		if one.code == "E2002"
-			about (one.message split "` comes ").1 or ""
+			about (one.message split "` comes ") get 1 or ""
 			place "{one.span.file} {about}"
 			if seen has place
 				next
-			seen add place:own
-		kept add one:own
+			seen add place
+		kept add one
 	ret kept
+
+// Whether the function or the test that begins in this line is as good as the last time.
+fn is_planned s(p.Program) module(int) line(int) -> bool
+	match s.plan
+		some plan
+			match plan.skips get (table.at s.files.names (d.module_at s.defs module).file)
+				some lines -> ret lines has line
+				none -> pass
+		none -> pass
+	ret false
+
+fn plan_skips s(p.Program):mut
+	for _ in s.defs.fns
+		s.again.isTyped add false
+		s.again.isOwned add false
+	match s.plan clone
+		some plan
+			defs s.defs clone
+			for it:ref in defs.fns
+				isSkipped false
+				if !it.isStd
+					match it.decl
+						some decl -> isSkipped = is_planned s it.module decl.span.line
+						none -> pass
+				s.again.skipped add isSkipped
+			for module:ref in defs.modules
+				if !module.isStd and plan.hollow has (table.at s.files.names module.file)
+					s.again.hollow add module.id
+		none -> pass
 
 fn is_own s(p.Program) id(int) -> bool
 	module d.module_at s.defs id
@@ -148,7 +197,7 @@ fn check_names s(p.Program):mut module(int)
 		match kind
 			d.DefKind.Fns set
 				for id in ((table.at s.defs.overloads set) clone)
-					functions.check_fn s:mut id
+					functions.check_next s:mut id
 			d.DefKind.Adt id
 				adt (d.adt_at s.defs id) clone
 				if adt.module == module
@@ -157,7 +206,7 @@ fn check_names s(p.Program):mut module(int)
 				// A constant is computed whether or not anything uses it. In a script it is a line of the program like the others.
 				if (d.const_at s.defs id).module == module and !(table.at s.trees module).isScript
 					got(result<shared<hir.Hir>, diag.Wrong>) functions.const_value s:mut id
-					drop (p.keep s:mut got:own)
+					drop (p.keep s:mut got)
 			_ -> pass
 
 fn tests_of s(p.Program):mut module(int) -> list<Test>
@@ -166,8 +215,15 @@ fn tests_of s(p.Program):mut module(int) -> list<Test>
 	for item:ref in tree.items
 		match item
 			ast.Item.Test it
+				if (is_planned s module it.span.line)
+					s.again.skippedTests += 1
+					next
+				before p.trace s
 				match (functions.check_test s:mut module it)
-					some body -> tests add (Test (it.title clone) it.isIsolated !it.params.is_empty it.isBench module it.span body:own)
+					some body
+						if p.is_quiet s before
+							s.again.typedTests add (p.test_key module it.span)
+						tests add (Test (it.title clone) it.isIsolated (it.isInstant or !it.params.is_empty) it.isBench module it.span body)
 					_ -> pass
 			_ -> pass
 	ret tests
@@ -201,4 +257,4 @@ fn:pub in_order defs(d.Defs) diags(list<diag.Diag>):own -> list<diag.Diag>
 	for module:ref in defs.modules
 		if module.id < defs.loaded
 			files add module.file
-	ret diag.in_order files diags:own
+	ret diag.in_order files diags

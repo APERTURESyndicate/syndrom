@@ -10,6 +10,7 @@ use driver/elf_stub
 use driver/import_lib
 use driver/js_glue
 use driver/library as lib
+use driver/macho
 use driver/objects
 use driver/package
 use driver/paths
@@ -23,20 +24,20 @@ use system as sys
 
 // What a module of functions `:hot` takes from the program that it is for, and the file name of that.
 struct:pub Borrowed
-	from(str):pub
-	names(list<str>):pub
+	from(str)
+	names(list<str>)
 
 struct:pub Options
-	system(sys.System):pub
-	isRelease(bool):pub
-	plugin(option<package.PluginInfo>):pub
-	borrowed(option<Borrowed>):pub
+	system(sys.System)
+	isRelease(bool)
+	plugin(option<package.PluginInfo>)
+	borrowed(option<Borrowed>)
 	// How much text goes into a part of the program that a clang of its own compiles.
-	partBytes(int):pub
+	partBytes(int)
 	// Whether objects of earlier builds are taken, and new ones stay for the next.
-	isKept(bool):pub
+	isKept(bool)
 	// The `.res` file with the icon and the version of a program for Windows.
-	resources(list<u8>):pub []
+	resources(list<u8>) []
 
 fn:pub plain_options system(sys.System) isRelease(bool) -> Options
 	ret Options (system clone) isRelease none none split.PART_BYTES true
@@ -80,7 +81,7 @@ fn add_names all(map<str, set<str>>):mut library(str) names(list<str>) family(sy
 	known all get_clone key or (set_of [])
 	for name:ref in names
 		known add (name clone)
-	all set key:own known:own
+	all set key known
 
 fn set_of names(list<str>) -> set<str>
 	all(set<str>)
@@ -169,8 +170,11 @@ fn linker_args output(made.Output) family(sys.Family) isGnu(bool) out(str) dir(s
 			if isModule or output.lib.is_some
 				line add ["/dll", "/noentry"]
 			else
+				kind "console"
+				if output.isWindowed
+					kind = "windows"
 				// As much stack as Linux gives: what is not deep enough for one system is not for the other.
-				line add ["/entry:syn_start", "/subsystem:console", "/stack:67108864"]
+				line add ["/entry:syn_start", "/subsystem:{kind}", "/stack:67108864"]
 			if output.role != made.Role.Whole
 				line add "/noimplib"
 			if output.lib.is_some
@@ -210,12 +214,11 @@ fn linker_args output(made.Output) family(sys.Family) isGnu(bool) out(str) dir(s
 						line add ["-exported_symbol", "_{name}"]
 				none -> pass
 			line add ["-arch", "arm64", "-platform_version", "macos", "13.0", "13.0", "-dead_strip"]
-			// The stack is that of the program.
-			if output.lib.is_none
-				line add ["-stack_size", "4000000"]
 			if !isDebug
 				line add "--icf=all"
-			line add ["-adhoc_codesign", "-o", out clone]
+			// The signature names the program by what comes after the last `/`: with `\` it would name every folder of this
+			// computer.
+			line add ["-adhoc_codesign", "-o", out replace "\\" "/"]
 		// The stack comes first in memory, so that its end is the end of memory and meets a trap there. The host puts the
 		// pointer back after an exception.
 		sys.Family.Wasm
@@ -254,7 +257,7 @@ fn:pub link_in library(lib.Library) output(made.Output) out(str) options(Options
 		write_blob:pass dir one
 	if !output.blobs.is_empty
 		line add ["-Xclang", "-I", "-Xclang", dir.clone]
-	work objects.start:pass tools.clang line:own output.text plan:own dir options.isKept
+	work objects.start:pass tools.clang line output.text plan dir options.isKept
 	stubs(list<str>) []
 	imports imports_of output system
 	match options.borrowed
@@ -267,7 +270,7 @@ fn:pub link_in library(lib.Library) output(made.Output) out(str) options(Options
 	if !options.resources.is_empty and system.family == sys.Family.Windows
 		file fs.join [dir clone, "program.res"]
 		trouble.kept:pass (write_bytes:safe (file clone) options.resources)
-		stubs add file:own
+		stubs add file
 	match output.natvis
 		some views
 			if !views.is_empty
@@ -278,26 +281,35 @@ fn:pub link_in library(lib.Library) output(made.Output) out(str) options(Options
 	linked trouble.kept:pass (fs.absolute:safe out)
 	if isPlugin
 		linked = fs.join [dir clone, "plugin.wasm"]
-	parts linker_args output system.family tools.isGnu linked dir
-	parts add inputs:own
-	parts add stubs:own
+	// The linker writes the name of its file into a module, and the same rules have to give the same file under any name.
+	isRules system.name == "wasm-rules"
+	if isRules
+		linked = fs.join [dir clone, "rules.wasm"]
+	parts tools.flavor clone
+	parts add (linker_args output system.family tools.isGnu linked dir)
+	parts add inputs
+	parts add stubs
 	linker toolchain.start:pass tools.linker parts
 	objects.weigh work:mut
 	match toolchain.finish tools.linker linker:mut
 		ok _
+			if system.family == sys.Family.Macos and output.lib.is_none
+				trouble.kept:pass (macho.widen_stack:safe linked)
 			// The program only names the objects with its lines and variables, and they go away.
 			if output.natvis.is_some and system.family == sys.Family.Macos
 				toolchain.run:pass (toolchain.find_gatherer:pass) [linked clone]
 			objects.keep work:mut
 		err why
 			if !(objects.has_taken work) or (is_closed why linked)
-				ret err why:own
+				ret err why
 			// Another build may have removed an object just now, or something is wrong with one: it goes without them.
 			anew options clone
 			anew.isKept = false
 			link_in:pass library output out anew dir
 			objects.forget work
 			ret ok unit
+	if isRules
+		ret trouble.kept (fs.copy:safe linked out true)
 	match output.lib
 		some it -> ret trouble.kept (write_beside:safe library out it system.family)
 		none -> pass
@@ -305,10 +317,10 @@ fn:pub link_in library(lib.Library) output(made.Output) out(str) options(Options
 		some host
 			if isPlugin
 				plain package.PluginInfo (paths.stem out) "0.0.0" [] "." []
-				info options.plugin clone or plain:own
+				info options.plugin clone or plain
 				code trouble.kept:pass (package.read_bytes:safe linked)
-				ret trouble.kept (package.write:safe out code:own host info)
-			ret trouble.kept (write_host:safe library out host)
+				ret trouble.kept (package.write:safe out code host info)
+			ret trouble.kept (write_host:safe library out host output.imports)
 		none -> ret ok unit
 
 fn:safe write_beside library(lib.Library) out(str) it(made.Library) family(sys.Family)
@@ -317,10 +329,20 @@ fn:safe write_beside library(lib.Library) out(str) it(made.Library) family(sys.F
 	if it.isForPython
 		write_file:pass:safe "{base}.py" (c_glue.write_python (lib.python_glue:pass library) it family)
 
-fn:safe write_host library(lib.Library) wasm(str) host(made.Host)
+fn:pub:safe write_host library(lib.Library) wasm(str) host(made.Host) imports(list<made.Import>)
 	base wasm clone
 	if wasm ends ".wasm"
 		base = wasm cut 0 (wasm.bytes - 5) or ""
 	template lib.glue:pass library
-	write_file:pass:safe "{base}.js" (js_glue.write_js wasm host template)
-	write_file:pass:safe "{base}.d.ts" (js_glue.write_types host)
+	page(option<str>) none
+	hasWindow false
+	for one:ref in imports
+		if one.library == "syndrom_page"
+			page = some (lib.page_code:pass library)
+			hasWindow = one.names has "page_open"
+	written js_glue.write_js wasm host template page
+	write_file:pass:safe "{base}.js" written
+	write_file:pass:safe "{base}.d.ts" (js_glue.write_types host page.is_some)
+	if hasWindow and host.hasMain
+		whole js_glue.write_page:pass (fs.file_name base) written (package.read_bytes:pass wasm) host (lib.page:pass library)
+		write_file:pass:safe "{base}.html" whole

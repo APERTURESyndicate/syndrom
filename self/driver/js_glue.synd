@@ -1,12 +1,14 @@
 // The module beside a WebAssembly program that loads it, and its types.
+use std/crypto
 use std/fs
 use std/json
 use std/text
 use driver/js
+use driver/package
 use llvm/output as made
 
-// `template` is runtime/wasm/glue.js.
-fn:pub write_js wasm(str) host(made.Host) template(str) -> str
+// `template` is runtime/wasm/glue.js, `page` is runtime/wasm/page.js if the program calls the part of it that is a page.
+fn:pub write_js wasm(str) host(made.Host) template(str) page(option<str>) -> str
 	functions(list<str>) []
 	for one:ref in host.functions
 		params(list<str>) []
@@ -21,13 +23,40 @@ fn:pub write_js wasm(str) host(made.Host) template(str) -> str
 			params add "{{{fields}}}"
 		all params join ","
 		functions add "{{\"name\":{js.quoted one.name},\"params\":[{all}],\"ret\":{js.quoted one.kind},\"isSafe\":{one.isSafe}}}"
-	program "{{\"file\":{js.quoted (fs.file_name wasm)},\"hasMain\":{host.hasMain},\"functions\":[{functions join ","}]}}"
-	ret template replace "/* program */ null" program
+	isPage ""
+	if page.is_some
+		isPage = ",\"isPage\":true"
+	program "{{\"file\":{js.quoted (fs.file_name wasm)},\"hasMain\":{host.hasMain}{isPage},\"functions\":[{functions join ","}]}}"
+	written template replace "/* program */ null" program
+	match page
+		some more -> ret "{written}\n{more}"
+		none -> ret written
 
-fn:pub write_types host(made.Host) -> str
+// A page that is one file: it holds the program and what the program loads, so it opens from a disk too. `template` is
+// runtime/wasm/page.html, with a gap for each of the parts.
+fn:pub:safe write_page title(str) written(str) code(list<u8>) host(made.Host) template(str) -> str
+	files(list<str>) []
+	for one:ref in host.media
+		name (js.quoted one.name) replace "<" "\\u003c"
+		files add "{name}:\"{crypto.base64 (package.read_bytes:pass one.path)}\""
+	shown (title replace "&" "&amp;") replace "<" "&lt;"
+	out ""
+	left template clone
+	for part in [["title", shown], ["files", "{{{files join ","}}}"], ["wasm", crypto.base64 code], ["glue", written clone]]
+		sides left split "/* {part get 0 or ""} */"
+		out add (sides get 0 or "")
+		out add (part get 1 or "")
+		left = sides get_clone 1 or ""
+	out add left
+	ret out
+
+fn:pub write_types host(made.Host) isPage(bool) -> str
 	out "{head}\nexport interface Program {{\n"
 	if host.hasMain
-		out add "  /** Runs the block `main` and returns its exit code. */\n  main(): number;\n"
+		given_back "number"
+		if isPage
+			given_back = "Promise<number>"
+		out add "  /** Runs the block `main` and returns its exit code. */\n  main(): {given_back};\n"
 	for one:ref in host.functions
 		params(list<str>) []
 		for param:ref in one.params
@@ -122,6 +151,8 @@ fn tail -> str
 		"  /** Functions for `extern \"c\" \"module\"`. */",
 		"  imports?: Record<string, Record<string, Function>>;",
 		"  bigint?: boolean;",
+		"  /** The element that the window of the program appears in; without it, it takes the whole page. */",
+		"  place?: HTMLElement;",
 		"}}",
 		"",
 		"export declare function load(options?: Options): Promise<Program>;",

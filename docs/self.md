@@ -29,7 +29,7 @@ Building: `cd self && bun ../compiler/src/cli.ts build main.synd --release --out
 | `bun tools/self-types.ts [parts of paths] [--tests \| --library] [--fuzz 400 31]` | the trees after the type check; `--fuzz` spoils programs at random |
 | `bun tools/self-texts.ts [fmt\|lint\|doc\|page]` | the formatter, the linter, the help |
 
-All of them take `self/out/synd.exe` (another file goes in `SYND_SELF`) and understand `--part 1/4`, to run side by side. The tests of the commands run with this compiler too: `SYNDROM_SELF=1 bun run test cli project`. `test/self-linux.test.ts` builds it for Linux and checks it there, in WSL: the commands, Ctrl+C, the built programs and the same text for LLVM.
+All of them take `self/out/synd.exe` (another file goes in `SYND_SELF`) and understand `--part 1/4`, to run side by side. The tests of the commands run with this compiler too: `SYNDROM_SELF=1 bun run test cli project`. `test/self-linux.test.ts` builds it for Linux and checks it there, in WSL: the commands, Ctrl+C, the built programs and the same text for LLVM. `test/self-macos.test.ts` does the same on a Mac, and runs the tests of the library there.
 
 ## Checking parts
 
@@ -43,6 +43,19 @@ The commands for comparison live in `self/main.synd` (`synd debug …`), the che
 
 `bun tools/self-interp.ts [--whole] [--nests] [parts of paths]` compares with TypeScript every evaluation of the programs: the values, data with references, the texts and the places of stops. With `--whole` both machines also execute the tests and `main` up to the first call to the system, with `--nests` the new machine computes something unrelated at every function met for the first time.
 
+## The second check
+
+`driver/again.synd` is `synd check`, `driver/passed.synd` is `synd test --changed`, `lsp/carry.synd` is the editor. What they have in common:
+
+- **A file is an outline and bodies** (`driver/pieces.synd`). The same outline means the same declarations, so a body with the same text need not be read. Functions `:comptime` and `:inline`, shaders and functions with `yield` have no body of their own: others look into it.
+- **Only a silent body is left out.** A body about which anything was said is checked every time, so its lines are always right. The same goes for one that has asked for something besides declarations: a value computed at build time, an embedded file. `Again` in `sema/program.synd` counts that; a new thing of this kind has to add to `s.again.reaches`.
+- **When in doubt, from the beginning.** A plan that turns out to be wrong is thrown away with everything that was found by it.
+- **The store** (`driver/pages.synd`) is `SYND_HOME/checks`: a page belongs to one question, knows its own hash and gets its name in one step. It is kept for a week, and never takes more than 256 MB.
+
+`SYNDROM_AGAIN=show` prints what was done, `SYNDROM_AGAIN=off` leaves nothing out, `off show` does both. `test/self-again.test.ts` and `test/self-lsp-again.test.ts` compare the two after random edits; `SYNDROM_EDITS=10` makes ten times as many and `SYNDROM_SEED=7` other ones.
+
+The TypeScript compiler has `synd test --changed` with the same answers, and always checks the whole program.
+
 ## Style
 
 Functions are `snake_case`, fields and variables `camelCase`, booleans `isX`/`hasX`, types start with a capital letter. Comments are short, in English, only the "why". Free functions, not methods. Module aliases are short: `sema/types as t`, `sema/defs as d`, `sema/program as p`, `sir/sir as mid`, `parse/ast`. Code is ported by meaning, not line by line: `match` instead of chains of `kind ===`, loops instead of `flatMap`. Files are UTF-8 without BOM, lines end with `\n`, the indent is a Tab.
@@ -52,13 +65,13 @@ Speed matters: the compiler builds itself. Do not copy lists and trees without n
 ## The language: what is easy to forget
 
 - A call inside an expression is always in parentheses: `if (f a) == (g b)`, `ret some (f a)`, `!(is_x a)`. A method without arguments can go without parentheses: `xs.len`, `text.is_empty`. After a string or list literal a method is in parentheses too.
-- Passing: a plain parameter of simple types is a copy, of the others a reference. `x(T):own` takes away (at the call `f x:own`), `x(T):mut` changes (at the call `f x:mut`). A field of a structure is not given away on its own: `x.field clone`, `mem.take x.field:mut` (`std/mem`: `take`, `replace`, `swap`) or `match x:own` with a structure pattern.
+- Passing: a plain parameter of simple types is a copy, of the others a reference. `x(T):own` takes away (at the call the last use of a variable gives it, without a mark), `x(T):mut` changes (at the call `f x:mut`). A field of a structure is not given away on its own: `x.field clone`, `mem.take x.field:mut` (`std/mem`: `take`, `replace`, `swap`) or `match x:own` with a structure pattern.
 - `x clone` for a `ref shared<T>` copies the `shared`. A copy of the `T` itself goes through a typed function: `t.copy`, `t.list_of`, `hir.copy`. A `shared<T>` fits where a `ref T` is expected.
 - Returning a reference: `-> T:ref<defs>`, `-> T:mut<items>`, `-> option<ref T>:ref<defs>`. The type is `ref T`, `mut T`.
 - `match`: a branch `pattern -> one action`; a branch with a block has no arrow, the block is on the next line, one Tab deeper. Variants with one answer are joined by a comma: `A, B -> …`. On the right side of a line `match` gives a value. `match x:own` gives out the parts; its last branch can only be `_`. `match x:mut` changes the parts in place.
 - One block: `:found table.at items 0`, `if :found maybe`, `while :job jobs.pop`. The name ends with the block.
 - Loops: `for item:ref in items`, `for at, item:ref in items` (the number first), `for item:own in items:own`, `for i in 0..n` (both ends included), `while`, the endless `loop`; `next`, `break`.
-- Indexing gives an `option`: `items.3`, `items.(i)`, `map.(key)`; `x or fallback`. `slice start count`, `span from to`.
+- `items.3`, `items.(i)` and `map.(key)` are the element itself, and the program stops when there is none; `items get i` and `map get key` give an `option`: `items get i or fallback`. `slice start count`, `span from to`.
 - `map`: `set`, `del`, `has`, `get`, `get_mut`, `get_clone`; the order of insertion is kept. There is no literal; an empty one is created by the line `seen(map<str, int>)`. Lists: `add` (also with a list), `pop`, `reverse`, `sort`, `unique`, `index_of`, `set_at`, `remove_at`, `join`. The first and the last are `items.0`, `items.(items.len - 1)`.
 - Texts: `"{x}"`, `{{` and `}}`; `text.len` is characters, `text.bytes` bytes; `starts`, `ends`, `has`, `split`, `add`.
 - Closures: `fn x(int) => x + 1`, `fn s(mut Program) id(ref T) => f s:mut id`, `fn capture [x:own] …`. The type of a function is `func<A, B, Result>`.

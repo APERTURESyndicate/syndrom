@@ -1,19 +1,22 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { availableParallelism, tmpdir } from "node:os";
 import { basename, dirname, join, parse, resolve } from "node:path";
 import glue from "../../../runtime/clib/glue.py" with { type: "text" };
 import type { Family } from "../../../std/index.ts";
+import { checkProgram } from "../check/program.ts";
 import type { Host, Output } from "../llvm/module.ts";
 import { split } from "../llvm/split.ts";
-import type { ProfilePlace } from "../sema/collect.ts";
-import { hostSystem, type System } from "../system.ts";
+import type { Console, ProfilePlace } from "../sema/collect.ts";
+import { hostSystem, systems, type System } from "../system.ts";
+import { makeFile, makeRules, type QuickFile } from "../wasm/file.ts";
 import { writePython, type Library } from "./c-glue.ts";
 import { awaited } from "./child.ts";
-import { compileProfiled, compileProgram, compileTest, type Warn } from "./compile.ts";
+import { compileProfiled, compileProgram, compileTest, expectRules, expectStart, mediaOf, type Warn } from "./compile.ts";
 import { sharedStub } from "./elf-stub.ts";
 import { importLibrary } from "./import-lib.ts";
-import { writeJs, writeTypes } from "./js-glue.ts";
+import { writeJs, writePage, writeTypes } from "./js-glue.ts";
 import type { Site } from "./load.ts";
+import { widenStack } from "./macho.ts";
 import { writePackage, type PluginInfo } from "./package.ts";
 import { dylibStub } from "./tbd.ts";
 import { findGatherer, findToolchain } from "./toolchain.ts";
@@ -124,7 +127,7 @@ async function sideBySide<T>(items: T[], work: (item: T) => Promise<void>): Prom
 
 export async function link(output: Output, outExe: string, options: LinkOptions): Promise<void> {
   const system = options.system ?? hostSystem;
-  const { clang, linker } = findToolchain(system.family);
+  const { clang, linker, flavor } = findToolchain(system.family);
   const dir = options.workDir ?? (await mkdtemp(join(tmpdir(), "syndrom-")));
 
   const level = options.release ? "-O2" : "-O0";
@@ -169,24 +172,35 @@ export async function link(output: Output, outExe: string, options: LinkOptions)
       files.push(res);
     }
     const isPlugin = system.name === "wasm-plugin";
-    const linked = isPlugin ? join(dir, "plugin.wasm") : resolve(outExe);
-    await runTool(linker, linkerArgs[system.family](linked, files, output, dir));
+    const isRules = system.name === "wasm-rules";
+    // The linker writes the name of its file into a module, and the same rules have to give the same file under any name.
+    const linked = isPlugin ? join(dir, "plugin.wasm") : isRules ? join(dir, "rules.wasm") : resolve(outExe);
+    await runTool(linker, [...flavor, ...linkerArgs[system.family](linked, files, output, dir)]);
+    if (system.family === "macos" && !output.lib) await writeFile(linked, widenStack(await readFile(linked), stackSize));
     // The program only names the objects with its lines and variables, and they go away.
     if (output.debug && system.family === "macos") await runTool(findGatherer(), [linked]);
+    if (isRules) return await copyFile(linked, resolve(outExe));
     if (output.lib) return await writeBeside(outExe, output.lib, system.family);
-    if (!output.host) return;
-    if (!isPlugin) return await writeHost(outExe, output.host);
+    const { host } = output;
+    if (!host) return;
+    if (!isPlugin) return await writeHost(outExe, { host, imports: output.imports });
     const plain = { name: parse(outExe).name, version: "0.0.0", needs: [], root: ".", files: [] };
-    await writePackage(outExe, await readFile(linked), output.host, options.plugin ?? plain);
+    await writePackage(outExe, await readFile(linked), host, options.plugin ?? plain);
   } finally {
     // Another process may hold a file here; a leftover folder must not replace the result of the build.
     if (options.workDir === undefined) await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
-async function writeHost(wasm: string, host: Host): Promise<void> {
+async function writeHost(wasm: string, { host, imports }: { host: Host; imports: Output["imports"] }): Promise<void> {
   const base = wasm.replace(/\.wasm$/, "");
-  await Promise.all([writeFile(`${base}.js`, writeJs(wasm, host)), writeFile(`${base}.d.ts`, writeTypes(host))]);
+  const asked = imports.get("syndrom_page");
+  const js = writeJs(wasm, host, asked !== undefined);
+  await Promise.all([writeFile(`${base}.js`, js), writeFile(`${base}.d.ts`, writeTypes(host, asked !== undefined))]);
+  if (!asked?.has("page_open") || !host.hasMain) return;
+  const files = new Map<string, Uint8Array>();
+  for (const { name, path } of host.media ?? []) files.set(name, await readFile(path));
+  await writeFile(`${base}.html`, writePage(basename(base), js, await readFile(wasm), files));
 }
 
 async function writeBeside(out: string, lib: Library, family: Family): Promise<void> {
@@ -203,7 +217,7 @@ type LinkerArgs = (out: string, inputs: string[], output: Output, dir: string) =
 const stackSize = 67108864;
 
 const windowsArgs: LinkerArgs = (out, inputs, output, dir) => [
-  ...(output.hot?.role === "module" || output.lib ? ["/dll", "/noentry"] : ["/entry:syn_start", "/subsystem:console", `/stack:${stackSize}`]),
+  ...(output.hot?.role === "module" || output.lib ? ["/dll", "/noentry"] : ["/entry:syn_start", `/subsystem:${output.isWindowed ? "windows" : "console"}`, `/stack:${stackSize}`]),
   ...(output.hot ? ["/noimplib"] : []),
   ...(output.lib ? [`/implib:${out.replace(/\.dll$/i, "")}.lib`] : []),
   "/nodefaultlib",
@@ -241,12 +255,11 @@ const macosArgs: LinkerArgs = (out, inputs, { lib, debug }) => [
   "13.0",
   "13.0",
   "-dead_strip",
-  // The stack is that of the program.
-  ...(lib ? [] : ["-stack_size", stackSize.toString(16)]),
   ...(debug ? [] : ["--icf=all"]),
   "-adhoc_codesign",
   "-o",
-  out,
+  // The signature names the program by what comes after the last `/`: with `\` it would name every folder of this computer.
+  out.replaceAll("\\", "/"),
   ...inputs,
 ];
 
@@ -257,12 +270,26 @@ const wasmArgs: LinkerArgs = (out, inputs) => ["--no-entry", "--stack-first", "-
 const linkerArgs: Record<Family, LinkerArgs> = { windows: windowsArgs, linux: linuxArgs, macos: macosArgs, wasm: wasmArgs };
 
 // `onChecked` runs before any tool is started and may stop the build.
-export type BuildOptions = Site & Pick<LinkOptions, "release" | "plugin" | "partBytes" | "resources"> & { isDebug?: boolean; test?: string; warn?: Warn; onChecked?: () => void };
+export type BuildOptions = Site & Pick<LinkOptions, "release" | "plugin" | "partBytes" | "resources"> & { isDebug?: boolean; isNamed?: boolean; console?: Console; test?: string; warn?: Warn; onChecked?: () => void };
 
 // With `test` the program is that one test of the file.
 export async function buildExe(srcPath: string, outExe: string, options: BuildOptions): Promise<void> {
   const target = { ...options, isTraced: !options.release };
   await finish(options.test === undefined ? compileProgram(srcPath, options.warn, target) : compileTest(srcPath, options.test, target), outExe, options);
+}
+
+// A program for a page, or the rules of a game, without LLVM: there at once, and slower than `--release`.
+export async function buildQuick(srcPath: string, outExe: string, options: Omit<BuildOptions, "release">): Promise<void> {
+  const checked = checkProgram(srcPath, options);
+  if (options.warn) checked.warnings.forEach(options.warn);
+  const isRules = options.system?.files === "rules";
+  if (isRules) expectRules(checked.program);
+  else expectStart(checked, systems.wasm);
+  const made: QuickFile = isRules ? { bytes: makeRules(checked) } : makeFile(checked, checked.mainSir);
+  options.onChecked?.();
+  await mkdir(dirname(resolve(outExe)), { recursive: true });
+  await writeFile(resolve(outExe), made.bytes);
+  if (made.page) await writeHost(outExe, { ...made.page, host: { ...made.page.host, media: mediaOf(checked.program) } });
 }
 
 // The program for `synd profile`. It is optimized like a release: other numbers would say little.

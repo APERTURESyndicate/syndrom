@@ -1,10 +1,10 @@
 import type { Span } from "../diag.ts";
 import { fail } from "../parse/cursor.ts";
 import type { Fn } from "../sema/defs.ts";
-import type { Body, Hir, HirOf, Label, Local } from "../sema/hir.ts";
-import { derefType, unitType, type Type } from "../sema/types.ts";
+import { childrenOf, type Arm, type Body, type Hir, type HirOf, type Label, type Local, type Pattern } from "../sema/hir.ts";
+import { derefType, neverType, unitsOf, unitType, type Border, type Type } from "../sema/types.ts";
 import { builtinOf, fillIn, whyNotCalled } from "./builtins.ts";
-import { isBuffer, isResource, isTexture, itemOf, rejectType, scalarOf, vectorOf, wordsOf, type ShaderTypes } from "./types.ts";
+import { isBuffer, isResource, isTexture, itemOf, listAdvice, rejectType, scalarOf, vectorOf, wordsOf, type ShaderTypes } from "./types.ts";
 
 // One `fn:shader` after type checking, written as a function of HLSL or GLSL. Whatever is not known here is refused.
 
@@ -15,15 +15,14 @@ const notInShader: Partial<Record<Hir["kind"], string>> = {
   fnValue: "function values",
   closure: "lambdas and tasks",
   dyn: "dyn",
-  match: "`match` (write `if`)",
   defer: "defer",
   unpack: "tuples",
-  item: "arrays",
   trap: "`assert` or stops",
   limit: "stops, and the value may go outside the bound: mark it `:clamp`, as in `count(i32)<0..16>:clamp`",
 };
 
 function refuse(hir: Hir): never {
+  if (hir.kind === "item") fail("E6001", hir.span, listAdvice);
   fail("E6001", hir.span, `a shader has no ${notInShader[hir.kind] ?? "such an operation"}`);
 }
 
@@ -39,6 +38,8 @@ export class FnWriter {
   private readonly names = new Map<Local, string>();
   private count = 0;
   private readonly isGlsl: boolean;
+  // The end of the function, where it is not left with `return` from inside of a loop.
+  private end: Label | undefined;
   // Other shaders that this one calls.
   readonly calls = new Map<Fn, Span>();
 
@@ -64,7 +65,11 @@ export class FnWriter {
       return `${isMut ? "inout " : ""}${types.nameOf(local.type, what, local.span)} ${nameOf(local)}`;
     });
     const ret = fn.ret === unitType ? "void" : types.nameOf(fn.ret, "the result", fn.span);
+    // The compiler of HLSL goes on after a `return` out of `do { … } while (false)` that stands in a loop.
+    if (hasBlock(value)) this.end = { id: -1, type: unitType, isUsed: true };
     this.stmt(value);
+    const isOver = this.end && this.flags.get(this.end);
+    if (isOver) this.lines.unshift(`bool ${isOver} = false;`, ...(fn.ret === unitType ? [] : [`${ret} result = ${types.zero(fn.ret, ret)};`]));
     // The compiler of the card does not see that a loop always returns.
     if (fn.ret !== unitType && !this.lines.at(-1)?.startsWith("return ")) this.lines.push(`return ${types.zero(fn.ret, ret)};`);
     return [`${ret} ${types.fnName(fn)}(${list.join(", ")})`, "{", ...this.lines, "}"].join("\n");
@@ -92,6 +97,8 @@ export class FnWriter {
         if (other && other.length > 0) this.lines.push("else", "{", ...other, "}");
         return;
       }
+      case "match":
+        return this.match(hir, undefined);
       case "label":
         return this.nest(hir.body, hir.label);
       case "loop":
@@ -99,14 +106,24 @@ export class FnWriter {
       case "leave":
         return this.leave(hir);
       case "ret":
-        if (hir.value.type === unitType) this.stmt(hir.value);
-        this.lines.push(hir.value.type === unitType ? "return;" : `return ${this.value(hir.value)};`);
-        return;
+        return this.ret(hir.value);
       default: {
         const value = this.value(hir);
         if (hir.kind === "call") this.lines.push(`${value};`);
       }
     }
+  }
+
+  private ret(value: Hir): void {
+    const isEmpty = value.type === unitType;
+    if (isEmpty) this.stmt(value);
+    const text = isEmpty ? "" : this.value(value);
+    if (!this.end || this.nests.length === 0) {
+      this.lines.push(isEmpty ? "return;" : `return ${text};`);
+      return;
+    }
+    if (!isEmpty) this.lines.push(`result = ${text};`);
+    this.jump(this.end);
   }
 
   private letStmt({ local, init, span }: HirOf<"let">): void {
@@ -132,13 +149,18 @@ export class FnWriter {
     else this.lines.push("{", ...inside, "}");
     const outer = this.nests.at(-1);
     for (const gone of nest.gone) {
-      this.lines.push(`if (${this.flags.get(gone)}) break;`);
+      const way = outer ? "break" : this.fn.ret === unitType ? "return" : "return result";
+      this.lines.push(`if (${this.flags.get(gone)}) ${way};`);
       if (outer && outer.label !== gone) outer.gone.add(gone);
     }
   }
 
   private leave({ label, value }: HirOf<"leave">): void {
     if (value) refuse(value);
+    this.jump(label);
+  }
+
+  private jump(label: Label): void {
     const top = this.nests.at(-1);
     if (!top) throw new Error("shader: a jump out of nothing");
     if (top.label !== label) {
@@ -189,6 +211,16 @@ export class FnWriter {
         return this.logic(hir);
       case "if":
         return this.choice(hir);
+      case "match": {
+        if (hir.type === unitType || hir.type === neverType) return refuse(hir);
+        const name = this.fresh("chosen");
+        this.lines.push(`${this.types.nameOf(hir.type, "the value", hir.span)} ${name};`);
+        this.match(hir, name);
+        return name;
+      }
+      case "item":
+        if (hir.base.kind !== "make") return refuse(hir);
+        return `${this.table(hir.base)}(${this.value(hir.index)})`;
       case "convert":
         return this.convert(hir);
       case "limit":
@@ -206,10 +238,8 @@ export class FnWriter {
 
   private field({ base, index, span }: HirOf<"field">): string {
     const type = derefType(base.type);
-    const vector = vectorOf(type);
-    if (vector) return `${this.value(base)}.${vector.parts[index]}`;
-    this.types.nameOf(type, "the value", span);
-    return `${this.value(base)}.m${index}`;
+    if (!vectorOf(type)) this.types.nameOf(type, "the value", span);
+    return this.partOf(this.value(base), type, index);
   }
 
   private make({ type, fields, span }: HirOf<"make">): string {
@@ -241,11 +271,102 @@ export class FnWriter {
     return name;
   }
 
+  // The branches are asked one after another. `into` is the variable that gets the value.
+  private match({ subject, arms, span }: HirOf<"match">, into: string | undefined): void {
+    const type = derefType(subject.type);
+    if (type.kind === "tuple") fail("E6001", span, "a shader has no tuples: match one of the values and ask about the other one in the branch, `1 if side == 2 -> …`");
+    const place = this.keep(type, this.value(subject), span);
+    this.arms(arms, place, into);
+  }
+
+  private arms([arm, ...rest]: Arm[], place: string, into: string | undefined): void {
+    if (!arm) return;
+    const { pattern, guard, body } = arm;
+    const run = (): void => {
+      if (into === undefined || body.type === neverType) this.stmt(body);
+      else this.lines.push(`${into} = ${this.value(body)};`);
+    };
+    // Every value has its branch, so the last one has nothing to ask.
+    const test = rest.length > 0 ? this.testOf(pattern, place) : undefined;
+    if (guard) {
+      this.bind(pattern, place);
+      const second = this.guard(test, guard);
+      this.lines.push(`if (${second})`, "{", ...this.inner(run), "}");
+    } else if (test) {
+      this.lines.push(`if (${test})`, "{", ...this.inner(() => (this.bind(pattern, place), run())), "}");
+    } else {
+      this.bind(pattern, place);
+      return run();
+    }
+    const other = this.inner(() => this.arms(rest, place, into));
+    if (other.length > 0) this.lines.push("else", "{", ...other, "}");
+  }
+
+  // The condition of a branch is asked only when its pattern fits.
+  private guard(test: string | undefined, guard: Hir): string {
+    if (!test) return this.value(guard);
+    let second = "";
+    const lines = this.inner(() => (second = this.value(guard)));
+    if (lines.length === 0) return `${test} && ${second}`;
+    const name = this.fresh("is");
+    this.lines.push(`bool ${name} = ${test};`, `if (${name})`, "{", ...lines, `${name} = ${second};`, "}");
+    return name;
+  }
+
+  // What has to hold for the pattern to fit; nothing when any value does.
+  private testOf(pattern: Pattern, place: string): string | undefined {
+    const { type, span } = pattern;
+    const number = (value: bigint): string => intText({ kind: "int", value, type, span });
+    switch (pattern.kind) {
+      case "value":
+        if (typeof pattern.value === "bigint") return `(${place} == ${number(pattern.value)})`;
+        return pattern.value === true ? place : `(!${place})`;
+      case "range":
+        return `(${place} >= ${number(pattern.min)} && ${place} <= ${number(pattern.max)})`;
+      case "variant": {
+        const tests = pattern.fields.flatMap((field, at) => this.testOf(field, this.partOf(place, type, at)) ?? []);
+        return tests.length > 0 ? `(${tests.join(" && ")})` : undefined;
+      }
+      case "either": {
+        const tests = pattern.patterns.map((one) => this.testOf(one, place));
+        return tests.includes(undefined) ? undefined : `(${tests.join(" || ")})`;
+      }
+      default:
+        return undefined;
+    }
+  }
+
+  private bind(pattern: Pattern, place: string): void {
+    if (pattern.kind === "variant") pattern.fields.forEach((field, at) => this.bind(field, this.partOf(place, pattern.type, at)));
+    if (pattern.kind !== "bind") return;
+    const { local, span } = pattern;
+    if (local.type.kind === "ref" && local.type.isMut) fail("E6001", span, `\`${local.name}\`: a shader has no references, change the value itself`);
+    this.lines.push(`${this.types.nameOf(local.type, `\`${local.name}\``, span)} ${this.nameOf(local)} = ${place};`);
+  }
+
+  private partOf(place: string, type: Type, index: number): string {
+    return `${place}.${vectorOf(type)?.parts[index] ?? `m${index}`}`;
+  }
+
+  // The function that gives an item of a constant list by its number.
+  private table({ fields, span }: HirOf<"make">): string {
+    const type = fields[0]?.type ?? unitType;
+    const name = this.types.nameOf(type, "an item of the list", span);
+    return this.types.tableName(type, name, fields.map((field) => this.literal(field)), span);
+  }
+
+  // A value of a constant, as the card reads it outside of functions.
+  private literal(hir: Hir): string {
+    if (hir.kind !== "make") return this.value(hir);
+    const parts = hir.fields.map((field) => this.literal(field)).join(", ");
+    return vectorOf(hir.type) || this.isGlsl ? `${this.types.nameOf(hir.type, "the value", hir.span)}(${parts})` : `{ ${parts} }`;
+  }
+
   private limit(hir: HirOf<"limit">): string {
     const { min, max, mode, values } = hir.limit;
     if (mode !== "clamp" || values) return refuse(hir);
     const { type, span } = hir;
-    const bound = (value: bigint | number): string => (type.kind === "int" ? intText({ kind: "int", value: BigInt(value), type, span }) : floatText(Number(value)));
+    const bound = (value: Border): string => (type.kind === "int" ? intText({ kind: "int", value: unitsOf(value), type, span }) : floatText(Number(value)));
     const low = min === undefined ? this.value(hir.arg) : `max(${this.value(hir.arg)}, ${bound(min)})`;
     return max === undefined ? low : `min(${low}, ${bound(max)})`;
   }
@@ -336,6 +457,11 @@ export class FnWriter {
     this.names.set(local, name);
     return name;
   }
+}
+
+// Whether there is a block that is left before its end, as by `next`.
+function hasBlock(hir: Hir): boolean {
+  return (hir.kind === "label" && hir.body.kind !== "loop") || childrenOf(hir).some(hasBlock);
 }
 
 const isUnsigned = (type: Type): boolean => type.kind === "int" && !type.isSigned;

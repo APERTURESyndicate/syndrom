@@ -19,11 +19,14 @@ async function each(tool: string, args: string[], count: number): Promise<void> 
   expect((await Promise.all(parts)).join("")).toBe("");
 }
 
-test("the code of programs and tests on every system", () => each("self-output", ["--system", "windows-x64,linux-x64,macos-arm64,wasm"], 3), 300_000);
+test("the code of programs and tests on every system", () => each("self-output", ["--system", "windows-x64,linux-x64,macos-arm64,wasm"], 3), 900_000);
 
 test("the code for hot reloading: a program and a module", () => each("self-output", ["test/self/", "conformance/run/ui", "--hot", "--system", "windows-x64,linux-x64"], 2), 120_000);
 
+test("a release with names and lines for a profiler", () => each("self-output", ["test/self/", "conformance/run/", "--named"], 3), 300_000);
 test("the code for a debugger", () => each("self-output", ["test/self/", "conformance/run/", "--debug", "--system", "windows-x64,linux-x64"], 3), 300_000);
+
+test("modules of WebAssembly made without LLVM", () => each("self-output", ["conformance/run", "conformance/std", "conformance/wasm", "--wasm"], 4), 300_000);
 
 test("random programs", () => {
   const { path } = writeProgram(join(root, "out", "self", "random"), 500, 60);

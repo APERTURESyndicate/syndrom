@@ -33,6 +33,7 @@ describe("rules", () => {
     ["`if` and `else` are not spread apart", "!script\nif true\n\tpass\nelse\n\tpass\n", "!script\nif true\n\tpass\nelse\n\tpass\n"],
     ["indentation inside parentheses", "main\n\tx [\n1,\n\t\t\t\t2\n\t\t\t]\n", "main\n\tx [\n\t\t1,\n\t\t2\n\t]\n"],
     ["parentheses opened on one line give one level", "main\n\tx ([\n1\n])\n", "main\n\tx ([\n\t\t1\n\t])\n"],
+    ["an arrow of a branch goes away above a block", "main\n\tmatch x\n\t\t1, 2 -> // why\n\n\t\t\t# b\n\t\t\tpass\n\t\t_ -> pass\n", "main\n\tmatch x\n\t\t1, 2 // why\n\t\t\t# b\n\t\t\tpass\n\t\t_ -> pass\n"],
     ["a pipeline stays on its own lines", "main\n\tx items\n\t\t|   take 2\n", "main\n\tx items\n\t\t| take 2\n"],
   ])("%s", (_, source, expected) => {
     expect(fmt(source)).toBe(expected);
@@ -54,7 +55,7 @@ describe("markers", () => {
     ["declarations", "main\n\tx:strict:var 1\n\ty(int)<0..9>:clamp:const 2\n", "main\n\tx:var:strict 1\n\ty(int)<0..9>:const:clamp 2\n"],
     ["temporary variables", "main\n\tif true\n\t\t:x:strict:var 1\n\t\t:y(int)<0..9>:clamp:const 2\n", "main\n\tif true\n\t\t:x:var:strict 1\n\t\t:y(int)<0..9>:const:clamp 2\n"],
     ["functions", "fn:safe:pub a\n\tpass\n", "fn:pub:safe a\n\tpass\n"],
-    ["structs and fields", "struct:debug:pub S\n\thp(int):secret:pub\n", "struct:pub:debug S\n\thp(int):pub:secret\n"],
+    ["structs and fields", "struct:debug:pub S\n\thp(int):secret:private\n", "struct:pub:debug S\n\thp(int):private:secret\n"],
   ])("%s are sorted", (_, source, expected) => {
     expect(fmt(source)).toBe(expected);
     expectStable(source);
@@ -160,6 +161,20 @@ describe("synd fmt", () => {
       expect(read("bad.synd")).toBe("main\n\tpass\n");
       expect(read("out/skip.synd")).toBe("main  \n\tpass\n");
       expect(synd("--check", "bad.synd", "good.synd")).toEqual({ exit: 0, stdout: "", stderr: "" });
+    },
+    caseTimeoutMs,
+  );
+
+  test(
+    "a branch with an arrow above its block runs the same before and after",
+    () => {
+      const branch = (arrow: string): string => `main\n\tmatch (some 4)\n\t\tsome x if x > 3${arrow}\n\t\t\ty x * 2\n\t\t\tprint y\n\t\tsome _${arrow}\n\t\t\tprint 1\n\t\tnone -> pass\n`;
+      put("arrow.synd", branch(" ->"));
+      const run = (): string => Bun.spawnSync([...command, "run", "arrow.synd"], { cwd: dir }).stdout.toString("utf8");
+      expect(run()).toBe("8\n");
+      expect(synd("arrow.synd").stdout).toBe("arrow.synd\n");
+      expect(read("arrow.synd")).toBe(branch(""));
+      expect(run()).toBe("8\n");
     },
     caseTimeoutMs,
   );

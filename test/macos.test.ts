@@ -58,7 +58,7 @@ test(
     for (const program of built.programs) {
       const { imports, sections, ...about } = readMachO(readFileSync(join(out, program)));
       const libraries = about.libraries.filter((library) => ![libSystem, sqlite].includes(library));
-      const usual = { cpu: 0x100000c, kind: 2, leastSystem: "13.0", loader: "/usr/lib/dyld", startsAtMain: true, isSigned: true };
+      const usual = { cpu: 0x100000c, kind: 2, leastSystem: "13.0", loader: "/usr/lib/dyld", startsAtMain: true, stack: 67108864, isSigned: true };
       if (!Bun.deepEquals({ ...about, libraries }, { ...usual, libraries: [] })) wrong.push(`${program}: ${JSON.stringify(about)}`);
       const lost = imports.filter(({ name, library }) => (library === sqlite ? !name.startsWith("_sqlite3_") : library !== libSystem || !known(name)));
       if (lost.length > 0) wrong.push(`${program}: ${lost.map(({ name }) => name).join(" ")}`);

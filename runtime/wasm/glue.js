@@ -24,10 +24,12 @@ export class ProgramExit extends Error {
  * options.files    what the program sees as files, an object with texts or bytes; what it writes gets there as bytes
  * options.imports  functions for `extern "c" "name"`: { name: { function } }
  * options.bigint   true: numbers of 64 bits come as bigint, not as number
+ * options.place    the element that the window of the program appears in; without it, it takes the whole page
  */
 export async function load(options = {}) {
+  if (program.isPage && WebAssembly.Suspending === undefined) throw new Error("this browser is too old for the program: it needs Chrome or Edge 137, Firefox 153, Safari 27, or a newer one");
   const host = new Host(options);
-  const { module, instance } = await start(options.wasm, { ...options.imports, syndrom: host.imports() });
+  const { module, instance } = await start(options.wasm, { ...options.imports, syndrom: host.imports(), ...(host.page && { syndrom_page: host.page.imports() }) });
   host.attach(instance.exports);
   void module;
   return host.functions();
@@ -148,11 +150,13 @@ class Host {
   constructor(options) {
     this.options = options;
     this.isOver = false;
+    this.last = 0;
     this.kept = new Uint8Array();
     this.stdin = typeof options.stdin === "string" ? encoder.encode(options.stdin) : options.stdin;
     this.trap = "";
     this.streams = [new Stream(options.stdout, "stdout"), new Stream(options.stderr, "stderr")];
-    this.files = new Files(options.files);
+    this.files = new Files(options.files ?? (program.isPage ? {} : undefined));
+    if (program.isPage) this.page = new Page(this, options);
   }
 
   attach(exports) {
@@ -183,9 +187,12 @@ class Host {
       },
       refuse: (at, size) => void (this.refused ??= this.text(at, size)),
       entropy: (at, size) => void crypto.getRandomValues(this.bytes(at, size)),
-      now: () => performance.now(),
+      // Some browsers let the clock go only once in a millisecond, and nobody should get a frame that took no time. The
+      // program counts whole nanoseconds, and of one alone the rounding sometimes leaves none.
+      now: () => (this.last = Math.max(performance.now(), this.last + 0.000002)),
       clock: () => performance.timeOrigin + performance.now(),
-      sleep,
+      // A program with a window lets the page live while it sleeps.
+      sleep: program.isPage ? new WebAssembly.Suspending((ms) => this.page.sleep(ms)) : sleep,
       read: (at, size) => this.read(at, size),
       ask: (what, at, size) => this.ask(what, this.text(at, size)),
       answer: (at) => void this.bytes(at, this.kept.length).set(this.kept),
@@ -229,7 +236,7 @@ class Host {
   ask(what, name) {
     const { args = [], env = globalThis.process?.env ?? {} } = this.options;
     const locale = () => globalThis.navigator?.language ?? Intl.DateTimeFormat().resolvedOptions().locale;
-    const answers = [() => args.map((arg) => `${arg}\0`).join(""), () => (Object.hasOwn(env, name) ? env[name] : undefined), locale, () => this.files.why];
+    const answers = [() => args.map((arg) => `${arg}\0`).join(""), () => (Object.hasOwn(env, name) ? env[name] : undefined), locale, () => this.files.why, () => this.page?.why, () => this.page?.clip];
     const answer = answers[what]?.();
     if (answer === undefined) return -1;
     this.kept = encoder.encode(answer);
@@ -246,30 +253,61 @@ class Host {
   }
 
   guard(call) {
-    if (this.isOver) throw new ProgramExit("the program has already ended", 101);
-    const stack = this.exports.__stack_pointer;
-    const top = stack.value;
+    const top = this.stackTop();
     try {
       return call();
     } catch (error) {
-      // What flies through the functions of the program leaves their places on its stack taken.
-      stack.value = top;
-      const isTrap = error instanceof WebAssembly.RuntimeError;
-      // An error of any kind may come from a function of the page, so the kind alone says nothing.
-      const isStack = isTrap ? error.message.includes("bounds") : /call stack|too much recursion/.test(error?.message);
-      if (!isStack && !isTrap) throw error;
-      this.isOver = true;
-      const message = `trap: ${isStack ? "stack overflow" : error.message}`;
-      this.streams[1].write(encoder.encode(`${message}\n`));
-      throw new ProgramExit(message, 101);
+      throw this.endOf(error, top);
     } finally {
       for (const stream of this.streams) stream.flush();
     }
   }
 
+  // A program with a window runs until it is closed, and the page lives on: the program sleeps between its pictures.
+  async play() {
+    const top = this.stackTop();
+    const broken = new Promise((_, reject) => void (this.break = reject));
+    try {
+      return await Promise.race([WebAssembly.promising(this.exports.$main)(), broken]);
+    } catch (error) {
+      throw this.endOf(error, top);
+    } finally {
+      this.page.end();
+      for (const stream of this.streams) stream.flush();
+    }
+  }
+
+  // The page asks for the next part of the sound while the program sleeps.
+  sound(frames) {
+    try {
+      return this.exports.$sound(frames);
+    } catch (error) {
+      this.break(error);
+      return 0;
+    }
+  }
+
+  stackTop() {
+    if (this.isOver) throw new ProgramExit("the program has already ended", 101);
+    return this.exports.__stack_pointer.value;
+  }
+
+  endOf(error, top) {
+    // What flies through the functions of the program leaves their places on its stack taken.
+    this.exports.__stack_pointer.value = top;
+    const isTrap = error instanceof WebAssembly.RuntimeError;
+    // An error of any kind may come from a function of the page, so the kind alone says nothing.
+    const isStack = isTrap ? error.message.includes("bounds") : /call stack|too much recursion/.test(error?.message);
+    if (!isStack && !isTrap) return error;
+    this.isOver = true;
+    const message = `trap: ${isStack ? "stack overflow" : error.message}`;
+    this.streams[1].write(encoder.encode(`${message}\n`));
+    return new ProgramExit(message, 101);
+  }
+
   functions() {
     const made = Object.fromEntries(program.functions.map((one) => [one.name, this.wrap(one)]));
-    if (program.hasMain) made.main = () => this.run(() => this.exports.$main());
+    if (program.hasMain) made.main = program.isPage ? () => this.play() : () => this.run(() => this.exports.$main());
     return made;
   }
 

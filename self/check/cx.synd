@@ -16,26 +16,26 @@ use sema/secret
 use sema/sizes
 use sema/solve
 use sema/types as t
-use check/bounds
 use check/limits
+use shader/types as card
 
 fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
-	ret diag.wrong code span message:own
+	ret diag.wrong code span message
 
 // A name in a scope whose declaration has a mistake.
 BROKEN:const:pub -1
 
 // What a new variable may have besides its name and type.
 struct:pub More
-	limit(option<shared<t.Limit>>):pub
-	isFixed(bool):pub
-	isHidden(bool):pub
-	isSecret(bool):pub
-	known(option<shared<hir.Hir>>):pub
-	range(option<t.Bounds>):pub
+	limit(option<shared<t.Limit>>)
+	isFixed(bool)
+	isHidden(bool)
+	isSecret(bool)
+	known(option<shared<hir.Hir>>)
+	range(option<t.Bounds>)
 	// Allows the name of an outer block.
-	isShadow(bool):pub
-	isTemp(bool):pub
+	isShadow(bool)
+	isTemp(bool)
 
 fn:pub plain -> More
 	ret More none false false false none none false false
@@ -52,7 +52,7 @@ fn:pub has s(p.Program):mut type(t.Type) lang(str) -> bool
 	ret solve.has_lang s.facts:mut s.defs type lang
 
 fn:pub lang_type s(p.Program) lang(str) args(list<t.Type>):own -> t.Type
-	ret d.lang_type s.defs lang args:own
+	ret d.lang_type s.defs lang args
 
 fn:pub str_type s(p.Program) -> t.Type
 	ret d.lang_type s.defs "str" []
@@ -93,9 +93,32 @@ fn:pub fn_marked s(p.Program) marker(str) -> bool
 fn:pub is_build_time s(p.Program) -> bool
 	ret s.cx.buildDepth > 0 or (fn_marked s "comptime")
 
+// What a number with a point is when nothing says what it should be.
+fn:pub fraction s(p.Program) -> t.Type
+	if s.defs.isRules and !(module_of s).isStd
+		ret lang_type s "fx" []
+	ret t.float_type
+
 // Whether the code that is being checked is for the card.
 fn:pub is_shader s(p.Program) -> bool
 	ret fn_marked s "shader"
+
+// A constant list in a shader: its items go to the card with its text.
+fn:pub is_spelled s(p.Program) place(hir.Hir) -> bool
+	match place.kind
+		hir.HirKind.Make _ _ -> ret (is_shader s) and (is_row place.type)
+		_ -> ret false
+
+fn is_row type(t.Type) -> bool
+	match type
+		t.Type.Array _ _ -> ret true
+		_ -> ret t.is_adt type t.Lang.List
+
+// Only what is written by a person: the library goes over its own lists before a shader is made of it.
+fn:pub reject_list s(p.Program) place(hir.Hir) span(diag.Span) -> result<unit, diag.Wrong>
+	if (is_shader s) and !(module_of s).isStd and (is_row place.type)
+		ret err (wrong "E6001" span (card.LIST_ADVICE clone))
+	ret ok
 
 // Mathematics that only shaders have.
 fn:pub shader_name s(p.Program) name(str) -> option<int>
@@ -103,7 +126,7 @@ fn:pub shader_name s(p.Program) name(str) -> option<int>
 		ret none
 	for module:ref in s.defs.modules
 		if module.isStd and module.path == "std/_shader"
-			ret module.scope.(name)
+			ret module.scope get name
 	ret none
 
 // What a name means in the file that is being checked.
@@ -136,46 +159,47 @@ fn:pub type_args s(p.Program):mut args(list<ast.TypeArg>) -> result<list<t.Type>
 fn:pub step_aside s(p.Program):mut module(int) name(str) -> p.Cx
 	owner p.plain_owner name
 	owner.isValue = true
-	ret mem.replace s.cx:mut (p.new_cx (p.no_scope module) owner:own none)
+	ret mem.replace s.cx:mut (p.new_cx (p.no_scope module) owner none)
 
 // Scopes, labels and frames.
 
 fn:pub open_scope s(p.Program):mut
 	known(map<str, int>)
-	s.cx.scopes add (p.Scope known:own)
-	s.cx.marks add (bounds.open s)
+	s.cx.scopes add (p.Scope known)
 
 fn:pub close_scope s(p.Program):mut
 	drop (s.cx.scopes pop)
-	if :mark s.cx.marks pop
-		bounds.close s:mut mark
+	size s.cx.calledLines.len
+	while size > 0 and (table.at s.cx.calledLines (size - 1)).depth > s.cx.scopes.len
+		size -= 1
+	s.cx.calledLines truncate size
 
 fn:pub new_label s(p.Program):mut type(t.Type):own -> int
-	s.cx.labels add (p.Label type:own false)
+	s.cx.labels add (p.Label type false)
 	ret s.cx.labels.len - 1
 
 // What a body of its own puts aside: `break` and `recover` of the outside do not reach into it.
 struct:pub Outside
-	owner(p.Owner)
-	loops(list<p.Loop>)
-	handler(option<p.Handler>)
-	undos(list<int>)
-	element(option<int>)
-	frame(int)
-	deferDepth(int)
+	owner(p.Owner):private
+	loops(list<p.Loop>):private
+	handler(option<p.Handler>):private
+	undos(list<int>):private
+	element(option<int>):private
+	frame(int):private
+	deferDepth(int):private
 
 fn:pub enter_frame s(p.Program):mut owner(p.Owner):own asked(list<p.Asked>):own handles(option<list<p.Handle>>):own -> Outside
 	outer s.cx.frame
-	s.cx.frames add (p.Frame (some outer) [] asked:own handles:own)
+	s.cx.frames add (p.Frame (some outer) [] asked handles)
 	loops mem.take s.cx.loops:mut
 	handler mem.take s.cx.handler:mut
 	undos mem.take s.cx.undos:mut
-	was mem.replace s.cx.owner:mut owner:own
-	aside Outside was:own loops:own handler:own undos:own s.cx.element outer s.cx.deferDepth
+	was mem.replace s.cx.owner:mut owner
+	aside Outside was loops handler undos s.cx.element outer s.cx.deferDepth
 	s.cx.frame = s.cx.frames.len - 1
 	s.cx.deferDepth = 0
 	open_scope s:mut
-	ret aside:own
+	ret aside
 
 // Gives back the number of the frame that is left.
 fn:pub leave_frame s(p.Program):mut aside(Outside):own -> int
@@ -183,10 +207,10 @@ fn:pub leave_frame s(p.Program):mut aside(Outside):own -> int
 	inner s.cx.frame
 	match aside:own
 		Outside owner loops handler undos element frame deferDepth
-			s.cx.owner = owner:own
-			s.cx.loops = loops:own
-			s.cx.handler = handler:own
-			s.cx.undos = undos:own
+			s.cx.owner = owner
+			s.cx.loops = loops
+			s.cx.handler = handler
+			s.cx.undos = undos
 			s.cx.element = element
 			s.cx.frame = frame
 			s.cx.deferDepth = deferDepth
@@ -200,32 +224,37 @@ fn:pub local_at s(p.Program) id(int) -> hir.Local:ref<s>
 fn:pub local_type s(p.Program) id(int) -> t.Type
 	ret (table.at s.cx.locals id).type clone
 
+// A loop goes over what the variable looks at.
+fn:pub mark_walk s(p.Program):mut id(int)
+	local table.edit s.cx.locals:mut id
+	local.isWalk = true
+
 fn add_local s(p.Program):mut name(str) type(t.Type):own span(diag.Span) more(More):own frame(int) -> int
 	match more:own
 		More limit isFixed isHidden isSecret known range _ isTemp
-			s.cx.locals add (hir.Local (name clone) type:own limit:own isFixed span isHidden false false frame isSecret known:own range isTemp)
+			s.cx.locals add (hir.Local (name clone) type limit isFixed span isHidden false false frame isSecret known range isTemp)
 	ret s.cx.locals.len - 1
 
 fn:pub new_local s(p.Program):mut name(str) type(t.Type):own span(diag.Span) more(More):own -> int
 	frame s.cx.frame
-	ret add_local s:mut name type:own span more:own frame
+	ret add_local s:mut name type span more frame
 
 fn:pub hidden s(p.Program):mut name(str) type(t.Type):own span(diag.Span) -> int
-	ret new_local s:mut name type:own span (hiding)
+	ret new_local s:mut name type span (hiding)
 
 fn:pub hidden_in s(p.Program):mut name(str) type(t.Type):own span(diag.Span) frame(int) -> int
-	ret add_local s:mut name type:own span (hiding) frame
+	ret add_local s:mut name type span (hiding) frame
 
 // A variable for a value that nobody has named: what is secret stays one in it.
 fn:pub keeper s(p.Program):mut name(str) value(hir.Hir) span(diag.Span) -> int
 	more hiding
 	more.isSecret = secret.is_secret s value
-	ret new_local s:mut name (value.type clone):own span more:own
+	ret new_local s:mut name (value.type clone):own span more
 
 // `isShadow` allows the name of an outer block, never one of the same block.
 fn:pub declare s(p.Program):mut name(ast.Ident) type(t.Type):own more(More):own -> result<int, diag.Wrong>
 	isShadow more.isShadow
-	id new_local s:mut name.name type:own name.span more:own
+	id new_local s:mut name.name type name.span more
 	if s.notes.isOn
 		note_local s:mut id name.span
 	if name.name == "_"
@@ -248,7 +277,8 @@ fn:pub declare s(p.Program):mut name(ast.Ident) type(t.Type):own more(More):own 
 	match (find s:mut name.name)
 		some id_
 			def d.def_at s.defs id_
-			if !(d.is_implied def) and def.span.file == (module_of s).file and !(is_const def) and !isShadow
+			// A function gives its name away: inside of the block it is the variable.
+			if !(d.is_implied def) and def.span.file == (module_of s).file and !(is_const def) and !(is_fn s id_) and !isShadow
 				what names.describe_def def name.name
 				line def.span.line
 				put_name s:mut name.name BROKEN
@@ -263,12 +293,16 @@ fn is_const def(d.Def) -> bool
 		_ -> ret false
 
 fn own_name s(p.Program) name(str) -> option<int>
-	ret (table.at s.cx.scopes (s.cx.scopes.len - 1)).names.(name)
+	ret (table.at s.cx.scopes (s.cx.scopes.len - 1)).names get name
 
 fn:pub put_name s(p.Program):mut name(str) id(int)
 	top s.cx.scopes.len - 1
 	one table.edit s.cx.scopes:mut top
 	one.names set (name clone) id
+
+fn:pub forget_name s(p.Program):mut name(str)
+	one table.edit s.cx.scopes:mut (s.cx.scopes.len - 1)
+	drop (one.names remove name)
 
 // A declaration with a mistake still counts, so that its uses are not reported again.
 fn:pub declare_broken s(p.Program):mut name(ast.Ident)
@@ -278,7 +312,7 @@ fn:pub declare_broken s(p.Program):mut name(ast.Ident)
 fn:pub lookup s(p.Program) name(str) -> option<int>
 	at s.cx.scopes.len - 1
 	while at >= 0
-		found (table.at s.cx.scopes at).names.(name)
+		found (table.at s.cx.scopes at).names get name
 		if found.is_some
 			ret found
 		at -= 1
@@ -310,13 +344,13 @@ fn:pub note_scope s(p.Program):mut span(diag.Span)
 			type t.Type.Error
 			if id != BROKEN
 				type = (table.at s.cx.locals id).type clone
-			seen add (notes.Seen (name clone) type:own)
-	s.notes.seen = seen:own
+			seen add (notes.Seen (name clone) type)
+	s.notes.seen = seen
 
 fn:pub note_def s(p.Program):mut def(int) span(diag.Span)
 	if s.notes.isOn
-		match (names.note_of (d.def_at s.defs def))
-			some what -> notes.add s.notes:mut span what:own
+		match (names.note_of s.defs def)
+			some what -> notes.add s.notes:mut span what
 			none -> pass
 
 // The same for a field of a structure; the place is `value.field`.
@@ -328,6 +362,33 @@ fn:pub note_field s(p.Program):mut place(hir.Hir) span(diag.Span)
 					some adt -> notes.add_typed s.notes:mut span (notes.What.Field adt variant index) place.type
 					none -> pass
 			_ -> pass
+
+// `count += 1` and `print count` mean a variable. `isSure`: no function can be meant here.
+fn:pub asks_variable s(p.Program):mut name(str) isSure(bool)
+	at s.cx.calledLines.len - 1
+	while at >= 0
+		line(ref p.CalledLine) table.at s.cx.calledLines at
+		if line.name == name
+			span line.span
+			if !line.isSettled and (isSure or line.isWrong)
+				p.means_variable s:mut span
+			ret
+		at -= 1
+
+// Why a function cannot be called here: a variable has its name.
+fn:pub hidden_fn s(p.Program):mut name(str) -> str
+	id (lookup_local s name) or -1
+	if id < 0
+		ret ""
+	line (local_at s id).span.line
+	def (find s:mut name) or -1
+	if def < 0 or !(is_fn s def)
+		ret ""
+	span (d.def_at s.defs def).span
+	from "of the library"
+	if span.file == (module_of s).file
+		from = "from line {span.line}"
+	ret "`{name}` is the variable from line {line} here, and it hides the function {from}: to call the function, give the variable another name"
 
 // Reads the name as a variable; one of an outer function is captured on the way.
 fn:pub use_name s(p.Program):mut name(str) span(diag.Span) -> result<option<hir.Hir>, diag.Wrong>
@@ -425,12 +486,12 @@ fn captured s(p.Program):mut frame(int) parent(int) id(int) outer(int) span(diag
 		// The place itself, or the one that a reference in it leads to.
 		if (t.is_ref type)
 			to t.target type or t.Type.Error
-			place = hir.make (hir.HirKind.Deref (shared place:own)) to:own span
+			place = hir.make (hir.HirKind.Deref (shared place)) to span
 		expect_mutable:pass s:mut place from
 	// A number given with `:own` is copied, and the one outside stays.
 	if mode == hir.CaptureMode.Own and (is_copy s:mut inner.type)
 		mode = hir.CaptureMode.Copy
-	s.cx.locals add inner:own
+	s.cx.locals add inner
 	made s.cx.locals.len - 1
 	if isLooked
 		s.cx.looked add made
@@ -444,7 +505,7 @@ fn:pub add_capture s(p.Program):mut frame(int) capture(hir.Capture)
 fn:pub add_handle s(p.Program):mut frame(int) handle(p.Handle):own
 	one table.edit s.cx.frames:mut frame
 	match one.handles:mut
-		some handles -> handles add handle:own
+		some handles -> handles add handle
 		none -> pass
 
 // A task owns a handle to a channel that is a copy of the one outside.
@@ -455,12 +516,12 @@ fn handle_for s(p.Program):mut frame(int) parent(int) source(int) span(diag.Span
 	local add_local s:mut name (type clone) span (hiding) parent
 	more hiding
 	more.isSecret = isSecret
-	inner add_local s:mut name (type clone) span more:own frame
+	inner add_local s:mut name (type clone) span more frame
 	place local_node s source span
-	given [(look s:mut place:own)]
+	given [(look s:mut place)]
 	clone_ d.lang_method s.defs "clone" "clone"
-	value hir.make (hir.HirKind.Call clone_ [(type clone)] given:own) type:own span
-	add_handle s:mut frame (p.Handle source local inner (shared value:own) none)
+	value hir.make (hir.HirKind.Call clone_ [(type clone)] given) type span
+	add_handle s:mut frame (p.Handle source local inner (shared value) none)
 	add_capture s:mut frame (hir.Capture local inner hir.CaptureMode.Own span)
 	ret ok inner
 
@@ -473,13 +534,13 @@ fn move_for s(p.Program):mut frame(int) parent(int) source(int) span(diag.Span) 
 	type lang_type s "option" [(real_.type clone)]
 	local add_local s:mut name (type clone) span (hiding) parent
 	inner add_local s:mut name (type clone) span (hiding) frame
-	real_.isHidden = true
+	// It keeps its name: what happens to it inside the task is told about the variable of the source.
 	real_.frame = frame
-	s.cx.locals add real_:own
+	s.cx.locals add real_
 	real s.cx.locals.len - 1
 	held take:pass s:mut (local_node s source span)
-	value hir.make (hir.HirKind.Make 0 [held:own]) type:own span
-	add_handle s:mut frame (p.Handle source local inner (shared value:own) (some real))
+	value hir.make (hir.HirKind.Make 0 [held]) type span
+	add_handle s:mut frame (p.Handle source local inner (shared value) (some real))
 	add_capture s:mut frame (hir.Capture local inner hir.CaptureMode.Own span)
 	ret ok real
 
@@ -515,10 +576,10 @@ fn:pub fail_unknown s(p.Program):mut name(str) span(diag.Span) message(str):own 
 	if s.cx.unknown has name
 		ret diag.quiet span
 	s.cx.unknown add (name clone)
-	ret wrong "E2001" span message:own
+	ret wrong "E2001" span message
 
 fn is_in_main s(p.Program) name(str) -> bool
-	match s.trees.(s.cx.types.module)
+	match s.trees get s.cx.types.module
 		some tree
 			for stmt:ref in tree.start
 				if (declares stmt name)
@@ -614,16 +675,16 @@ fn:pub is_temp it(hir.Hir) -> bool
 fn:pub temp value(hir.Hir):own -> hir.Hir
 	type value.type clone
 	span value.span
-	ret hir.make (hir.HirKind.Temp (shared value:own)) type:own span
+	ret hir.make (hir.HirKind.Temp (shared value)) type span
 
 fn:pub in_place it(hir.Hir):own -> hir.Hir
 	if (is_place it)
-		ret it:own
-	ret temp it:own
+		ret it
+	ret temp it
 
 fn:pub deref_of base(hir.Hir):own to(t.Type):own -> hir.Hir
 	span base.span
-	ret hir.make (hir.HirKind.Deref (shared base:own)) to:own span
+	ret hir.make (hir.HirKind.Deref (shared base)) to span
 
 // A choice of two values that is only looked at so far.
 fn:pub is_choice it(hir.Hir) -> bool
@@ -636,38 +697,43 @@ fn:pub is_choice it(hir.Hir) -> bool
 
 // Follows references down to the value itself.
 fn:pub strip it(hir.Hir):own -> hir.Hir
-	place it:own
+	place it
 	while (t.is_ref place.type)
 		to t.target place.type or t.Type.Error
-		place = deref_of place:own to:own
-	ret place:own
+		place = deref_of place to
+	ret place
 
 // The place that a function may change: of a `box` and of what a mutex guards, the value inside if that is what it takes.
 fn:pub room_in s(p.Program):mut it(hir.Hir) want(t.Type) -> hir.Hir
 	whole strip (hir.copy it)
 	place hir.copy whole
 	while place.type != want and ((t.is_adt place.type t.Lang.Box) or (t.is_adt place.type t.Lang.Locked))
-		place = unbox s:mut place:own
+		place = unbox s:mut place
 	if place.type == want
-		ret place:own
-	ret whole:own
+		ret place
+	ret whole
 
 // What an operator works with: the value in a `box` or a `shared`, the number behind an atomic, what a mutex guards.
 fn:pub bare s(p.Program):mut it(hir.Hir):own -> hir.Hir
-	place strip it:own
+	place strip it
 	while t.is_boxed place.type
-		place = unbox s:mut place:own
-	ret place:own
+		place = unbox s:mut place
+	ret place
 
-// The value inside a `box` or a `shared`.
+// The value inside a `box` or a `shared`, and the list that a `view` stands for.
 fn:pub unbox s(p.Program):mut place(hir.Hir):own -> hir.Hir
-	inner t.arg_at place.type 0
+	inner d.inside_of s.defs place.type
 	span place.span
+	if (t.is_adt place.type t.Lang.View)
+		read d.lang_fn s.defs "_view_items"
+		item t.arg_at place.type 0
+		given [(look s:mut place)]
+		ret strip (temp (hir.make (hir.HirKind.Call read [item] given) (t.ref_of inner false) span))
 	if (t.is_adt place.type t.Lang.Atomic)
 		read d.lang_fn s.defs "_atomic_read"
-		given [(look s:mut place:own)]
-		ret hir.make (hir.HirKind.Call read [(inner clone)] given:own) inner:own span
-	ret strip (deref_of (in_place place:own) inner:own)
+		given [(look s:mut place)]
+		ret hir.make (hir.HirKind.Call read [(inner clone)] given) inner span
+	ret strip (deref_of (in_place place) inner)
 
 // Why a variable that a lambda or a task has taken from the outside is only read there.
 fn why_captured s(p.Program) id(int) -> option<str>
@@ -712,6 +778,12 @@ fn expect_open s(p.Program) base(hir.Hir) span(diag.Span) -> result<unit, diag.W
 		ret err (wrong "E3002" span "a value in `shared` is shared and read-only: keep what changes in a `mutex`")
 	match base.kind
 		hir.HirKind.Static _ -> ret err (wrong "E3002" span "the value of a constant cannot be changed: copy it into a variable with `… clone`")
+		hir.HirKind.Temp value
+			match value.kind
+				hir.HirKind.Call read _ _
+					if (d.fn_at s.defs read).name == "_view_items"
+						ret err (wrong "E3002" span "a `view` only looks at the items of others: change the list itself, or make one of your own with `… clone`")
+				_ -> pass
 		hir.HirKind.If _ _ _ -> ret err (wrong "E3002" span "a choice of two only looks at what it chooses: to change one of them, use the branches of an `if` line")
 		_ -> pass
 	if !(t.is_ref base.type) or (t.is_mut_ref base.type)
@@ -728,12 +800,8 @@ fn expect_open s(p.Program) base(hir.Hir) span(diag.Span) -> result<unit, diag.W
 		_ -> pass
 	ret err (wrong "E3002" span "{what} is read-only: changing it needs `:mut`")
 
-// Checks that the place may be written or borrowed as `:mut`, and remembers that it is. `way` is how a number changes.
-fn:pub expect_mutable s(p.Program):mut place(hir.Hir) span(diag.Span) way(str) "" -> result<unit, diag.Wrong>
-	bounds.change s:mut place way
-	ret expect_open_place s:mut place span
-
-fn expect_open_place s(p.Program):mut place(hir.Hir) span(diag.Span) -> result<unit, diag.Wrong>
+// Checks that the place may be written or borrowed as `:mut`, and remembers that it is.
+fn:pub expect_mutable s(p.Program):mut place(hir.Hir) span(diag.Span) -> result<unit, diag.Wrong>
 	match place.kind
 		hir.HirKind.Local id
 			local local_at s id
@@ -752,11 +820,11 @@ fn expect_open_place s(p.Program):mut place(hir.Hir) span(diag.Span) -> result<u
 					if field.isConst
 						ret err (wrong "E3002" span "field `{field.name}` is declared `:const`: it cannot change after creation")
 				none -> pass
-			ret expect_open_place s:mut base span
-		hir.HirKind.Item base _ -> ret expect_open_place s:mut base span
+			ret expect_mutable s:mut base span
+		hir.HirKind.Item base _ -> ret expect_mutable s:mut base span
 		hir.HirKind.Deref base
 			if (t.is_adt base.type t.Lang.Box) or (t.is_adt base.type t.Lang.Locked)
-				ret expect_open_place s:mut base span
+				ret expect_mutable s:mut base span
 			expect_sole:pass s place span
 			// The reference may lie in a part of the variable.
 			match (root_of base)
@@ -832,15 +900,15 @@ fn is_byte_wide s(p.Program) type(t.Type) -> bool
 
 // A reference for reading. Nothing can be wrong with it.
 fn:pub look s(p.Program):mut it(hir.Hir):own -> hir.Hir
-	ret look_at s:mut it:own none
+	ret look_at s:mut it none
 
 // `span` stands instead of the place of the expression.
 fn:pub look_at s(p.Program):mut it(hir.Hir):own span(option<diag.Span>) -> hir.Hir
 	at span or it.span
-	place strip it:own
+	place strip it
 	if (unaligned_field s place).is_some
 		copied place.type clone
-		ret look_at s:mut (temp (hir.make (hir.HirKind.Copy (shared place:own)) copied:own at)) (some at)
+		ret look_at s:mut (temp (hir.make (hir.HirKind.Copy (shared place)) copied at)) (some at)
 	// `&*r` is `r` itself.
 	match place.kind
 		hir.HirKind.Deref base
@@ -850,7 +918,7 @@ fn:pub look_at s(p.Program):mut it(hir.Hir):own span(option<diag.Span>) -> hir.H
 				ret hir.make (hir.HirKind.Copy (base clone)) (base.type clone) base.span
 		_ -> pass
 	type t.ref_of (place.type clone) false
-	ret hir.make (hir.HirKind.Ref (shared (in_place place:own)) false none) type:own at
+	ret hir.make (hir.HirKind.Ref (shared (in_place place)) false none) type at
 
 // A reference does not carry the limit of the place, so nobody would check what is written through it.
 fn expect_free s(p.Program) place(hir.Hir) span(diag.Span) -> result<unit, diag.Wrong>
@@ -861,32 +929,86 @@ fn expect_free s(p.Program) place(hir.Hir) span(diag.Span) -> result<unit, diag.
 		none -> ret ok
 
 fn:pub borrow_mut s(p.Program):mut it(hir.Hir):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
-	place strip it:own
+	place placed:pass s:mut (strip it)
+	match place.kind
+		hir.HirKind.Local id -> drop (s.cx.captured remove id)
+		_ -> pass
 	expect_mutable:pass s:mut place span
 	expect_free:pass s place span
-	ret lend_mut s:mut place:own span
+	ret lend_mut s:mut place span
+
+// What gives an element for reading, and what gives its place; empty for anything else.
+fn slot_of name(str) -> str
+	match name
+		"_list_item" -> ret "_list_slot"
+		"_array_item" -> ret "_array_slot"
+		"_buf_item" -> ret "_buf_slot"
+		"_grid_item" -> ret "_grid_slot"
+		"_map_item" -> ret "_map_item_mut"
+		"_map_item_said" -> ret "_map_item_said_mut"
+		_ -> ret ""
+
+fn:pub is_slot name(str) -> bool
+	ret ["_list_slot", "_array_slot", "_buf_slot", "_map_item_mut", "_grid_slot", "_map_item_said_mut", "_map_slot"] has name
+
+// The place behind a reference that was made to look at it.
+fn looked_at it(hir.Hir) -> hir.Hir
+	match it.kind
+		hir.HirKind.Ref place _ _ -> ret hir.copy place
+		hir.HirKind.Copy place -> ret hir.copy place
+		_ -> ret hir.copy it
+
+// `xs.(i)` gives an element for reading. About to change, it is asked for once more, as a place in the list itself.
+fn:pub placed s(p.Program):mut it(hir.Hir):own -> result<hir.Hir, diag.Wrong>
+	span it.span
+	type it.type clone
+	match it.kind
+		hir.HirKind.Field base variant index
+			inner placed:pass s:mut (hir.copy base)
+			ret ok (hir.make (hir.HirKind.Field (shared inner) variant index) type span)
+		hir.HirKind.Item base index
+			inner placed:pass s:mut (hir.copy base)
+			ret ok (hir.make (hir.HirKind.Item (shared inner) (index clone)) type span)
+		hir.HirKind.Deref base
+			match base.kind
+				hir.HirKind.Call callee typeArgs args
+					slot ""
+					if (d.fn_at s.defs callee).isStd
+						slot = slot_of (d.fn_at s.defs callee).name
+					if slot == ""
+						ret ok it
+					given [(lend_mut:pass s:mut (looked_at (table.at args 0)) span)]
+					for at in 1..<args.len
+						given add (hir.copy (table.at args at))
+					call hir.HirKind.Call (d.lang_fn s.defs slot) (typeArgs clone) given
+					ret ok (deref_of (hir.make call (t.ref_of (type clone) true) span) type)
+				_ -> pass
+			inner placed:pass s:mut (hir.copy base)
+			ret ok (deref_of inner type)
+		_ -> pass
+	ret ok it
 
 // For somebody who knows the limit of the place, or whose changes are checked.
 fn:pub lend_mut s(p.Program):mut it(hir.Hir):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
-	place strip it:own
+	place placed:pass s:mut (strip it)
 	expect_mutable:pass s:mut place span
 	match (unaligned_field s place)
 		some name -> ret err (wrong "E3002" span "field `{name}` of a `:packed` struct is not aligned, so no reference to it can be taken: change a copy in a variable and write it back")
 		none -> pass
 	type t.ref_of (place.type clone) true
-	ret ok (hir.make (hir.HirKind.Ref (shared (in_place place:own)) true none) type:own span)
+	ret ok (hir.make (hir.HirKind.Ref (shared (in_place place)) true none) type span)
 
 fn:pub borrow s(p.Program):mut it(hir.Hir):own isMut(bool) -> result<hir.Hir, diag.Wrong>
 	span it.span
 	if isMut
-		ret borrow_mut s:mut it:own span
-	ret ok (look s:mut it:own)
+		ret borrow_mut s:mut it span
+	ret ok (look s:mut it)
 
-// `folder args.1 or "."`: what the variable looks at must live as long as the variable, so a value made on the way
+// `folder args get 1 or "."`: what the variable looks at must live as long as the variable, so a value made on the way
 // moves into a hidden variable next to it. `made` gets the declarations.
 fn:pub keep_temps s(p.Program):mut it(hir.Hir):own made(list<hir.Hir>):mut -> hir.Hir
 	if !(solve.holds_ref s.facts:mut s.defs it.type)
-		ret it:own
+		ret it
 	type it.type clone
 	span it.span
 	match it.kind
@@ -894,33 +1016,38 @@ fn:pub keep_temps s(p.Program):mut it(hir.Hir):own made(list<hir.Hir>):mut -> hi
 			match (temp_of place)
 				none
 					kept keep_in_place s:mut place made:mut
-					ret hir.make (hir.HirKind.Ref (shared kept:own) isMut (limit clone)) type:own span
+					ret hir.make (hir.HirKind.Ref (shared kept) isMut (limit clone)) type span
 				some value
 					match value.kind
-						hir.HirKind.Closure _ _ _ -> ret it:own
+						hir.HirKind.Closure _ _ _ -> ret it
 						hir.HirKind.Str _
 							if !isMut
-								ret it:own
+								ret it
 						_ -> pass
 					at value.span
 					local keeper s:mut "kept" value at
 					made add (hir.make (hir.HirKind.Let local none) t.Type.Unit span)
 					root read_local s:mut local at
 					looked hir.make (hir.HirKind.Ref (shared (with_root place root)) isMut (limit clone)) (type clone) span
-					kept keep_temps s:mut value:own made:mut
-					set_ hir.make (hir.HirKind.Assign (shared root:own) (shared kept:own)) t.Type.Unit span
-					ret hir.make (hir.HirKind.Block [set_:own] (some (shared looked:own))) type:own span
+					kept keep_temps s:mut value made:mut
+					set_ hir.make (hir.HirKind.Assign (shared root) (shared kept)) t.Type.Unit span
+					ret hir.make (hir.HirKind.Block [set_] (some (shared looked))) type span
 		hir.HirKind.Copy place
 			kept keep_in_place s:mut place made:mut
-			ret hir.make (hir.HirKind.Copy (shared kept:own)) type:own span
+			ret hir.make (hir.HirKind.Copy (shared kept)) type span
 		hir.HirKind.Temp value
 			kept keep_temps s:mut (hir.copy value) made:mut
-			ret hir.make (hir.HirKind.Temp (shared kept:own)) type:own span
+			ret hir.make (hir.HirKind.Temp (shared kept)) type span
 		hir.HirKind.Make variant fields
 			kept(list<hir.Hir>) []
 			for field:ref in fields
 				kept add (keep_temps s:mut (hir.copy field) made:mut)
-			ret hir.make (hir.HirKind.Make variant kept:own) type:own span
+			ret hir.make (hir.HirKind.Make variant kept) type span
+		hir.HirKind.MakeInOrder variant fields order
+			kept(list<hir.Hir>) []
+			for field:ref in fields
+				kept add (keep_temps s:mut (hir.copy field) made:mut)
+			ret hir.make (hir.HirKind.MakeInOrder variant kept (order clone)) type span
 		hir.HirKind.Call callee typeArgs args
 			origins (d.fn_at s.defs callee).origins clone
 			kept(list<hir.Hir>) []
@@ -929,29 +1056,29 @@ fn:pub keep_temps s(p.Program):mut it(hir.Hir):own made(list<hir.Hir>):mut -> hi
 					kept add (keep_temps s:mut (hir.copy arg) made:mut)
 				else
 					kept add (hir.copy arg)
-			ret hir.make (hir.HirKind.Call callee (t.list_of typeArgs) kept:own) type:own span
+			ret hir.make (hir.HirKind.Call callee (t.list_of typeArgs) kept) type span
 		hir.HirKind.Block body value
 			match value
-				none -> ret it:own
+				none -> ret it
 				some last
 					kept keep_temps s:mut (hir.copy last) made:mut
-					ret hir.make (hir.HirKind.Block (body clone) (some (shared kept:own))) type:own span
+					ret hir.make (hir.HirKind.Block (body clone) (some (shared kept))) type span
 		hir.HirKind.If cond then otherwise
 			yes keep_temps s:mut (hir.copy then) made:mut
 			no(option<shared<hir.Hir>>) none
 			match otherwise
 				some other -> no = some (shared (keep_temps s:mut (hir.copy other) made:mut))
 				none -> pass
-			ret hir.make (hir.HirKind.If (cond clone) (shared yes:own) no:own) type:own span
+			ret hir.make (hir.HirKind.If (cond clone) (shared yes) no) type span
 		hir.HirKind.Match subject isOwn arms
 			whole keep_temps s:mut (hir.copy subject) made:mut
 			kept(list<hir.Arm>) []
 			for arm:ref in arms
 				body keep_temps s:mut (hir.copy arm.body) made:mut
-				kept add (hir.Arm (arm.pattern clone) (arm.guard clone) (shared body:own) arm.span)
-			ret hir.make (hir.HirKind.Match (shared whole:own) isOwn kept:own) type:own span
+				kept add (hir.Arm (arm.pattern clone) (arm.guard clone) (shared body) arm.span)
+			ret hir.make (hir.HirKind.Match (shared whole) isOwn kept) type span
 		_ -> pass
-	ret it:own
+	ret it
 
 fn is_origin origins(option<list<int>>) at(int) -> bool
 	match origins
@@ -962,10 +1089,10 @@ fn keep_in_place s(p.Program):mut place(hir.Hir) made(list<hir.Hir>):mut -> hir.
 	match place.kind
 		hir.HirKind.Field base variant index
 			kept keep_in_place s:mut base made:mut
-			ret hir.make (hir.HirKind.Field (shared kept:own) variant index) (place.type clone) place.span
+			ret hir.make (hir.HirKind.Field (shared kept) variant index) (place.type clone) place.span
 		hir.HirKind.Deref base
 			kept keep_in_place s:mut base made:mut
-			ret hir.make (hir.HirKind.Deref (shared kept:own)) (place.type clone) place.span
+			ret hir.make (hir.HirKind.Deref (shared kept)) (place.type clone) place.span
 		_ -> ret keep_temps s:mut (hir.copy place) made:mut
 
 // A place that lives on, also when it is a part of a value that nobody has named.
@@ -977,8 +1104,8 @@ fn:pub keep_root s(p.Program):mut place(hir.Hir) made(list<hir.Hir>):mut -> hir.
 		some value
 			span value.span
 			local keeper s:mut "kept" value span
-			kept keep_temps s:mut value:own made:mut
-			made add (let_of local kept:own span)
+			kept keep_temps s:mut value made:mut
+			made add (let_of local kept span)
 			ret with_root place (read_local s:mut local span)
 		none -> ret keep_in_place s:mut place made:mut
 
@@ -1008,20 +1135,20 @@ fn is_adt type(t.Type) -> bool
 // ends right here.
 fn:pub take s(p.Program):mut it(hir.Hir):own isSpent(bool) false -> result<hir.Hir, diag.Wrong>
 	if !(is_place it) or (t.is_error it.type) or (t.is_never it.type)
-		ret ok it:own
+		ret ok it
 	type it.type clone
 	span it.span
 	if (is_copy s:mut type)
-		ret ok (hir.make (hir.HirKind.Copy (shared it:own)) type:own span)
+		ret ok (hir.make (hir.HirKind.Copy (shared it)) type span)
 	match it.kind
 		hir.HirKind.Temp value -> ret ok (hir.copy value)
 		_ -> pass
 	if (t.is_ref type)
 		to t.target type or t.Type.Error
-		place hir.make (hir.HirKind.Deref (shared it:own)) to:own span
+		place hir.make (hir.HirKind.Deref (shared it)) to span
 		expect_mutable:pass s:mut place span
 		expect_free:pass s place span
-		ret ok (hir.make (hir.HirKind.Ref (shared place:own) true none) type:own span)
+		ret ok (hir.make (hir.HirKind.Ref (shared place) true none) type span)
 	match it.kind
 		hir.HirKind.Local id
 			local local_at s id
@@ -1031,7 +1158,7 @@ fn:pub take s(p.Program):mut it(hir.Hir):own isSpent(bool) false -> result<hir.H
 				ret err (temporary s:mut id span)
 			if local.isHidden and (table.at s.cx.frames local.frame).parent.is_some and (is_captured s id)
 				ret err (captured_there s id span)
-			ret ok (hir.make (hir.HirKind.Move (shared it:own)) type:own span)
+			ret ok (hir.make (hir.HirKind.Move (shared it)) type span)
 		hir.HirKind.Deref base
 			match base.kind
 				hir.HirKind.If _ _ _ -> ret take_chosen s:mut base type
@@ -1042,6 +1169,7 @@ fn:pub take s(p.Program):mut it(hir.Hir):own isSpent(bool) false -> result<hir.H
 			match base.kind
 				hir.HirKind.Local id
 					name (local_at s id).name clone
+					give_to_task s:mut it
 					if (is_adt type) and !(has s:mut type "clone")
 						ret err (wrong "E3001" span "`{name}` is a reference to a value owned elsewhere, and `{show s type}` has no copies: take it from its owner, as `for {name} in items:own` does, or pass a reference")
 					ret err (wrong "E3001" span "`{name}` is a reference to a value owned elsewhere: copy it with `{name} clone` or pass a reference")
@@ -1049,8 +1177,33 @@ fn:pub take s(p.Program):mut it(hir.Hir):own isSpent(bool) false -> result<hir.H
 		_ -> pass
 	name place_text s it
 	if name == "…"
-		ret err (wrong "E3001" span "this is a reference to a value owned elsewhere: copy it with `… clone`, or get the element as a copy with `xs get_clone 0`")
+		ret err (wrong "E3001" span "this is a reference to a value owned elsewhere: copy it with `… clone`")
+	match type
+		t.Type.Fn params _
+			call ""
+			if !params.is_empty
+				call = ", or call it with its {shown_args params.len}"
+			ret err (wrong "E3001" span "`{name}` is the function itself here, and it stays in its place: copy it with `{name} clone`{call}")
+		_ -> pass
 	ret err (wrong "E3001" span "a part of a value cannot be moved on its own: copy it with `{name} clone` or take a `{name}:ref` reference")
+
+// A task that gives away a variable of the outside has it from the start: the body is checked once more with that known.
+fn:pub give_to_task s(p.Program):mut place(hir.Hir)
+	frame(ref p.Frame) table.at s.cx.frames s.cx.frame
+	if frame.handles.is_none
+		ret
+	isGiven false
+	match place.kind
+		hir.HirKind.Deref base
+			match base.kind
+				hir.HirKind.Local id
+					for one in frame.captures
+						if one.inner == id and one.mode == hir.CaptureMode.Ref and !(t.is_ref (local_at s one.outer).type)
+							isGiven = true
+				_ -> pass
+		_ -> pass
+	if isGiven
+		p.gives_away s:mut place.span
 
 // A choice of two values gives a reference to one of them. Whoever wants the value itself takes it where it lies.
 fn take_chosen s(p.Program):mut it(hir.Hir) type(t.Type) -> result<hir.Hir, diag.Wrong>
@@ -1058,7 +1211,7 @@ fn take_chosen s(p.Program):mut it(hir.Hir) type(t.Type) -> result<hir.Hir, diag
 		hir.HirKind.If cond then (some other)
 			yes take_side:pass s:mut then type
 			no take_side:pass s:mut other type
-			ret ok (if_of (hir.copy cond) yes:own (some no:own) (type clone) it.span)
+			ret ok (if_of (hir.copy cond) yes (some no) (type clone) it.span)
 		_ -> ret ok (hir.copy it)
 
 fn take_side s(p.Program):mut side(hir.Hir) type(t.Type) -> result<hir.Hir, diag.Wrong>
@@ -1076,59 +1229,61 @@ fn take_side s(p.Program):mut side(hir.Hir) type(t.Type) -> result<hir.Hir, diag
 fn:pub settle s(p.Program):mut it(hir.Hir):own -> result<hir.Hir, diag.Wrong>
 	place strip (hir.copy it)
 	if (t.is_adt place.type t.Lang.Atomic) and (is_place place)
-		ret ok (unbox s:mut place:own)
+		ret ok (unbox s:mut place)
 	if (is_copy s:mut place.type)
-		ret take s:mut place:own
-	ret take s:mut it:own
+		ret take s:mut place
+	ret take s:mut it
 
 // Makes a value of exactly the wanted type, or reports why there is none.
 fn:pub fit s(p.Program):mut it(hir.Hir):own want(t.Type) what(str) -> result<hir.Hir, diag.Wrong>
 	if (t.is_error it.type) or (t.is_never it.type) or (t.is_error want)
-		ret take s:mut it:own
+		ret take s:mut it
 	span it.span
 	match want
 		t.Type.Ref to isMut
 			if it.type == want
 				if isMut
-					ret borrow_mut s:mut it:own span
-				ret take s:mut it:own
+					ret borrow_mut s:mut it span
+				ret take s:mut it
 			place strip (hir.copy it)
 			if place.type == (t.copy to)
 				if isMut
 					ret err (mismatch s:mut it want what)
-				ret ok (look s:mut place:own)
+				ret ok (look s:mut place)
 			// A box is accepted where its contents are read.
 			if (t.is_boxed place.type) and !isMut
-				inner unbox s:mut place:own
-				ret fit s:mut inner:own want what
+				inner unbox s:mut place
+				ret fit s:mut inner want what
 			// A reference to a reference.
 			if (t.is_ref to) and (t.is_ref it.type)
-				inner fit:pass s:mut it:own to what
-				ret ok (hir.make (hir.HirKind.Ref (shared (temp inner:own)) false none) (want clone) span)
+				inner fit:pass s:mut it to what
+				ret ok (hir.make (hir.HirKind.Ref (shared (temp inner)) false none) (want clone) span)
 			if !isMut and (turns_into s place to)
-				wider fit:pass s:mut place:own to what
-				ret ok (look s:mut (temp wider:own))
+				wider fit:pass s:mut place to what
+				ret ok (look s:mut (temp wider))
 			ret err (mismatch s:mut it want what)
 		_ -> pass
 	if it.type == want
-		ret take s:mut it:own
+		ret take s:mut it
 	place strip (hir.copy it)
 	if place.type == want
-		ret take s:mut place:own
+		ret take s:mut place
 	if (turns_into s place want)
-		arg take:pass s:mut place:own
-		ret ok (hir.make (hir.HirKind.Convert (shared arg:own)) (want clone) span)
+		if (t.is_fx want)
+			ret to_fx s:mut place want
+		arg take:pass s:mut place
+		ret ok (hir.make (hir.HirKind.Convert (shared arg)) (want clone) span)
 	if (t.is_boxed place.type) and (is_copy s:mut want)
-		inner unbox s:mut place:own
-		ret fit s:mut inner:own want what
+		inner unbox s:mut place
+		ret fit s:mut inner want what
 	match want
 		t.Type.Dyn id args
 			if !(t.is_dyn place.type) and (solve.has_exactly s.facts:mut s.defs place.type id args)
 				match (why_no_dyn s.defs (d.trait_at s.defs id))
 					some why -> ret err (wrong "E2101" span "`{show s want}` is impossible here: {why}")
 					none -> pass
-				arg take:pass s:mut place:own
-				ret ok (hir.make (hir.HirKind.Dyn (shared arg:own)) (want clone) span)
+				arg take:pass s:mut place
+				ret ok (hir.make (hir.HirKind.Dyn (shared arg)) (want clone) span)
 		_ -> pass
 	ret err (mismatch s:mut it want what)
 
@@ -1153,8 +1308,34 @@ fn mentions type(t.Type) param(int) -> bool
 	self_ t.Type.Param param
 	ret t.has_part type (fn capture [self_:ref] it(ref t.Type) => it == self_)
 
-// Whether the number is one of the other type as well: any number of its type is, or this one is proved to be.
+// A whole number becomes an exact one with a fraction.
+fn:pub to_fx s(p.Program):mut place(hir.Hir):own type(t.Type) -> result<hir.Hir, diag.Wrong>
+	span place.span
+	from place.type clone
+	value take:pass s:mut place
+	ret ok (hir.make (hir.HirKind.Call (d.lang_fn s.defs "_fx_of") [from] [value]) (type clone) span)
+
+// Vectors, colors and the like keep their numbers in `f32`, and nobody has to say so at every call: what the library takes
+// in that type may be an ordinary number.
+fn:pub soften s(p.Program):mut it(hir.Hir):own want(t.Type) -> result<hir.Hir, diag.Wrong>
+	place strip (hir.copy it)
+	to t.deref_type want
+	if !(is_narrow to) or !(t.is_float place.type) or (is_narrow place.type)
+		ret ok it
+	span it.span
+	value take:pass s:mut place
+	ret ok (hir.make (hir.HirKind.Convert (shared value)) to span)
+
+fn is_narrow type(t.Type) -> bool
+	match type
+		t.Type.Float 32 -> ret true
+		_ -> ret false
+
+// Whether the number is one of the other type as well: any number of its type is, or this one is proved to be. A whole
+// number goes wherever a fractional one is wanted.
 fn turns_into s(p.Program) place(hir.Hir) want(t.Type) -> bool
+	if (t.is_int place.type) and ((t.is_float want) or (t.is_fx want))
+		ret true
 	if widens place.type want
 		ret true
 	if !(t.is_int place.type)
@@ -1189,7 +1370,7 @@ fn:pub mismatch s(p.Program):mut it(hir.Hir) want(t.Type) what(str) -> diag.Wron
 		wanted = t.target want or t.Type.Error
 	start "{what}: expected `{show s wanted}`"
 	match (wrapped s it start)
-		some failed -> ret failed:own
+		some failed -> ret failed
 		none -> pass
 	if (t.is_unit has_)
 		ret wrong "E2101" it.span "{start}, but this is `unit`: the function returns nothing"
@@ -1207,7 +1388,7 @@ fn:pub twins s(p.Program) first(t.Type) second(t.Type) -> str
 	add_adts first ours:mut
 	add_adts second others:mut
 	for at, one in ours
-		other others.(at) or one
+		other others get at or one
 		if one != other
 			ret ": these are different types, `{full_name s one}` and `{full_name s other}`"
 	ret ""
@@ -1238,7 +1419,7 @@ fn add_all_adts types(list<t.Type>) found(list<int>):mut
 // A result or an option in a place where the value itself is needed.
 fn:pub reject_wrapped s(p.Program) it(hir.Hir) what(str) more(str) "" -> result<unit, diag.Wrong>
 	match (wrapped s it what more)
-		some failed -> ret err failed:own
+		some failed -> ret err failed
 		none -> ret ok
 
 fn wrapped s(p.Program) it(hir.Hir) what(str) more(str) "" -> option<diag.Wrong>
@@ -1258,7 +1439,23 @@ fn wrapped s(p.Program) it(hir.Hir) what(str) more(str) "" -> option<diag.Wrong>
 		ret some (wrong "E2301" it.span "{what}, but this is `{show s type}`: the value may be absent, {way}")
 	ret none
 
+fn shown_args count(int) -> str
+	ret "argument" if count == 1 else "{count} arguments"
+
+// Somebody has written the name of a function and forgotten what it takes. Empty for a function that takes nothing and
+// for what is none.
+fn:pub uncalled type(t.Type) -> str
+	match type
+		t.Type.Fn params _
+			if params.is_empty
+				ret ""
+			ret "this is the function itself, and a call gives it its {shown_args params.len}"
+		_ -> ret ""
+
 fn conversion s(p.Program):mut has_(t.Type) want(t.Type) -> str
+	call uncalled has_
+	if !call.is_empty and !(t.is_fn want)
+		ret "; {call}"
 	if (t.is_str want) and (t.is_adt has_ t.Lang.Buf)
 		ret "; `to_text:safe` makes text from bytes"
 	if (t.is_adt has_ t.Lang.Box) and (t.arg_at has_ 0) == want
@@ -1271,6 +1468,16 @@ fn conversion s(p.Program):mut has_(t.Type) want(t.Type) -> str
 		if (t.is_float has_)
 			ret "; to convert, write `x.to_decimal:pass`"
 		ret "; to convert, write `x.to_decimal`"
+	if (t.is_decimal want) and (t.is_fx has_)
+		ret "; to convert, write `x.to_decimal`"
+	if (t.is_fx want) and ((t.is_number has_) or (t.is_decimal has_))
+		ret "; to convert, write `x.to_fx`"
+	if (t.is_fx want) and (t.is_str has_)
+		ret "; `to_fx:safe` reads a number from a string"
+	if (t.is_fx has_) and (t.is_number want)
+		if (t.is_float want)
+			ret "; to convert, write `to_float`"
+		ret "; a whole number is made by `round_int`, `floor_int` or `ceil_int`"
 	if (t.is_decimal want) and (t.is_str has_)
 		ret "; `to_decimal:safe` reads a number from a string"
 	if (t.is_decimal has_) and (t.is_number want)
@@ -1280,16 +1487,16 @@ fn conversion s(p.Program):mut has_(t.Type) want(t.Type) -> str
 	if (t.is_float want) and (t.is_number has_)
 		ret "; to convert, write {to_float want}"
 	if (t.is_int want) and (t.is_float has_)
-		ret "; to convert, write `to_int:safe`"
+		ret "; a whole number is made by `round_int`, `floor_int` or `ceil_int`"
 	if (t.is_number want) and (t.is_str has_)
-		kind "int"
-		if (t.is_float want)
-			kind = "float"
-		ret "; `to_{kind}:safe` reads a number from a string"
+		ret "; `to_{show s want}:safe` reads a number from a string"
 	if (t.is_int want) and (t.is_int has_)
-		ret "; to narrow it, write `to_{t.number_name want}:safe`"
+		name t.number_name want
+		ret "; to narrow it, write `to_{name}:safe`, or `wrap_{name}` to keep only the low bits"
 	if (t.is_bool want) and (t.is_int has_)
 		ret "; write the comparison `x != 0`"
+	if (t.is_adt has_ t.Lang.View) and (d.inside_of s.defs has_) == want
+		ret "; `clone` makes a list of its own from a `view`"
 	if (t.is_adt want t.Lang.Box) and (is_dyn (t.arg_at want 0))
 		ret "; {show s (t.arg_at want 0)} holds the value itself and needs no `box`"
 	if (t.is_adt want t.Lang.Box) and !(t.is_adt has_ t.Lang.Box)
@@ -1330,16 +1537,16 @@ fn:pub str_at s(p.Program) text(str) span(diag.Span) -> hir.Hir
 fn:pub leave s(p.Program):mut label(int) value(option<hir.Hir>):own span(diag.Span) -> hir.Hir
 	one table.edit s.cx.labels:mut label
 	one.isUsed = true
-	ret hir.make (hir.HirKind.Leave label (shared_part value:own)) t.Type.Never span
+	ret hir.make (hir.HirKind.Leave label (shared_part value)) t.Type.Never span
 
 fn:pub is_used s(p.Program) label(int) -> bool
 	ret (table.at s.cx.labels label).isUsed
 
 fn:pub label_of id(int) body(hir.Hir):own type(t.Type):own span(diag.Span) -> hir.Hir
-	ret hir.make (hir.HirKind.Label id (shared body:own)) type:own span
+	ret hir.make (hir.HirKind.Label id (shared body)) type span
 
 fn:pub let_of local(int) init(hir.Hir):own span(diag.Span) -> hir.Hir
-	ret hir.make (hir.HirKind.Let local (some (shared init:own))) t.Type.Unit span
+	ret hir.make (hir.HirKind.Let local (some (shared init))) t.Type.Unit span
 
 // The block under an arm.
 fn:pub arm_body s(p.Program):mut stmts(list<ast.Stmt>) -> hir.Hir
@@ -1349,11 +1556,11 @@ fn:pub arm_body s(p.Program):mut stmts(list<ast.Stmt>) -> hir.Hir
 	ret p.block s:mut stmts span
 
 fn:pub if_of cond(hir.Hir):own then(hir.Hir):own otherwise(option<hir.Hir>):own type(t.Type):own span(diag.Span) -> hir.Hir
-	ret hir.make (hir.HirKind.If (shared cond:own) (shared then:own) (shared_part otherwise:own)) type:own span
+	ret hir.make (hir.HirKind.If (shared cond) (shared then) (shared_part otherwise)) type span
 
 fn:pub shared_part value(option<hir.Hir>):own -> option<shared<hir.Hir>>
 	match value:own
-		some it -> ret some (shared it:own)
+		some it -> ret some (shared it)
 		none -> ret none
 
 fn:pub block_of body(list<hir.Hir>):own value(option<hir.Hir>):own span(diag.Span) -> hir.Hir
@@ -1364,4 +1571,4 @@ fn:pub block_of body(list<hir.Hir>):own value(option<hir.Hir>):own span(diag.Spa
 	for part:ref in body
 		if (t.is_never part.type)
 			type = t.Type.Never
-	ret hir.make (hir.HirKind.Block body:own (shared_part value:own)) type:own span
+	ret hir.make (hir.HirKind.Block body (shared_part value)) type span

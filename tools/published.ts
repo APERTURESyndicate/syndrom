@@ -5,6 +5,7 @@
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { packageRights } from "../compiler/src/packages/allow.ts";
 
 const root = join(import.meta.dir, "..");
 const synd = process.env.SYND ? [process.env.SYND] : [process.execPath, join(root, "compiler", "src", "cli.ts")];
@@ -26,7 +27,7 @@ async function listPublished(): Promise<Listed[]> {
 }
 
 async function run(cwd: string, home: string, ...args: string[]): Promise<{ code: number; text: string }> {
-  const child = Bun.spawn([...synd, ...args], { cwd, env: { ...process.env, SYND_HOME: home }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawn([...synd, ...args], { cwd, env: { ...process.env, SYND_HOME: home, SYNDROM_ASK: "1" }, stdin: new Blob(["y\n"]), stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   return { code, text: stdout + stderr };
 }
@@ -42,12 +43,13 @@ async function testOne({ name, latestVersion }: Listed): Promise<void> {
   mkdirSync(user);
   writeFileSync(join(user, "project.synx"), 'project\n  name "user"\n  entry "main.synd"\n');
   writeFileSync(join(user, "main.synd"), "main\n\tprint 1\n");
-  const steps = [await run(user, home, "add", name)];
+  const steps = [await run(user, home, "add", name, "--allow", packageRights.join(","))];
   if (steps[0]?.code === 0) {
     cpSync(join(home, "packages", ...name.split("/"), latestVersion), place, { recursive: true });
-    steps.push(await run(place, home, "install"), await run(place, home, "test"));
+    // A published package does not say what its own packages may do.
+    steps.push(await run(place, home, "install"), await run(place, home, "allow"), await run(place, home, "test"));
   }
-  const isGood = steps.length === 3 && steps.every(({ code }) => code === 0);
+  const isGood = steps.length === 4 && steps.every(({ code }) => code === 0);
   console.log(`${isGood ? "ok  " : "FAIL"} ${name} ${latestVersion}`);
   if (isGood) return;
   failed.push(name);

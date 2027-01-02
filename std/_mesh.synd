@@ -1,0 +1,761 @@
+// Corners of 3D shapes, and files with them: .obj and .glb. Every three corners are a triangle. Which side of it is the
+// front one does not matter: both are drawn, and the light falls on the one that is seen.
+use std/json
+use std/math
+
+_MESH_JSON:const 0x4E4F534A
+_MESH_BYTES:const 0x004E4942
+_MESH_ROUND:const 40
+_MESH_RINGS:const 20
+
+// One corner as the card reads it: `_lay_solids` in std/os/gpu_win64.synd and gpu_linux.synd.
+struct:copy:repr_c _Corner
+	at(math.vec3)
+	normal(math.vec3)
+	u(f32)
+	v(f32)
+	paint(math.color)
+
+impl _Picture
+	fn _sharpen self:mut
+		self.isSmooth = false
+
+// Corners in a row with one picture, or with none when it is -1.
+struct:copy _Part
+	first(int)
+	count(int)
+	picture(int)
+
+// A PNG or a JPEG as it was in the file.
+struct _Picture
+	path(str)
+	bytes(buf<u8>)
+	// False when the file asks for square pixels.
+	isSmooth(bool)
+
+struct _Shape
+	corners(list<_Corner>)
+	parts(list<_Part>)
+	pictures(list<_Picture>)
+
+fn _shape_new -> _Shape
+	ret _Shape [] [] []
+
+fn:inline _no_normal -> math.vec3
+	ret math.vec3 0.0 0.0 0.0
+
+fn _is_zero it(math.vec3) -> bool
+	ret it.x == 0.0 and it.y == 0.0 and it.z == 0.0
+
+impl _Shape
+	fn _put self:mut at(math.vec3) normal(math.vec3) u(f32) v(f32) paint(math.color)
+		self.corners._push (_Corner at normal u v paint)
+
+	// The corners that come next have this picture.
+	fn _begin self:mut picture(int)
+		self._end
+		if self.parts.len > 0
+			last _load (_at self.parts.data (self.parts.len - 1))
+			if last.picture == picture
+				ret
+			if last.count == 0
+				self.parts.len -= 1
+		self.parts._push (_Part self.corners.len 0 picture)
+
+	fn _end self:mut
+		if self.parts.len > 0
+			place _at self.parts.data (self.parts.len - 1)
+			last _load place
+			_store place (_Part last.first (self.corners.len - last.first) last.picture)
+
+	fn _corner self:ref at(int) -> _Corner:ref<self>
+		ret _ref (_at self.corners.data at)
+
+	// Triangles without normals get them from where they look; with `isSmooth` the corners at one place share one.
+	fn _raise self:mut isSmooth(bool)
+		at 0
+		while at + 2 < self.corners.len
+			if _is_zero (self._corner at).normal
+				a (self._corner at).at
+				// As long as the triangle is large: large ones have more to say in a shared normal.
+				normal ((self._corner (at + 1)).at - a).cross ((self._corner (at + 2)).at - a)
+				if !isSmooth
+					normal = normal.normalize
+				for one in at..(at + 2)
+					(_ref_mut (_at self.corners.data one))._turn_to normal
+			at += 3
+		if isSmooth
+			self._share
+
+	fn _share self:mut
+		heads _map_new<int, int> self.corners.len
+		// The first corner at the same place, and the next one with the same key.
+		first _list_new<int> self.corners.len
+		more _list_new<int> self.corners.len
+		sums _list_new<math.vec3> self.corners.len
+		for at in 0..(self.corners.len - 1)
+			corner _load (_at self.corners.data at)
+			key _place_key corner.at
+			known -1
+			match heads get key
+				some head -> known = head
+				none -> pass
+			seen known
+			while seen >= 0 and !(_is_same_place (self._corner seen).at corner.at)
+				seen = _load (_at more.data seen)
+			more._push known
+			sums._push corner.normal
+			if seen < 0
+				_map_put heads:mut key at
+				first._push at
+			else
+				first._push seen
+				_store (_at sums.data seen) ((_load (_at sums.data seen)) + corner.normal)
+		for at in 0..(self.corners.len - 1)
+			(_ref_mut (_at self.corners.data at))._turn_to (_load (_at sums.data (_load (_at first.data at)))).normalize
+
+impl _Corner
+	fn:inline _turn_to self:mut normal(math.vec3)
+		self.normal = normal
+
+fn _is_same_place a(math.vec3) b(math.vec3) -> bool
+	ret a.x == b.x and a.y == b.y and a.z == b.z
+
+fn _place_key at(math.vec3) -> int
+	// Both zeros are one place.
+	x _cast<u64, u32> (_bit_cast<u32, f32> (at.x + 0.0))
+	y _cast<u64, u32> (_bit_cast<u32, f32> (at.y + 0.0))
+	z _cast<u64, u32> (_bit_cast<u32, f32> (at.z + 0.0))
+	ret _bit_cast<int, u64> (_wrap_add (_wrap_mul (_wrap_add (_wrap_mul x 0x9E3779B97F4A7C15) y) 0x9E3779B97F4A7C15) z)
+
+fn _white -> math.color
+	ret math.color 255 255 255 255
+
+// The shapes of std/gpu, one after another: a cube and a plane of the size 1, a sphere of the radius 1.
+_MESH_CUBE:const 36
+_MESH_PLANE:const 6
+
+fn _usual_shapes -> _Shape
+	made _shape_new
+	// Where a side looks, where the right of its picture is and where the bottom is.
+	_put_side made:mut (math.vec3 0.0 0.0 1.0) (math.vec3 1.0 0.0 0.0) (math.vec3 0.0 -1.0 0.0) 0.5
+	_put_side made:mut (math.vec3 0.0 0.0 -1.0) (math.vec3 -1.0 0.0 0.0) (math.vec3 0.0 -1.0 0.0) 0.5
+	_put_side made:mut (math.vec3 1.0 0.0 0.0) (math.vec3 0.0 0.0 -1.0) (math.vec3 0.0 -1.0 0.0) 0.5
+	_put_side made:mut (math.vec3 -1.0 0.0 0.0) (math.vec3 0.0 0.0 1.0) (math.vec3 0.0 -1.0 0.0) 0.5
+	_put_side made:mut (math.vec3 0.0 1.0 0.0) (math.vec3 1.0 0.0 0.0) (math.vec3 0.0 0.0 1.0) 0.5
+	_put_side made:mut (math.vec3 0.0 -1.0 0.0) (math.vec3 1.0 0.0 0.0) (math.vec3 0.0 0.0 -1.0) 0.5
+	_put_side made:mut (math.vec3 0.0 1.0 0.0) (math.vec3 1.0 0.0 0.0) (math.vec3 0.0 0.0 1.0) 0.0
+	for ring in 0..(_MESH_RINGS - 1)
+		for step in 0..(_MESH_ROUND - 1)
+			if ring > 0
+				_put_round made:mut ring step
+				_put_round made:mut ring (step + 1)
+				_put_round made:mut (ring + 1) step
+			if ring < _MESH_RINGS - 1
+				_put_round made:mut ring (step + 1)
+				_put_round made:mut (ring + 1) (step + 1)
+				_put_round made:mut (ring + 1) step
+	ret made
+
+fn _put_side to(_Shape):mut normal(math.vec3) right(math.vec3) down(math.vec3) far(float)
+	middle normal * far
+	for one in [0, 1, 2, 1, 3, 2]
+		u (_cast<float, int> (one % 2))
+		v (_cast<float, int> (one / 2))
+		to._put (middle + right * (u - 0.5) + down * (v - 0.5)) normal (math._short u) (math._short v) _white
+
+fn _put_round to(_Shape):mut ring(int) step(int)
+	u (_cast<float, int> step) / (_cast<float, int> _MESH_ROUND)
+	v (_cast<float, int> ring) / (_cast<float, int> _MESH_RINGS)
+	high math.pi * v
+	// The same place at the end of a ring as at its beginning.
+	around 2.0 * math.pi * (_cast<float, int> (step % _MESH_ROUND)) / (_cast<float, int> _MESH_ROUND)
+	wide math.sin high
+	at math.vec3 (math._short (-wide * (math.sin around))) (math._short (math.cos high)) (math._short (-wide * (math.cos around)))
+	to._put at at (math._short u) (math._short v) _white
+
+// A shape of these points. Three numbers in `triangles` are the points of a triangle; without them the points go three by
+// three. What is said of points is said of every one of them.
+fn:safe _shape_of points(list<math.vec3>):ref triangles(list<int>):ref uv(list<math.vec2>):ref colors(list<math.color>):ref normals(list<math.vec3>):ref isSmooth(bool) -> _Shape
+	count points.len
+	_expect_each:pass "uv" uv.len count
+	_expect_each:pass "colors" colors.len count
+	_expect_each:pass "normals" normals.len count
+	size triangles.len
+	if size == 0
+		size = count
+		if size % 3 != 0
+			fail Error.Range "mesh: every three points are a triangle, and there are {count} points"
+	elif size % 3 != 0
+		fail Error.Range "mesh: a triangle takes three numbers of points, and there are {size} numbers"
+	made _shape_new
+	made.corners._reserve size
+	made._begin -1
+	for one in 0..(size - 1)
+		at one
+		if triangles.len > 0
+			at = _load (_at triangles.data one)
+			if at < 0 or at >= count
+				fail Error.Range "mesh: a triangle asks for the point {at}, and there are {count}, counted from zero"
+		normal _no_normal
+		if normals.len > 0
+			normal = _load (_at normals.data at)
+		u(f32) 0.0
+		v(f32) 0.0
+		if uv.len > 0
+			u = (_ref (_at uv.data at)).x
+			v = (_ref (_at uv.data at)).y
+		paint _white
+		if colors.len > 0
+			paint = _load (_at colors.data at)
+		made._put (_load (_at points.data at)) normal u v paint
+	made._end
+	if normals.len == 0
+		made._raise isSmooth
+	ret made
+
+fn:safe _expect_each what(str):ref size(int) count(int)
+	if size != 0 and size != count
+		fail Error.Range "mesh: `{what}` has one for every point: {count} are needed, and there are {size}"
+
+// Text files with one thing in a line, .obj and .mtl.
+
+struct _Lines
+	data(ptr<u8>)
+	size(int)
+	at(int)
+
+impl _Lines
+	fn:inline _is_end self:ref -> bool
+		ret self.at >= self.size or (_load (_at self.data self.at)) == 10
+
+	fn _skip_line self:mut
+		while !self._is_end
+			self.at += 1
+		self.at += 1
+
+	fn _skip_space self:mut
+		while !self._is_end and (_load (_at self.data self.at)) <= 32
+			self.at += 1
+
+	// Empty at the end of the line.
+	fn _word self:mut -> str
+		self._skip_space
+		from self.at
+		while !self._is_end and (_load (_at self.data self.at)) > 32
+			self.at += 1
+		ret _str_of (_at self.data from) (self.at - from)
+
+	// What is left of the line.
+	fn _rest self:mut -> str
+		self._skip_space
+		from self.at
+		to from
+		while !self._is_end
+			if (_load (_at self.data self.at)) > 32
+				to = self.at + 1
+			self.at += 1
+		ret _str_of (_at self.data from) (to - from)
+
+	fn _number self:mut other(float) -> f32
+		self._skip_space
+		from self.at
+		while !self._is_end and (_load (_at self.data self.at)) > 32
+			self.at += 1
+		if self.at == from
+			ret math._short other
+		ret math._short (_parse_float:safe (_view (_at self.data from) (self.at - from)) or other)
+
+	// A whole number where the reading stands; 0 when there is none.
+	fn _whole self:mut -> int
+		isBelow !self._is_end and (_load (_at self.data self.at)) == 45
+		if isBelow
+			self.at += 1
+		number 0
+		while !self._is_end
+			digit (_cast<int, u8> (_load (_at self.data self.at))) - 48
+			if digit < 0 or digit > 9 or number > 1000000000
+				break
+			number = number * 10 + digit
+			self.at += 1
+		if isBelow
+			ret -number
+		ret number
+
+	fn _takes self:mut byte(u8) -> bool
+		if self._is_end or (_load (_at self.data self.at)) != byte
+			ret false
+		self.at += 1
+		ret true
+
+struct _Paint
+	name(str)
+	paint(math.color)
+	picture(int)
+
+fn _paint_of red(f32) green(f32) blue(f32) opacity(f32) -> math.color
+	ret math.color (math._to_byte red) (math._to_byte green) (math._to_byte blue) (math._to_byte opacity)
+
+fn _beside folder(str):ref name(str):ref -> str
+	if folder == ""
+		ret name clone
+	ret "{folder}/{name}"
+
+fn _folder_of path(str):ref -> str
+	at path.len - 1
+	while at >= 0
+		byte path._byte at
+		if byte == 47 or byte == 92
+			ret _str_of path.data at
+		at -= 1
+	ret ""
+
+fn _name_of path(str):ref -> str
+	at path.len
+	while at > 0 and (path._byte (at - 1)) != 47 and (path._byte (at - 1)) != 92
+		at -= 1
+	ret _str_of (_at path.data at) (path.len - at)
+
+// The corners of one face wait here for the next ones.
+struct:copy _ObjCorner
+	at(int)
+	uv(int)
+	normal(int)
+
+// The number of a thing in an .obj counts from one, or back from the last one; -1 when there is none.
+fn:safe _obj_place number(int) count(int) -> int
+	if number == 0
+		ret -1
+	at number - 1
+	if number < 0
+		at = count + number
+	if at < 0 or at >= count
+		fail Error.Decode "a face asks for the number {number}, and there are {count}"
+	ret at
+
+// `folder` is where the file lies: its .mtl with colors and pictures is beside it. Without one everything is white.
+fn:safe _read_obj data(buf<u8>):ref folder(str):ref -> _Shape
+	lines _Lines data.items.data data.items.len 0
+	made _shape_new
+	made._begin -1
+	points(list<math.vec3>) []
+	colors(list<math.color>) []
+	uvs(list<math.vec2>) []
+	normals(list<math.vec3>) []
+	paints(list<_Paint>) []
+	paint _white
+	face(list<_ObjCorner>) []
+	while lines.at < lines.size
+		match lines._word
+			"v"
+				x lines._number 0.0
+				y lines._number 0.0
+				z lines._number 0.0
+				points._push (math.vec3 x y z)
+				red lines._number -1.0
+				green lines._number -1.0
+				blue lines._number -1.0
+				if blue >= 0.0
+					while colors.len < points.len - 1
+						colors._push _white
+					colors._push (_paint_of red green blue 1.0)
+			"vt"
+				u lines._number 0.0
+				// Here the bottom of a picture is zero.
+				v 1.0 - (lines._number 0.0)
+				uvs._push (math.vec2 u v)
+			"vn"
+				x lines._number 0.0
+				y lines._number 0.0
+				z lines._number 0.0
+				normals._push (math.vec3 x y z)
+			"f"
+				face clear
+				loop
+					lines._skip_space
+					if lines._is_end
+						break
+					place _obj_place:pass lines._whole points.len
+					if place < 0
+						fail Error.Decode "a face has something that is not a number"
+					uv -1
+					normal -1
+					if lines._takes 47
+						uv = _obj_place:pass lines._whole uvs.len
+						if lines._takes 47
+							normal = _obj_place:pass lines._whole normals.len
+					face._push (_ObjCorner place uv normal)
+				for one in 2..(face.len - 1)
+					_put_obj made:mut (_load face.data) points uvs normals colors paint
+					_put_obj made:mut (_load (_at face.data (one - 1))) points uvs normals colors paint
+					_put_obj made:mut (_load (_at face.data one)) points uvs normals colors paint
+			"mtllib"
+				_read_mtl:pass lines._rest folder paints:mut made:mut
+			"usemtl"
+				name lines._rest
+				picture -1
+				paint = _white
+				for one:ref in paints
+					if one.name == name
+						paint = one.paint
+						picture = one.picture
+				made._begin picture
+			_ -> pass
+		lines._skip_line
+	made._end
+	made._raise false
+	ret made
+
+fn _put_obj to(_Shape):mut corner(_ObjCorner) points(list<math.vec3>):ref uvs(list<math.vec2>):ref normals(list<math.vec3>):ref colors(list<math.color>):ref paint(math.color)
+	uv math.vec2 0.0 0.0
+	if corner.uv >= 0
+		uv = _load (_at uvs.data corner.uv)
+	normal _no_normal
+	if corner.normal >= 0
+		normal = _load (_at normals.data corner.normal)
+	own paint
+	if corner.at < colors.len
+		own = _load (_at colors.data corner.at)
+	to._put (_load (_at points.data corner.at)) normal uv.x uv.y own
+
+fn:safe _read_mtl name(str):ref folder(str):ref paints(list<_Paint>):mut made(_Shape):mut
+	data _os_read_file:safe (_beside folder name)
+		on_fail _
+			ret
+	lines _Lines data.items.data data.items.len 0
+	while lines.at < lines.size
+		word lines._word
+		if word == "newmtl"
+			paints._push (_Paint lines._rest _white -1)
+		elif paints.len > 0
+			last _ref_mut (_at paints.data (paints.len - 1))
+			match word
+				"Kd"
+					red lines._number 1.0
+					green lines._number 1.0
+					blue lines._number 1.0
+					// A picture has its own colors, and many programs write a gray one beside it.
+					if last.picture < 0
+						last.paint = _with_opacity (_paint_of red green blue 1.0) last.paint.a
+				"d" -> last.paint = _with_opacity last.paint (math._to_byte (lines._number 1.0))
+				"map_Kd"
+					picture lines._rest
+					if picture starts "-"
+						// Settings come first, and the file is the last word.
+						words picture split " "
+						picture = (words get_clone (words.len - 1)) or ""
+					last.paint = _with_opacity _white last.paint.a
+					last.picture = made._picture_at:pass folder picture
+				_ -> pass
+		lines._skip_line
+
+fn _with_opacity paint(math.color) opacity(u8) -> math.color
+	ret math.color paint.r paint.g paint.b opacity
+
+impl _Shape
+	// The number of the picture in this file.
+	fn:safe _picture_at self:mut folder(str):ref path(str):ref -> int
+		for at in 0..(self.pictures.len - 1)
+			if (_ref (_at self.pictures.data at)).path == path
+				ret at
+		match _os_read_file:safe (_beside folder path)
+			ok bytes -> self.pictures._push (_Picture (path clone) bytes true)
+			err _
+				// Often this is a path on the computer of the author.
+				near _beside folder (_name_of path)
+				match _os_read_file:safe near
+					ok bytes -> self.pictures._push (_Picture (path clone) bytes true)
+					err _ -> fail Error.Missing "its picture is not here: {near}"
+		ret self.pictures.len - 1
+
+// .glb: a description in JSON, and behind it the bytes that it tells about.
+
+struct _Glb
+	about(JsonValue)
+	data(ptr<u8>)
+	size(int)
+	folder(str)
+	made(_Shape)
+	// The numbers of pictures in the shape by their numbers in the file; -1 until one is needed.
+	pictures(list<int>)
+	// How many nodes may still come: each has one place in the tree.
+	left(int)
+
+// Numbers in a row: where they begin, the way from one to the next, what they are made of.
+struct:copy _GlbRow
+	at(int)
+	step(int)
+	count(int)
+	parts(int)
+	kind(int)
+
+fn _glb_word data(buf<u8>):ref at(int) -> int
+	ret _cast<int, u32> (_load (_ptr_cast<u32, u8> (_at data.items.data at)))
+
+fn:safe _read_glb data(buf<u8>):ref folder(str):ref -> _Shape
+	size data.items.len
+	if size < 20 or (_glb_word data 0) != 0x46546C67 or (_glb_word data 16) != _MESH_JSON
+		fail Error.Decode "this is not a .glb file"
+	textSize _glb_word data 12
+	if textSize > size - 20
+		fail Error.Decode "the file is cut short"
+	about json.parse:pass (_str_of (_at data.items.data 20) textSize)
+	from 20 + textSize
+	bytes 0
+	if from + 8 <= size and (_glb_word data (from + 4)) == _MESH_BYTES
+		bytes = _glb_word data from
+		from += 8
+		if bytes > size - from
+			fail Error.Decode "the file is cut short"
+	else
+		from = size
+	nodes _glb_count about "nodes"
+	pictures _list_new<int> 0
+	for _ in 1..(_glb_count about "images")
+		pictures._push -1
+	glb _Glb about (_at data.items.data from) bytes (folder clone) _shape_new pictures nodes
+	glb._read:pass
+	glb.made._end
+	glb.made._raise false
+	made _shape_new
+	_exchange glb.made:mut made:mut
+	ret made
+
+fn _glb_count from(JsonValue):ref key(str):ref -> int
+	match from at key
+		some list -> ret list.len
+		none -> ret 0
+
+fn _glb_int from(JsonValue):ref key(str):ref other(int) -> int
+	match from at key
+		some value -> ret value.as_int or other
+		none -> ret other
+
+fn _glb_float from(JsonValue):ref key(str):ref other(float) -> float
+	match from at key
+		some value -> ret value.as_float or other
+		none -> ret other
+
+impl _Glb
+	fn:safe _read self:mut
+		start math.mat4.identity
+		scene _glb_int self.about "scene" 0
+		count _glb_count self.about "scenes.{scene}.nodes"
+		for at in 0..(count - 1)
+			self._node:pass (_glb_int self.about "scenes.{scene}.nodes.{at}" -1) start 0
+		if (_glb_count self.about "scenes") == 0
+			for at in 0..((_glb_count self.about "meshes") - 1)
+				self._mesh:pass at start
+
+	fn:safe _node self:mut at(int) above(math.mat4) depth(int)
+		self.left -= 1
+		if self.left < 0 or depth > 200
+			fail Error.Decode "its nodes go round in a circle"
+		way above.matmul (self._place "nodes.{at}")
+		mesh _glb_int self.about "nodes.{at}.mesh" -1
+		if mesh >= 0
+			self._mesh:pass mesh way
+		for one in 0..((_glb_count self.about "nodes.{at}.children") - 1)
+			self._node:pass (_glb_int self.about "nodes.{at}.children.{one}" -1) way (depth + 1)
+
+	// Where a node stands in the one above it.
+	fn _place self:ref node(str):ref -> math.mat4
+		if (_glb_count self.about "{node}.matrix") == 16
+			ret math.mat4 (self._four "{node}.matrix" 0) (self._four "{node}.matrix" 4) (self._four "{node}.matrix" 8) (self._four "{node}.matrix" 12)
+		x _glb_float self.about "{node}.rotation.0" 0.0
+		y _glb_float self.about "{node}.rotation.1" 0.0
+		z _glb_float self.about "{node}.rotation.2" 0.0
+		w _glb_float self.about "{node}.rotation.3" 1.0
+		wide _glb_float self.about "{node}.scale.0" 1.0
+		high _glb_float self.about "{node}.scale.1" 1.0
+		deep _glb_float self.about "{node}.scale.2" 1.0
+		right _four_of (1.0 - 2.0 * (y * y + z * z)) (2.0 * (x * y + z * w)) (2.0 * (x * z - y * w)) 0.0
+		up _four_of (2.0 * (x * y - z * w)) (1.0 - 2.0 * (x * x + z * z)) (2.0 * (y * z + x * w)) 0.0
+		near _four_of (2.0 * (x * z + y * w)) (2.0 * (y * z - x * w)) (1.0 - 2.0 * (x * x + y * y)) 0.0
+		at _four_of (_glb_float self.about "{node}.translation.0" 0.0) (_glb_float self.about "{node}.translation.1" 0.0) (_glb_float self.about "{node}.translation.2" 0.0) 1.0
+		ret math.mat4 (right * wide) (up * high) (near * deep) at
+
+	fn _four self:ref list(str):ref from(int) -> math.vec4
+		ret _four_of (_glb_float self.about "{list}.{from}" 0.0) (_glb_float self.about "{list}.{from + 1}" 0.0) (_glb_float self.about "{list}.{from + 2}" 0.0) (_glb_float self.about "{list}.{from + 3}" 0.0)
+
+	fn:safe _mesh self:mut at(int) way(math.mat4)
+		for one in 0..((_glb_count self.about "meshes.{at}.primitives") - 1)
+			self._triangles:pass "meshes.{at}.primitives.{one}" way
+
+	fn:safe _triangles self:mut name(str):ref way(math.mat4)
+		// Points and lines are not for us.
+		if (_glb_int self.about "{name}.mode" 4) != 4
+			ret
+		if ((self.about at "{name}.extensions.KHR_draco_mesh_compression").is_some)
+			fail Error.Decode "it is packed with Draco: export it without compression"
+		points self._row:pass (_glb_int self.about "{name}.attributes.POSITION" -1)
+		normals self._row:pass (_glb_int self.about "{name}.attributes.NORMAL" -1)
+		uvs self._row:pass (_glb_int self.about "{name}.attributes.TEXCOORD_0" -1)
+		colors self._row:pass (_glb_int self.about "{name}.attributes.COLOR_0" -1)
+		order _glb_int self.about "{name}.indices" -1
+		numbers self._row:pass order
+		if points.count > 0 and points.parts != 3 or normals.count > 0 and normals.parts != 3 or uvs.count > 0 and uvs.parts != 2 or colors.count > 0 and colors.parts < 3
+			fail Error.Decode "its points are described wrongly"
+		material "materials.{_glb_int self.about "{name}.material" -1}"
+		color "{material}.pbrMetallicRoughness.baseColorFactor"
+		red _glb_float self.about "{color}.0" 1.0
+		green _glb_float self.about "{color}.1" 1.0
+		blue _glb_float self.about "{color}.2" 1.0
+		opacity _glb_float self.about "{color}.3" 1.0
+		isClear (self.about at "{material}.alphaMode").is_some
+		if !isClear
+			opacity = 1.0
+		self.made._begin (self._picture:pass (_glb_int self.about "{material}.pbrMetallicRoughness.baseColorTexture.index" -1))
+		count points.count
+		if order >= 0
+			count = numbers.count
+		// Normals stand across the surface also when it is stretched.
+		a math.vec3 way.x.x way.x.y way.x.z
+		b math.vec3 way.y.x way.y.y way.y.z
+		c math.vec3 way.z.x way.z.y way.z.z
+		across b.cross c
+		along c.cross a
+		out a.cross b
+		for one in 0..(count - count % 3 - 1)
+			at one
+			if order >= 0
+				at = _cast<int, float> (self._number numbers one 0)
+			if at >= points.count
+				fail Error.Decode "a triangle asks for the point {at}, and there are {points.count}"
+			place way.matmul (_four_of (self._number points at 0) (self._number points at 1) (self._number points at 2) 1.0)
+			normal _no_normal
+			if at < normals.count
+				normal = (across * (self._number normals at 0) + along * (self._number normals at 1) + out * (self._number normals at 2)).normalize
+			u 0.0
+			v 0.0
+			if at < uvs.count
+				u = self._number uvs at 0
+				v = self._number uvs at 1
+			paint _white
+			if at < colors.count
+				clear 1.0
+				if colors.parts > 3 and isClear
+					clear = self._number colors at 3
+				paint = _paint_of_light (red * (self._number colors at 0)) (green * (self._number colors at 1)) (blue * (self._number colors at 2)) (opacity * clear)
+			else
+				paint = _paint_of_light red green blue opacity
+			self.made._put (math.vec3 place.x place.y place.z) normal (math._short u) (math._short v) paint
+
+	// The numbers that an accessor tells about; an empty row when there is none.
+	fn:safe _row self:ref accessor(int) -> _GlbRow
+		if accessor < 0
+			ret _GlbRow 0 0 0 0 0
+		name "accessors.{accessor}"
+		kind _glb_int self.about "{name}.componentType" 0
+		size _glb_size kind
+		parts 1
+		match self.about at "{name}.type"
+			some text
+				match text.as_text
+					some word
+						match word
+							"VEC2" -> parts = 2
+							"VEC3" -> parts = 3
+							"VEC4" -> parts = 4
+							_ -> pass
+					none -> pass
+			none -> fail Error.Decode "the part {accessor} that it speaks of is not there"
+		if (self.about at "{name}.sparse").is_some or size == 0
+			fail Error.Decode "its numbers are written in a way that is not known here"
+		count _glb_int self.about "{name}.count" 0
+		view "bufferViews.{_glb_int self.about "{name}.bufferView" -1}"
+		step _glb_int self.about "{view}.byteStride" (size * parts)
+		at (_glb_int self.about "{view}.byteOffset" 0) + (_glb_int self.about "{name}.byteOffset" 0)
+		if (_glb_int self.about "{view}.buffer" 0) != 0
+			fail Error.Decode "a part of it is in another file: export it as one .glb"
+		if count < 0 or step < 0 or at < 0 or at > self.size or count > 0 and (step > self.size or (count - 1) > (self.size - at) / (step max 1) or at + (count - 1) * step + size * parts > self.size)
+			fail Error.Decode "the file is cut short"
+		// Whole numbers below zero stand for fractions.
+		if (self._is_fraction "{name}.normalized")
+			kind = -kind
+		ret _GlbRow at step count parts kind
+
+	fn _is_fraction self:ref name(str):ref -> bool
+		match self.about at name
+			some value -> ret value.as_bool or false
+			none -> ret false
+
+	fn _number self:ref row(_GlbRow) at(int) part(int) -> float
+		kind row.kind abs
+		from _at self.data (row.at + at * row.step + part * (_glb_size kind))
+		value 0.0
+		most 1.0
+		match kind
+			5120
+				value = _cast<float, i8> (_load (_ptr_cast<i8, u8> from))
+				most = 127.0
+			5121
+				value = _cast<float, u8> (_load from)
+				most = 255.0
+			5122
+				value = _cast<float, i16> (_load (_ptr_cast<i16, u8> from))
+				most = 32767.0
+			5123
+				value = _cast<float, u16> (_load (_ptr_cast<u16, u8> from))
+				most = 65535.0
+			5125 -> value = _cast<float, u32> (_load (_ptr_cast<u32, u8> from))
+			_ -> value = _load (_ptr_cast<f32, u8> from)
+		if row.kind < 0
+			ret (value / most) max -1.0
+		ret value
+
+	// The number in the shape of the picture behind a texture, or -1.
+	fn:safe _picture self:mut texture(int) -> int
+		if texture < 0
+			ret -1
+		image _glb_int self.about "textures.{texture}.source" -1
+		if image < 0 or image >= self.pictures.len
+			fail Error.Decode "its picture is neither a PNG nor a JPEG"
+		known _load (_at self.pictures.data image)
+		if known >= 0
+			ret known
+		number self.made.pictures.len
+		view _glb_int self.about "images.{image}.bufferView" -1
+		if view < 0
+			name ""
+			match self.about at "images.{image}.uri"
+				some text
+					match text.as_text
+						some path -> name = path clone
+						none -> pass
+				none -> pass
+			if name == "" or name starts "data:"
+				fail Error.Decode "its picture is written in a way that is not known here"
+			folder self.folder clone
+			number = self.made._picture_at:pass folder name
+		else
+			at _glb_int self.about "bufferViews.{view}.byteOffset" 0
+			size _glb_int self.about "bufferViews.{view}.byteLength" 0
+			if at < 0 or size < 1 or at > self.size or size > self.size - at
+				fail Error.Decode "the file is cut short"
+			bytes _buf_new<u8> size
+			_copy_mem bytes.items.data (_at self.data at) size
+			bytes.items.len = size
+			self.made.pictures._push (_Picture "" bytes true)
+		sampler _glb_int self.about "textures.{texture}.sampler" -1
+		if (_glb_int self.about "samplers.{sampler}.magFilter" 0) == 9728
+			(_ref_mut (_at self.made.pictures.data number))._sharpen
+		_store (_at self.pictures.data image) number
+		ret number
+
+fn _glb_size kind(int) -> int
+	match kind
+		5120 -> ret 1
+		5121 -> ret 1
+		5122 -> ret 2
+		5123 -> ret 2
+		5125 -> ret 4
+		5126 -> ret 4
+		_ -> ret 0
+
+fn _four_of x(float) y(float) z(float) w(float) -> math.vec4
+	ret math.vec4 (math._short x) (math._short y) (math._short z) (math._short w)
+
+// Colors are light in these files.
+fn _paint_of_light red(float) green(float) blue(float) opacity(float) -> math.color
+	ret math.color (math._from_light (math._short red)) (math._from_light (math._short green)) (math._from_light (math._short blue)) (math._to_byte opacity)

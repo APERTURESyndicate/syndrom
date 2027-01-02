@@ -1,28 +1,44 @@
 import { basename } from "node:path";
 import template from "../../../runtime/wasm/glue.js" with { type: "text" };
+import pageCode from "../../../runtime/wasm/page.js" with { type: "text" };
+import html from "../../../runtime/wasm/page.html" with { type: "text" };
 import type { Host } from "../llvm/module.ts";
 import type { Type } from "../sema/types.ts";
 import type { ExportKind } from "../sir/export.ts";
 
 // The module beside a WebAssembly program that loads it, and its types.
 
-export function writeJs(wasm: string, host: Host): string {
+// `isPage`: the program calls the part of it that is a page, with pictures and a window.
+export function writeJs(wasm: string, host: Host, isPage: boolean): string {
   const functions = host.functions.map(({ name, params, ret, isSafe }) => ({
     name,
     params: params.map(({ type: _, ...param }) => param),
     ret,
     isSafe,
   }));
-  const program = JSON.stringify({ file: basename(wasm), hasMain: host.hasMain, functions });
-  return template.replace("/* program */ null", () => program);
+  const program = JSON.stringify({ file: basename(wasm), hasMain: host.hasMain, ...(isPage && { isPage }), functions });
+  const made = template.replace("/* program */ null", () => program);
+  return isPage ? `${made}\n${pageCode}` : made;
 }
 
-export function writeTypes({ functions, hasMain }: Host): string {
+// A page that is one file: it holds the program and what the program loads, so it opens from a disk too.
+export function writePage(title: string, js: string, wasm: Uint8Array, files: Map<string, Uint8Array>): string {
+  const packed = [...files].map(([name, data]) => `${JSON.stringify(name).replaceAll("<", "\\u003c")}:"${Buffer.from(data).toString("base64")}"`);
+  const parts: Record<string, string> = {
+    title: title.replaceAll("&", "&amp;").replaceAll("<", "&lt;"),
+    files: `{${packed.join(",")}}`,
+    wasm: Buffer.from(wasm).toString("base64"),
+    glue: js,
+  };
+  return html.replace(/\/\* (title|files|wasm|glue) \*\//g, (_, name: string) => parts[name] ?? "");
+}
+
+export function writeTypes({ functions, hasMain }: Host, isPage: boolean): string {
   const lines = functions.map(({ name, params, ret, retType }) => {
     const list = params.map((param) => `${safeName(param.name)}: ${taken(param.kind, param.type)}`).join(", ");
     return `  ${name}(${list}): ${given(ret, retType)};`;
   });
-  if (hasMain) lines.unshift("  /** Runs the block `main` and returns its exit code. */", "  main(): number;");
+  if (hasMain) lines.unshift("  /** Runs the block `main` and returns its exit code. */", isPage ? "  main(): Promise<number>;" : "  main(): number;");
   return `${head}\nexport interface Program {\n${lines.join("\n")}\n}\n${tail}`;
 }
 
@@ -112,6 +128,8 @@ export interface Options {
   /** Functions for \`extern "c" "module"\`. */
   imports?: Record<string, Record<string, Function>>;
   bigint?: boolean;
+  /** The element that the window of the program appears in; without it, it takes the whole page. */
+  place?: HTMLElement;
 }
 
 export declare function load(options?: Options): Promise<Program>;

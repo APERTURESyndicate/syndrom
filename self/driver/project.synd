@@ -7,10 +7,12 @@ use std/synx
 use std/text
 use driver/load
 use driver/systems
+use packages/allow
 use packages/home
 use packages/spec
 use packages/store
 use packages/version as ver
+use sema/loaded
 use system as sys
 use table
 use voice
@@ -24,53 +26,59 @@ RIGHTS:const "fs_read, fs_write, net, proc, ui"
 
 // What goes into the package of a plugin besides its code.
 struct:pub Plugin
-	needs(list<str>):pub
-	files(list<str>):pub
+	needs(list<str>)
+	files(list<str>)
 
 // What `deps` names: a package of the registry or, without `need`, a folder on this computer.
 struct:pub Dep
-	alias(str):pub
-	dir(str):pub
-	need(option<spec.Need>):pub
+	alias(str)
+	dir(str)
+	need(option<spec.Need>)
 
 // What a program for Windows says about itself.
 struct:pub Stamp
-	icon(option<str>):pub
-	title(option<str>):pub
-	company(option<str>):pub
-	copyright(option<str>):pub
+	icon(option<str>)
+	title(option<str>)
+	company(option<str>)
+	copyright(option<str>)
 
 // What `project.synx` says, before anybody looks at the packages.
 struct:pub Manifest
-	root(str):pub
+	root(str)
 	// How the messages call it.
-	title(str):pub
-	name(str):pub
-	version(str):pub
+	title(str)
+	name(str)
+	version(str)
 	// Empty when the file does not say.
-	language(str):pub
-	entry(str):pub
-	isRelease(bool):pub
+	language(str)
+	entry(str)
+	isRelease(bool)
 	// `synd run` replaces functions `:hot` while the program runs.
-	isHot(bool):pub
-	system(sys.System):pub
-	deps(list<Dep>):pub
-	plugin(Plugin):pub
-	stamp(Stamp):pub
+	isHot(bool)
+	system(sys.System)
+	deps(list<Dep>)
+	plugin(Plugin)
+	stamp(Stamp)
+	// Whether the program has a terminal of its own on Windows, when the file says so.
+	console(option<bool>)
+	// What the packages in `deps` may do, by their names there. One that is not here has never been asked about.
+	allow(map<str, list<str>>)
 
 struct:pub Project
-	root(str):pub
-	name(str):pub
-	version(str):pub
-	entry(str):pub
-	isRelease(bool):pub
-	isHot(bool):pub
-	system(sys.System):pub
-	packages(shared<map<str, load.Package>>):pub
+	root(str)
+	name(str)
+	version(str)
+	entry(str)
+	isRelease(bool)
+	isHot(bool)
+	system(sys.System)
+	packages(shared<map<str, load.Package>>)
 	// Those of them that came from the registry, in the order of their names.
-	fixed(list<spec.Fixed>):pub
-	plugin(Plugin):pub
-	stamp(Stamp):pub
+	fixed(list<spec.Fixed>)
+	plugin(Plugin)
+	stamp(Stamp)
+	console(option<bool>)
+	guests(loaded.Guests)
 
 // The project that a file or a folder belongs to: the nearest manifest on the way up.
 fn:pub:safe find_root from(str) -> option<str>
@@ -256,7 +264,7 @@ fn:safe parse_manifest root(str) title(str) source(str) -> Manifest
 		err why -> fail wrong title (why.message clone)
 	nothing(fields<SynxValue>) fields.new
 	data record:pass title (some whole) "project" or nothing
-	expect_keys:pass title data "project, deps, build, plugin" ""
+	expect_keys:pass title data "project, deps, allow, build, plugin" ""
 	project(fields<SynxValue>) fields.new
 	match record:pass title (data get "project") "project"
 		some found -> project = found
@@ -281,16 +289,23 @@ fn:safe parse_manifest root(str) title(str) source(str) -> Manifest
 	drop (texts_of:pass title (project get "keywords") "project.keywords")
 	optimize "debug"
 	stamp Stamp none none none none
+	console(option<bool>) none
 	match record:pass title (data get "build") "build"
 		some build
 			if (build get "features").is_some
 				fail wrong title "build.features: parts of packages cannot be turned on yet, remove this key"
-			expect_keys:pass title build "optimize, icon, title, company, copyright" "build."
+			expect_keys:pass title build "optimize, icon, title, company, copyright, console" "build."
 			stamp.icon = text_of:pass title (build get "icon") "build.icon"
 			stamp.title = text_of:pass title (build get "title") "build.title"
 			stamp.company = text_of:pass title (build get "company") "build.company"
 			stamp.copyright = text_of:pass title (build get "copyright") "build.copyright"
 			optimize = text_of:pass title (build get "optimize") "build.optimize" or optimize
+			match build get "console"
+				some value
+					console = value.as_bool
+					if console.is_none
+						fail wrong title "build.console is true or false"
+				none -> pass
 		none -> pass
 	if optimize != "debug" and optimize != "release"
 		fail wrong title "build.optimize is debug or release, not {optimize}"
@@ -306,10 +321,11 @@ fn:safe parse_manifest root(str) title(str) source(str) -> Manifest
 	system systems.host
 	match systems.find_system target
 		ok found -> system = found
-		err why -> fail wrong title why:own
+		err why -> fail wrong title why
 	deps deps_of:pass title (data get "deps")
+	allowed allow_of:pass title (data get "allow") deps
 	plugin plugin_of:pass title (data get "plugin")
-	ret Manifest (root clone) (title clone) name:own version:own language:own entry:own (optimize == "release") isHot system:own deps:own plugin:own stamp:own
+	ret Manifest (root clone) (title clone) name version language entry (optimize == "release") isHot system deps plugin stamp console allowed
 
 fn:safe deps_of title(str) value(option<ref SynxValue>) -> list<Dep>
 	all(list<Dep>) []
@@ -327,6 +343,23 @@ fn:safe deps_of title(str) value(option<ref SynxValue>) -> list<Dep>
 							none -> pass
 						all add (Dep (dep.key clone) "" (some need))
 					none -> fail wrong title "deps.{dep.key}: write \"@scope/name ^1.0.0\" for a package of the registry or \"path:../{dep.key}\" for a folder, not \"{place}\""
+		none -> pass
+	ret all
+
+fn:safe allow_of title(str) value(option<ref SynxValue>) deps(list<Dep>) -> map<str, list<str>>
+	all(map<str, list<str>>)
+	match record:pass title value "allow"
+		some said
+			for one in said
+				if !(deps any (fn dep(ref Dep) => dep.alias == one.key))
+					fail wrong title "allow.{one.key}: there is no {one.key} in deps"
+				match allow.parse (words:pass title one.value "allow.{one.key}")
+					ok rights -> all set (one.key clone) rights
+					err odd
+						why "there is no right {odd}"
+						if odd.is_empty
+							why = "write what it may do"
+						fail wrong title "allow.{one.key}: {why}; there are: {allow.choice}"
 		none -> pass
 	ret all
 
@@ -348,7 +381,23 @@ fn:pub:safe link from(Manifest) lock(map<str, spec.Fixed>) -> Project
 	packages linker_link:pass linker:mut from [] false
 	fixed linker.fixed clone
 	fixed sort_by (fn one(ref spec.Fixed) => one.name clone)
-	ret Project (from.root clone) (from.name clone) (from.version clone) (from.entry clone) from.isRelease from.isHot (from.system clone) (shared packages:own) fixed:own (from.plugin clone) (from.stamp clone)
+	guests(loaded.Guests)
+	for dep:ref in from.deps
+		match packages get dep.alias
+			some one
+				folders(list<str>) []
+				add_roots folders:mut one
+				guests.all add (loaded.Guest (dep.alias clone) folders (from.allow get_clone dep.alias))
+			none -> pass
+	ret Project (from.root clone) (from.name clone) (from.version clone) (from.entry clone) from.isRelease from.isHot (from.system clone) (shared packages) fixed (from.plugin clone) (from.stamp clone) from.console guests
+
+// The folder of a package, then those of all that it uses.
+fn add_roots folders(list<str>):mut one(load.Package)
+	if folders has one.root
+		ret
+	folders add (one.root clone)
+	for _, inner:ref in one.packages
+		add_roots folders:mut inner
 
 // `parents` are the packages on the way here: two that use each other would never end.
 fn:safe linker_link s(Linker):mut from(Manifest) parents(list<str>) isFixed(bool) -> map<str, load.Package>
@@ -371,7 +420,7 @@ fn:safe linker_link s(Linker):mut from(Manifest) parents(list<str>) isFixed(bool
 			fail wrong own "packages use each other in a cycle"
 		manifest read_manifest:pass inner
 		inside linker_link:pass s:mut manifest longer false
-		packages set (dep.alias clone) (load.Package inner:own (manifest.entry clone) (shared inside:own) "")
+		packages set (dep.alias clone) (load.Package inner (manifest.entry clone) (shared inside) "")
 	ret packages
 
 fn:safe link_need s(Linker):mut from(Manifest) alias(str) need(spec.Need) parents(list<str>) -> load.Package
@@ -406,7 +455,7 @@ fn:safe link_fixed s(Linker):mut one(spec.Fixed) parents(list<str>) -> load.Pack
 	root home.folder_of:pass one.name one.version
 	manifest read_package:pass root title
 	inside linker_link:pass s:mut manifest parents true
-	found load.Package root:own (manifest.entry clone) (shared inside:own) (one.name clone)
+	found load.Package root (manifest.entry clone) (shared inside) (one.name clone)
 	s.made set (one.name clone) (found clone)
 	ret found
 
@@ -414,13 +463,13 @@ fn:safe link_fixed s(Linker):mut one(spec.Fixed) parents(list<str>) -> load.Pack
 
 // `folders` are packages on the disk by their place among the packages, `geo/core`: only `synd lock` fixes those.
 struct:pub Lock
-	isThere(bool):pub
-	fixed(map<str, spec.Fixed>):pub
-	folders(map<str, Folder>):pub
+	isThere(bool)
+	fixed(map<str, spec.Fixed>)
+	folders(map<str, Folder>)
 
 struct:pub Folder
-	path(str):pub
-	digest(str):pub
+	path(str)
+	digest(str)
 
 // Every package on the disk with a digest of its sources, the packages of packages included.
 fn:pub:safe folders_of project(Project) -> map<str, Folder>
@@ -437,10 +486,20 @@ fn:safe add_folders all(map<str, Folder>):mut root(str) packages(map<str, load.P
 
 fn:pub:safe digest_of root(str) -> str
 	hash crypto.hasher:pass:safe
-	add_sources:pass hash:mut root ""
+	for path:ref in sources_of:pass root
+		file io.open:pass:safe (fs.join [root clone, path clone])
+		hash add "{path}\u{0}"
+		hash add file.read_all:pass:safe
+		hash add "\u{0}"
 	ret hash:own.finish
 
-fn:safe add_sources hash(crypto.Hasher):mut root(str) dir(str)
+// The files of a package that a program can be built from, by their ways from its folder.
+fn:pub:safe sources_of root(str) -> list<str>
+	all(list<str>) []
+	add_sources:pass all:mut root ""
+	ret all
+
+fn:safe add_sources all(list<str>):mut root(str) dir(str)
 	for full:ref in (fs.list:pass:safe (fs.join [root clone, dir clone]))
 		name fs.file_name full
 		path name clone
@@ -448,12 +507,9 @@ fn:safe add_sources hash(crypto.Hasher):mut root(str) dir(str)
 			path = "{dir}/{name}"
 		if fs.is_dir:pass:safe full
 			if !(name starts ".") and name != "out" and !(fs.is_link:pass:safe full)
-				add_sources:pass hash:mut root path
+				add_sources:pass all:mut root path
 		elif ((name ends ".synd") or (name ends ".synx")) and name != LOCK
-			file io.open:pass:safe full
-			hash add "{path}\u{0}"
-			hash add file.read_all:pass:safe
-			hash add "\u{0}"
+			all add path
 
 fn text_at from(fields<SynxValue>) key(str) -> str
 	match from get key
@@ -484,7 +540,7 @@ fn:pub:safe read_lock root(str) -> Lock
 		// The name and the version become a path on the disk.
 		if one.name != entry.key or !(spec.is_package_name one.name) or (ver.parse one.version).is_none or !(spec.is_integrity one.integrity)
 			fail voice.wrong "{LOCK}: the entry {entry.key} is broken: remove the file and run synd install"
-		lock.fixed set (entry.key clone) one:own
+		lock.fixed set (entry.key clone) one
 	ret lock
 
 fn:pub:safe write_lock root(str) fixed(list<spec.Fixed>) folders(map<str, Folder>) -> str

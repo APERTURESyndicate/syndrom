@@ -1,0 +1,540 @@
+// Films from code. A film is scenes in time, each drawn by a function with `std/gpu`, and sounds at their moments.
+//
+// The picture depends on the time alone, so any frame can be drawn by itself: one to try, all of them for the film, or
+// one after another in a window.
+use std/gpu
+use std/image
+use std/io
+use std/fs
+use std/math
+use std/proc
+use std/synx
+
+_RATE:const 48000
+
+// What a scene is told about the moment that it draws.
+struct:pub Shot
+	// Seconds since the scene began.
+	t(float)
+	// Seconds since the film began.
+	at(float)
+	// From 0 at the beginning of the scene to 1 at its end.
+	progress(float)
+	// How long the scene is, in seconds.
+	length(float)
+	width(int)
+	height(int)
+	settings(shared<SynxValue>):private
+
+impl Shot
+	// A setting of the file beside the program, by its keys with dots: `shot.text "title" "Hello"`. What is not there, or
+	// is of another kind, gives the second value.
+	fn:pub text self:ref key(str):ref otherwise(str):ref -> str
+		found self.settings.at key
+		if :value found
+			if :said value.as_text
+				ret said.clone
+			if :number value.as_int
+				ret "{number}"
+		ret otherwise.clone
+
+	fn:pub number self:ref key(str):ref otherwise(float) -> float
+		found self.settings.at key
+		if :value found
+			if :number value.as_float
+				ret number
+		ret otherwise
+
+	// A colour of the settings, written `"#4c8dff"`.
+	fn:pub paint self:ref key(str):ref otherwise(color) -> color
+		word self.text key ""
+		ret color:safe word or otherwise
+
+// Where a moment stands between two others, from 0 to 1.
+fn:pub part t(float) from(float) to(float) -> float
+	if to <= from
+		ret 1.0 if t >= to else 0.0
+	ret ((t - from) / (to - from)) clamp 0.0 1.0
+
+// The same with a slow start and a slow end.
+fn:pub ease t(float) from(float) to(float) -> float
+	now part t from to
+	ret now * now * (3.0 - 2.0 * now)
+
+// A fast start and a soft stop.
+fn:pub ease_out t(float) from(float) to(float) -> float
+	left 1.0 - (part t from to)
+	ret 1.0 - left * left * left
+
+fn:pub ease_in t(float) from(float) to(float) -> float
+	now part t from to
+	ret now * now * now
+
+// Past the end and back, for things that arrive with a bounce.
+fn:pub back t(float) from(float) to(float) -> float
+	left (part t from to) - 1.0
+	ret 1.0 + 2.70158 * left * left * left + 1.70158 * left * left
+
+// A value on the way from one number to another.
+fn:pub mix a(float) b(float) share(float) -> float
+	ret a + (b - a) * share
+
+// The colour with this share of its opacity, from 0 to 1.
+fn:pub fade paint(color) share(float) -> color
+	solid paint.a.to_float * (share clamp 0.0 1.0)
+	ret color paint.r paint.g paint.b (solid.round_int.to_u8:safe or 255)
+
+struct _Scene
+	from(float)
+	till(float)
+	draw(func<ref Shot, unit>)
+
+struct _Heard
+	at(float)
+	// Left and right by turns, at 48000 a second.
+	samples(list<f32>)
+
+struct:pub Movie
+	width(int)
+	height(int)
+	fps(int)
+	// What every frame starts with.
+	background(color)
+	settings_file(str)
+	settings(shared<SynxValue>):private
+	scenes(list<_Scene>):private
+	sounds(list<_Heard>):private
+
+fn:pub movie width(int)<2..7680> height(int)<2..4320> fps(int)<1..240> 30 -> Movie
+	empty shared.new (SynxValue.Null)
+	scenes(list<_Scene>) []
+	sounds(list<_Heard>) []
+	ret Movie width height fps (color 0 0 0 255) "film.synx" empty scenes sounds
+
+impl Movie
+	// `draw` paints the frames from `from` to `till`, in seconds. Scenes that share a moment are painted in the order they
+	// were added, and the film ends with the last of them.
+	fn:pub scene self:mut from(float) till(float) draw(func<ref Shot, unit>):own
+		assert from >= 0.0 and till > from, "film: a scene ends after it begins, not {from}..{till}"
+		self.scenes add (_Scene from till draw)
+
+	// A soft beep: `hz` is the pitch, `length` is in seconds.
+	fn:pub tone self:mut at(float) hz(float) length(float) volume(float) 0.5
+		count (length * 48000.0).round_int
+		samples(list<f32>) []
+		for i in 0..<count
+			t i.to_float / 48000.0
+			rise (t / 0.005) min 1.0
+			fall (1.0 - t / length) max 0.0
+			wave (math.sin (t * hz * 2.0 * math.pi)) * volume * rise * fall * fall
+			samples add wave.to_f32
+			samples add wave.to_f32
+		self.sounds add (_Heard at samples)
+
+	// A sound of a file at its moment. A `.wav` of 16 bits or of floats is read here; other kinds need ffmpeg.
+	fn:pub:safe sound self:mut at(float) path(str):ref volume(float) 1.0
+		lower path.lower
+		bytes(buf<u8>) []
+		if lower.ends ".wav"
+			bytes = read_bytes:pass path
+		else
+			bytes = _converted:pass path
+		samples _wave:pass bytes volume
+		self.sounds add (_Heard at samples)
+
+	// Seconds.
+	fn:pub length self:ref -> float
+		longest 0.0
+		for one in self.scenes
+			longest = longest max one.till
+		ret longest
+
+	fn:pub frames self:ref -> int
+		ret (self.length * self.fps.to_float).round_int
+
+	// Reads the settings again; a file that is not there or cannot be read leaves the ones before.
+	fn:pub reload self:mut
+		if !(fs.exists:safe self.settings_file or false)
+			ret
+		body read_file:safe self.settings_file or ""
+		match synx.parse_static:safe body
+			ok found -> self.settings = shared.new found
+			err why -> io.print_err "film: {self.settings_file}: {why}"
+
+	// Draws the frame of this moment into whatever `std/gpu` draws into.
+	fn:pub paint self:ref at(float)
+		gpu.clear self.background
+		for one:ref in self.scenes
+			if at < one.from or at >= one.till
+				next
+			length one.till - one.from
+			shot Shot (at - one.from) at ((at - one.from) / length) length self.width self.height (self.settings clone)
+			one.draw shot
+
+	// The pixels of frame number `n`, four bytes for each: red, green, blue, opacity.
+	fn:pub:safe pixels self:ref n(int) canvas(Texture):ref -> buf<u8>
+		at n.to_float / self.fps.to_float
+		gpu.draw_to canvas fn
+			self.paint at
+		ret gpu.read_pixels:pass canvas
+
+	// All sounds mixed, as a `.wav` file.
+	fn:pub wave self:ref -> buf<u8>
+		count (self.length * 48000.0).round_int * 2
+		mixed(list<f32>) []
+		for _ in 0..<count
+			mixed add 0.0
+		for one in self.sounds
+			start (one.at * 48000.0).round_int * 2
+			for i, sample in one.samples
+				place start + i
+				if place >= 0 and place < mixed.len
+					mixed.(place) += sample
+		size mixed.len * 2
+		out io.writer
+		out.text "RIFF"
+		out.u32 (36 + size)
+		out.text "WAVEfmt "
+		out.u32 16
+		out.u16 1
+		out.u16 2
+		out.u32 _RATE
+		out.u32 (_RATE * 4)
+		out.u16 4
+		out.u16 16
+		out.text "data"
+		out.u32 size
+		for sample in mixed
+			level ((sample.to_float) clamp -1.0 1.0) * 32767.0
+			out.i16 level.round_int
+		ret out.to_buf
+
+	// Frame `n` as a PNG.
+	fn:pub:safe save_frame self:ref n(int) path(str):ref
+		canvas gpu.canvas:pass self.width self.height
+		_folder_of:pass path
+		_save_png:pass (self.pixels:pass n canvas) self.width self.height path
+
+	// The film as a file. With ffmpeg in PATH it is `path`; without it the frames go as PNG into the folder
+	// `<path>.frames` and the sound beside them as `<path>.wav`.
+	fn:pub:safe render self:ref path(str):ref
+		total self.frames
+		if total <= 0
+			fail Error.Custom "film: there are no scenes"
+		canvas gpu.canvas:pass self.width self.height
+		_folder_of:pass path
+		sound "{path}.wav"
+		write_bytes:pass sound self.wave
+		if !_has_ffmpeg
+			folder "{path}.frames"
+			_make_folder:pass folder
+			for n in 0..<total
+				_save_png:pass (self.pixels:pass n canvas) self.width self.height "{folder}/{n:05}.png"
+			print "ffmpeg is not in PATH, so there is no video: {total} frames are in {folder} and the sound is {sound}"
+			print "install ffmpeg and render again, or join them yourself:"
+			print "ffmpeg -framerate {self.fps} -i {folder}/%05d.png -i {sound} -pix_fmt yuv420p {path}"
+			ret
+		size "{self.width}x{self.height}"
+		words ["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", size, "-r", "{self.fps}", "-i", "-", "-i", sound.clone, "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p", path.clone]
+		ffmpeg proc.spawn:pass "ffmpeg" words
+		for n in 0..<total
+			ffmpeg.write:pass (self.pixels:pass n canvas)
+		ffmpeg.close_input
+		code ffmpeg.wait:pass
+		if code != 0
+			fail Error.Custom "film: ffmpeg stopped with code {code}; what it said is above"
+		fs.remove:pass sound
+		print "{path}: {total} frames"
+
+fn:safe _make_folder path(str):ref
+	if !(fs.is_dir:safe path or false)
+		fs.mkdir:pass path
+
+fn:safe _folder_of path(str):ref
+	folder fs.parent path
+	if !folder.is_empty
+		_make_folder:pass folder
+
+fn:safe _save_png pixels(buf<u8>):ref width(int) height(int) path(str):ref
+	picture image.from_pixels:pass width height pixels
+	picture.save:pass path
+
+fn _has_ffmpeg -> bool
+	match proc.run:safe "ffmpeg" ["-version"]
+		ok done -> ret done.code == 0
+		err _ -> ret false
+
+fn:safe _converted path(str):ref -> buf<u8>
+	if !_has_ffmpeg
+		fail Error.Custom "film: {path} is not a .wav, and reading it needs ffmpeg, which is not in PATH"
+	done proc.run:pass "ffmpeg" ["-hide_banner", "-loglevel", "error", "-i", path.clone, "-f", "wav", "-acodec", "pcm_s16le", "-"]
+	done.require_success:pass
+	ret done.out_bytes.clone
+
+// The samples of a `.wav` file, brought to two channels at 48000 a second.
+fn:safe _wave bytes(buf<u8>):ref volume(float) -> list<f32>
+	reader io.reader bytes.clone
+	if (reader.text:pass 4) != "RIFF"
+		fail Error.Decode "film: this is not a .wav file"
+	reader.skip:pass 4
+	if (reader.text:pass 4) != "WAVE"
+		fail Error.Decode "film: this is not a .wav file"
+	format 0
+	channels 0
+	rate 0
+	bits 0
+	while reader.left >= 8
+		name reader.text:pass 4
+		size reader.u32:pass
+		if name == "fmt "
+			format = reader.u16:pass
+			channels = reader.u16:pass
+			rate = reader.u32:pass
+			reader.skip:pass 6
+			bits = reader.u16:pass
+			reader.skip:pass (size - 16 + size % 2)
+			next
+		if name != "data"
+			reader.skip:pass ((size + size % 2) min reader.left)
+			next
+		// 65534 is the long form of the header, which says the same two kinds.
+		isFloat bits == 32 and (format == 3 or format == 65534)
+		isShort bits == 16 and (format == 1 or format == 65534)
+		if channels < 1 or rate < 1 or !(isFloat or isShort)
+			fail Error.Decode "film: a .wav of 16 bits or of floats is needed, not {bits} bits of kind {format}"
+		// A stream does not know its size when it writes it, so ffmpeg leaves the largest number here.
+		held (size min reader.left) / (channels * (bits / 8))
+		source(list<f32>) []
+		for _ in 0..<held
+			left 0.0
+			right 0.0
+			for channel in 0..<channels
+				value 0.0
+				if isFloat
+					value = (reader.f32:pass).to_float
+				else
+					value = (reader.i16:pass).to_float / 32768.0
+				if channel == 0
+					left = value
+					right = value
+				elif channel == 1
+					right = value
+			source add (left * volume).to_f32
+			source add (right * volume).to_f32
+		ret _resampled source rate
+	fail Error.Decode "film: the .wav has no sound in it"
+
+fn _resampled source(list<f32>):own rate(int) -> list<f32>
+	if rate == _RATE
+		ret source
+	frames source.len / 2
+	count frames * _RATE / rate
+	out(list<f32>) []
+	for i in 0..<count
+		place i.to_float * rate.to_float / 48000.0
+		from place.floor_int
+		share (place - from.to_float).to_f32
+		after (from + 1) min (frames - 1)
+		for side in 0..1
+			a source get (from * 2 + side) or 0.0
+			b source get (after * 2 + side) or 0.0
+			out add (a + (b - a) * share)
+	ret out
+
+// Reads the words of the command line and does what they ask for:
+//   (nothing)            the preview in a window
+//   --frame 90           one frame as out/frame-90.png
+//   --render [film.mp4]  the whole film, out/film.mp4 by default
+//   --settings file.synx another file of settings
+// `setup` adds the scenes and the sounds, and can load textures for them.
+fn:pub run width(int) height(int) fps(int) setup(func<mut Movie, result<unit, Error>>):own
+	_run:safe width height fps setup
+		on_fail why
+			io.print_err "{why}"
+			exit 1
+
+fn:safe _run width(int) height(int) fps(int) setup(func<mut Movie, result<unit, Error>>):ref
+	words args
+	frame -1
+	isRendering false
+	isHidden false
+	target "out/film.mp4"
+	settings "film.synx"
+	at 0
+	while at < words.len
+		word words get at or ""
+		value words get (at + 1) or ""
+		match word
+			"--frame"
+				frame = value.to_int:safe or -1
+				if frame < 0
+					fail Error.Custom "film: --frame takes the number of a frame, from 0"
+				at += 1
+			"--render"
+				isRendering = true
+				if !value.is_empty and !(value.starts "--")
+					target = value.clone
+					at += 1
+			"--settings"
+				settings = value.clone
+				at += 1
+			// The preview in a window that nobody sees, once through: for tests.
+			"--hidden" -> isHidden = true
+			_ -> fail Error.Custom "film: unknown word `{word}`; there are --frame N, --render [file] and --settings file"
+		at += 1
+	isPreview frame < 0 and !isRendering
+	made movie width height fps
+	made.settings_file = settings
+	made.reload
+	// Frames go into pictures in memory, so a film is made without a window, on a computer without a screen too.
+	if !isPreview
+		setup:pass made:mut
+		if isRendering
+			made.render:pass target
+		else
+			path "out/frame-{frame}.png"
+			made.save_frame:pass frame path
+			print path
+		ret
+	window gpu.window:pass "Film" width height hidden: isHidden fit: true vsync: (!isHidden)
+	setup:pass made:mut
+	// A film taller or wider than most screens is shown smaller.
+	shrink (1200.0 / width.to_float) min (700.0 / height.to_float)
+	if shrink < 1.0
+		window.set_size (width.to_float * shrink).round_int (height.to_float * shrink).round_int
+	_preview made:mut window isHidden
+
+// Space stops and goes on, the arrows step a frame, Home goes back to the start. The settings are read again twice a
+// second.
+fn _preview movie(Movie):mut window(gpu.Window):ref isOnce(bool)
+	at 0.0
+	readIn 0.5
+	isPaused false
+	step 1.0 / movie.fps.to_float
+	last (movie.length - step) max 0.0
+	on key_press "Space"
+		isPaused = !isPaused
+	on key_repeat "Right"
+		at = (at + step) min last
+	on key_press "Right"
+		at = (at + step) min last
+	on key_repeat "Left"
+		at = (at - step) max 0.0
+	on key_press "Left"
+		at = (at - step) max 0.0
+	on key_press "Home"
+		at = 0.0
+	frame dt
+		passed dt.to_float
+		if isOnce
+			passed = step
+		readIn -= passed
+		if readIn <= 0.0
+			readIn = 0.5
+			movie.reload
+		movie.paint at
+		number (at * movie.fps.to_float).round_int
+		gpu.draw_text "{number}  {at:.2} s" (vec2 12.0 8.0) (color 255 255 255 150) size 20.0
+		gpu.present window
+		if !isPaused
+			at += passed
+			if at > last
+				if isOnce
+					break
+				at = 0.0
+
+fn _square shot(Shot)
+	gpu.draw_rect (vec2 (shot.t * 32.0).to_f32 0.0) (vec2 16.0 16.0) white
+
+fn:safe _at pixels(buf<u8>):ref x(int) -> int
+	byte pixels.get (x * 4) or 0
+	ret byte.to_int
+
+test "moves begin and end where they say"
+	assert (part 0.5 1.0 2.0) == 0.0
+	assert (part 3.0 1.0 2.0) == 1.0
+	assert (ease 1.5 1.0 2.0) == 0.5
+	assert (ease_out 2.0 1.0 2.0) == 1.0
+	assert (ease_in 1.0 1.0 2.0) == 0.0
+	assert ((back 1.0 0.0 1.0) - 1.0).abs < 0.000001
+	assert (mix 10.0 20.0 0.25) == 12.5
+	assert (fade (color 10 20 30 200) 0.5).a == 100
+
+test "a film is as long as its last scene, and sounds lie at their moments"
+	made movie 64 64 10
+	made:mut.scene 0.0 1.0 _square
+	made:mut.scene 0.5 2.0 _square
+	made:mut.tone 1.0 440.0 0.1
+	assert made.frames == 20
+	bytes made.wave
+	samples _wave:pass bytes 1.0
+	assert samples.len == 2 * 2 * 48000
+	quiet samples.(2 * 47999)
+	assert quiet == 0.0
+	loudest 0.0
+	for i in 96000..<105600
+		loudest = loudest max (samples get i or 0.0).to_float.abs
+	assert loudest > 0.3 and loudest <= 0.5, "{loudest}"
+
+test "a sound of another rate is brought to 48000"
+	out io.writer
+	out.text "RIFF"
+	out.u32 40
+	out.text "WAVEfmt "
+	out.u32 16
+	out.u16 1
+	out.u16 1
+	out.u32 24000
+	out.u32 48000
+	out.u16 2
+	out.u16 16
+	out.text "data"
+	out.u32 4
+	out.i16 16384
+	out.i16 0
+	bytes out.to_buf
+	samples _wave:pass bytes 1.0
+	assert samples == [0.5, 0.5, 0.25, 0.25, 0.0, 0.0, 0.0, 0.0], "{samples}"
+
+test "any frame is drawn by itself"
+	made movie 64 32 2
+	made:mut.scene 0.5 2.0 _square
+	canvas gpu.canvas:pass 64 32
+	first made.pixels:pass 0 canvas
+	assert first.len == 64 * 32 * 4
+	assert (_at:pass first 0) == 0
+	second made.pixels:pass 1 canvas
+	assert (_at:pass second 0) == 255 and (_at:pass second 40) == 0
+	later made.pixels:pass 3 canvas
+	assert (_at:pass later 0) == 0 and (_at:pass later 40) == 255
+
+test "settings come from a file that is read again"
+	folder fs.new_temp_dir:pass "film-test"
+	defer drop (fs.remove_all:safe folder)
+	made movie 64 64
+	made.settings_file = fs.join ["{folder}", "film.synx"]
+	write_file:pass made.settings_file "title One\nsize 40\nbar\n  colour #ff0000\n"
+	made:mut.reload
+	shot Shot 0.0 0.0 0.0 1.0 64 64 (made.settings clone)
+	assert (shot.text "title" "no") == "One"
+	assert (shot.number "size" 1.0) == 40.0
+	assert (shot.number "missing" 1.0) == 1.0
+	assert (shot.paint "bar.colour" blue) == (color 255 0 0 255)
+	write_file:pass made.settings_file "title Two\n"
+	made:mut.reload
+	again Shot 0.0 0.0 0.0 1.0 64 64 (made.settings clone)
+	assert (again.text "title" "no") == "Two"
+
+fn:safe _with_picture movie(Movie):mut
+	dot image.new 8 8 (color 255 0 0 255)
+	red gpu.texture:pass dot
+	movie:mut.scene 0.0 1.0 fn capture [red:own] _shot(Shot)
+		gpu.draw_sprite red (vec2 4.0 4.0)
+
+test "a picture loaded for a film is drawn"
+	made movie 16 16
+	_with_picture:pass made:mut
+	canvas gpu.canvas:pass 16 16
+	pixels made.pixels:pass 0 canvas
+	at (8 * 16 + 8) * 4
+	assert (pixels.get at or 0) == 255 and (pixels.get (at + 1) or 9) == 0

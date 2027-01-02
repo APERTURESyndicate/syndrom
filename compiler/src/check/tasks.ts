@@ -18,7 +18,7 @@ const quiet: ReadonlySet<Hir["kind"]> = new Set([
 // Parts of the library that only work out values.
 const plainModules: ReadonlySet<string> = new Set([
   "std/core/_derive", "std/core/_intrinsics", "std/core/_names", "std/core/_show", "std/core/_traits", "std/core/_words", "std/core/array",
-  "std/core/float", "std/core/list", "std/core/map", "std/core/num", "std/core/result", "std/core/str", "std/math", "std/text",
+  "std/core/float", "std/core/grid", "std/core/list", "std/core/map", "std/core/num", "std/core/result", "std/core/str", "std/math", "std/text",
 ]);
 
 // `task`, `await` and the tasks without a name. The scheduler is in std/core/_task.synd.
@@ -226,7 +226,7 @@ export abstract class Tasks extends Literals {
     return markers.length > 0;
   }
 
-  // The variables that the body gives away with `:own`: they move into the task; the others it only looks at.
+  // The variables that the body gives away: they move into the task; the others it only looks at.
   private askedBy(body: ast.Expr | ast.Stmt[]): Frame["asked"] {
     const asked = new Map<Local, { mode: CaptureMode; span: Span }>();
     const visit = (node: unknown): void => {
@@ -235,11 +235,13 @@ export abstract class Tasks extends Literals {
         for (const part of node) visit(part);
         return;
       }
-      const part = node as { kind?: string; base?: ast.Expr; markers?: ast.Marker[] };
-      if (part.kind === "marked" && part.base?.kind === "name" && part.markers?.some((marker) => marker.name === "own")) {
-        const local = this.lookup(part.base.name);
+      const part = node as ast.Expr;
+      const isMarked = part.kind === "marked" && part.markers.some((marker) => marker.name === "own");
+      const given = isMarked ? part.base : part;
+      if (given.kind === "name" && (isMarked || this.program.isGivenAway(given.span))) {
+        const local = this.lookup(given.name);
         if (local && local !== "broken" && local.type.kind !== "ref" && !this.solver.isCopy(local.type)) {
-          asked.set(local, { mode: "own", span: part.base.span });
+          asked.set(local, { mode: "own", span: given.span });
         }
       }
       for (const [key, value] of Object.entries(part)) if (key !== "span") visit(value);

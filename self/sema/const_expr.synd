@@ -1,15 +1,19 @@
 // The bounds of a limit are read before any type is checked, so they are worked out on the tree itself.
 use diag
+use table
 use wide
 use parse/ast
 use sema/defs as d
+use sema/exact
 use sema/reader
 use sema/types as t
 
 fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
-	ret diag.wrong code span message:own
+	ret diag.wrong code span message
 
 fn:pub read_const<R:reader.Reader> r(R):mut defs(d.Defs) it(ast.Expr) type(t.Type) module(int) -> result<t.Scalar, diag.Wrong>
+	if (t.is_exact type)
+		ret ok (t.Scalar.Exact (read_exact:pass r:mut defs it type module []))
 	ret fitted defs (evaluate:pass r:mut defs it module []) type it.span
 
 // `array<int, SIZE>`.
@@ -90,7 +94,7 @@ fn evaluate<R:reader.Reader> r(R):mut defs(d.Defs) it(ast.Expr) module(int) busy
 
 fn named<R:reader.Reader> r(R):mut defs(d.Defs) name(str) module(int) busy(list<str>) span(diag.Span) -> result<t.Scalar, diag.Wrong>
 	code "E2001"
-	match (d.module_at defs module).scope.(name)
+	match (d.module_at defs module).scope get name
 		some id
 			code = "E4001"
 			match (d.def_at defs id).kind
@@ -108,7 +112,10 @@ fn named<R:reader.Reader> r(R):mut defs(d.Defs) name(str) module(int) busy(list<
 								none -> pass
 						none -> pass
 					match (r.const_of:pass defs number)
-						some value -> ret ok value
+						some value
+							match value
+								t.Scalar.Exact _ -> pass
+								_ -> ret ok value
 						none -> pass
 				_ -> pass
 		none -> pass
@@ -145,3 +152,87 @@ fn calculate op(ast.BinaryOp) left(t.Scalar) right(t.Scalar) span(diag.Span) -> 
 		ast.BinaryOp.Div -> ret ok (t.Scalar.Float (a / b))
 		ast.BinaryOp.Rem -> ret ok (t.Scalar.Float (a % b))
 		_ -> ret err (wrong "E4001" span "`{ast.op_text op}` is not used in a bound")
+
+// The bounds of an `Fx` and of a `decimal`. Every number in them is read as one of that type, from its digits, and counted
+// as the type counts: `<0..0.1>` ends at 0.1 and not near it, and `1 / 3` is a third.
+fn read_exact<R:reader.Reader> r(R):mut defs(d.Defs) it(ast.Expr) type(t.Type) module(int) busy(list<str>) -> result<exact.Exact, diag.Wrong>
+	match it.kind
+		ast.ExprKind.Int value -> ret exact_at defs (wide.show value) type it.span
+		ast.ExprKind.Float _ text -> ret exact_at defs text type it.span
+		ast.ExprKind.Unary op arg
+			if op == ast.UnaryOp.Neg
+				ret ok (exact.negated (read_exact:pass r:mut defs arg type module busy))
+		ast.ExprKind.Name name -> ret named_exact r:mut defs name type module busy it.span
+		ast.ExprKind.Binary op left right
+			a read_exact:pass r:mut defs left type module busy
+			b read_exact:pass r:mut defs right type module busy
+			if !([ast.BinaryOp.Add, ast.BinaryOp.Sub, ast.BinaryOp.Mul, ast.BinaryOp.Div, ast.BinaryOp.Rem] has op)
+				ret err (wrong "E4001" it.span "`{ast.op_text op}` is not used in a bound")
+			if (op == ast.BinaryOp.Div or op == ast.BinaryOp.Rem) and (wide.is_zero b.units)
+				ret err (wrong "E2201" it.span "division by zero")
+			match (exact.calculate op a b)
+				some made -> ret ok made
+				none -> ret err (wrong "E2101" it.span "the bound does not fit in `{d.show defs type}`: {exact.greatest a.isFx}")
+		_ -> pass
+	ret err (wrong "E4001" it.span "a bound is a number known at build time")
+
+fn exact_at defs(d.Defs) text(str) type(t.Type) span(diag.Span) -> result<exact.Exact, diag.Wrong>
+	isFx t.is_fx type
+	match (exact.of_text isFx text)
+		some value -> ret ok value
+		none -> ret err (wrong "E2101" span "number `{text}` does not fit in `{d.show defs type}`: {exact.greatest isFx}")
+
+fn named_exact<R:reader.Reader> r(R):mut defs(d.Defs) name(str) type(t.Type) module(int) busy(list<str>) span(diag.Span) -> result<exact.Exact, diag.Wrong>
+	code "E2001"
+	match (d.module_at defs module).scope get name
+		some id
+			code = "E4001"
+			match (d.def_at defs id).kind
+				d.DefKind.Const number
+					match (d.const_at defs number).decl
+						some decl
+							match (init_of decl)
+								some init
+									if (is_arithmetic init)
+										if busy has name
+											ret err (wrong "E2001" span "constant `{name}` depends on itself")
+										if !(is_fraction decl)
+											// `7 / 2` of whole numbers is 3 wherever the constant stands.
+											match (evaluate:pass r:mut defs init module [(name clone)])
+												t.Scalar.Int whole -> ret exact_at defs (wide.show whole) type span
+												_ -> pass
+										inner busy clone
+										inner add (name clone)
+										ret read_exact r:mut defs init type module inner
+								none -> pass
+						none -> pass
+					match (r.const_of:pass defs number)
+						some value -> ret known_exact defs value type span
+						none -> pass
+				_ -> pass
+		none -> pass
+	ret err (wrong code span "`{name}` is not a constant known at build time")
+
+// Whether a constant is a fraction although it may be written as `1 / 3`.
+fn is_fraction decl(ast.Stmt) -> bool
+	match decl.kind
+		ast.StmtKind.Decl it
+			match it.type
+				some type
+					match type.kind
+						ast.TypeKind.Name path _ -> ret ["Fx", "decimal", "float", "f64", "f32"] has (table.at path (path.len - 1)).name
+						_ -> pass
+				none -> pass
+		_ -> pass
+	ret false
+
+fn known_exact defs(d.Defs) value(t.Scalar) type(t.Type) span(diag.Span) -> result<exact.Exact, diag.Wrong>
+	own "a `float`"
+	match value
+		t.Scalar.Int whole -> ret exact_at defs (wide.show whole) type span
+		t.Scalar.Exact number
+			if number.isFx == (t.is_fx type)
+				ret ok number
+			own = "an `Fx`" if number.isFx else "a `decimal`"
+		_ -> pass
+	ret err (wrong "E2101" span "the bound `{t.show_scalar value}` is {own}, but the type is `{d.show defs type}`")

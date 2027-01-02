@@ -62,6 +62,9 @@ test("parsing of commands, help and errors", () => {
     ["build", "a.synd", "--emit", "asm"],
     ["build", "a.synd", "--emit", "ir", "--release"],
     ["build", "a.synd", "--emit", "ir", "--target", "wasm"],
+    ["build", "a.synd", "--emit", "rust", "--out", "a.rs"],
+    ["build", "a.synd", "--emit", "rust", "--release"],
+    ["build", "a.synd", "--target", "wasm-rules"],
     ["build", "--hot", "--plugin"],
     ["build", "--plugin", "a.synd", "--out", "b.dll"],
     ["build", "a.synd", "--target", "amiga"],
@@ -74,8 +77,17 @@ test("parsing of commands, help and errors", () => {
     ["test", "--seed", "007"],
     ["test", "--seed", "12a"],
     ["test", "--filter", "--release"],
+    ["test", "a.synd", "--output"],
     ["doc", "std/fs"],
     ["lock", "a"],
+    ["allow"],
+    ["allow", "geo"],
+    ["allow", "geo", "net,files", "native"],
+    ["allow", "@ann/geo", "none"],
+    ["allow", "geo", "none", "net"],
+    ["allow", "geo", "fils"],
+    ["add", "@ann/geo", "--allow", "net,files", "--as", "x"],
+    ["add", "@ann/geo", "--allow", "disk"],
     ["lsp"],
     ["lsp", "--stdio"],
     ["lsp", "a.synd"],
@@ -105,7 +117,7 @@ test("the modules of programs: the table, the order, the files and the errors", 
   const some = all.filter((path) => !path.startsWith("conformance/fail/"));
   const lines = [
     ...all.map((path) => `windows-x64 ${path}`),
-    ...["linux-x64", "macos-arm64", "wasm", "wasm-plugin", "windows-x64+hot"].flatMap((system, at) => some.filter((_, index) => index % 5 === at || system === "wasm").map((path) => `${system} ${path}`)),
+    ...["linux-x64", "macos-arm64", "wasm", "wasm-plugin", "windows-x64+hot", "wasm-rules"].flatMap((system, at) => some.filter((_, index) => index % 6 === at || system === "wasm").map((path) => `${system} ${path}`)),
   ];
   expect(compareModules(lines, "programs")).toEqual([]);
 }, caseTimeoutMs);
@@ -154,6 +166,13 @@ test("projects and packages: the module table and the errors", () => {
     ["files", [...manifest("x"), "plugin", "  files assets"], {}],
     ["round", [...manifest("x"), "deps", '  back "path:../round2"'], {}],
     ["round2", [...manifest("x"), "deps", '  round "path:../round"'], {}],
+    ["allowed", [...manifest("x"), "deps", '  geo "path:../geo"', "allow", '  geo "native, files files"'], {}],
+    ["allowed-none", [...manifest("x"), "deps", '  geo "path:../geo"', "allow", "  geo none"], {}],
+    ["allowed-nobody", [...manifest("x"), "allow", '  geo "files"'], {}],
+    ["allowed-odd", [...manifest("x"), "deps", '  geo "path:../geo"', "allow", '  geo "files disk"'], {}],
+    ["allowed-empty", [...manifest("x"), "deps", '  geo "path:../geo"', "allow", '  geo ""'], {}],
+    ["allowed-both", [...manifest("x"), "deps", '  geo "path:../geo"', "allow", '  geo "none net"'], {}],
+    ["allowed-list", [...manifest("x"), "deps", '  geo "path:../geo"', "allow", "  geo", "    - files"], {}],
     ["lacks", manifest("x"), { "src/main.synd": ["use pkg/geo", "use src/none", "use none.synx", "use std/nope", "use std/core/list", "use std/_zstd", "use src/one.synd", "use src/Two as one", "main", "\tpass"], "src/one.synd": ["use src/two", "main", "\tpass"], "src/two.synd": ["use src/one"] }],
     ["known", [...manifest("x"), "deps", '  geo "path:../geo"', '  deep "path:../deep"'], { "src/main.synd": ["use pkg/geo/src/none", "use pkg/other/a", "use src/broken", "use src/broken as again", "main", "\tpass"], "src/broken.synd": ["fn (", "\tif", "x 5 5"] }],
     ["waits", manifest("x"), { "src/main.synd": ["use std/fs", "use std/net", "use src/one", "main", "\tpass"], "src/one.synd": ["fn:export f c(chan<int>)", "\tevery 5", "\t\tprint \"{(await x)}\"", "\tselect", "\t\tpass"] }],
@@ -175,7 +194,7 @@ test("projects and packages: the module table and the errors", () => {
   writeFileSync(join(folder, "alone/bytes.synd"), Buffer.from([0x61, 0xff, 0x0a]));
   writeFileSync(join(folder, "alone/uses.synd"), "use bytes\nuse bytes as c\n");
   const paths = [...["app", "geo", "circle", ...wrong.map(([name]) => name)].map((name) => (name === "geo" ? "geo/src/lib.synd" : `${name}/src/main.synd`)), ...["a", "b", "bom", "bytes", "uses", "none"].map((name) => `alone/${name}.synd`)];
-  const lines = ["windows-x64", "linux-x64", "wasm", "wasm-plugin"].flatMap((system) => paths.map((path) => `${system} ${folder}/${path}`));
+  const lines = ["windows-x64", "linux-x64", "wasm", "wasm-plugin", "wasm-rules"].flatMap((system) => paths.map((path) => `${system} ${folder}/${path}`));
   lines.push(`windows-x64 ${folder}/alone`);
   expect(compareModules(lines, "projects")).toEqual([]);
 }, caseTimeoutMs);
@@ -251,6 +270,13 @@ test("a build into WebAssembly: the program, JavaScript and types are the same b
     "\tret []",
   ].join("\n"));
   await linkBoth("wasm-limits", { system: "wasm", isRelease: false, output: outputOf(limits, "wasm") });
+  // A game is a page as well, with the files that it names inside.
+  const game = "out/self-driver/game.synd";
+  writeFileSync("out/self-driver/hero.png", new Uint8Array(1000).map((_, at) => at * 7));
+  writeFileSync(game, 'use std/gpu\n\nmain\n\twin gpu.window:pass "A \\"<game>\\" & more" 64 64\n\t_ gpu.load_texture:pass "hero.png"\n\tframe _dt\n\t\tgpu.present win\n');
+  const page = await linkBoth("wasm-game", { system: "wasm", isRelease: false, output: outputOf(game, "wasm") });
+  expect([...page.keys()]).toContain("self/made/prog.html");
+  expect(page.get("self/made/prog.html")?.toString()).toContain("hero.png");
 }, caseTimeoutMs);
 
 // The parts of an archive; the two compress them with their own code, so only what comes out of it is the same.
@@ -369,10 +395,10 @@ test("the whole command line: the same output, errors and exit codes", async () 
   rmSync(dir, { recursive: true, force: true });
   const files: Record<string, string[]> = {
     "a.synd": ["!script", "balance(int)<0..100> 40", "for i in 1..10", "\tbalance -= i / 5", "\t//? check i", "//? check balance", 'print "{balance}"', "unread 5"],
-    "exit.synd": ["use std/io", "main", '\tprint "{args.len} {args.0 or ""}"', '\tio.print_err "past"', "\tret 7"],
+    "exit.synd": ["use std/io", "main", '\tprint "{args.len} {args get 0 or ""}"', '\tio.print_err "past"', "\tret 7"],
     "wrong.synd": ["main", '\tx(int) "a"', "\tprint y"],
     "moved.synd": ["fn eat xs(list<int>):own", "\tprint xs.len", "main", "\txs [1]", "\teat xs:own", "\tprint xs"],
-    "tests.synd": ['test "right"', "\tassert 1 + 1 == 2", 'test "wrong"', "\tassert 1 == 2", 'test:isolated "in its own folder"', "\tpass"],
+    "tests.synd": ['test "right"', '\tprint "a\\nb"', "\tassert 1 + 1 == 2", 'test "tried" n(int)<1..3>', '\tprint "{n}"', "\tassert n > 0", 'test "tried in silence" n(int)<1..3>', "\tassert n > 0", 'test "wrong"', "\tassert 1 == 2", 'test:isolated "in its own folder"', "\tpass"],
     "nothing.synd": ["fn f", "\tpass"],
     "beside.synd": ["main", "\tprint parts.empty"],
     "parts.synd": ["fn:pub empty -> int", "\tret 0"],
@@ -396,6 +422,7 @@ test("the whole command line: the same output, errors and exit codes", async () 
     ["build", "--emit", "ir", "exit.synd"],
     ["build", "exit.synd", "--out", "exit.synd"],
     ["test", "tests.synd", "--seed", "5"],
+    ["test", "tests.synd", "--output"],
     ["test", "tests.synd", "--filter", "right"],
     ["there is no such"],
   ];

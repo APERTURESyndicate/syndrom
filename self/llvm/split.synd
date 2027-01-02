@@ -8,11 +8,11 @@ use llvm/module as m
 // About so much text goes into a part. A program that is not larger by a half stays whole.
 PART_BYTES:const:pub 1048576
 // So long a function may be to be copied into the parts that call it: LLVM can put it in the place of the call there.
-COPIED_LINES:const 100
+COPIED_LINES:const 250
 // So long a constant may be to be copied where it is needed.
 COPIED_BYTES:const 4096
 
-enum:copy Kind
+enum:pub:copy Kind
 	// A name that has been met, but not what it stands for.
 	Unknown
 	Function
@@ -22,7 +22,7 @@ enum:copy Kind
 	Node
 
 // The text from one byte of the program up to another, without the end of its last line.
-struct Item
+struct:pub Item
 	kind(Kind)
 	name(str)
 	home(str)
@@ -30,10 +30,10 @@ struct Item
 	to(int)
 	// Where the first line ends.
 	head(int)
-	part(int)
-	isCopied(bool)
+	part(int):private
+	isCopied(bool):private
 	// Whether another part uses it.
-	isShared(bool)
+	isShared(bool):private
 	// The numbers of what it uses.
 	uses(list<int>)
 
@@ -46,16 +46,16 @@ struct Part
 	nodes(list<int>)
 
 struct:pub Plan
-	isRelease(bool)
+	isRelease(bool):private
 	items(list<Item>)
 	// The numbers of the items by their names.
 	numbers(map<str, int>)
 	// Lines that every part has, and pieces of assembler, which the first one gets.
-	common(str)
-	assembler(str)
+	common(str):private
+	assembler(str):private
 	// The numbers of the nodes that the lines in every part name.
-	roots(list<int>)
-	parts(list<Part>)
+	roots(list<int>):private
+	parts(list<Part>):private
 
 // ---- Reading ----
 
@@ -110,12 +110,12 @@ fn is_node text(str) at(int) -> bool
 	ret true
 
 fn number_of plan(Plan):mut name(str):own -> int
-	match plan.numbers.(name)
+	match plan.numbers get name
 		some known -> ret known
 		none -> pass
 	number plan.items.len
 	plan.items add (Item Kind.Unknown (name clone) "" 0 0 0 0 false false [])
-	plan.numbers set name:own number
+	plan.numbers set name number
 	ret number
 
 // The name at the beginning of a line that defines or declares something.
@@ -181,7 +181,7 @@ fn read_item plan(Plan):mut text(str) kind(Kind) home(str) from(int) -> int
 	item.to = at
 	item.head = head
 	item.isCopied = is_copied text item lines plan.isRelease
-	item.uses = uses:own
+	item.uses = uses
 	ret at
 
 fn is_copied text(str) item(Item) lines(int) isRelease(bool) -> bool
@@ -244,16 +244,22 @@ fn read_all plan(Plan):mut text(str)
 fn is_cut_after name(str) -> bool
 	sum 0
 	for at in 0..(name.bytes - 1)
-		sum += (name byte at or 0).to_int or 0
+		sum += (name byte at or 0).to_int
 	ret sum % 8 == 0
 
-// The functions of one module stay together; a large module is cut where the name of a function says so, and not by the
-// size alone: what is cut behind the place of a change is cut there again.
+fn is_too_much much(int) size(int) -> bool
+	ret much * 4 >= size * 5
+
+// The functions of one module stay together, since they call each other most. Only a module that is too large for a part is
+// cut, where the name of a function says so, and not by the size alone: what is cut behind the place of a change is cut
+// there again.
 fn share plan(Plan):mut size(int)
 	fns(list<tuple<str, str, int>>) []
+	sizes(map<str, int>)
 	for number, item:ref in plan.items
 		if item.kind == Kind.Function
 			fns add (item.home clone, item.name clone, number)
+			sizes set (item.home clone) ((sizes get item.home or 0) + item.to - item.from)
 	fns sort
 	own(list<int>) []
 	filled 0
@@ -266,13 +272,16 @@ fn share plan(Plan):mut size(int)
 		isEnough at + 1 == fns.len
 		match fns get (at + 1)
 			some next_
+				all sizes get next_.0 or 0
 				if next_.0 == fn_.0
-					isEnough = filled * 4 >= size * 5 and (is_cut_after fn_.1)
+					isEnough = (is_too_much filled size) and (is_too_much all size) and (is_cut_after fn_.1)
+				elif filled * 4 >= size * 3
+					isEnough = true
 				else
-					isEnough = filled * 4 >= size * 3
+					isEnough = filled * 4 >= size and (is_too_much (filled + all) size) and !(is_too_much all size)
 			none -> pass
 		if isEnough
-			plan.parts add (Part own:own [] [] [] [])
+			plan.parts add (Part own [] [] [] [])
 			own = []
 			filled = 0
 
@@ -333,18 +342,23 @@ fn gather plan(Plan):mut number(int) places(list<int>) seen(list<int>):mut
 	foreign sort_by fn at(int) => table.at places at
 	nodes sort_by fn at(int) => table.at places at
 	made table.edit plan.parts:mut number
-	made.copies = copies:own
-	made.data = data:own
-	made.foreign = foreign:own
-	made.nodes = nodes:own
+	made.copies = copies
+	made.data = data
+	made.foreign = foreign
+	made.nodes = nodes
+
+// Only what is in the text and what uses what: the parts are still to be made.
+fn:pub read_program text(str) isRelease(bool) -> Plan
+	numbers(map<str, int>)
+	made Plan isRelease [] numbers "" "" [] []
+	read_all made:mut text
+	ret made
 
 // None when the program is small and stays whole.
 fn:pub make_plan text(str) isRelease(bool) size(int) -> option<Plan>
 	if text.bytes * 2 < size * 3
 		ret none
-	numbers(map<str, int>)
-	made Plan isRelease [] numbers "" "" [] []
-	read_all made:mut text
+	made read_program text isRelease
 	share made:mut size
 	places places_of made.items
 	seen [-1] repeat made.items.len
@@ -390,7 +404,7 @@ fn put_kept out(str):mut plan(Plan) text(str) item(Item)
 
 // Where the head of a function ends, without the bracket. Only the function itself lies in a section and has something in
 // front of it.
-fn plain_end text(str) item(Item) -> int
+fn:pub plain_end text(str) item(Item) -> int
 	end item.head - 2
 	head text cut item.from end or ""
 	match head index_of " section \""

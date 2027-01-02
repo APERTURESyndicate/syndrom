@@ -15,7 +15,7 @@ const release = (site: string, version: string, more = {}, sum: string | null = 
   prerelease: false,
   assets: [
     { name: "notes.txt", browser_download_url: "http://localhost:1/", digest: null },
-    { name: `syndrom-${version}-linux-x64.tar.gz`, browser_download_url: `${site}/file`, digest: sum },
+    ...["linux-x64", "macos-arm64"].map((system) => ({ name: `syndrom-${version}-${system}.tar.gz`, browser_download_url: `${site}/file`, digest: sum })),
   ],
   ...more,
 });
@@ -60,13 +60,20 @@ test.each([
   expect(readFileSync(join(path, "synd"), "utf8")).toBe("the compiler");
 });
 
+test("the action on a Mac, which has LLVM in the archive", async () => {
+  const { code, path, output } = await setUp("3.0", { RUNNER_OS: "macOS", RUNNER_ARCH: "ARM64" });
+  expect({ code, output }).toEqual({ code: 0, output: "version=3.0.10" });
+  expect(path.replaceAll("\\", "/")).toEndWith("/syndrom/3.0.10/arm64");
+  expect(readFileSync(join(path, "synd"), "utf8")).toBe("the compiler");
+});
+
 test.each([
   ["4", {}, "there is no release 4 for Linux"],
   ["3.0.11", {}, "there is no release 3.0.11 for Linux"],
   ["3; id", {}, "a version is written 3, 3.0, 3.0.0 or latest"],
   ["1.1.0", {}, "GitHub does not say the SHA-256 of "],
   ["2.0.0", {}, "the file has another SHA-256 than GitHub says: "],
-  ["latest", { RUNNER_OS: "macOS", RUNNER_ARCH: "ARM64" }, "there is no release for macOS ARM64, only for Linux X64 and Windows X64"],
+  ["latest", { RUNNER_OS: "macOS", RUNNER_ARCH: "X64" }, "there is no release for macOS X64, only for Linux X64 and Windows X64"],
 ])("the action refuses %p", async (want, more, why) => {
   const { code, said, path } = await setUp(want, more);
   expect(said).toStartWith(`::error::syndrom: ${why}`);

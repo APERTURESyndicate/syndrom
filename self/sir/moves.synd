@@ -15,6 +15,8 @@ struct State
 struct:copy Use
 	local(int)
 	span(diag.Span)
+	// The block.
+	at(int) 0
 
 struct:copy Flag
 	local(int)
@@ -28,6 +30,7 @@ fn:pub settle_moves sir(mid.SirFn):mut -> list<diag.Diag>
 	flags(list<Flag>) []
 	for at, state:mut in entry
 		block table.edit sir.blocks:mut at
+		before uses.len
 		// These lists stay to the end, so they get no more room than they need.
 		kept(list<mid.SirStmt>) []
 		kept reserve block.stmts.len
@@ -39,17 +42,19 @@ fn:pub settle_moves sir(mid.SirFn):mut -> list<diag.Diag>
 						if (flow.has state.mayLack local)
 							set_flag stmt:mut (flag_of flags:mut sir.locals:mut local stmt.span)
 						lose state:mut local
-						kept add stmt:own
+						kept add stmt
 					else
 						lose state:mut local
 				none
 					follow state:mut stmt
-					kept add stmt:own
-		block.stmts = kept:own
+					kept add stmt
+		block.stmts = kept
 		match block.term.kind
 			mid.TermKind.If cond _ _ -> look_at_arg state cond block.term.span uses:mut
 			mid.TermKind.Switch value _ _ -> look_at_arg state value block.term.span uses:mut
 			_ -> pass
+		for number in before..<uses.len
+			uses.(number).at = at
 	diags report sir uses
 	if !flags.is_empty
 		set_flags sir:mut flags
@@ -190,17 +195,17 @@ fn set_flags sir(mid.SirFn):mut flags(list<Flag>)
 					if dest.proj.is_empty
 						filled = dest.local
 				none -> pass
-			stmts add stmt:own
-			match of_local.(filled)
+			stmts add stmt
+			match of_local get filled
 				some flag -> stmts add (assign_flag flag true span)
 				none -> pass
 			for local in lost
 				if local == filled
 					next
-				match of_local.(local)
+				match of_local get local
 					some flag -> stmts add (assign_flag flag false span)
 					none -> pass
-		block.stmts = stmts:own
+		block.stmts = stmts
 
 // The variables that the statement leaves empty, unless it fills them again.
 fn lost_in stmt(mid.SirStmt) -> list<int>
@@ -253,7 +258,8 @@ fn taker_of sir(mid.SirFn) stmt(mid.SirStmt) -> str
 
 fn describe_move sir(mid.SirFn) one(Use) name(str) -> str
 	advice "copy it with `{name} clone` or pass a reference"
-	if (t.is_adt (table.at sir.locals one.local).type t.Lang.Gen)
+	isGen t.is_adt (table.at sir.locals one.local).type t.Lang.Gen
+	if isGen
 		advice = "a `gen` gives its values once, so pass a reference or make another one"
 	before 0
 	taker ""
@@ -262,17 +268,20 @@ fn describe_move sir(mid.SirFn) one(Use) name(str) -> str
 	isHere false
 	for at, block:ref in sir.blocks
 		for stmt:ref in block.stmts
-			if !(gives_away stmt one.local)
+			if !(gives_away stmt one.local) or !(at == one.at or (leads_to sir at one.at))
 				next
 			if after == 0
 				after = stmt.span.line
 			if !isLoop
-				isLoop = is_repeated sir at
+				isLoop = leads_to sir at at
 			if (stmt.span.line, stmt.span.col) < (one.span.line, one.span.col)
 				before = stmt.span.line
 				taker = taker_of sir stmt
 			elif stmt.span.line == one.span.line and stmt.span.col == one.span.col
-				isHere = true
+				isHere = !(leads_to sir at at)
+	// Whoever has not written `:own` learns here that the value is gone, and what to do about it.
+	if before > 0 and taker == "" and !isGen
+		ret "`{name}` was given away on line {before}, and this is used after that: give a copy there, `({name} clone)`"
 	if before > 0
 		ret "`{name}` was already moved on line {before}{taker}: {advice}"
 	if isHere
@@ -283,18 +292,18 @@ fn describe_move sir(mid.SirFn) one(Use) name(str) -> str
 		ret "`{name}` was moved on line {after}, and this `defer` runs later: {advice}"
 	ret "`{name}` has no value yet"
 
-// Whether the block can run again after itself.
-fn is_repeated sir(mid.SirFn) start(int) -> bool
+// Whether the block `to` can run after `from`. What only a stop of the program comes through leads nowhere.
+fn leads_to sir(mid.SirFn) from(int) to(int) -> bool
 	seen(set<int>)
-	queue [start]
+	queue [from]
 	loop
 		match queue.pop
 			some at
-				for to in (mid.next_of (table.at sir.blocks at).term)
-					if to == start
+				for after in (mid.next_of (table.at sir.blocks at).term)
+					if after == to
 						ret true
-					if (seen add to)
-						queue add to
+					if (seen add after)
+						queue add after
 			none -> break
 	ret false
 

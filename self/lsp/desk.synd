@@ -7,19 +7,23 @@ use std/time
 use check/analyze
 use check/whole
 use diag
+use driver/again
 use driver/library as lib
 use driver/load
 use driver/project
 use driver/systems
 use driver/target
 use driver/trouble
+use driver/pages as store
 use lint/rules
+use lsp/carry
 use lsp/places
 use lsp/positions
 use sema/defs as d
 use sema/loaded
 use sema/program as p
 use table
+use voice
 
 // As `synd check` reads it.
 TESTED(analyze.Purpose):const analyze.Purpose true false false
@@ -31,25 +35,35 @@ QUICK(float):const 100.0
 REPAIRS(int):const 5
 
 struct:pub Document
-	uri(str):pub
-	path(str):pub
-	key(str):pub
-	text(shared<positions.Text>):pub
-	version(int):pub
+	uri(str)
+	path(str)
+	key(str)
+	text(shared<positions.Text>)
+	version(int)
 	// A program and not a file of data.
-	isSource(bool):pub
+	isSource(bool)
 
 // The last state of a program in which names have a meaning.
 struct:pub Good
-	checked(whole.Checked):pub
+	checked(whole.Checked)
 	// The files of the program itself by their keys, and those of the library that are open.
-	numbers(map<str, int>)
+	numbers(map<str, int>):private
 	// The texts as they were then, by the numbers of files.
-	texts(map<int, shared<positions.Text>>)
+	texts(map<int, shared<positions.Text>>):private
 	// Names and types had no mistakes.
-	isWhole(bool):pub
+	isWhole(bool)
 	// For the files that have been asked about: the numbers of the notes in each of their lines.
-	lines(map<int, map<int, list<int>>>)
+	lines(map<int, map<int, list<int>>>):private
+	// What the next check may lean on, and whether all files have been looked at for that.
+	known(carry.Known):private
+	isReady(bool):private
+	// What the project has said about the program.
+	site(str):private
+	// The functions that the check has left out and whose owners nobody has looked for.
+	late(set<int>):private
+	isShort(bool):private
+	// Something has left the check without an answer that is sure: it has to begin again and leave nothing out.
+	isDoubtful(bool):private
 
 struct:json ShownDiag
 	range(positions.Range)
@@ -65,49 +79,52 @@ struct Page
 	diags(list<ShownDiag>)
 
 struct:pub Known
-	entry(str):pub
-	key(str)
-	files(set<str>)
-	good(option<Good>):pub
-	isStale(bool)
+	entry(str)
+	key(str):private
+	files(set<str>):private
+	good(option<Good>)
+	isStale(bool):private
 	// There are mistakes in names and types, or the text could not be read at all: then `good` is older, or made without
 	// the damaged lines.
-	isBroken(bool):pub
+	isBroken(bool)
 	// Functions whose owners are to be found, those of the open files first: `urgent` of them. The first `next_one` are done.
-	left(list<int>)
-	urgent(int)
-	next_one(int)
+	left(list<int>):private
+	urgent(int):private
+	next_one(int):private
 	// Whether the editor has heard of the last check, and whether that has come to its end.
-	isSaid(bool)
-	isDone(bool)
+	isSaid(bool):private
+	isDone(bool):private
 	// What the editor has been told, by the keys of files: about names and types, and about owners.
-	pages(map<str, Page>)
-	owners(map<str, Page>)
+	pages(map<str, Page>):private
+	owners(map<str, Page>):private
 	// About names and types as the last check has found them; it is not told yet.
-	fresh(map<str, Page>)
-	// How long names and types took the last time.
-	ms(float)
+	fresh(map<str, Page>):private
+	// How long names and types took the last time that all of them were looked at.
+	ms(float):private
 
 struct:pub Desk
-	loader(load.Loader):pub
-	documents(map<str, Document>):pub
-	programs(list<Known>):pub
-	encoding(positions.Encoding):pub
+	loader(load.Loader)
+	documents(map<str, Document>)
+	programs(list<Known>)
+	encoding(positions.Encoding)
 	// The state before the last one: freeing it takes a while, so that is done after the editor has its answer.
-	old(option<Good>)
+	old(option<Good>):private
 	// The beginning of the keys of the library's files.
-	libraryKey(str)
+	libraryKey(str):private
 	// Files have come or gone, or programs know others now: see `settle`.
-	isUnsettled(bool)
+	isUnsettled(bool):private
 	// Messages that are ready to be sent, in JSON: about the files, by their names.
-	said(map<str, str>)
-	outbox(list<str>):pub
+	said(map<str, str>):private
+	outbox(list<str>)
+	// SYNDROM_AGAIN, as in `driver/again`: `off` leaves nothing out, `show` tells what was done; `off show` does both.
+	mode(str):private
 
 fn:pub new_desk library(shared<lib.Library>) -> Desk
 	s Desk
 		libraryKey load.key_of (fs.join [library.root clone, "std"])
 		loader load.new_loader library
 		encoding positions.Encoding.Utf16
+		mode env "SYNDROM_AGAIN" or ""
 	s.loader.isNoted = true
 	ret s
 
@@ -125,7 +142,8 @@ fn std_path s(Desk) module(str) -> option<str>
 
 fn module_of good(Good) file(int) -> option<ref d.Module>:ref<good>
 	for module:ref in good.checked.state.defs.modules
-		if module.file == file
+		// `before` may be written for a file and then stands in the same one.
+		if module.file == file and (module.isStd or module.writtenFor.is_none)
 			ret some module
 	ret none
 
@@ -153,7 +171,7 @@ fn:pub text_of good(Good):mut file(int) -> shared<positions.Text>
 				some data -> source = data.text clone
 				none -> source = (table.at good.checked.state.trees module.id).code.src clone
 		none -> pass
-	made shared (positions.new_text source:own)
+	made shared (positions.new_text source)
 	good.texts set file (made clone)
 	ret made
 
@@ -169,19 +187,19 @@ fn:pub notes_in good(Good):mut file(int) line(int) -> list<int>
 			match made get_mut one.span.line
 				some numbers -> numbers add at
 				none -> pass
-		good.lines set file made:own
+		good.lines set file made
 	match good.lines get file
 		some lines -> ret lines get_clone line or []
 		none -> ret []
 
 fn:pub document_of s(Desk) good(Good) file(int) -> option<ref Document>:ref<s>
 	for key, one:ref in s.documents
-		if (good.numbers.(key)) == (some file)
+		if (good.numbers get key) == (some file)
 			ret some one
 	ret none
 
 fn:pub number_of good(Good) doc(Document) -> option<int>
-	ret good.numbers.(doc.key)
+	ret good.numbers get doc.key
 
 // The module of a file that belongs to the program itself; -1 for any other.
 fn:pub module_of_document good(Good) doc(Document) -> int
@@ -232,7 +250,7 @@ fn put_page pages(map<str, Page>):mut path(str) one(ShownDiag):own
 	if !(pages has key)
 		pages set (key clone) (Page (path clone) [])
 	match pages get_mut key
-		some page -> page.diags add one:own
+		some page -> page.diags add one
 		none -> pass
 
 fn shown_of s(Desk) text(positions.Text) one(diag.Diag) level(int) -> ShownDiag
@@ -240,7 +258,7 @@ fn shown_of s(Desk) text(positions.Text) one(diag.Diag) level(int) -> ShownDiag
 	// The editor makes what nobody uses pale.
 	if one.code == "W2001"
 		tags add 1
-	ret ShownDiag (positions.range_of text one.span s.encoding) level (one.code clone) "synd" (one.message clone) tags:own
+	ret ShownDiag (positions.range_of text one.span s.encoding) level (one.code clone) "synd" (one.message clone) tags
 
 // `level` is 0 when the code of the mistake says it.
 fn add_diags s(Desk) pages(map<str, Page>):mut good(Good):mut diags(list<diag.Diag>) level(int)
@@ -301,7 +319,7 @@ fn say_page s(Desk):mut key(str) path(str)
 	found Page (path clone) []
 	seen(set<str>)
 	for known:ref in s.programs
-		for pages in [known.pages.(key), known.owners.(key)]
+		for pages in [(known.pages get key), (known.owners get key)]
 			match pages
 				some page
 					for one:ref in page.diags
@@ -329,8 +347,8 @@ fn say_page s(Desk):mut key(str) path(str)
 	if hasNothing and version.is_none
 		s.said del uri
 	else
-		s.said set uri:own (params clone)
-	s.outbox add params:own
+		s.said set uri (params clone)
+	s.outbox add params
 
 fn add_paths paths(map<str, str>):mut pages(map<str, Page>)
 	for key, page:ref in pages
@@ -344,8 +362,8 @@ fn say s(Desk):mut at(int) pages(map<str, Page>):own owners(map<str, Page>):own
 	add_paths paths:mut known.owners
 	add_paths paths:mut pages
 	add_paths paths:mut owners
-	known.pages = pages:own
-	known.owners = owners:own
+	known.pages = pages
+	known.owners = owners
 	for key, doc:ref in s.documents
 		if known.files has key
 			paths set (key clone) (doc.path clone)
@@ -354,14 +372,14 @@ fn say s(Desk):mut at(int) pages(map<str, Page>):own owners(map<str, Page>):own
 
 // A message as the editor knows it about a file.
 struct:pub Said
-	range(positions.Range):pub
-	message(str):pub
+	range(positions.Range)
+	message(str)
 
 // What all the programs have said about one file, in the order of the text.
 fn:pub said_about s(Desk) key(str) -> list<Said>
 	found(list<tuple<int, int, int, int, str>>) []
 	for known:ref in s.programs
-		for pages in [known.pages.(key), known.owners.(key)]
+		for pages in [(known.pages get key), (known.owners get key)]
 			match pages
 				some page
 					for one:ref in page.diags
@@ -380,7 +398,7 @@ fn:pub said_about s(Desk) key(str) -> list<Said>
 
 fn plain_site path(str) -> load.Site
 	nothing(map<str, load.Package>)
-	ret load.Site (fs.parent path) (shared nothing:own) systems.host false
+	ret load.Site (fs.parent path) (shared nothing) systems.host false
 
 fn why_text why(trouble.Trouble) -> str
 	match why
@@ -441,14 +459,14 @@ fn read_repaired s(Desk):mut entry(str) site(load.Site) mistakes(list<diag.Diag>
 				next
 			match without_line (s.loader.opened get_clone key or "") one.span.line
 				some better
-					s.loader.opened set key:own better:own
+					s.loader.opened set key better
 					hasNew = true
 				none -> pass
 		if !hasNew
 			break
 		match load.load s.loader:mut entry site
-			ok all -> made = some all:own
-			err more -> diags = more:own
+			ok all -> made = some all
+			err more -> diags = more
 	reopen s:mut
 	ret made
 
@@ -466,9 +484,30 @@ fn:pub file_of s(Desk) good(Good) path(str) -> int
 			ret module.file
 	ret -1
 
-fn new_good s(Desk) all(loaded.Loaded):own -> Good
+// After an edit inside bodies of functions only these are checked: `old` is the program from before.
+fn new_good s(Desk) all(loaded.Loaded):own old(option<Good>):mut site(str) -> Good
+	carried(option<carry.Carried>) none
+	match old:mut
+		some before
+			if before.site == site and !(s.mode has "off")
+				carried = carry.plan_for before.checked before.known:mut all
+		none -> pass
+	match carried
+		some it -> all.plan = some (it.plan clone)
+		none -> pass
 	made Good
 		checked whole.typed all:own TESTED
+		site site clone
+	match carried:own
+		some it
+			made.isShort = true
+			made.isDoubtful = carry.is_doubtful it made.checked
+			match old:mut
+				some before -> carry.bring_notes it before.checked.state:mut made.checked.state:mut
+				none -> pass
+			made.late = carry.late_of it made.checked.state
+			made.known = carry.known_of it
+		none -> pass
 	made.isWhole = made.checked.state.diags.is_empty
 	for module:ref in made.checked.state.defs.modules
 		if module.isStd
@@ -476,7 +515,7 @@ fn new_good s(Desk) all(loaded.Loaded):own -> Good
 		if module.id < made.checked.state.defs.loaded
 			made.numbers set (load.key_of (table.at made.checked.state.files.names module.file)) module.file
 	for key, doc:ref in s.documents
-		match made.numbers.(key)
+		match made.numbers get key
 			some file -> made.texts set file (doc.text clone)
 			none -> add_library s made:mut doc
 	ret made
@@ -505,11 +544,11 @@ fn:pub meet_library s(Desk):mut key(str)
 				good(option<Good>) (table.edit s.programs:mut at).good take
 				match good:own
 					some found
-						made found:own
+						made found
 						if !(made.numbers has key)
 							add_library s made:mut one
 						known(mut Known) table.edit s.programs:mut at
-						known.good = some made:own
+						known.good = some made
 					none -> pass
 		none -> pass
 
@@ -519,7 +558,7 @@ fn plan_owners documents(map<str, Document>) good(Good) known(Known):mut
 	later(list<int>) []
 	files(set<int>)
 	for key, _ in documents
-		match good.numbers.(key)
+		match good.numbers get key
 			some file -> files add file
 			none -> pass
 	for it:ref in good.checked.state.defs.fns
@@ -530,8 +569,8 @@ fn plan_owners documents(map<str, Document>) good(Good) known(Known):mut
 		else
 			later add it.id
 	known.urgent = first.len
-	first add later:own
-	known.left = first:own
+	first add later
+	known.left = first
 
 fn has_warning state(p.Program) one(diag.Diag) -> bool
 	for other:ref in state.warnings
@@ -541,7 +580,7 @@ fn has_warning state(p.Program) one(diag.Diag) -> bool
 
 // What `synd lint` says about an open file; what the check says anyway is not repeated.
 fn add_lint s(Desk) good(Good):mut key(str) pages(map<str, Page>):mut
-	file good.numbers.(key) or -1
+	file good.numbers get key or -1
 	id -1
 	match module_of good file
 		some module
@@ -569,10 +608,18 @@ fn read_types s(Desk):mut at(int)
 	pages(map<str, Page>)
 	site site_of entry pages:mut
 	good(option<Good>) none
+	old(option<Good>) none
 	isBroken true
+	about store.describe site
 	match load.load s.loader:mut entry site
 		ok all
-			made new_good s all:own
+			old = (table.edit s.programs:mut at).good take
+			made new_good s all old:mut about
+			if made.isDoubtful
+				old = none
+				match load.load s.loader:mut entry site
+					ok whole_ -> made = new_good s whole_ old:mut about
+					err _ -> pass
 			state(ref p.Program) made.checked.state
 			diags state.diags clone
 			warnings state.warnings clone
@@ -583,16 +630,17 @@ fn read_types s(Desk):mut at(int)
 			for key, _ in s.documents
 				add_lint s made:mut key pages:mut
 			isBroken = !made.isWhole
-			good = some made:own
+			good = some made
 		err diags
 			unread unread_pages s diags
 			for key, page:ref in unread
 				add_page pages:mut key page
 			match (read_repaired s:mut entry site diags):own
 				some all
-					made new_good s all:own
+					old = (table.edit s.programs:mut at).good take
+					made new_good s all old:mut about
 					made.isWhole = false
-					good = some made:own
+					good = some made
 				none -> pass
 	known(mut Known) table.edit s.programs:mut at
 	s.isUnsettled = true
@@ -603,7 +651,7 @@ fn read_types s(Desk):mut at(int)
 	known.left = []
 	known.urgent = 0
 	known.next_one = 0
-	known.fresh = pages:own
+	known.fresh = pages
 	match good:own
 		some made
 			if !isBroken
@@ -612,10 +660,13 @@ fn read_types s(Desk):mut at(int)
 			known.files add (known.key clone)
 			for key, _ in made.numbers
 				known.files add (key clone)
-			s.old = known.good take
-			known.good = some made:own
-		none -> pass
-	known.ms = watch.elapsed_ms
+			if s.mode has "show"
+				voice.complain "check: {again.words_for made.checked.state made.isShort}"
+			if !made.isShort
+				known.ms = watch.elapsed_ms
+			s.old = old
+			known.good = some made
+		none -> known.ms = watch.elapsed_ms
 
 // What is known of owners by now. Files that are not open keep what was said of them until everything is looked through.
 fn owner_pages s(Desk) good(Good):mut known(Known) isWhole(bool) -> map<str, Page>
@@ -639,11 +690,13 @@ fn own_some good(Good):mut known(Known):mut -> bool
 			ret false
 		id table.at known.left known.next_one
 		known.next_one += 1
+		if good.late has id
+			carry.read_late good.checked:mut id
 		match (whole.own_fn good.checked:mut id):own
 			ok _ -> pass
 			err why
-				failed(result<unit, diag.Wrong>) err why:own
-				drop (p.keep good.checked.state:mut failed:own)
+				failed(result<unit, diag.Wrong>) err why
+				drop (p.keep good.checked.state:mut failed)
 				known.next_one = known.left.len
 	whole.add_owners good.checked:mut
 	ret true
@@ -652,10 +705,10 @@ fn own_some good(Good):mut known(Known):mut -> bool
 fn:pub taken s(Desk):mut at(int) -> Known
 	nothing Known
 		entry ""
-	ret mem.replace (table.edit s.programs:mut at) nothing:own
+	ret mem.replace (table.edit s.programs:mut at) nothing
 
 fn:pub bring_back s(Desk):mut at(int) known(Known):own
-	table.put s.programs:mut at known:own
+	table.put s.programs:mut at known
 
 fn without_warnings pages(map<str, Page>) -> map<str, Page>
 	made(map<str, Page>)
@@ -664,7 +717,7 @@ fn without_warnings pages(map<str, Page>) -> map<str, Page>
 		for one:ref in page.diags
 			if one.severity != 2
 				left.diags add (one clone)
-		made set (key clone) left:own
+		made set (key clone) left
 	ret made
 
 fn advance s(Desk):mut at(int)
@@ -674,21 +727,23 @@ fn advance s(Desk):mut at(int)
 	good(option<Good>) known.good take
 	match good:own
 		some found
-			made found:own
+			made found
 			if !known.isBroken
 				isEnd = own_some made:mut known:mut
 				owners = owner_pages s made:mut known isEnd
-			known.good = some made:own
+			known.good = some made
 		none -> pass
 	known.isDone = isEnd
+	if isEnd and s.mode has "show"
+		voice.complain "check: all of it"
 	hasNews isEnd or !known.isSaid
 	pages known.fresh clone
 	if !owners.is_empty
 		pages = without_warnings pages
 	known.isSaid = true
-	table.put s.programs:mut at known:own
+	table.put s.programs:mut at known
 	if hasNews
-		say s:mut at pages:own owners:own
+		say s:mut at pages owners
 
 // ---- Which program a file belongs to ----
 
@@ -756,7 +811,12 @@ fn attach s(Desk):mut key(str) path(str)
 			if other != key and !isKnown and (fs.exists:safe entry or false)
 				drop (load.load s.loader:mut entry (site_for entry))
 				if s.loader.known has key
-					s.programs add (new_known entry)
+					made new_known entry
+					// Before the program is checked its other files may come, and they must find it: a smaller program in
+					// its place would not know everything that names them.
+					for one, _ in s.loader.known
+						made.files add (one clone)
+					s.programs add made
 					ret
 		none -> pass
 	s.programs add (new_known path)
@@ -823,7 +883,7 @@ fn:pub change s(Desk):mut key(str) source(str):own version(int)
 			doc.version = version
 			doc.text = shared (positions.new_text (source clone))
 		none -> ret
-	s.loader.opened set (key clone) source:own
+	s.loader.opened set (key clone) source
 	touch s:mut key
 
 fn:pub close s(Desk):mut key(str)
@@ -848,17 +908,26 @@ fn:pub key_of_uri s(Desk) uri(str) -> str
 // ---- The work between messages ----
 
 fn:pub has_work s(Desk) -> bool
-	if s.old.is_some
+	// A file that has come in the middle of a check has no program yet, and nothing else would tell about it.
+	if s.old.is_some or s.isUnsettled
 		ret true
 	for known:ref in s.programs
 		if known.isStale or !known.isDone
 			ret true
+		match known.good
+			some good
+				if !good.isReady
+					ret true
+			none -> pass
 	ret false
 
-// One step of the check that comes next. The desk must be settled.
+// One step of the check that comes next.
 fn:pub step s(Desk):mut
 	if s.old.is_some
 		s.old = none
+		ret
+	if s.isUnsettled
+		settle s:mut
 		ret
 	for at in 0..(s.programs.len - 1)
 		known(ref Known) table.at s.programs at
@@ -872,6 +941,24 @@ fn:pub step s(Desk):mut
 		if !known.isDone
 			advance s:mut at
 			ret
+	for at in 0..(s.programs.len - 1)
+		if (prepare s:mut at)
+			ret
+
+// The files of a program are looked at for the next check while nobody asks anything.
+fn prepare s(Desk):mut at(int) -> bool
+	known(mut Known) table.edit s.programs:mut at
+	match known.good:mut
+		some good
+			if good.isReady
+				ret false
+			watch time.start
+			while watch.elapsed_ms < STEP
+				if !(carry.read_next good.known:mut good.checked)
+					good.isReady = true
+					break
+			ret true
+		none -> ret false
 
 // Before an answer: a small program is read anew at once, a big one answers with what was known, unless the answer
 // has to be exact.

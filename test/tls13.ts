@@ -162,10 +162,32 @@ export class Tls13 {
     return this.seal(23, none);
   }
 
-  // The news that this side has got new keys.
-  update(): Buffer {
-    const news = this.seal(22, message(24, u8(0)));
+  say(text: string): Buffer {
+    return this.seal(23, Buffer.from(text));
+  }
+
+  // The news that this side has got new keys; the other side may be asked to change its own.
+  update(isAsking = false): Buffer {
+    const news = this.seal(22, message(24, u8(isAsking ? 1 : 0)));
     this.writeKeys = this.writeKeys?.next();
     return news;
+  }
+
+  // Everything that the other side says until it says goodbye, and how many times it has changed its keys.
+  async hearAll(): Promise<{ data: Buffer; updates: number }> {
+    const parts: Buffer[] = [];
+    let updates = 0;
+    for (;;) {
+      const head = await this.take(5);
+      const body = await this.take(head.readUInt16BE(3));
+      const plain = this.readKeys?.open(head, body) ?? none;
+      const [type, inner] = [plain[plain.length - 1], plain.subarray(0, plain.length - 1)];
+      if (type === 21) return { data: Buffer.concat(parts), updates };
+      if (type === 23) parts.push(inner);
+      if (type === 22 && inner[0] === 24) {
+        this.readKeys = this.readKeys?.next();
+        updates++;
+      }
+    }
   }
 }

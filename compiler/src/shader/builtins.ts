@@ -1,6 +1,6 @@
 import type { Fn } from "../sema/defs.ts";
 import { showType } from "../sema/types.ts";
-import { vectorOf, type Language } from "./types.ts";
+import { listAdvice, vectorOf, type Language } from "./types.ts";
 
 // Functions of the library that a card has too: `$0` and `$1` are the arguments.
 
@@ -52,10 +52,21 @@ const ofNumbers: Shapes = {
   floor: "floor($0)",
   ceil: "ceil($0)",
   round: "round($0)",
+  floor_int: "((int)floor($0))",
+  ceil_int: "((int)ceil($0))",
+  round_int: "((int)round($0))",
   to_float: "((float)($0))",
   to_f32: "((float)($0))",
 };
-const ofNumbersInGlsl: Shapes = { ...ofNumbers, round: "roundEven($0)", to_float: "float($0)", to_f32: "float($0)" };
+const ofNumbersInGlsl: Shapes = {
+  ...ofNumbers,
+  round: "roundEven($0)",
+  floor_int: "int(floor($0))",
+  ceil_int: "int(ceil($0))",
+  round_int: "int(roundEven($0))",
+  to_float: "float($0)",
+  to_f32: "float($0)",
+};
 
 export function builtinOf(fn: Fn, language: Language): string | undefined {
   const { name, owner, module } = fn;
@@ -78,6 +89,7 @@ export function fillIn(shape: string, args: string[]): string {
 // Why the function is not for shaders and what to write instead.
 export function whyNotCalled(fn: Fn): string {
   const { name, module, owner } = fn;
+  if (name.startsWith("_list_")) return listAdvice;
   if (name.startsWith("_")) return "a shader does not have this: only numbers, vectors, colours, textures, buffers and structs of numbers";
   if (!module.isStd) return `\`${name}\` is an ordinary function: mark it \`:shader\`, and then a shader can call it`;
   if (module.path === "std/math" && !owner) return `\`math.${name}\` computes in float (64 bits): in a shader write just \`${name} x\``;

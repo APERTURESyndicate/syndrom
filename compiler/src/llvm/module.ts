@@ -1,16 +1,19 @@
 import { createHash } from "node:crypto";
 import type { Family } from "../../../std/index.ts";
 import type { LibraryName } from "../check/library.ts";
-import type { Span } from "../diag.ts";
+import { showPlace, type Span } from "../diag.ts";
 import { writeBindings, writeHeader, type Library } from "../driver/c-glue.ts";
+import { describeRules } from "../driver/game-glue.ts";
 import type { StaticData } from "../interp/static.ts";
 import { fail } from "../parse/cursor.ts";
 import type { Program } from "../sema/collect.ts";
 import type { Fn, Trait } from "../sema/defs.ts";
+import { placeIn } from "../sema/place.ts";
 import {
   showType,
   substitute,
   substOf,
+  type Subst,
   type Type,
   type TypeOf,
 } from "../sema/types.ts";
@@ -18,6 +21,7 @@ import { findClean } from "../sir/clean.ts";
 import { describeExport, exportedFns, makeExport, type Exported } from "../sir/export.ts";
 import { makeGlue, makeShim, type Glue } from "../sir/glue.ts";
 import { describeLib, makeLib } from "../sir/lib.ts";
+import { findQuiet, hollowOf, type Quiet } from "../sir/quiet.ts";
 import { resolveCall } from "../sir/resolve.ts";
 import type { SirStore } from "../sir/store.ts";
 import type { SirFn } from "../sir/sir.ts";
@@ -49,12 +53,14 @@ export type Callee =
   | { kind: "intrinsic"; name: string; typeArgs: Type[]; signature: Signature };
 
 // `home` is the module that the code belongs to: its own, or that of whoever has asked for this version of it first.
-type Instance = { sir: SirFn; typeArgs: Type[]; symbol: string; signature: Signature; isSoft: boolean; home: string };
+type Instance = { sir: SirFn; typeArgs: Type[]; symbol: string; signature: Signature; isSoft: boolean; isQuiet: boolean; home: string };
 
-// What JavaScript sees of a WebAssembly program.
-export type Host = { functions: Exported[]; hasMain: boolean };
+// What JavaScript sees of a WebAssembly program. `media` are the pictures and sounds that its page has to bring along.
+export type Host = { functions: Exported[]; hasMain: boolean; media?: Media[] };
+export type Media = { name: string; path: string };
 // `blobs`: large data that is not written into the text: the assembler reads each from a file that the linking writes.
-export type Output = { ll: string; imports: Map<string, Set<string>>; blobs: Map<string, Uint8Array>; host?: Host; hot?: Hot; lib?: Library; debug?: Debugging };
+// `isWindowed`: a program for Windows without a terminal of its own.
+export type Output = { ll: string; imports: Map<string, Set<string>>; blobs: Map<string, Uint8Array>; host?: Host; hot?: Hot; lib?: Library; debug?: Debugging; isWindowed?: boolean };
 // Only of a program for a debugger: what the linker of Windows puts into the .pdb.
 export type Debugging = { natvis: string };
 // For `--hot`: whether this is the program or a module of it, and what stands in the program besides its functions
@@ -100,6 +106,7 @@ export class ModuleEmitter {
   private home = "";
   private hot: Hot | undefined;
   private isLib = false;
+  private isWindowed = false;
   private lib: Library | undefined;
 
   constructor(
@@ -110,7 +117,7 @@ export class ModuleEmitter {
     private runtime: string,
   ) {
     this.cuts = program.hasTasks || program.canQuit ? new Cuts() : undefined;
-    this.debug = program.isDebug ? new DebugInfo(system, this.layouts, program.modules.at(-1)?.file ?? "") : undefined;
+    this.debug = program.isDebug || program.isNamed ? new DebugInfo(system, this.layouts, program.modules.at(-1)?.file ?? "", program.isNamed) : undefined;
     const heads = runtime.split("\n").filter((line) => line.startsWith("declare ") || line.startsWith("define "));
     this.known = new Set(heads.map((line) => /@([\w.]+)\(/.exec(`${line} `)?.[1] ?? ""));
   }
@@ -120,15 +127,25 @@ export class ModuleEmitter {
     this.drain();
   }
 
-  private ask(sir: SirFn, typeArgs: Type[], symbol: string, signature: Signature, isSoft = false): void {
+  private ask(sir: SirFn, typeArgs: Type[], symbol: string, signature: Signature, isSoft = false, isQuiet = false): void {
     const isOwn = this.home === "" || (sir.fn !== undefined && typeArgs.length === 0);
-    this.queue.push({ sir, typeArgs, symbol, signature, isSoft, home: isOwn ? sir.module.path : this.home });
+    this.queue.push({ sir, typeArgs, symbol, signature, isSoft, isQuiet, home: isOwn ? sir.module.path : this.home });
   }
 
   // A function of the library that the runtime calls by a name of its own.
   emitHook(symbol: string, name: string): void {
     this.forward("internal", symbol, this.instance(this.program.langFn(name), []));
     this.drain();
+  }
+
+  opensWindow(): boolean {
+    return [...this.imports].some(([library, names]) => library.toLowerCase() === "user32.dll" && names.has("CreateWindowExW"));
+  }
+
+  // The program gets no terminal from Windows, and looks for the one that it was started from.
+  dropConsole(): void {
+    this.isWindowed = true;
+    this.emitHook("@syn_share_console", "_share_console");
   }
 
   private forward(linkage: string, symbol: string, to: Callee & { kind: "symbol" }, attributes = "", before = "", after = ""): void {
@@ -162,7 +179,32 @@ export class ModuleEmitter {
       open(fn.name, target);
     }
     this.drain();
+    // A page asks for sound itself: std/os/audio_page.synd.
+    if (this.imports.get("syndrom_page")?.has("sound_listen")) {
+      open("$sound", this.instance(this.program.stdFn("std/audio", "_audio_asked"), []));
+      this.drain();
+    }
     this.host = { functions: fns.map((fn) => describeExport(this.program, fn)), hasMain };
+  }
+
+  // What rules and their game have of each other: blocks of memory, the functions `:export` and what is written about them.
+  emitRules(): void {
+    const { gameExports, gameLog } = this.program;
+    this.parts.push("define internal i64 @syn_main() nounwind {\n  ret i64 0\n}");
+    this.emitHook("@heap_take", "_heap_take");
+    this.emitHook("@heap_resize", "_heap_resize");
+    this.emitHook("@heap_give", "_heap_give");
+    if (gameLog) this.forward("internal", "@syn_log", this.instance(gameLog, []));
+    const open = (name: string, fn: Fn): void =>
+      this.forward("hidden", `@"export ${escapeText(name)}"`, this.instance(fn, []), ` "wasm-export-name"="${escapeText(name)}"`, "", gameLog ? "\n  call void @syn_flush()" : "");
+    open("$take", this.program.langFn("_game_take"));
+    open("$free", this.program.langFn("_game_free"));
+    for (const { fn, around } of gameExports) open(fn.name, around);
+    this.drain();
+    const fake = `${this.program.langFn("_fake_put").id}<`;
+    if ([...this.symbols.keys()].some((key) => key.startsWith(fake))) throw new Error("`fake` is for `test` alone: here it can be reached from a function `:export`, and the game gives its own functions");
+    const about = describeRules(this.program, (fn) => this.symbols.has(`${fn.id}<>`));
+    this.constants.push(`!wasm.custom_sections = !{!0}\n!0 = !{!"syndrom.rules", !"${escapeText(about)}"}`);
   }
 
   // What a library gives to programs in other languages.
@@ -267,7 +309,9 @@ export class ModuleEmitter {
         return `t${at}:\n  store i32 3, ptr @out_mode\n  call void ${begin}()\n  br label %loop${at}\nloop${at}:\n  call void @test.${at}() noinline\n  %more${at} = call i1 ${again}()\n  br i1 %more${at}, label %loop${at}, label %none`;
       }
       if (!isTried) return `t${at}:\n  call void @test.${at}()\n  ret i64 0`;
-      return `t${at}:\n  call void @test.${at}()\n  %more${at} = call i1 ${more}()\n  br i1 %more${at}, label %t${at}, label %none`;
+      // After `exit` there is no next try.
+      const check = this.program.canQuit ? `  %mark${at} = load i64, ptr @syn_quit_mark\n  %left${at} = icmp ne i64 %mark${at}, 0\n  br i1 %left${at}, label %none, label %next${at}\nnext${at}:\n` : "";
+      return `t${at}:\n  call void @test.${at}()\n${check}  %more${at} = call i1 ${more}()\n  br i1 %more${at}, label %t${at}, label %none`;
     });
     const table = tests.map((_, at) => `i64 ${at}, label %t${at}`).join(" ");
     const cover = this.program.isCovered ? `  call void ${this.instance(this.program.stdFn("std/core/_profile", "_cover_start"), []).symbol}()\n` : "";
@@ -283,7 +327,7 @@ export class ModuleEmitter {
       const place = sir.span.line > 0 ? ` at ${showPlace(sir.span)}` : "";
       this.owners.set(this.parts.length, { symbol, title: `${this.titles.get(symbol) ?? sir.name}${place}` });
       this.home = next.home;
-      this.parts.push(`;home ${escapeText(next.home)}\n${emitFn(this, sir, next.typeArgs, symbol, next.signature, next.isSoft)}`);
+      this.parts.push(`;home ${escapeText(next.home)}\n${emitFn(this, sir, next.typeArgs, symbol, next.signature, next.isSoft, next.isQuiet)}`);
     }
     this.home = "";
   }
@@ -297,6 +341,7 @@ export class ModuleEmitter {
     const common = `${this.debug ? "uwtable " : ""}"disable-tail-calls"="true" ${this.system.attributes}`;
     const attributes = kinds.map((kind, at) => `attributes #${at} = { ${kind} ${common} }`).join("\n");
     this.runtime = this.runtime.replace(this.hasGens ? /^;gen/gm : /^;gen.*$\n?/gm, "");
+    this.runtime = this.runtime.replace(this.isWindowed ? /^;window/gm : /^;window.*$\n?/gm, "");
     const { runtime, parts } = this.markDeep(this.cuts?.apply(this.parts) ?? this.parts);
     const all = [
       head,
@@ -308,7 +353,7 @@ export class ModuleEmitter {
       attributes,
       ...(this.debug ? [this.debug.finish()] : []),
     ];
-    return { ll: `${all.join("\n\n")}\n`, imports: this.imports, blobs: this.blobs, ...(this.host && { host: this.host }), ...(this.hot && { hot: this.hot }), ...(this.lib && { lib: this.lib }), ...(this.debug && { debug: { natvis: this.debug.natvis() } }) };
+    return { ll: `${all.join("\n\n")}\n`, imports: this.imports, blobs: this.blobs, ...(this.host && { host: this.host }), ...(this.hot && { hot: this.hot }), ...(this.lib && { lib: this.lib }), ...(this.debug && { debug: { natvis: this.debug.natvis() } }), ...(this.isWindowed && { isWindowed: true }) };
   }
 
   // Functions that can use up the stack lie together, each behind a mark and the hash of its name in the table: see
@@ -350,7 +395,8 @@ export class ModuleEmitter {
   }
 
   // Finds what a call means once the types are known. `isSoft`: the caller may be cut short by a trap in it.
-  calleeOf(fn: Fn, typeArgs: Type[], isSoft = false): Callee {
+  // `isQuiet`: the caller does not look at the error.
+  calleeOf(fn: Fn, typeArgs: Type[], isSoft = false, isQuiet = false): Callee {
     const found = resolveCall(this.program, fn, typeArgs);
     switch (found.kind) {
       case "intrinsic":
@@ -360,7 +406,7 @@ export class ModuleEmitter {
         this.importFn(fn);
         return { kind: "symbol", symbol: this.foreignSymbol(fn), signature: this.signatureOfFn(fn, typeArgs) };
       case "fn":
-        return this.instance(found.fn, found.typeArgs, isSoft);
+        return this.instance(found.fn, found.typeArgs, isSoft, isQuiet);
       case "virtual":
         return { kind: "virtual", index: found.index, key: tableKey(fn), signature: this.signatureOfFn(fn, typeArgs) };
       case "glue":
@@ -397,18 +443,66 @@ export class ModuleEmitter {
     return sir.blocks.some(({ term }, at) => (term.kind === "check" || (term.kind === "trap" && term.unwind !== undefined)) && (clean?.[at] ?? true));
   }
 
-  private instance(fn: Fn, typeArgs: Type[], wantsSoft = false): Callee & { kind: "symbol" } {
+  // A longer function is not copied into its callers, and a second version of it would gain nothing.
+  private canBeQuiet(sir: SirFn): boolean {
+    const count = (isQuiet: boolean): number => {
+      const { calls, errors } = this.quietOf(sir, isQuiet) ?? {};
+      return (calls?.size ?? 0) + (errors?.size ?? 0);
+    };
+    return sir.blocks.reduce((all, { stmts }) => all + stmts.length, 0) <= mostQuiet && count(true) > count(false);
+  }
+
+  // The calls in the function whose error nobody looks at. Every line is in the program once for a debugger.
+  quietOf(sir: SirFn, isQuiet: boolean): Quiet | undefined {
+    if (this.program.isDebug) return undefined;
+    const known = isQuiet ? this.quiet : this.loud;
+    if (!known.has(sir)) known.set(sir, findQuiet(sir, isQuiet));
+    return known.get(sir);
+  }
+
+  // The same for a function that is called, `isQuiet` when nobody looks at the error of this call.
+  quietIn(sir: SirFn, isQuiet: boolean): Quiet | undefined {
+    return this.quietOf(sir, isQuiet && this.canBeQuiet(sir));
+  }
+
+  hollowIn(quiet: Quiet, subst: Subst): Set<number> {
+    return hollowOf(quiet, ({ fn, typeArgs }) => {
+      const found = resolveCall(this.program, fn, typeArgs.map((arg) => substitute(arg, subst)));
+      return found.kind === "fn" && this.isHollow(found.fn, found.typeArgs);
+    });
+  }
+
+  // Whether the function gives nothing but empty errors to those who do not look at them.
+  private isHollow(fn: Fn, typeArgs: Type[]): boolean {
+    const key = `${fn.id}<${typeArgs.map((type) => type.key).join(",")}>`;
+    const known = this.hollow.get(key);
+    if (known !== undefined) return known;
+    // Until it turns out otherwise, for a function that calls itself.
+    this.hollow.set(key, false);
+    const sir = this.store.of(fn);
+    const quiet = !this.slots.has(fn) && this.canBeQuiet(sir) ? this.quietOf(sir, true) : undefined;
+    const answer = quiet !== undefined && this.hollowIn(quiet, substOf(sir.typeParams, typeArgs)).has(0);
+    this.hollow.set(key, answer);
+    return answer;
+  }
+
+  private readonly hollow = new Map<string, boolean>();
+  private readonly quiet = new Map<SirFn, Quiet | undefined>();
+  private readonly loud = new Map<SirFn, Quiet | undefined>();
+
+  private instance(fn: Fn, typeArgs: Type[], wantsSoft = false, wantsQuiet = false): Callee & { kind: "symbol" } {
     const signature = this.signatureOfFn(fn, typeArgs);
     const slot = this.slots.get(fn);
     if (slot !== undefined) return { kind: "symbol", symbol: this.slotOf(fn, slot), signature };
     // The body of a generator runs later, and nobody knows for whom.
     const isSoft = (wantsSoft || (fn.isGen && this.program.hasGuard)) && this.canBeSoft(this.store.of(fn));
-    const key = `${isSoft ? "soft " : ""}${fn.id}<${typeArgs.map((type) => type.key).join(",")}>`;
+    const isQuiet = wantsQuiet && this.canBeQuiet(this.store.of(fn));
+    const key = `${isSoft ? "soft " : ""}${isQuiet ? "quiet " : ""}${fn.id}<${typeArgs.map((type) => type.key).join(",")}>`;
     const known = this.symbols.get(key);
     if (known) return { kind: "symbol", symbol: known, signature };
     const owner = fn.owner?.kind === "impl" ? `${showType(fn.owner.impl.self)}.` : fn.owner ? `${fn.owner.trait.name}.` : "";
     const symbol = this.newSymbol(key, `${owner}${fn.name}`, typeArgs);
-    this.ask(this.store.of(fn), typeArgs, symbol, signature, isSoft);
+    this.ask(this.store.of(fn), typeArgs, symbol, signature, isSoft, isQuiet);
     return { kind: "symbol", symbol, signature };
   }
 
@@ -573,7 +667,7 @@ export class ModuleEmitter {
 
   // `file:line:col` with its length in front, for the messages of traps.
   location(span: Span): string {
-    const text = showPlace(span);
+    const text = showPlace(placeIn(this.program, span));
     return this.namedConstant(`@"at ${escapeText(text)}"`, sizedText(text));
   }
 
@@ -598,6 +692,10 @@ export class ModuleEmitter {
     const name = symbol.replace(/^@"?|"$/g, "");
     if (this.system.family === "wasm") {
       const [module = "", own = ""] = splitAtLast(name, ".");
+      // Nothing reaches these in rules that have passed the check, and a game has nobody behind them.
+      if (this.system.files === "rules" && module === "syndrom") {
+        return this.declare(name, `define internal ${ret} ${symbol}(${params.join(", ")}) nounwind {\n  call void @llvm.trap()\n  unreachable\n}`);
+      }
       const from = `"wasm-import-module"="${module}" "wasm-import-name"="${own}"`;
       return this.declare(name, `declare ${ret} ${symbol}(${params.join(", ")}) nounwind${module === "" ? "" : ` ${from}`}`);
     }
@@ -660,6 +758,8 @@ const deepMark = "7381234906521773099";
 
 // From so many bytes on, data is read from a file by the assembler.
 const largeData = 1 << 16;
+// So many statements at most has a function that is written once more for those who do not look at its error.
+const mostQuiet = 40;
 
 // The symbol and the bytes of a blob. The linking writes the file and tells the assembler where to look.
 function blobAssembly(family: Family, name: string, size: number): string {
@@ -670,7 +770,6 @@ function blobAssembly(family: Family, name: string, size: number): string {
   return lines.map((line) => `module asm "${line.replaceAll('"', "\\22")}"`).join("\n");
 }
 
-const showPlace = ({ file, line, col }: Span): string => `${file}:${line}:${col}`;
 const sizedText = (text: string): string => `{ i64, ${arrayType(text)} } { i64 ${byteLength(text)}, ${bytesIn(text)} }`;
 
 export function byteLength(text: string): number {

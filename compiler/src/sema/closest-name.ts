@@ -54,7 +54,7 @@ export function nearHint(name: string, candidates: Iterable<string>, mark = ""):
 // The methods that modules of the library add to the types of the language: they are there only for whoever has such a
 // module. test/names.test.ts keeps the list true.
 export const addedMethods: Record<string, { module: string; names: string[] }> = {
-  str: { module: "std/text", names: "byte code cut from_hex graphemes normalize to_hex".split(" ") },
+  str: { module: "std/text", names: "byte code cut escape_html from_hex graphemes normalize to_hex".split(" ") },
   int: { module: "std/math", names: "bit_and bit_not bit_or bit_xor count_ones leading_zeros rotate_left rotate_right shift_left shift_right trailing_zeros".split(" ") },
 };
 

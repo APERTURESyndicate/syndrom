@@ -21,7 +21,7 @@ type Request = { what: string; file: string; system: string; purpose: string; na
 
 const request = JSON.parse(await Bun.stdin.text()) as Request;
 const { what, file, name, source } = request;
-const [isTest, isProfiled, isHot, isTraced = false, isDebug = false] = request.purpose.split(" ").map((word) => word === "true");
+const [isTest, isProfiled, isHot, isTraced = false, isDebug = false, isNamed = false] = request.purpose.split(" ").map((word) => word === "true");
 
 function siteOf(path: string): Site {
   const root = findProjectRoot(dirname(path));
@@ -35,7 +35,7 @@ const shapeOf = ({ code, message, span }: Diag): object => ({ code, message, fil
 function answer(): object {
   switch (what) {
     case "check": {
-      const { tests, warnings, program } = checkProgram(file, { ...siteOf(file), isTest, isProfiled, isHot, isTraced, isDebug });
+      const { tests, warnings, program } = checkProgram(file, { ...siteOf(file), isTest, isProfiled, isHot, isTraced, isDebug, isNamed });
       return {
         warnings: warnings.map(shapeOf),
         tests: tests.map(({ title, isIsolated, isTried, isBench, span }, at) => ({ title, isIsolated, isTried, isBench, file: span.file, line: span.line, at })),
@@ -43,10 +43,10 @@ function answer(): object {
       };
     }
     case "program":
-      return { output: shapeOfOutput(isProfiled ? compileProfiled(file, undefined, siteOf(file)).output : compileProgram(file, undefined, { ...siteOf(file), isTraced, isDebug })) };
+      return { output: shapeOfOutput(isProfiled ? compileProfiled(file, undefined, siteOf(file)).output : compileProgram(file, undefined, { ...siteOf(file), isTraced, isDebug, isNamed })) };
     case "tests": {
       const site = siteOf(file);
-      const checked = checkProgram(file, { ...site, isTest: true, isTraced, isDebug });
+      const checked = checkProgram(file, { ...site, isTest: true, isTraced, isDebug, isNamed });
       const isAsked = (_: unknown, at: number): boolean => request.line === null || request.line === at;
       return { output: shapeOfOutput(emitTests({ ...checked, tests: checked.tests.filter(isAsked), testSirs: checked.testSirs.filter(isAsked) }, site)) };
     }

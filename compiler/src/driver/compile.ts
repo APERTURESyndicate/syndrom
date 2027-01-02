@@ -1,29 +1,35 @@
+import { existsSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import type { AnalyzeOptions, Test } from "../check/analyze.ts";
 import { checkProgram, type Checked } from "../check/program.ts";
 import type { Diag } from "../diag.ts";
 import type { Site } from "./load.ts";
 import { stdFiles } from "../../../std/index.ts";
 import { borrowRuntime, hash64, hotFns, hotName, hotShape, openRuntime, sharedNames } from "../llvm/hot.ts";
-import { ModuleEmitter, type HotRole, type Output } from "../llvm/module.ts";
+import { ModuleEmitter, type HotRole, type Media, type Output } from "../llvm/module.ts";
 import type { ProfilePlace, Program } from "../sema/collect.ts";
+import { gameBefore, type Fn } from "../sema/defs.ts";
 import type { CoverPlace } from "./coverage.ts";
 import { exportedFns } from "../sir/export.ts";
-import { hostSystem, type System } from "../system.ts";
+import { readSource } from "../source.ts";
+import { hostSystem, systems, type System } from "../system.ts";
+import { writeRust } from "./game-glue.ts";
 
 export { checkOwners, checkProgram, type Checked } from "../check/program.ts";
 
 // The lines `;profile …` of the runtime are for `synd profile` alone, the lines `;quit…` for programs with `exit`, the lines
 // `;tasks…` for programs with tasks, the lines `;guard…` for those with a server, the lines `;path…` for builds without
-// --release, the lines `;lib…` for libraries. The lines `;deep…` and `;gen…`, for programs with generators, wait until the whole
-// program is written down.
-function runtimeOf({ hasTasks, canQuit, hasGuard, isProfiled, isTraced, isDebug, modules }: Program, { runtime }: System, isLib = false): string {
+// --release, the lines `;lib…` for libraries; `;rules…`, `;host…` and `;log…` are explained in runtime/wasm/rt.ll. The lines `;deep…`, `;gen…`, for programs with generators, and `;window…`, for those
+// without a terminal, wait until the whole program is written down.
+function runtimeOf({ hasTasks, canQuit, hasGuard, isProfiled, isTraced, isDebug, isNamed, modules, gameLog }: Program, { runtime, files }: System, isLib = false): string {
   const hasWindows = modules.some((module) => module.path === "std/gpu");
   const deep = runtime.deep === undefined ? [] : [runtime.deep.replace(/^/gm, ";deep")];
+  const isOn: Record<string, boolean> = { quit: canQuit, rules: files === "rules", host: files !== "rules", log: gameLog !== undefined };
   const parts = [runtime.base, ...(hasTasks ? [runtime.tasks ?? ""] : canQuit ? [runtime.quit] : []), ...(hasWindows ? [runtime.windows ?? ""] : []), ...deep];
   const lines = parts
     .join("\n")
     .split("\n")
-    .flatMap((line) => (!line.startsWith(";quit") ? [line] : canQuit ? [line.slice(";quit".length)] : []))
+    .flatMap((line) => chosen(line, isOn))
     .flatMap((line) => (!/^(?:;deep)?;tasks/.test(line) ? [line] : hasTasks ? [line.replace(";tasks", "")] : []))
     .flatMap((line) => (!/^(?:;deep)?;path/.test(line) ? [line] : isTraced ? [line.replace(";path", "")] : []))
     .flatMap((line) => (!line.startsWith(";guard") ? [line] : hasGuard ? [line.slice(";guard".length)] : []))
@@ -35,7 +41,14 @@ function runtimeOf({ hasTasks, canQuit, hasGuard, isProfiled, isTraced, isDebug,
     : lines.filter((line) => !line.startsWith(mark)).join("\n");
   // One thread needs no words of its own.
   const own = hasTasks ? text : text.replaceAll("thread_local(localexec) ", "");
-  return isDebug ? openForDebugger(own) : own;
+  return isDebug || isNamed ? openForDebugger(own) : own;
+}
+
+// A line may have several marks in front, and is there when all of them are on.
+function chosen(line: string, isOn: Record<string, boolean>): string[] {
+  const mark = /^;(quit|rules|host|log)/.exec(line)?.[1];
+  if (mark === undefined) return [line];
+  return isOn[mark] ? chosen(line.slice(mark.length + 1), isOn) : [];
 }
 
 // A debugger looks for the callers of these functions as well, and shows their names.
@@ -46,6 +59,16 @@ export type Warn = (warning: Diag) => void;
 
 export function compileProgram(path: string, warn?: Warn, options: AnalyzeOptions = {}): Output {
   return compileMain(path, warn, options).output;
+}
+
+// The Rust side of a game for the functions that a file declares under `extern host`.
+export function compileGame(path: string, warn?: Warn, site: Site = {}): string {
+  const { program, entry, warnings } = checkProgram(path, { ...site, system: systems["wasm-rules"] });
+  if (warn) warnings.forEach(warn);
+  if (!program.isRules || (program.gameFns.every(({ game }) => game === gameBefore) && !entry.ast.items.some((item) => item.kind === "struct" || item.kind === "enum"))) {
+    throw new Error('the file declares nothing for a game: its functions are written under `extern host "game"`');
+  }
+  return writeRust(program, entry, basename(path));
 }
 
 // The program with probes in it and the places that they measure.
@@ -62,15 +85,33 @@ function compileMain(path: string, warn: Warn | undefined, options: AnalyzeOptio
 
 const onlyExports = "the program has no `main` block, and `:export` functions are called by JavaScript: build it with --target wasm, or by other languages: with --lib";
 
-export function emitProgram({ program, store, mainSir }: Checked, options: Site): Output {
+// The functions `:export` that the program gives; without them it needs a beginning.
+export function expectStart({ program, mainSir }: Checked, system: System): Fn[] {
+  const exported = system.family === "wasm" ? exportedFns(program) : [];
+  if (!mainSir && exported.length === 0) throw new Error(exportedFns(program).length > 0 ? onlyExports : "the program has no `main` block");
+  return exported;
+}
+
+export function expectRules({ gameExports }: Program): void {
+  if (gameExports.length === 0) throw new Error("a game calls the functions `:export` of its rules, and there are none");
+}
+
+export function emitProgram(checked: Checked, options: Site): Output {
+  const { program, store, mainSir } = checked;
   const system = options.system ?? hostSystem;
   if (options.lib) {
     const emitter = new ModuleEmitter(program, store, system, runtimeOf(program, system, true));
     emitter.emitLibrary(options.lib);
     return emitter.finish();
   }
-  const exported = system.family === "wasm" ? exportedFns(program) : [];
-  if (!mainSir && exported.length === 0) throw new Error(exportedFns(program).length > 0 ? onlyExports : "the program has no `main` block");
+  if (system.files === "rules") {
+    expectRules(program);
+    const emitter = new ModuleEmitter(program, store, system, runtimeOf(program, system));
+    emitter.emitRules();
+    return emitter.finish();
+  }
+  if (program.isRules && !mainSir) throw new Error("these are the rules of a game: build them with --target wasm-rules");
+  const exported = expectStart(checked, system);
   const emitter = new ModuleEmitter(program, store, system, runtimeOf(program, system));
   if (mainSir) emitter.emitEntry(mainSir, "@syn_main");
   if (system.family === "wasm") emitter.emitHost(exported, mainSir !== undefined);
@@ -79,7 +120,26 @@ export function emitProgram({ program, store, mainSir }: Checked, options: Site)
     emitter.emitHook("@syn_profile_start", "_profile_start");
     emitter.emitHook("@syn_profile_end", "_profile_end");
   }
-  return emitter.finish();
+  if (system.family === "windows" && (program.console === "auto" ? emitter.opensWindow() : !program.console)) emitter.dropConsole();
+  const output = emitter.finish();
+  if (output.host) output.host.media = mediaOf(program);
+  return output;
+}
+
+// Pictures, models and sounds that the program names as they are, in its own folder or in the current one. Only what a
+// player sees or hears anyway: a page is open to everybody.
+const mediaName = /"([^"\\{}\r\n]+\.(?:png|jpe?g|wav|ogg|glb|obj))"/gi;
+
+export function mediaOf({ modules }: Program): Media[] {
+  const found = new Map<string, string>();
+  for (const { file, isStd } of modules) {
+    if (isStd || !existsSync(file)) continue;
+    for (const [, name = ""] of readSource(file).matchAll(mediaName)) {
+      const path = [name, join(dirname(file), name)].find((place) => existsSync(place));
+      if (path !== undefined) found.set(name, path);
+    }
+  }
+  return [...found].sort(([a], [b]) => (a < b ? -1 : 1)).map(([name, path]) => ({ name, path }));
 }
 
 export type HotBuild = {

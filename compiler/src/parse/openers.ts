@@ -41,9 +41,9 @@ export function stepAt(tokens: Token[]): number | undefined {
     if (isRange && depth === 0 && isEnd && token.kind === "id" && token.text === "step" && token.spaceBefore) return at;
     if (isOp(token, "(", "[")) depth++;
     if (isOp(token, ")", "]")) depth--;
-    if (depth === 0 && isOp(token, "..")) isRange = true;
+    if (depth === 0 && isOp(token, "..", "..<")) isRange = true;
     // `(0..100).reverse`
-    if (depth === 0 && token.text === "reverse" && isOp(tokens[0], "(") && hasOuter(tokens.slice(1, at), "..")) isRange = true;
+    if (depth === 0 && token.text === "reverse" && isOp(tokens[0], "(") && hasOuter(tokens.slice(1, at), "..", "..<")) isRange = true;
   }
   return undefined;
 }

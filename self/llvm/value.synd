@@ -12,12 +12,13 @@ use sema/solve
 use sema/types as t
 use sir/glue as g
 use sir/sir as mid
+use system as sys
 
 // Where a value lies: a pointer and a known distance from it.
 struct:pub Address
-	base(str):pub
-	offset(int):pub
-	align(int):pub
+	base(str)
+	offset(int)
+	align(int)
 
 fn:pub mono e(m.Emitter) type(t.Type) -> t.Type
 	ret t.substitute type e.code.subst
@@ -81,7 +82,7 @@ fn:pub start_block e(m.Emitter):mut name(str)
 // Memory.
 
 fn:pub at_base base(str):own align(int) -> Address
-	ret Address base:own 0 align
+	ret Address base 0 align
 
 fn:pub further address(Address) offset(int) -> Address
 	ret Address (address.base clone) (address.offset + offset) address.align
@@ -154,15 +155,15 @@ fn:pub place_address e(m.Emitter):mut s(p.Program):mut place(mid.Place) -> Addre
 			mid.Proj.Deref to
 				inner mono e to
 				base load e:mut "ptr" address
-				address = at_base base:own (layout_of e:mut s inner).align
+				address = at_base base (layout_of e:mut s inner).align
 				// The counter of the owners lies beside a shared value.
 				if (t.is_adt type t.Lang.Shared)
 					address.offset += shared_offset e:mut s type
-				type = inner:own
+				type = inner
 			mid.Proj.Item index to
 				inner mono e to
 				address = item_address e:mut s:mut address inner index
-				type = inner:own
+				type = inner
 	ret address
 
 fn is_packed defs(d.Defs) type(t.Type) -> bool
@@ -282,7 +283,7 @@ fn:pub constant value(t.Scalar) type(t.Type) -> str
 			match value
 				t.Scalar.Int whole -> number = wide.to_float whole
 				t.Scalar.Float given -> number = given
-				t.Scalar.Bool _ -> pass
+				_ -> pass
 			if bits == 32
 				number = number.to_f32.to_float
 			ret float_bits number
@@ -291,6 +292,7 @@ fn:pub constant value(t.Scalar) type(t.Type) -> str
 		t.Scalar.Int whole -> ret wide.show whole
 		t.Scalar.Bool answer -> ret "{answer}"
 		t.Scalar.Float number -> ret wide.show_float number
+		t.Scalar.Exact _ -> ret lost "a number of the library is not one value"
 
 // The exact bits: LLVM reads both widths as a double.
 fn float_bits value(float) -> str
@@ -319,7 +321,7 @@ fn:pub release e(m.Emitter):mut s(p.Program):mut address(Address) type(t.Type)
 			release_step e:mut
 			data load e:mut "ptr" address
 			operations load e:mut "ptr" (further address 8)
-			code load e:mut "ptr" (at_base operations:own 8)
+			code load e:mut "ptr" (at_base operations 8)
 			line e:mut "call void {code}(ptr {data})"
 		_
 			to m.glue e:mut s:mut g.Glue.Drop type
@@ -378,11 +380,46 @@ fn:pub math e(m.Emitter):mut s(p.Program) op(ast.BinaryOp) left(str) right(str) 
 		ret temp e:mut "{name} n{sign}w {ll} {left}, {right}"
 	if !e.code.isChecked
 		ret temp e:mut "{name} {ll} {left}, {right}"
-	pair intrinsic e:mut "{sign}{name}.with.overflow" ll [(left clone), (right clone)] "{{ {ll}, i1 }}"
-	made temp e:mut "extractvalue {{ {ll}, i1 }} {pair}, 0"
-	isOver temp e:mut "extractvalue {{ {ll}, i1 }} {pair}, 1"
+	made, isOver exact e:mut name left right ll isSigned
 	trap_if e:mut s isOver "integer overflow" span
 	ret made
+
+// The result of `add`, `sub` or `mul`, and whether it has left the range of its type. WebAssembly has no product of 128
+// bits, and LLVM would call a function for every check, so there a known factor becomes a range for the other one, and
+// `syn_mul_s` looks first whether both are near zero.
+fn:pub exact e(m.Emitter):mut name(str) left(str) right(str) ll(str) isSigned(bool) -> str, str
+	sign "s" if isSigned else "u"
+	isWide name == "mul" and ll == "i64" and e.system.family == sys.Family.Wasm
+	if isWide and isSigned
+		times left.to_int:safe or 0
+		other right
+		if times == 0
+			times = right.to_int:safe or 0
+			other = left
+		if times != 0
+			least, most factors_of times
+			moved temp e:mut "sub i64 {other}, {least}"
+			isOver temp e:mut "icmp ugt i64 {moved}, {wide.show (wide.sub (wide.of most) (wide.of least))}"
+			ret (temp e:mut "mul i64 {left}, {right}"), isOver
+	pair ""
+	if isWide
+		pair = temp e:mut "call {{ i64, i1 }} @syn_mul_{sign}(i64 {left}, i64 {right})"
+	else
+		pair = intrinsic e:mut "{sign}{name}.with.overflow" ll [(left clone), (right clone)] "{{ {ll}, i1 }}"
+	made temp e:mut "extractvalue {{ {ll}, i1 }} {pair}, 0"
+	isOver temp e:mut "extractvalue {{ {ll}, i1 }} {pair}, 1"
+	ret made, isOver
+
+// The least and the greatest number whose product with this one still has 64 bits. Dividing cuts towards zero, so both are
+// inside; only -1 would turn the least number into one that there is not.
+fn factors_of times(int) -> int, int
+	least -9223372036854775807 - 1
+	most 9223372036854775807
+	if times == -1
+		ret -most, most
+	if times > 0
+		ret least / times, most / times
+	ret most / times, least / times
 
 fn float_op op(ast.BinaryOp) -> str
 	match op
@@ -504,7 +541,7 @@ fn:pub limited e(m.Emitter):mut s(p.Program) value(str) type(t.Type) limit(t.Lim
 	if tests.len == 2
 		isInside = temp e:mut "and i1 {isInside}, {table.at tests 1}"
 	isOutside temp e:mut "xor i1 {isInside}, true"
-	trap_if e:mut s isOutside "value out of {t.show_limit limit}" span
+	trap_if e:mut s isOutside (t.out_of limit) span
 	ret value clone
 
 fn bound value(t.Scalar) -> wide.Wide
@@ -563,7 +600,7 @@ fn:pub mark e(m.Emitter):mut s(p.Program)
 			place location e:mut s span
 			if place != e.code.marked
 				line e:mut "store ptr {place}, ptr %path_at, align 8"
-				e.code.marked = place:own
+				e.code.marked = place
 		none -> pass
 
 // Traps.
@@ -572,7 +609,7 @@ fn:pub mark e(m.Emitter):mut s(p.Program)
 fn:pub location e(m.Emitter):mut s(p.Program) span(diag.Span) -> str
 	if e.code.to.signature.isTracked
 		ret "%place"
-	ret m.spot_of e:mut s.files span
+	ret m.spot_of e:mut s.defs s.files span
 
 fn:pub trap e(m.Emitter):mut s(p.Program) reason(str) span(diag.Span)
 	text m.text_of e:mut reason

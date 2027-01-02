@@ -1,0 +1,96 @@
+use std/net
+
+fn:safe wait_for port(int)
+	loop
+		match net.connect:safe "127.0.0.1" port
+			ok _ -> ret
+			err _ -> sleep 10
+
+fn shown it(net.FormFile):ref -> str
+	ret "{it.name}|{it.kind}|{it.data.len}|{it.data.to_text:safe or "not a text"}"
+
+// The answer of the server to a form that is sent as it stands here.
+fn:safe send port(int) kind(str) body(str) -> str
+	options net.RequestOptions.default
+	options.headers set "content-type" (kind clone)
+	answer net.post:pass "http://127.0.0.1:{port}/form" body options
+	ret "{answer.status} {answer.body}"
+
+fn:safe parts port(int) lines(list<str>) -> str
+	ret send:pass port "multipart/form-data; boundary=XyZ" (lines join "\r\n")
+
+// The name under which the server sees a file with this in its header.
+fn:safe named port(int) about(str) -> str
+	ret parts:pass port ["--XyZ", "Content-Disposition: form-data; name=\"photo\"; {about}", "", "1", "--XyZ--"]
+
+test "form: fields and files"
+	port 27832
+	task
+		server port max_body: 100000
+			route post "/form" req
+				form req.form:safe
+					on_fail wrong
+						ret 400 "{wrong}"
+				lines(list<str>) []
+				for name in ["a", "empty"]
+					lines add "{name}={form.text name or "none"}"
+				lines add "tags={form.texts "tag"}"
+				match form.file "photo"
+					some photo -> lines add "photo={shown photo}"
+					none -> lines add "photo=none"
+				for one:ref in form.files "docs"
+					lines add "doc={shown one}"
+				ret (lines join "\n")
+			route post "/photo" req
+				form req.form:pass
+				photo form.file "photo" or ret 400 "choose a photo"
+				ret "{photo.name} {photo.data.len}"
+	wait_for:pass port
+	plain "application/x-www-form-urlencoded"
+	assert (send:pass port plain "a=1&a=two+words%21&tag=x&tag=%D1%8F&empty=&&b") == "200 a=two words!\nempty=\ntags=[x, я]\nphoto=none"
+	assert (send:pass port "{plain}; charset=UTF-8" "") == "200 a=none\nempty=none\ntags=[]\nphoto=none"
+	assert (send:pass port plain "a=%4") == "400 form: the field `a` is broken"
+	assert (send:pass port plain "%FF=1") == "400 form: the name of a field is broken"
+	assert (send:pass port "text/plain" "a=1") == "400 form: a form was expected, but the content type is `text/plain`"
+
+	whole parts:pass port ["a line that nobody reads", "--XyZ", "Content-Disposition: form-data; name=\"a\"", "", "one\r\n--XyZ? \r\n--Xy", "--XyZ \t", "content-disposition:form-data;name=tag", "", "", "--XyZ", "Content-Disposition: form-data; name=\"tag\"", "Content-Type: text/plain", "", "ё", "--XyZ", "Content-Disposition: form-data; name=\"photo\"; filename=\"a;b.png\"", "Content-Type: image/png", "", "\r\n\r\n", "--XyZ", "Content-Disposition: form-data; name=\"docs\"; filename=\"1.txt\"", "", "first", "--XyZ", "Content-Disposition: form-data; name=\"docs\"; filename=\"2.txt\"", "", "", "--XyZ", "Content-Disposition: form-data; name=\"docs\"; filename=\"\"", "Content-Type: application/octet-stream", "", "", "--XyZ--", "and the end"]
+	assert whole == "200 a=one\r\n--XyZ? \r\n--Xy\nempty=none\ntags=[, ё]\nphoto=a;b.png|image/png|4|\r\n\r\n\ndoc=1.txt|application/octet-stream|5|first\ndoc=2.txt|application/octet-stream|0|"
+	// The empty line of the headers may be the beginning of the dividing one.
+	assert (parts:pass port ["--XyZ", "Content-Disposition: form-data; name=\"empty\"", "", "--XyZ--"]) starts "200 a=none\nempty=\n"
+	assert (parts:pass port ["--XyZ--"]) starts "200 a=none"
+	assert (send:pass port "Multipart/Form-Data; charset=utf-8; BOUNDARY=\"a b\"" "--a b\r\nContent-Disposition: form-data; name=a\r\n\r\n1\r\n--a b--") starts "200 a=1\n"
+
+	for (body, wrong) in [("", "nothing in it stands between lines with `XyZ`"), ("--Xy", "nothing in it stands between lines with `XyZ`"), ("--XyZ\r\n", "the headers of a field do not end"), ("--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\nhalf", "it breaks off in the middle of a field"), ("--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\nhalf\r\n--XyZ", "it breaks off in the middle of a field"), ("--XyZ\r\n\r\nnobody\r\n--XyZ--", "a field has no name"), ("--XyZ\r\nContent-Disposition: form-data\r\n\r\nnobody\r\n--XyZ--", "a field has no name"), ("--XyZ\r\nx: {"y" repeat 20000}\r\n\r\n\r\n--XyZ--", "the headers of a field do not end")]
+		assert (send:pass port "multipart/form-data; boundary=XyZ" body) == "400 form: {wrong}"
+	for kind in ["multipart/form-data", "multipart/form-data; boundary=", "multipart/form-data; boundary={"b" repeat 71}"]
+		assert (send:pass port kind "") == "400 form: `{kind}` does not say what stands between the fields"
+
+	many(list<str>) []
+	for i in 1..1000
+		many add "tag={i % 10}"
+	assert (send:pass port plain (many join "&")) starts "200 "
+	many add "a=1"
+	assert (send:pass port plain (many join "&")) == "400 form: there are more than 1000 fields"
+	tiny(list<str>) []
+	for _ in 1..1001
+		tiny add "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\n"
+	assert (parts:pass port tiny) == "400 form: there are more than 1000 fields"
+	assert (send:pass port plain "a={"x" repeat 100001}") starts "413 "
+
+	options net.RequestOptions.default
+	options.headers set "content-type" (plain clone)
+	none_ net.post:pass "http://127.0.0.1:{port}/photo" "a=1" options
+	assert none_.status == 400 and none_.body == "choose a photo"
+	assert (net.post:pass "http://127.0.0.1:{port}/photo" "a=%4" options).status == 400
+
+test "form: a name of a file never leads out of a folder"
+	port 27833
+	task
+		server port
+			route post "/form" req
+				form req.form:pass
+				photo form.file "photo" or ret 400 "no file"
+				ret "{photo.name}"
+	wait_for:pass port
+	for (about, name) in [("filename=\"../../etc/passwd\"", "passwd"), ("filename=\"C:\\Users\\me\\new.png\"", "new.png"), ("filename=\"..\"", "file"), ("filename=\"a/\"", "file"), ("filename=\"  .hidden. . \"", ".hidden"), ("filename=\"say %22hi%22.txt\"", "say \"hi\".txt"), ("filename=\"say \\\"hi\\\".txt\"", "say \"hi\".txt"), ("filename=\"a%0D%0Ab\u{1}\u{7F}\u{85}.txt\"", "ab.txt"), ("filename=\"a.txt:hidden\"", "a.txt_hidden"), ("filename=\"nul.txt\"", "_nul.txt"), ("filename=\"Отчёт.pdf\"", "Отчёт.pdf"), ("filename=\"x.txt\"; filename*=UTF-8''%E2%82%AC%20rates.txt", "€ rates.txt"), ("filename*=utf-8'en'..%2F..%2Fa.txt", "a.txt"), ("filename=\"x.txt\"; filename*=UTF-8''%FF", "x.txt"), ("filename=\"x.txt\"; filename*=KOI8-R''%C1", "x.txt"), ("filename=\"\"", "file"), ("filename=plain.txt", "plain.txt")]
+		assert (named:pass port about) == "200 {name}"

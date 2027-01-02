@@ -3,6 +3,7 @@ use std/text as letters
 use diag
 use table
 use driver/c_glue
+use driver/game_glue
 use llvm/debug
 use llvm/fn as writer
 use llvm/hash
@@ -27,28 +28,30 @@ enum:pub Failure
 
 // What JavaScript sees of a WebAssembly program.
 struct:pub Host
-	functions(list<export.Exported>):pub
-	hasMain(bool):pub
+	functions(list<export.Exported>)
+	hasMain(bool)
 
 struct:pub Output
-	text(str):pub
-	imports(list<m.Import>):pub
-	host(option<Host>):pub
+	text(str)
+	imports(list<m.Import>)
+	host(option<Host>)
 	// For `--hot`: what stands in the program besides its functions `:hot`, to see whether that has changed.
-	rest(str):pub
-	blobs(list<m.Blob>):pub
-	lib(option<made.Library>):pub none
+	rest(str)
+	blobs(list<m.Blob>)
+	lib(option<made.Library>) none
 	// Only for a debugger: how one on Windows shows values, empty for other systems.
-	natvis(option<str>):pub none
+	natvis(option<str>) none
+	// A program for Windows without a terminal of its own.
+	isWindowed(bool) false
 
 // The program and a module with the same functions `:hot` as they are now.
 struct:pub HotBuild
-	program(Output):pub
-	module(Output):pub
+	program(Output)
+	module(Output)
 	// How each function `:hot` looks from outside, by its name.
-	shapes(map<str, str>):pub
+	shapes(map<str, str>)
 	// The names of the runtime that a module takes from the program.
-	shared_(list<str>):pub
+	shared_(list<str>)
 
 enum:copy Role
 	Program
@@ -62,18 +65,20 @@ TASKS:const ";tasks"
 GUARD:const ";guard"
 PATH:const ";path"
 LIB:const ";lib"
+RULES:const ";rules"
+HOST:const ";host"
+LOG:const ";log"
 
 // The lines `;profile …` are for `synd profile` alone, the lines `;quit…` for programs with `exit`, the lines `;tasks…` for
 // programs with tasks, the lines `;guard…` for those with a server, the lines `;path…` for builds without --release, the
-// lines `;lib…` for libraries. The lines `;deep…` and `;gen…`, for programs with generators, wait until the whole program
-// is written down.
+// lines `;lib…` for libraries; `;rules…`, `;host…` and `;log…` are explained in runtime/wasm/rt.ll. The lines `;deep…`,
+// `;gen…`, for programs with generators, and `;window…`, for those without a terminal, wait until the whole program is
+// written down.
 fn plain_lines runtime(str) defs(d.Defs) isLib(bool) -> list<str>
 	lines(list<str>) []
-	for line:own in runtime split "\n"
-		if (line starts QUIT)
-			if defs.canQuit
-				lines add (line cut QUIT.bytes line.bytes or "")
-		elif (line starts TASKS)
+	for whole in runtime split "\n"
+		line chosen whole defs or next
+		if (line starts TASKS)
 			if defs.hasTasks
 				lines add (line cut TASKS.bytes line.bytes or "")
 		elif (line starts GUARD)
@@ -86,10 +91,22 @@ fn plain_lines runtime(str) defs(d.Defs) isLib(bool) -> list<str>
 			if isLib
 				lines add (line cut LIB.bytes line.bytes or "")
 		elif !(line starts PROFILE)
-			lines add line:own
+			lines add line
 		elif defs.isProfiled
 			lines add (line cut PROFILE.bytes line.bytes or "")
 	ret lines
+
+// A line may have several of these marks in front, and is there when all of them are on.
+fn chosen line(str) defs(d.Defs) -> option<str>
+	if !(line starts ";")
+		ret some (line clone)
+	for known in [(QUIT, defs.canQuit), (RULES, defs.isInGame), (HOST, !defs.isInGame), (LOG, defs.gameLog.is_some)]
+		mark, isOn known clone
+		if line starts mark
+			if !isOn
+				ret none
+			ret chosen (line cut mark.bytes line.bytes or "") defs
+	ret some (line clone)
 
 fn has_module defs(d.Defs) path(str) -> bool
 	for module:ref in defs.modules
@@ -122,7 +139,7 @@ fn:pub runtime_of defs(d.Defs) system(sys.System) isLib(bool) false -> result<st
 	// One thread needs no words of its own.
 	if !defs.hasTasks
 		text = text replace "thread_local(localexec) " ""
-	if defs.isDebug
+	if defs.isDebug or defs.isNamed
 		text = open_for_debugger text
 	ret ok text
 
@@ -137,7 +154,7 @@ fn open_for_debugger runtime(str) -> str
 			mark = m.GEN
 		at mark.bytes
 		if !((line cut at line.bytes or "") starts "define ")
-			lines add line:own
+			lines add line
 			next
 		at += 7
 		rest line cut at line.bytes or ""
@@ -181,7 +198,7 @@ fn forward e(m.Emitter):mut s(p.Program) linkage(str) symbol(str) to(m.Target) a
 		text add "call void {to.symbol}({all}){after}\n  ret void\n}}"
 	else
 		text add "%made = call {type} {to.symbol}({all}){after}\n  ret {type} %made\n}}"
-	m.add_text e:mut text:own
+	m.add_text e:mut text
 
 // A function of the library that the runtime calls by a name of its own.
 fn emit_hook e(m.Emitter):mut s(p.Program):mut symbol(str) name(str)
@@ -193,6 +210,22 @@ fn emit_hook e(m.Emitter):mut s(p.Program):mut symbol(str) name(str)
 fn emit_guard e(m.Emitter):mut s(p.Program):mut
 	if s.defs.hasGuard
 		emit_hook e:mut s:mut "@syn_guard_note" "_guard_note"
+
+fn opens_window e(m.Emitter) -> bool
+	for one:ref in e.imports
+		if one.library.lower == "user32.dll" and (one.names has "CreateWindowExW")
+			ret true
+	ret false
+
+// The program gets no terminal from Windows, and looks for the one that it was started from.
+fn drop_console e(m.Emitter):mut s(p.Program):mut
+	isDropped match s.defs.console
+		d.Console.Always -> false
+		d.Console.Never -> true
+		d.Console.Auto -> opens_window e
+	if isDropped and e.system.family == sys.Family.Windows
+		e.isWindowed = true
+		emit_hook e:mut s:mut "@syn_share_console" "_share_console"
 
 // What a function has printed is seen when it is over, not when the next line ends.
 fn open_to_host e(m.Emitter):mut s(p.Program) name(str) to(m.Target)
@@ -222,11 +255,50 @@ fn emit_host e(m.Emitter):mut s(p.Program):mut fns(list<int>) hasMain(bool) -> H
 		sir export.make_export s:mut id
 		name (d.fn_at s.defs id).name clone
 		to m.new_target e:mut s.defs "{name}.export" [] (m.signature_of s.defs sir [])
-		m.ask e:mut s.defs (shared sir:own) [] to
+		m.ask e:mut s.defs (shared sir) [] to
 		open_to_host e:mut s name to
 		functions add (export.describe_export s:mut id)
 	drain e:mut s:mut
+	if m.asks_for e "syndrom_page" "sound_listen"
+		// A page asks for sound itself: std/os/audio_page.synd.
+		sound m.instance e:mut s:mut (d.std_fn s.defs "std/audio" "_audio_asked") []
+		open_to_host e:mut s "$sound" sound
+		drain e:mut s:mut
 	ret Host functions hasMain
+
+// What rules and their game have of each other: blocks of memory, the functions `:export` and what is written about them.
+fn emit_rules e(m.Emitter):mut s(p.Program):mut -> result<unit, Failure>
+	m.add_text e:mut "define internal i64 @syn_main() nounwind {{\n  ret i64 0\n}}"
+	emit_hook e:mut s:mut "@heap_take" "_heap_take"
+	emit_hook e:mut s:mut "@heap_resize" "_heap_resize"
+	emit_hook e:mut s:mut "@heap_give" "_heap_give"
+	match s.defs.gameLog
+		some log
+			to m.instance e:mut s:mut log []
+			forward e:mut s "internal" "@syn_log" to "" "" ""
+		none -> pass
+	open_to_game e:mut s:mut "$take" (d.lang_fn s.defs "_game_take")
+	open_to_game e:mut s:mut "$free" (d.lang_fn s.defs "_game_free")
+	for one in (s.defs.gameExports clone)
+		open_to_game e:mut s:mut ((d.fn_at s.defs one.fn_id).name clone) one.around
+	drain e:mut s:mut
+	if (m.is_used e (d.lang_fn s.defs "_fake_put"))
+		ret err (Failure.Message "`fake` is for `test` alone: here it can be reached from a function `:export`, and the game gives its own functions")
+	taken(list<d.GameFn>) []
+	for one:ref in s.defs.gameFns
+		if (m.is_used e one.fn_id)
+			taken add (one clone)
+	about game_glue.describe_rules s.defs s.files taken
+	m.add_constant e:mut "!wasm.custom_sections = !{{!0}}\n!0 = !{{!\"syndrom.rules\", !\"{quote.escape about}\"}}"
+	ret ok
+
+fn open_to_game e(m.Emitter):mut s(p.Program):mut name(str) callee(int)
+	shown quote.escape name
+	after ""
+	if s.defs.gameLog.is_some
+		after = "\n  call void @syn_flush()"
+	to m.instance e:mut s:mut callee []
+	forward e:mut s "hidden" "@\"export {shown}\"" to " \"wasm-export-name\"=\"{shown}\"" "" after
 
 // What a library gives to programs in other languages. The answer is the runtime with the names that are left for it.
 fn emit_library e(m.Emitter):mut s(p.Program):mut lib(loaded.LibraryName) runtime(str) -> Shared
@@ -239,10 +311,10 @@ fn emit_library e(m.Emitter):mut s(p.Program):mut lib(loaded.LibraryName) runtim
 		shape outside.describe_lib s.defs id
 		sir outside.make_lib s:mut shape
 		to m.new_target e:mut s.defs "{shape.name}.export" [] (m.signature_of s.defs sir [])
-		m.ask e:mut s.defs (shared sir:own) [] to
+		m.ask e:mut s.defs (shared sir) [] to
 		thunks add (thunks_of.thunk e.layouts:mut s.defs shape to.symbol e.system)
 		names add (shape.name clone)
-		shapes add shape:own
+		shapes add shape
 	free m.instance e:mut s:mut (d.lang_fn s.defs "_lib_free") []
 	lastError m.instance e:mut s:mut (d.lang_fn s.defs "_lib_last_error") []
 	drain e:mut s:mut
@@ -252,12 +324,12 @@ fn emit_library e(m.Emitter):mut s(p.Program):mut lib(loaded.LibraryName) runtim
 	m.add_text e:mut "define internal i64 @syn_main() nounwind {{\n  ret i64 0\n}}"
 	thunks add (thunks_of.own_fns lib.name free.symbol lastError.symbol e.system.family)
 	for text:own in thunks:own
-		m.add_text e:mut text:own
+		m.add_text e:mut text
 	names add "{lib.name}_free"
 	names add "{lib.name}_last_error"
 	header c_glue.write_header s.defs s.files lib.name shapes
 	python c_glue.write_bindings s.defs s.files shapes
-	ret Shared left:own (made.Library (lib.name clone) (lib.file clone) lib.isForPython names header python)
+	ret Shared left (made.Library (lib.name clone) (lib.file clone) lib.isForPython names header python)
 
 struct Shared
 	runtime(str)
@@ -265,21 +337,37 @@ struct Shared
 
 fn finished e(m.Emitter):mut runtime(str) host(option<Host>):own rest(str):own isHot(bool) false -> result<Output, Failure>
 	match e.wrong.take
-		some why:own -> ret err (Failure.Wrong why:own)
+		some why -> ret err (Failure.Wrong why)
 		none -> pass
 	text m.finish e:mut runtime isHot
 	natvis(option<str>) none
 	match e.debug
 		some info -> natvis = some (debug.views_of info)
 		none -> pass
-	ready Output text (e.imports clone) host:own rest:own (e.blobs clone)
-	ready.natvis = natvis:own
-	ret ok ready:own
+	ready Output text (e.imports clone) host rest (e.blobs clone)
+	ready.natvis = natvis
+	ready.isWindowed = e.isWindowed
+	ret ok ready
 
 // Whole programs.
 
 fn no_main -> Failure
 	ret Failure.Message "the program has no `main` block"
+
+// The functions `:export` that the program gives; without them it needs a beginning.
+fn:pub expect_start defs(d.Defs) hasMain(bool) system(sys.System) -> result<list<int>, Failure>
+	exported export.exported_fns defs
+	isWasm system.family == sys.Family.Wasm
+	if hasMain or (isWasm and !exported.is_empty)
+		ret ok (exported if isWasm else [])
+	if exported.is_empty
+		ret err (no_main)
+	ret err (Failure.Message "the program has no `main` block, and `:export` functions are called by JavaScript: build it with --target wasm, or by other languages: with --lib")
+
+fn:pub expect_rules defs(d.Defs) -> result<unit, Failure>
+	if defs.gameExports.is_empty
+		ret err (Failure.Message "a game calls the functions `:export` of its rules, and there are none")
+	ret ok
 
 fn:pub emit_program s(p.Program):mut start(option<shared<mid.SirFn>>) system(sys.System) -> result<Output, Failure>
 	match s.lib clone
@@ -289,17 +377,19 @@ fn:pub emit_program s(p.Program):mut start(option<shared<mid.SirFn>>) system(sys
 			match (emit_library e:mut s:mut lib runtime):own
 				Shared left ready
 					whole finished:pass e:mut left none ""
-					whole.lib = some ready:own
+					whole.lib = some ready
 					ret ok whole
 		none -> pass
+	if s.defs.isInGame
+		expect_rules:pass s.defs
+		runtime runtime_of:pass s.defs system
+		e m.new_emitter s (system clone) runtime
+		emit_rules:pass e:mut s:mut
+		ret finished e:mut runtime none ""
+	if s.defs.isRules and start.is_none
+		ret err (Failure.Message "these are the rules of a game: build them with --target wasm-rules")
 	isWasm system.family == sys.Family.Wasm
-	exported(list<int>) []
-	if isWasm
-		exported = export.exported_fns s.defs
-	if start.is_none and exported.is_empty
-		if (export.exported_fns s.defs).is_empty
-			ret err (no_main)
-		ret err (Failure.Message "the program has no `main` block, and `:export` functions are called by JavaScript: build it with --target wasm, or by other languages: with --lib")
+	exported expect_start:pass s.defs start.is_some system
 	runtime runtime_of:pass s.defs system
 	e m.new_emitter s (system clone) runtime
 	match start
@@ -312,7 +402,8 @@ fn:pub emit_program s(p.Program):mut start(option<shared<mid.SirFn>>) system(sys
 	if s.defs.isProfiled
 		emit_hook e:mut s:mut "@syn_profile_start" "_profile_start"
 		emit_hook e:mut s:mut "@syn_profile_end" "_profile_end"
-	ret finished e:mut runtime host:own ""
+	drop_console e:mut s:mut
+	ret finished e:mut runtime host ""
 
 // The program of tests: each run of it does the one test whose number the runner gives it. `tried` says which of them
 // have values that the library makes: those go round while there are more values to try. `benched` are `bench` blocks,
@@ -339,12 +430,16 @@ fn:pub emit_tests s(p.Program):mut tests(list<shared<mid.SirFn>>) tried(list<boo
 	for at, one:ref in tests
 		to m.named_target e:mut "@test.{at}" (m.signature_of s.defs one [])
 		m.ask e:mut s.defs (one clone) [] to
-		if benched.(at) or false
+		if (benched get at) or false
 			// The body is not put into the loop, so that what it computes is computed in every pass. What it prints is
 			// dropped, as in a program without stdout: millions of passes have no reader.
 			cases add "t{at}:\n  store i32 3, ptr @out_mode\n  call void {begin}()\n  br label %loop{at}\nloop{at}:\n  call void @test.{at}() noinline\n  %more{at} = call i1 {again}()\n  br i1 %more{at}, label %loop{at}, label %none\n"
-		elif tried.(at) or false
-			cases add "t{at}:\n  call void @test.{at}()\n  %more{at} = call i1 {more}()\n  br i1 %more{at}, label %t{at}, label %none\n"
+		elif (tried get at) or false
+			// After `exit` there is no next try.
+			check ""
+			if s.defs.canQuit
+				check = "  %mark{at} = load i64, ptr @syn_quit_mark\n  %left{at} = icmp ne i64 %mark{at}, 0\n  br i1 %left{at}, label %none, label %next{at}\nnext{at}:\n"
+			cases add "t{at}:\n  call void @test.{at}()\n{check}  %more{at} = call i1 {more}()\n  br i1 %more{at}, label %t{at}, label %none\n"
 		else
 			cases add "t{at}:\n  call void @test.{at}()\n  ret i64 0\n"
 		arms add "i64 {at}, label %t{at}"
@@ -354,12 +449,12 @@ fn:pub emit_tests s(p.Program):mut tests(list<shared<mid.SirFn>>) tried(list<boo
 	if cases.is_empty
 		text add "\n"
 	text add "none:\n  ret i64 0\n}}"
-	m.add_text e:mut text:own
+	m.add_text e:mut text
 	drain e:mut s:mut
 	host(option<Host>) none
 	if system.family == sys.Family.Wasm
 		host = some (emit_host e:mut s:mut [] true)
-	ret finished e:mut runtime host:own ""
+	ret finished e:mut runtime host ""
 
 // A program whose functions `:hot` can be replaced while it runs. `build` is the number of the library and the runtime:
 // both sides have to come from the same ones.
@@ -376,7 +471,7 @@ fn:pub emit_hot s(p.Program):mut start(option<shared<mid.SirFn>>) system(sys.Sys
 			for id in (reload.hot_fns s.defs)
 				it d.fn_at s.defs id
 				shapes set (reload.hot_name s.defs it) (reload.hot_shape s.defs it)
-			ret ok (HotBuild program:own module:own shapes (reload.shared_names runtime))
+			ret ok (HotBuild program module shapes (reload.shared_names runtime))
 		none -> ret err (no_main)
 
 // Everything that the system has: what is new in a module may need any of it.
@@ -393,7 +488,7 @@ fn:pub hot_runtime system(sys.System) -> str
 		if line starts m.GEN
 			lines add (line cut m.GEN.bytes line.bytes or "")
 		else
-			lines add line:own
+			lines add line
 	ret lines join "\n"
 
 fn emit_role s(p.Program):mut start(shared<mid.SirFn>) system(sys.System) runtime(str) build(int) role(Role) -> result<Output, Failure>
@@ -405,7 +500,7 @@ fn emit_role s(p.Program):mut start(shared<mid.SirFn>) system(sys.System) runtim
 		emit_entry e:mut s:mut start "@syn_main"
 	rest rest_of e
 	emit_table e:mut s:mut build role
-	ret finished e:mut runtime none rest:own true
+	ret finished e:mut runtime none rest true
 
 // The places in the source move with every line.
 fn rest_of e(m.Emitter) -> str
@@ -415,7 +510,7 @@ fn rest_of e(m.Emitter) -> str
 	if !e.constants.is_empty
 		for line:own in e.constants split "\n"
 			if !(line starts "@\"at ")
-				lines add line:own
+				lines add line
 	pieces (lines join "\n") split "@\"at "
 	rest pieces get_clone 0 or ""
 	for at, piece:ref in pieces

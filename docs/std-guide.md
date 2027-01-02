@@ -14,13 +14,14 @@ The library is written in Syndrom itself and is built into the compiler (`std/in
 - Words that live as long as the program (locks, shared lists) are written only in `std/core/_words.synd`: take the next free number there.
 - The blocks of the language over the library (`server`, `cli`, `on`, `fs.watch`) are turned by the compiler into calls of its functions that start with `_`: `_server_…`, `_cli_…`, `_on_<event>`, `_gpu_…` (the window loop and shader parameters), `_ui_…` (interface elements).
 - COM objects are `extern "com"`: `fn:slot<8> name self(ptr<u8>) …`, the number is the place of the operation in the object's table. `extern "hlsl"` (`std/_shader.synd`) declares functions that exist only in `fn:shader`; how they are written in HLSL and in GLSL is in `compiler/src/shader/builtins.ts`.
-- `std/gpu`, `std/ui` and `std/audio` have two sets of parts for the system: `std/os/{gpu,window,wic,glyphs,ui,audio}_win64.synd` and the same names with `_linux`. What both need of a window is in `std/core/_gpu_window.synd`.
+- `std/gpu`, `std/ui` and `std/audio` have two sets of parts for the system: `std/os/{gpu,window,wic,glyphs,ui,audio}_win64.synd` and the same names with `_linux`, and for a web page `{gpu,window,glyphs,ui,audio}_page.synd`, which call `runtime/wasm/page.js`. What all of them need of a window is in `std/core/_gpu_window.synd`. Shapes for 3D and the files `.obj` and `.glb` are in the hidden module `std/_mesh`.
 - `std/gpu` is described for programs in `docs/std-gpu.md`, `std/ui` in `docs/std-ui.md`, `std/image` in `docs/std-image.md`. The codecs of `std/image` are the hidden modules `std/_png`, `std/_jpeg` and `std/_bmp`.
 - `ui`: the elements, their tags and events are the table `compiler/src/parse/elements.ts`, the number of an element is its place in it, and the same numbers are in `std/core/_ui_tree.synd`. A line of the tree becomes calls of `_ui_begin…`, `_ui_tag_<tag>` and functions with an answer (`_ui_clicked`, `_ui_toggle`…), which record the tree; `_ui_draw_end` lays it out and draws it.
 - Tests are `conformance/std/<name>.synd` with `test "…"` blocks; `bun run test std-modules` runs them. One file by hand: `bun compiler/src/cli.ts test conformance/std/<name>.synd`.
 - PostgreSQL: `bun run test db-postgres` starts a temporary server on 127.0.0.1 by itself (`test/postgres.ts`) from the newest `initdb` on the computer, and is skipped without one; `SYNDROM_POSTGRES=folder with initdb` names another. The tests are `conformance/postgres` and `conformance/std/db-pool.synd`; the hostile server is `conformance/std/db-fake.synd`.
 - Memory: `bun run test heap` runs the examples on a heap that watches itself (`test/watched-heap.ts`): a block freed twice, a write past its edge, a read after the end and everything left at exit stop the program with code 101. Tasks keep up to 1024 free fibers per thread, so they have a remainder, but it does not grow.
 - Small blocks: up to 512 bytes the runtime cuts blocks from pieces of 64 KB and hands freed ones out again by their size (`heap_alloc` in `runtime/common.ll`). `_free` and `_realloc` therefore need exactly the count that the block was taken with; the heap of `bun run test heap` checks that too. The memory of small blocks is reused for blocks of the same size and stays with the program until it ends.
+- What `test "…" x(T)` makes is in `std/core/_tries.synd`; `Fx` and `decimal` have their own parts, `_fx_tried.synd` and `_decimal_tried.synd`, which are read only together with the type (`sharedParts` in `compiler/src/driver/load.ts`). The first values are those where code breaks: the ends, zero, the numbers one step away from them. The value that fails is made simpler from a list of cuts: zero, then whole numbers, then fewer digits.
 - Random programs: `bun tools/random-programs.ts [from which number] [how many]` composes functions with loops, lists, bounds and refusals and compares the answers at build time, in debug and in release. Any difference is a compiler bug; the number in the message repeats the case.
 - macOS: `bun test test/macos.test.ts` builds the same programs and looks at the finished files, including whether there are unfamiliar names among the external ones (find a new one in `libSystem.tbd` from Apple's SDK first). They can only be run on a Mac: `bun tools/macos-pack.ts` puts everything into `out/macos`, and there you run `bash run.sh`. What macOS lacks (`/proc`, `stat -c`, names that are not UTF-8) the test goes around by itself.
 - `test/std.test.ts` checks types, ownership and borrows in all the functions of the library, even those that nobody calls.
@@ -28,7 +29,7 @@ The library is written in Syndrom itself and is built into the compiler (`std/in
 ## Names
 
 - `:pub` is visible to programs. A name with `_` is visible to the whole library and never to programs.
-- A public field of a structure is `name(type):pub`. Without it the field is private, and the structure is created only by the functions of the module.
+- `struct:pub` shows all of its fields. Close what a program must not touch with `:private`: a structure with such a field is created only by the functions of the module.
 - Comments are short, in English, and only about what the code does not show. Error texts meant for a person are in English too: lowercase, no trailing period, names in backticks.
 
 ## How library code differs from ordinary code
@@ -48,7 +49,7 @@ The library is written in Syndrom itself and is built into the compiler (`std/in
 
 ## Passing and references
 
-- A parameter without a marker: a Copy type by value, anything else by `ref`. `:ref`, `:mut`, `:own` are explicit. `:mut` and `:own` are repeated at the call: `sort xs:mut`; the receiver of a method is taken by itself.
+- A parameter without a marker: a Copy type by value, anything else by `ref`. `:ref`, `:mut`, `:own` are explicit. `:mut` is repeated at the call: `sort xs:mut`; the last use of a variable gives it away by itself, so `:own` is written there only where the value is not needed any more but a loop or a `match` has to know it, `for x in xs:own`; the receiver of a method is taken by itself.
 - A result that is a reference always names its source: `-> T:ref<self>`, `-> option<ref T>:ref<self>`, `-> T:mut<self>`.
 - A string owns its memory. `_view address length` is a string without memory of its own: it lives while the owner does, do not give such a string out.
 - A new text is collected into one string: `out _str_new 64`, then `out._put data length`, `out._put_byte`, `out._put_code`, `value.fmt out:mut`.
@@ -58,7 +59,7 @@ The library is written in Syndrom itself and is built into the compiler (`std/in
 
 - `use`, `next`, `test`, `unit`, `on`, `task`, `select`, `raw`, `drop` are keywords and cannot be names.
 - A call inside an expression is always in parentheses: `(len a) + 1`, `a max (b max c)`; for `print` too: `print (x + 1)`, `assert (f x) == 2`.
-- A range `a..b` includes both ends; backwards it is `for i in (a..b) reverse`. Indexing goes through a dot and gives an option: `xs.0 or 0`, `xs.(i)`; without the check, `_load (_at xs.data i)`.
+- A range `a..b` includes both ends, `a..<b` stops before `b`; backwards it is `for i in (a..b) reverse`. `xs.0` and `xs.(i)` are the element itself, or the program stops; `xs get i` gives an option; without the check, `_load (_at xs.data i)`.
 - A lambda is `(fn x(int) => x * 2)`, the type of the parameter is required. A literal cannot stand to the left of a method (`5 min 3`): put it in a variable first.
 - A line loses neither an error nor an option (`E2301`): an unwanted answer is discarded explicitly, `_ xs pop`.
 - `match` sees what lies in `box`, `shared` and under a lock, as a field or a function does; the value itself is taken out of a `box` by `take`: `(name:own take)`.
@@ -70,7 +71,7 @@ The library is written in Syndrom itself and is built into the compiler (`std/in
 - An empty container keeps a nonzero address: `_alloc<T> 0`, not `_null<T>` (the zero address is `none`).
 - `n(u64) 5` is the type after the name; a conversion without a check is `_cast<To, From> x`, with a check it is `to_int`, `to_u8` and others.
 - Empty collections: `xs(list<int>) []`, `m(map<str, int>)`. A map with contents is `["key" -> value]`, or `m:map` and `"key" -> value` lines as a block.
-- `xs.(i) = v` builds only where the compiler proves the index (`compiler/src/check/bounds.ts`, `self/check/bounds.synd`); inside the library write `_store (_at xs.data i) v` after a check of your own.
+- `xs.(i) = v` checks the index while the program runs; inside the library, after a check of your own, write `_store (_at xs.data i) v`.
 
 - A local variable cannot be named like a function of its own module (`E2001`); the name of an unused one begins with `_`.
 - A marker stands at the name of the function, before the arguments: `parse:pass text`, `parse<int>:safe text`. A dot with a method cannot follow a string or a `[…]` in quotes: put it in a variable first.

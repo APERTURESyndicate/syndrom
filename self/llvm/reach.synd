@@ -1,0 +1,118 @@
+// What the tests of a finished program reach: the functions, the constants and the files in the program, all the way down.
+// The text for LLVM has every one of them, also those that a contract, a closure or the end of a value leads to, and the
+// names of its constants are hashes of what is in them. So when everything that a test reaches has the same text again,
+// the test does the same again. compiler/src/llvm/reach.ts does this too.
+use std/crypto
+use std/text
+use table
+use llvm/split
+
+struct:pub Reached
+	// Of all that the test reaches. Lines of the source do not count: a line more above moves everything below.
+	sum(str)
+	// Whether it takes nothing from outside that may be different the next time.
+	isCalm(bool)
+
+// The runner asks for the values of a test here, and a variable of the environment says what the runner wants.
+TRIES_HOME:const "std/core/_tries"
+ENV:const "@\"_os_env#"
+
+// `_test_start` finds out which test it is to be, and `_try_more` goes on to the next values.
+RUNNER:const "@\"_test_start#0\""
+TRIES:const "@\"_try_more#0\""
+
+// The names of places: `@"at main.synd:12:3"` and `@"deep drop<Hero> at main.synd:4:2"`.
+AT:const "\"at "
+DEEP:const "\"deep "
+
+fn is_at text(str) at(int) part(str) -> bool
+	for step in 0..(part.bytes - 1)
+		if (text byte (at + step)) != (part byte step)
+			ret false
+	ret true
+
+fn is_place name(str) -> bool
+	ret (is_at name 1 AT) or (is_at name 1 DEEP)
+
+fn is_test name(str) -> bool
+	ret name starts "@test."
+
+// The text without the places in it and without the number of a test, which says nothing.
+fn put_plain out(str):mut text(str) from(int) to(int)
+	left from
+	at from
+	while at < to
+		if (text byte at) == (some 64) and (text byte (at + 1)) == (some 34) and ((is_at text (at + 1) AT) or (is_at text (at + 1) DEEP))
+			out add (text cut left at or "")
+			out add "@at"
+			at += 2
+			while at < to and (text byte at) != (some 34)
+				at += 1
+			left = at + 1
+		at += 1
+	out add (text cut left to or "")
+
+fn sum_of text(str) item(split.Item) -> str
+	out ""
+	from item.from
+	if item.kind == split.Kind.Function
+		end split.plain_end text item
+		if (is_test item.name)
+			head text cut from end or ""
+			from += (head index_of item.name or 0) + item.name.bytes
+		put_plain out:mut text from end
+		from = item.head - 2
+	put_plain out:mut text from item.to
+	ret crypto.sha256 out
+
+fn is_calm name(str) calm(set<str>) -> bool
+	ret (name starts "@llvm.") or (name starts "@blob.") or calm has (name cut 1 name.bytes or "")
+
+// `tried` tells for each test whether it has values that the library makes.
+fn:pub reach_tests text(str) tried(list<bool>) calm(set<str>) -> list<Reached>
+	plan split.read_program text false
+	sums(list<str>) [""] repeat plan.items.len
+	// The number of the last test that has come to an item.
+	seen(list<int>) [-1] repeat plan.items.len
+	places(list<bool>) []
+	for one:ref in plan.items
+		places add (is_place one.name)
+	runner(list<str>) []
+	for name:ref in [RUNNER clone, TRIES clone]
+		match plan.numbers get name
+			some number -> runner add (sum_of text (table.at plan.items number))
+			none -> runner add ""
+	all(list<Reached>) []
+	for test_, isTried in tried
+		lines "{table.at runner 0} {(table.at runner 1) if isTried else ""}\n"
+		isCalm true
+		open(list<int>) []
+		match plan.numbers get "@test.{test_}"
+			some number
+				open add number
+				table.put seen:mut number test_
+			none -> pass
+		at 0
+		while at < open.len
+			number table.at open at
+			at += 1
+			item(ref split.Item) table.at plan.items number
+			if item.kind == split.Kind.Unknown
+				next
+			if item.kind == split.Kind.Declaration
+				isCalm = isCalm and (is_calm item.name calm)
+			if (table.at sums number).is_empty
+				table.put sums:mut number (sum_of text item)
+			if !(is_test item.name)
+				lines add item.name
+			lines add " {table.at sums number}\n"
+			isOfTries item.home == TRIES_HOME
+			for use_ in item.uses
+				if (table.at seen use_) == test_ or (table.at places use_)
+					next
+				if isOfTries and (table.at plan.items use_).name starts ENV
+					next
+				table.put seen:mut use_ test_
+				open add use_
+		all add (Reached (crypto.sha256 lines) isCalm)
+	ret all

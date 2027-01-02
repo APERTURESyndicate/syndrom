@@ -4,6 +4,7 @@ use table
 use wide
 use parse/ast
 use sema/defs as d
+use sema/exact
 use sema/hir
 use sema/program as p
 use sema/types as t
@@ -43,10 +44,74 @@ fn:pub interval_of s(p.Program) it(hir.Hir) -> option<t.Bounds>
 		hir.HirKind.Math op left right _ -> ret of_math op (interval_of s left) (interval_of s right)
 		_ -> ret none
 
+// What is known about the length of a string or of a list.
+fn length_of s(p.Program) it(hir.Hir) -> option<t.Bounds>
+	match it.kind
+		hir.HirKind.Str text -> ret some (exactly text.len)
+		hir.HirKind.Copy place -> ret length_of s place
+		hir.HirKind.Move place -> ret length_of s place
+		hir.HirKind.Ref place _ _ -> ret length_of s place
+		hir.HirKind.Deref base -> ret length_of s base
+		hir.HirKind.Temp value -> ret length_of s value
+		hir.HirKind.Local id
+			match (table.at s.cx.locals id).known
+				some known -> ret length_of s known
+				none -> ret of_count (limit_of s it)
+		hir.HirKind.Field _ _ _ -> ret of_count (limit_of s it)
+		hir.HirKind.Limit _ limit -> ret of_count (some (limit clone))
+		hir.HirKind.Call callee _ args
+			if callee == (d.lang_fn s.defs "_list_new")
+				match (interval_of s (table.at args 0))
+					some size if size.max == (wide.of 0) -> ret some (exactly 0)
+					_ -> ret none
+			ret of_count (d.fn_at s.defs callee).limit
+		hir.HirKind.Block body _
+			// `[a, b]`: a new list and one call for each item.
+			for at, one:ref in body
+				if !(is_spelled s one at)
+					ret none
+			if body.is_empty
+				ret none
+			ret some (exactly (body.len - 1))
+		_ -> ret none
+
+fn is_spelled s(p.Program) it(hir.Hir) at(int) -> bool
+	match it.kind
+		hir.HirKind.Let _ init
+			match init
+				some made -> ret at == 0 and (calls_hook s made "_list_new")
+				none -> ret false
+		_ -> ret at > 0 and (calls_hook s it "_list_put")
+
+fn calls_hook s(p.Program) it(hir.Hir) name(str) -> bool
+	match it.kind
+		hir.HirKind.Call callee _ _ -> ret callee == (d.lang_fn s.defs name)
+		_ -> ret false
+
+fn exactly count(int) -> t.Bounds
+	ret t.Bounds (wide.of count) (wide.of count)
+
+fn of_count limit(option<shared<t.Limit>>) -> option<t.Bounds>
+	match limit
+		some known if known.isLength
+			least whole known.min or (wide.of 0)
+			ret some (t.Bounds least (whole known.max or (wide.shift_left (wide.of 1) 63)))
+		_ -> ret none
+
+// The number before this one: the last of a range whose end is not a part of it.
+fn:pub before_of it(hir.Hir):own -> hir.Hir
+	type it.type clone
+	span it.span
+	match it.kind
+		hir.HirKind.Int value -> ret hir.make (hir.HirKind.Int (wide.sub value (wide.of 1))) type span
+		_ -> pass
+	one hir.make (hir.HirKind.Int (wide.of 1)) (type clone) span
+	ret hir.make (hir.HirKind.Math ast.BinaryOp.Sub (shared it) (shared one) false) type span
+
 fn field_limit adt(d.Adt) variant(int) index(int) -> option<shared<t.Limit>>
-	match adt.variants.(variant)
+	match adt.variants get variant
 		some one
-			match one.fields.(index)
+			match one.fields get index
 				some field -> ret field.limit clone
 				none -> pass
 		none -> pass
@@ -64,7 +129,7 @@ fn of_limit limit(option<shared<t.Limit>>) type(t.Type) -> option<t.Bounds>
 				_ -> ret none
 		none -> ret none
 
-fn whole border(option<t.Scalar>) -> option<wide.Wide>
+fn:pub whole border(option<t.Scalar>) -> option<wide.Wide>
 	match border
 		some value
 			match value
@@ -139,6 +204,41 @@ fn:pub float_value_of s(p.Program) it(hir.Hir) -> option<float>
 				_ -> ret none
 		_ -> ret none
 
+// A number of `Fx` or `decimal` as the literal of it: a structure of the library.
+fn:pub exact_at value(exact.Exact) type(t.Type) span(diag.Span) -> hir.Hir
+	fields [(hir.make (hir.HirKind.Int value.units) t.int_type span)]
+	if !value.isFx
+		fields add (hir.make (hir.HirKind.Int (wide.of value.places)) t.int_type span)
+	ret hir.make (hir.HirKind.Make 0 fields) (type clone) span
+
+fn:pub exact_value_of s(p.Program) it(hir.Hir) -> option<exact.Exact>
+	match it.kind
+		hir.HirKind.Copy place
+			match place.kind
+				hir.HirKind.Local id
+					match (table.at s.cx.locals id).known
+						some known -> ret exact_value_of s known
+						none -> ret none
+				_ -> ret none
+		hir.HirKind.Call callee _ args
+			if !(t.is_fx it.type) or callee != (d.lang_fn s.defs "_fx_of")
+				ret none
+			match (interval_of s (table.at args 0))
+				some whole if whole.min == whole.max -> ret exact.of_text true (wide.show whole.min)
+				_ -> ret none
+		_ -> ret hir.exact_of it
+
+// The limit that a value is known to keep, because of the place or the function that it comes from.
+fn kept_by s(p.Program) it(hir.Hir) -> option<shared<t.Limit>>
+	match it.kind
+		hir.HirKind.Copy place -> ret kept_by s place
+		hir.HirKind.Move place -> ret kept_by s place
+		hir.HirKind.Ref place _ _ -> ret kept_by s place
+		hir.HirKind.Temp value -> ret kept_by s value
+		hir.HirKind.Limit _ limit -> ret some (limit clone)
+		hir.HirKind.Call callee _ _ -> ret (d.fn_at s.defs callee).limit clone
+		_ -> ret limit_of s it
+
 fn:pub text_of it(hir.Hir) -> option<str>
 	match it.kind
 		hir.HirKind.Str text -> ret some (text clone)
@@ -148,23 +248,36 @@ fn:pub text_of it(hir.Hir) -> option<str>
 		hir.HirKind.Move place -> ret text_of place
 		_ -> ret none
 
+// The same with constants of functions and scripts.
+fn:pub known_text_of s(p.Program) it(hir.Hir) -> option<str>
+	match it.kind
+		hir.HirKind.Ref place _ _ -> ret known_text_of s place
+		hir.HirKind.Copy place -> ret known_text_of s place
+		hir.HirKind.Move place -> ret known_text_of s place
+		hir.HirKind.Local id
+			match (table.at s.cx.locals id).known
+				some known -> ret text_of known
+				none -> ret none
+		_ -> ret text_of it
+
 fn refuse span(diag.Span) what(str) value(str) limit(t.Limit) -> diag.Wrong
-	ret diag.wrong "E2201" span "{what}: value `{value}` is outside the bound `{t.show_limit limit}`"
+	said "length" if limit.isLength else "value"
+	ret diag.wrong "E2201" span "{what}: {said} `{value}` is outside the bound `{t.show_limit limit}`"
 
 // Puts a value into a place with a limit: proved — nothing to do, disproved — an error, otherwise a check.
 fn:pub limited s(p.Program) it(hir.Hir):own limit(option<shared<t.Limit>>) what(str) -> result<hir.Hir, diag.Wrong>
 	if (t.is_never it.type) or (t.is_error it.type)
-		ret ok it:own
+		ret ok it
 	match limit
-		none -> ret ok it:own
+		none -> ret ok it
 		some wanted
 			if !(needs_check:pass s it wanted what)
-				ret ok it:own
+				ret ok it
 			type it.type clone
 			span it.span
-			ret ok (hir.make (hir.HirKind.Limit (shared it:own) (wanted clone)) type:own span)
+			ret ok (hir.make (hir.HirKind.Limit (shared it) (wanted clone)) type span)
 
-fn needs_check s(p.Program) it(hir.Hir) limit(t.Limit) what(str) -> result<bool, diag.Wrong>
+fn needs_check s(p.Program) it(hir.Hir) limit(shared<t.Limit>) what(str) -> result<bool, diag.Wrong>
 	match limit.values
 		some values
 			match (text_of it)
@@ -191,7 +304,21 @@ fn needs_check s(p.Program) it(hir.Hir) limit(t.Limit) what(str) -> result<bool,
 				ret err (refuse it.span what (wide.show_float value) limit)
 			ret ok true
 		none -> pass
-	match (interval_of s it)
+	match (exact_value_of s it)
+		some number
+			value t.Scalar.Exact number
+			if !(is_beyond limit.min value true) and !(is_beyond limit.max value false)
+				ret ok false
+			if isStrict
+				ret err (refuse it.span what (exact.show number) limit)
+			ret ok true
+		none -> pass
+	if (t.is_exact (t.deref_type it.type))
+		ret ok !(t.is_within (kept_by s it) (some (limit clone)))
+	reach interval_of s it
+	if limit.isLength
+		reach = length_of s it
+	match reach
 		none -> ret ok true
 		some known
 			isIn true
@@ -214,6 +341,14 @@ fn needs_check s(p.Program) it(hir.Hir) limit(t.Limit) what(str) -> result<bool,
 					shown = "{shown}..{wide.show known.max}"
 				ret err (refuse it.span what shown limit)
 			ret ok true
+
+fn is_beyond border(option<t.Scalar>) value(t.Scalar) isLow(bool) -> bool
+	match border
+		some end
+			if isLow
+				ret t.is_less value end
+			ret t.is_less end value
+		none -> ret false
 
 // The limit of the place that an expression names.
 fn:pub limit_of s(p.Program) place(hir.Hir) -> option<shared<t.Limit>>

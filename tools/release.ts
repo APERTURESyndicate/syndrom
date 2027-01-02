@@ -1,8 +1,9 @@
 // Puts a compiler that needs nothing of this repository into out/release/: the compiler in TypeScript builds the one in
 // Syndrom, that one builds itself, and the library, the documentation and the extension for VS Code go beside it.
 //   bun run build [--llvm]
-// With --llvm the programs of LLVM that it starts are copied too (about 180 MB); otherwise LLVM has to be installed.
-import { cpSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+// With --llvm the programs of LLVM that it starts are copied too (about 180 MB, and 325 MB on a Mac); otherwise LLVM has to
+// be installed. For a Mac they come from the official archive: tools/macos-llvm.sh.
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { findToolchain } from "../compiler/src/driver/toolchain.ts";
@@ -17,8 +18,8 @@ const own = join(folder, `synd${suffix}`);
 // Nothing comes from what an earlier build has kept, and nothing of this one stays.
 const home = mkdtempSync(join(tmpdir(), "synd-home-"));
 
-function run(what: string, command: string[], cwd = root): string {
-  const child = Bun.spawnSync(command, { cwd, env: { ...process.env, SYND_HOME: home } });
+function run(what: string, command: string[], { cwd = root, env = process.env } = {}): string {
+  const child = Bun.spawnSync(command, { cwd, env: { ...env, SYND_HOME: home } });
   if (child.exitCode === 0) return child.stdout.toString();
   console.error(`${what}: exit ${child.exitCode}\n${child.stdout}${child.stderr}`);
   process.exit(1);
@@ -47,14 +48,21 @@ cpSync(join(root, "editors"), join(folder, "editors"), { recursive: true });
 if (process.argv.includes("--llvm")) {
   const beside = join(folder, "llvm");
   mkdirSync(beside);
-  const tools = (["windows", "linux", "macos", "wasm"] as const).map(findToolchain);
-  const [{ clang }] = tools as [(typeof tools)[number]];
-  cpSync(clang, join(beside, basename(clang)), { dereference: true });
-  // The linkers are one program that looks at its own name: one file on the disk under every name.
-  const lld = join(beside, `lld${suffix}`);
-  cpSync(join(dirname(clang), `lld${suffix}`), lld, { dereference: true });
-  for (const { linker } of tools) linkSync(lld, join(beside, basename(linker)));
+  const { clang } = findToolchain(hostSystem.family);
+  // The linker for every system is in the one program.
+  for (const from of [clang, join(dirname(clang), `lld${suffix}`)]) cpSync(from, join(beside, basename(from)), { dereference: true });
   cpSync(join(root, "tools", "llvm-license.txt"), join(beside, "LICENSE.TXT"));
+  if (hostSystem.family === "macos") copyHeaders(join(dirname(realpathSync(clang)), "..", "lib", "clang"));
+}
+
+// The headers of C that belong to clang and not to a system, for `synd bind`: clang looks for them in ../lib/clang. On
+// Windows the ones of Visual Studio are enough. Thousands of instructions of processors stay out.
+function copyHeaders(from: string): void {
+  const plain = /^(__std(arg|def)_\w+|std[a-z]+|float|limits|inttypes|iso646|ptrauth|tgmath)\.h$/;
+  for (const version of readdirSync(from)) {
+    const headers = join(from, version, "include");
+    for (const name of readdirSync(headers).filter((file) => plain.test(file))) cpSync(join(headers, name), join(folder, "lib", "clang", version, "include", name));
+  }
 }
 
 // Away from the repository, where only what lies beside the compiler can help it.
@@ -63,7 +71,10 @@ mkdirSync(elsewhere, { recursive: true });
 await Bun.write(join(elsewhere, "hello.synd"), 'main\n\tprint "hello"\n');
 const moved = join(elsewhere, "synd");
 cpSync(folder, moved, { recursive: true });
-const said = run("check", [join(moved, `synd${suffix}`), "run", "hello.synd"], elsewhere);
+// Its own LLVM is tried, not the one that the build has been told of.
+const { SYNDROM_LLVM, ...bare } = process.env;
+const env = process.argv.includes("--llvm") ? bare : process.env;
+const said = run("check", [join(moved, `synd${suffix}`), "run", "hello.synd"], { cwd: elsewhere, env });
 rmSync(elsewhere, { recursive: true, force: true });
 rmSync(home, { recursive: true, force: true });
 if (said.trim() !== "hello") {

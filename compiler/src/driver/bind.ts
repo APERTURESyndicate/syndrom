@@ -32,10 +32,23 @@ async function clang(args: string[], system: System): Promise<Buffer> {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toUpperCase() !== "SDKROOT"));
   const child = awaited(Bun.spawn([exe, ...args], { env, stdout: "pipe", stderr: "pipe" }));
   const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).arrayBuffer(), new Response(child.stderr).text(), child.exited]);
-  const advice = stderr.includes("file not found") ? "\nthe folder where that file lies is given by --include <folder>" : "";
+  const more = process.platform === "darwin" && !macHeaders() ? "; `xcode-select --install` brings the headers of macOS itself" : "";
+  const advice = stderr.includes("file not found") ? `\nthe folder where that file lies is given by --include <folder>${more}` : "";
   if (code !== 0) throw new Error(`clang could not read the header:\n${stderr.trimEnd().replaceAll("\r\n", "\n").replace(/^/gm, "  ")}${advice}`);
   return Buffer.from(stdout);
 }
+
+// Where Apple puts the headers of macOS: with its command line tools, or inside of Xcode. clang of LLVM does not look there
+// by itself.
+const macHeaders = (): string | undefined =>
+  ["/Library/Developer/CommandLineTools", "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer"]
+    .map((folder) => `${folder}/SDKs/MacOSX.sdk`)
+    .find((path) => existsSync(path));
+
+const sdkOf = ({ family }: System): string[] => {
+  const path = family === "macos" ? macHeaders() : undefined;
+  return path ? ["-isysroot", path] : [];
+};
 
 const common = ({ system, includes, defines }: BindOptions): string[] => [
   "-w",
@@ -43,6 +56,7 @@ const common = ({ system, includes, defines }: BindOptions): string[] => [
   `--target=${system.triple}`,
   "-x",
   "c",
+  ...sdkOf(system),
   ...includes.map((dir) => `-I${dir}`),
   ...defines.map((one) => `-D${one}`),
 ];
@@ -914,7 +928,7 @@ export async function bindText(options: BindOptions): Promise<Bound> {
       continue;
     }
     structCount++;
-    const fields = one.fields.map(({ name, type }) => `\t${name}(${type}):pub\n`).join("");
+    const fields = one.fields.map(({ name, type }) => `\t${name}(${type})\n`).join("");
     structTexts.push(`struct:pub${one.isCopy ? ":copy" : ""}:repr_c${one.isPacked ? ":packed" : ""} ${one.name}\n${fields}`);
   }
 

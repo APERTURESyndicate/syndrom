@@ -1,7 +1,7 @@
 import { DiagError } from "../diag.ts";
 import { lexFile } from "../lex/lexer.ts";
 import { arrangeBlanks } from "./blank-lines.ts";
-import { orderMarkers, printLine, splitLines } from "./layout.ts";
+import { dropArrows, orderMarkers, printLine, splitLines } from "./layout.ts";
 import { parseSource, treeText } from "./tree-text.ts";
 
 function print(file: string, source: string, isScript: boolean): string {
@@ -9,6 +9,7 @@ function print(file: string, source: string, isScript: boolean): string {
   const text = source.replace(/^\uFEFF/, "").replaceAll("\r\n", "\n");
   const lines = splitLines(text, lexFile(file, text).tokens);
   orderMarkers(lines);
+  dropArrows(lines);
   return arrangeBlanks(lines, isScript)
     .map((line) => `${printLine(line)}\n`)
     .join("");

@@ -1,0 +1,575 @@
+// A whole program as one WebAssembly module, made without LLVM: it is there at once, and nothing has to be installed.
+// The memory: nothing at the beginning, the frames of the functions, what the program has from the start, the heap.
+use diag
+use table
+use llvm/layout as lay
+use sema/defs as d
+use sema/program as p
+use sema/solve
+use sema/types as t
+use sir/glue as g
+use sir/resolve
+use sir/sir as mid
+use wasm/code as c
+use wasm/flow
+use wasm/image as img
+
+STACK_START:const 1024
+STACK_END:const:pub 8388608
+PAGE:const 65536
+MOST_PAGES:const 8192
+
+// The variables of the module, by their numbers.
+STACK:const:pub 0
+CUT:const:pub 1
+SHIELDS:const:pub 2
+STATUS:const:pub 3
+CHUNK:const:pub 4
+CHUNK_END:const:pub 5
+HEAP_BASE:const:pub 6
+
+// A function as it is called. Its index is known at the end.
+struct:pub Ref
+	name(str)
+	params(list<c.Kind>)
+	results(list<c.Kind>)
+	index(int)
+
+struct Import
+	module(str)
+	to(int)
+
+struct Written
+	to(int)
+	body(c.Body)
+
+struct Waiting
+	sir(shared<mid.SirFn>)
+	typeArgs(list<t.Type>)
+	to(int)
+
+enum Wanted
+	Fn id(int) typeArgs(list<t.Type>)
+	Helper name(str)
+
+enum Made
+	Glue what(g.Glue) type(t.Type)
+	Shim callee(int) typeArgs(list<t.Type>)
+
+struct:pub Shape
+	params(list<c.Kind>)
+	results(list<c.Kind>)
+
+struct TableOf
+	type(t.Type)
+	contract(int)
+	args(list<t.Type>)
+
+// Where a variable lives: what is one number and is never pointed at has a variable of the machine, the rest lies in
+// memory, so far from the address in `base`. What takes no room is nowhere.
+enum:pub:copy Var
+	Nowhere
+	Value local(int)
+	Memory base(int) offset(int)
+
+enum:pub:copy OpenKind
+	Loop
+	Block
+
+struct:pub:copy Opened
+	what(OpenKind)
+	block(int)
+	level(int)
+
+// For a function that goes by numbers of its blocks: where each stands, the variable with the next one, the loop.
+struct:pub Steps
+	of(list<int>)
+	next_(int)
+	level(int)
+	at(int)
+
+// The function that is being written.
+struct:pub Writing
+	code(c.Code)
+	sir(shared<mid.SirFn>)
+	typeArgs(list<t.Type>)
+	subst(t.Subst)
+	to(int)
+	types(list<t.Type>)
+	vars(list<Var>)
+	// Numbers wrap silently in the core of the library; only what speaks for its caller is checked there.
+	isChecked(bool)
+	isTracked(bool)
+	isGen(bool)
+	frame(int) -1
+	frameSize(int) 0
+	// Memory for values on their way into calls.
+	scratchStart(int) 0
+	scratchUsed(int) 0
+	mostScratch(int) 0
+	// The variable with the place of the caller, -1 in a function that speaks for itself.
+	place(int) -1
+	flow(option<shared<flow.Flow>>) none
+	open(list<Opened>) []
+	steps(option<Steps>) none
+	// By blocks, where an `if` goes whose answer is known while the program is made; -1 for the others.
+	settled(list<int>) []
+
+struct:pub Module
+	layouts(lay.Layouts)
+	image(img.Image)
+	refs(list<Ref>):private
+	imports(list<Import>):private
+	fns(list<Written>):private
+	waiting(list<Waiting>):private
+	known(map<Wanted, int>):private
+	made(map<Made, shared<mid.SirFn>>):private
+	shapes(list<Shape>):private
+	shapeIds(map<Shape, int>):private
+	// The functions in the table, for calls by a value.
+	slots(list<int>):private
+	slotIds(map<int, int>):private
+	tables(map<TableOf, int>):private
+	words(map<int, int>):private
+	reasons(list<str>)
+	places(list<diag.Span>)
+	placeIds(map<diag.Span, int>):private
+	// Room in the memory that only some programs need; 0 before it is asked for.
+	lists(int)
+	heap(int)
+	// The first mistake: after it nothing that is written matters.
+	wrong(option<diag.Wrong>)
+	// Whether the module goes into a file and not to `Runner`, and the functions that stand in place of those of `Runner`.
+	isFile(bool)
+	own(map<str, int>)
+	// Where the frames of the functions begin, and what the rules of a game say of themselves.
+	stackStart(int)
+	about(str)
+	w(Writing)
+
+fn:pub new_module s(p.Program) isFile(bool) -> Module
+	known(map<Wanted, int>)
+	made(map<Made, shared<mid.SirFn>>)
+	shapeIds(map<Shape, int>)
+	slotIds(map<int, int>)
+	tables(map<TableOf, int>)
+	words(map<int, int>)
+	placeIds(map<diag.Span, int>)
+	own(map<str, int>)
+	nothing mid.SirFn 0 "" 0 false [] [] 0 [] (diag.Span 0 0 0 0) none false [] false
+	w Writing (c.new_code 0) (shared nothing) [] t.no_subst 0 [] [] false false false
+	ret Module lay.no_layouts (img.new_image STACK_END) [] [] [] [] known made [] shapeIds [] slotIds tables words [] [] placeIds 0 0 none isFile own STACK_START "" w
+
+// Types.
+
+fn:pub layout_of m(Module):mut s(p.Program) type(t.Type) -> shared<lay.Layout>
+	ret lay.of m.layouts:mut s.defs type
+
+fn:pub size_of m(Module):mut s(p.Program) type(t.Type) -> int
+	ret (lay.of m.layouts:mut s.defs type).size
+
+// How a value of the type is kept outside of memory, if it is one number.
+fn:pub kind_of m(Module):mut s(p.Program) type(t.Type) -> option<c.Kind>
+	match type
+		t.Type.Int _ _ -> ret some c.Kind.I64
+		t.Type.Float bits
+			if bits == 32
+				ret some c.Kind.F32
+			ret some c.Kind.F64
+		t.Type.Unit, t.Type.Never, t.Type.Count _ -> ret none
+		_ -> pass
+	if (layout_of m:mut s type).scalar.is_some
+		ret some c.Kind.I32
+	ret none
+
+fn:pub kinds_of m(Module):mut s(p.Program) types(list<t.Type>) -> list<c.Kind>
+	kinds(list<c.Kind>) []
+	for type:ref in types
+		if (size_of m:mut s type) > 0
+			kinds add (kind_of m:mut s type or c.Kind.I32)
+	ret kinds
+
+// What is not one number comes back in the memory of the caller, whose address goes first.
+fn:pub shape_of m(Module):mut s(p.Program) params(list<c.Kind>):own gives(t.Type) -> Shape
+	if (size_of m:mut s gives) == 0
+		ret Shape params []
+	match (kind_of m:mut s gives)
+		some kind -> ret Shape params [kind]
+		none -> pass
+	all [c.Kind.I32]
+	all add params
+	ret Shape all []
+
+fn:pub type_of m(Module):mut shape(Shape):own -> int
+	match m.shapeIds get shape
+		some known -> ret known
+		none -> pass
+	m.shapes add (shape clone)
+	m.shapeIds set shape (m.shapes.len - 1)
+	ret m.shapes.len - 1
+
+// Functions.
+
+fn:pub ref_at m(Module) to(int) -> Ref:ref<m>
+	ret table.at m.refs to
+
+fn:pub add_ref m(Module):mut name(str) params(list<c.Kind>):own results(list<c.Kind>):own -> int
+	m.refs add (Ref (name clone) params results -1)
+	ret m.refs.len - 1
+
+fn:pub add_body m(Module):mut to(int) body(c.Body):own
+	m.fns add (Written to body)
+
+fn:pub instance m(Module):mut s(p.Program):mut sir(shared<mid.SirFn>) typeArgs(list<t.Type>) -> int
+	key Wanted.Fn sir.id (typeArgs clone)
+	match m.known get key
+		some known -> ret known
+		none -> pass
+	subst t.subst_of sir.typeParams typeArgs
+	types(list<t.Type>) []
+	for at in 1..sir.paramCount
+		types add (t.substitute (table.at sir.locals at).type subst)
+	params kinds_of m:mut s types
+	if (is_tracked s sir)
+		params add c.Kind.I32
+	shape shape_of m:mut s params (t.substitute (table.at sir.locals 0).type subst)
+	to add_ref m:mut sir.name (shape.params clone) (shape.results clone)
+	m.known set key to
+	m.waiting add (Waiting (sir clone) (typeArgs clone) to)
+	ret to
+
+fn:pub is_tracked s(p.Program) sir(mid.SirFn) -> bool
+	match sir.decl
+		some id -> ret d.is_tracked (d.fn_at s.defs id)
+		none -> ret false
+
+fn:pub fn_instance m(Module):mut s(p.Program):mut callee(int) typeArgs(list<t.Type>) -> int
+	match (p.sir_of s:mut callee):own
+		ok sir -> ret instance m:mut s:mut sir typeArgs
+		err why
+			if m.wrong.is_none
+				m.wrong = some why
+			ret add_ref m:mut "" [] []
+
+fn:pub glue m(Module):mut s(p.Program):mut what(g.Glue) type(t.Type) -> int
+	key Made.Glue what (type clone)
+	match m.made get key
+		some known
+			sir known clone
+			ret instance m:mut s:mut sir []
+		none -> pass
+	sir shared (g.make_glue s:mut what type)
+	m.made set key (sir clone)
+	ret instance m:mut s:mut sir []
+
+// Whether the program reaches the function, in any of its forms.
+fn:pub is_used m(Module) s(p.Program):mut callee(int) -> bool
+	match (p.sir_of s:mut callee):own
+		ok sir
+			for key, _ in m.known
+				match key
+					Wanted.Fn id _
+						if id == sir.id
+							ret true
+					_ -> pass
+		err _ -> pass
+	ret false
+
+// The code of a named function in the form of a closure without captures.
+fn:pub shim m(Module):mut s(p.Program):mut callee(int) typeArgs(list<t.Type>) type(t.Type) span(diag.Span) -> int
+	key Made.Shim callee (typeArgs clone)
+	match m.made get key
+		some known
+			sir known clone
+			ret instance m:mut s:mut sir []
+		none -> pass
+	params(list<t.Type>) []
+	gives t.Type.Unit
+	match type
+		t.Type.Fn takes to
+			params = t.list_of takes
+			gives = t.copy to
+		_ -> pass
+	sir shared (g.make_shim s:mut callee typeArgs params gives span)
+	m.made set key (sir clone)
+	ret instance m:mut s:mut sir []
+
+// A function written by hand, if it has been asked for already.
+fn:pub known_helper m(Module) name(str) -> option<int>
+	ret m.known get_clone (Wanted.Helper (name clone))
+
+fn:pub note_helper m(Module):mut name(str) to(int)
+	m.known set (Wanted.Helper (name clone)) to
+
+// What the code of the functions asks of whoever runs it. In a file `halt` and `trap` are written last.
+fn:pub host m(Module):mut name(str) params(list<c.Kind>):own results(list<c.Kind>):own -> int
+	if !m.isFile
+		ret bring m:mut "host" name params results
+	if name == "rest" or name == "fma" or name == "fmaf"
+		ret bring m:mut "syndrom" name params results
+	match m.own get name
+		some known -> ret known
+		none -> pass
+	code c.new_code params.len
+	to add_ref m:mut name params results
+	m.own set (name clone) to
+	if name == "write"
+		for at in 0..2
+			c.get code:mut at
+		c.call code:mut (writing m:mut)
+		c.op code:mut c.DROP
+		add_body m:mut to (c.finish code (c.new_code 0))
+	elif name == "exit"
+		c.get code:mut 0
+		c.call code:mut (leaving m:mut)
+		c.op code:mut c.UNREACHABLE
+		add_body m:mut to (c.finish code (c.new_code 0))
+	ret to
+
+// The rules of a game have these two in themselves.
+fn:pub leaving m(Module):mut -> int
+	if :to m.own get "$leave"
+		ret to
+	ret bring m:mut "syndrom" "leave" [c.Kind.I32] []
+
+fn:pub writing m(Module):mut -> int
+	if :to m.own get "$write"
+		ret to
+	ret bring m:mut "syndrom" "write" [c.Kind.I32, c.Kind.I32, c.Kind.I32] [c.Kind.I32]
+
+fn:pub bring m(Module):mut module(str) name(str) params(list<c.Kind>):own results(list<c.Kind>):own -> int
+	for one:ref in m.imports
+		if one.module == module and (table.at m.refs one.to).name == name
+			ret one.to
+	to add_ref m:mut name params results
+	set_index m:mut to m.imports.len
+	m.imports add (Import (module clone) to)
+	ret to
+
+struct:pub Taken
+	module(str)
+	names(list<str>)
+
+// The functions that the module takes from outside, by where they come from.
+fn:pub taken m(Module) -> list<Taken>
+	all(list<Taken>) []
+	for one:ref in m.imports
+		name (table.at m.refs one.to).name clone
+		isNew true
+		for known:mut in all
+			if known.module == one.module
+				known.names add (name clone)
+				isNew = false
+		if isNew
+			all add (Taken (one.module clone) [name])
+	ret all
+
+fn set_index m(Module):mut to(int) index(int)
+	one table.edit m.refs:mut to
+	one.index = index
+
+// The number of a function in the table.
+fn:pub slot_of m(Module):mut to(int) -> int
+	match m.slotIds get to
+		some known -> ret known
+		none -> pass
+	m.slots add to
+	m.slotIds set to m.slots.len
+	ret m.slots.len
+
+// The operations of a type behind `dyn<Trait>`: its release first, then those of the contract.
+fn:pub table_of m(Module):mut s(p.Program):mut type(t.Type) contract(int) args(list<t.Type>) -> int
+	key TableOf (type clone) contract (args clone)
+	match m.tables get key
+		some known -> ret known
+		none -> pass
+	defs s.defs clone
+	count (d.trait_at defs contract).methods.len
+	at img.room m.image:mut (8 * (count + 1)) 8
+	m.tables set key at
+	released glue m:mut s:mut g.Glue.Release type
+	slot slot_of m:mut released
+	img.word m.image:mut at slot
+	all [(type clone)]
+	all add (args clone)
+	for index, method:ref in (d.trait_at defs contract).methods
+		to(option<int>) none
+		match (resolve.resolve_call s:mut method.fn_id all)
+			resolve.Resolved.Fn callee typeArgs -> to = some (fn_instance m:mut s:mut callee typeArgs)
+			resolve.Resolved.Glue what of_ -> to = some (glue m:mut s:mut what of_)
+			_ -> pass
+		if :found to
+			own slot_of m:mut found
+			img.word m.image:mut (at + 8 * (index + 1)) own
+	ret at
+
+// So many words of memory that live as long as the program.
+fn:pub words_of m(Module):mut count(int) -> int
+	match m.words get count
+		some known -> ret known
+		none -> pass
+	at img.room m.image:mut (8 * count) 8
+	m.words set count at
+	ret at
+
+// What the program asks about itself, decided while it is made.
+fn:pub known_flag s(p.Program):mut name(str) type(t.Type) -> option<bool>
+	match name
+		"_needs_drop" -> ret some (solve.needs_drop s.facts:mut s.defs type)
+		"_is_copy" -> ret some (solve.is_copy s.facts:mut s.defs type)
+		"_is_float" -> ret some (t.is_float type)
+		"_is_signed"
+			match type
+				t.Type.Int _ isSigned -> ret some isSigned
+				_ -> ret some (t.is_float type)
+		"_has_tasks", "_has_guard", "_is_profiled", "_is_traced", "_at_build" -> ret some false
+		_ -> ret none
+
+// Traps.
+
+fn:pub reason_of m(Module):mut text(str) -> int
+	for at, one:ref in m.reasons
+		if one == text
+			ret at
+	m.reasons add (text clone)
+	ret m.reasons.len - 1
+
+// From 1: 0 is no place.
+fn:pub place_of m(Module):mut span(diag.Span) -> int
+	key span
+	key.len = 0
+	match m.placeIds get key
+		some known -> ret known
+		none -> pass
+	m.places add span
+	m.placeIds set key m.places.len
+	ret m.places.len
+
+// The module as a whole.
+
+// A function that waits for its code, the last one that has been asked for first.
+fn:pub next_waiting m(Module):mut -> option<tuple<shared<mid.SirFn>, list<t.Type>, int>>
+	match m.waiting.pop:own
+		some one
+			match one:own
+				Waiting sir typeArgs to -> ret some (sir, typeArgs, to)
+		none -> ret none
+
+fn section out(list<u8>):mut id(int) count(int) body(list<u8>)
+	head(list<u8>) []
+	c.put_unsigned head:mut count
+	c.put_byte out:mut id
+	c.put_unsigned out:mut (head.len + body.len)
+	out add head
+	out add (body clone)
+
+// What the module gives: a name and the function.
+struct:pub Entry
+	name(str)
+	to(int)
+
+// The bytes of the module, after everything in it has been written.
+fn:pub build m(Module):mut entries(list<Entry>) -> list<u8>
+	types(list<int>) []
+	for at, _ in m.fns
+		set_index m:mut (table.at m.fns at).to (m.imports.len + at)
+	for at, _ in m.fns
+		types add (type_at m:mut (table.at m.fns at).to)
+	asked(list<int>) []
+	for at, _ in m.imports
+		asked add (type_at m:mut (table.at m.imports at).to)
+	out(list<u8>) [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]
+	body(list<u8>) []
+	for one:ref in m.shapes
+		c.put_byte body:mut 0x60
+		put_kinds body:mut one.params
+		put_kinds body:mut one.results
+	section out:mut 1 m.shapes.len body
+	body = []
+	for at, one:ref in m.imports
+		c.put_text body:mut one.module
+		c.put_text body:mut (table.at m.refs one.to).name
+		c.put_byte body:mut 0
+		c.put_unsigned body:mut (table.at asked at)
+	section out:mut 2 m.imports.len body
+	body = []
+	for type in types
+		c.put_unsigned body:mut type
+	section out:mut 3 m.fns.len body
+	body = [0x70, 0]
+	c.put_unsigned body:mut (m.slots.len + 1)
+	section out:mut 4 1 body
+	heapBase lay.round_up (img.end_of m.image) 16
+	body = [(0 if m.isFile else 1)]
+	c.put_unsigned body:mut ((heapBase + PAGE - 1) / PAGE + 1)
+	if !m.isFile
+		c.put_unsigned body:mut MOST_PAGES
+	section out:mut 5 1 body
+	values [m.stackStart, 0, 0, -1, 0, 0, heapBase]
+	body = []
+	for value in values
+		body add [127, 1, 0x41]
+		c.put_signed body:mut value
+		c.put_byte body:mut c.END
+	section out:mut 6 values.len body
+	body = []
+	c.put_text body:mut "memory"
+	body add [2, 0]
+	c.put_text body:mut ("__stack_pointer" if m.isFile else "status")
+	c.put_byte body:mut 3
+	c.put_unsigned body:mut (STACK if m.isFile else STATUS)
+	for one:ref in entries
+		c.put_text body:mut one.name
+		c.put_byte body:mut 0
+		c.put_unsigned body:mut (table.at m.refs one.to).index
+	section out:mut 7 (entries.len + 2) body
+	if !m.slots.is_empty
+		body = [0, 0x41, 1, 0x0b]
+		c.put_unsigned body:mut m.slots.len
+		for to in m.slots
+			c.put_unsigned body:mut (table.at m.refs to).index
+		section out:mut 9 1 body
+	body = []
+	for one:ref in m.fns
+		c.put_unsigned body:mut one.body.bytes.len
+		from body.len
+		body add (one.body.bytes clone)
+		// The numbers of the functions are known only now.
+		for call in one.body.calls
+			link body:mut (from + call.at) (table.at m.refs call.to).index
+	section out:mut 10 m.fns.len body
+	body = [0, 0x41]
+	c.put_signed body:mut STACK_END
+	c.put_byte body:mut c.END
+	c.put_unsigned body:mut m.image.bytes.len
+	body add (m.image.bytes clone)
+	section out:mut 11 1 body
+	if !m.about.is_empty
+		body = []
+		c.put_text body:mut "syndrom.rules"
+		for byte in m.about.to_buf
+			body add byte
+		c.put_byte out:mut 0
+		c.put_unsigned out:mut body.len
+		out add body
+	ret out
+
+fn type_at m(Module):mut to(int) -> int
+	ref_ table.at m.refs to
+	shape Shape (ref_.params clone) (ref_.results clone)
+	ret type_of m:mut shape
+
+fn put_kinds body(list<u8>):mut kinds(list<c.Kind>)
+	c.put_unsigned body:mut kinds.len
+	for kind in kinds
+		c.put_byte body:mut (c.kind_code kind)
+
+// Five bytes, whatever the number is.
+fn link body(list<u8>):mut at(int) index(int)
+	left index
+	for part in 0..4
+		byte left % 128
+		if part < 4
+			byte += 128
+		table.put body:mut (at + part) (byte.to_u8:safe or 0)
+		left = left / 128

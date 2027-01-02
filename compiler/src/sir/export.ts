@@ -1,8 +1,10 @@
 import { fail } from "../parse/cursor.ts";
 import { fitsC } from "../check/library.ts";
 import type { Program } from "../sema/collect.ts";
-import type { Fn, ParamDef } from "../sema/defs.ts";
-import { boolType, hasPart, intOf, ptrOf, refOf, showLimit, showType, u8Type, unitType, type Limit, type Type } from "../sema/types.ts";
+import { gameBefore, type Fn, type ParamDef } from "../sema/defs.ts";
+import { headOf, isAlike } from "../sema/pack.ts";
+import { boolType, hasPart, intOf, intType, isAdt, isExact, outOf, ptrOf, refOf, showType, u8Type, unitType, type Limit, type Type } from "../sema/types.ts";
+import { keepExact, plainOf } from "./exact.ts";
 import { Builder } from "./glue.ts";
 import { localPlace, tagType, type Operand, type Place, type SirFn } from "./sir.ts";
 
@@ -52,6 +54,19 @@ export function checkExported(fn: Fn, known: Map<string, Fn>): void {
   if (changed) fail("E1101", changed.span, "whoever calls from outside gives copies of values and has nothing to change: return the new value instead of `:mut`");
 }
 
+// The types are looked at where the code around these functions is written: sema/collect.ts.
+export function checkGameExports(program: Program): void {
+  const known = new Map<string, Fn>();
+  for (const fn of exportedFns(program)) {
+    program.attempt(() => {
+      checkExported(fn, known);
+      if (fn.name === "memory") fail("E1101", fn.span, "the name `memory` is taken by the memory of the rules: name the function differently");
+      const before = program.gameFns.find((one) => one.game === gameBefore && one.fn.name === fn.name)?.fn;
+      if (before && !isAlike(fn, before)) fail("E2101", fn.span, `\`${fn.name}\` takes the place of \`${gameBefore}.${fn.name}\`, so it has the same types: \`${headOf(before)}\``);
+    });
+  }
+}
+
 // A program that is not built for WebAssembly may be meant for it, or for a library: its functions have to suit one of them.
 export function checkExports(program: Program, isWasm: boolean): void {
   const known = new Map<string, Fn>();
@@ -81,7 +96,7 @@ export function describeExport(program: Program, fn: Fn): Exported {
   const bound = (value: Limit["min"]): number | undefined => (value === undefined ? undefined : Number(value));
   const params = fn.params.map(({ name, type, limit }) => {
     // Other modes change the value instead of refusing it.
-    const isStrict = limit?.mode === "strict";
+    const isStrict = limit?.mode === "strict" && !limit.isLength && !isExact(type);
     const [min, max] = isStrict ? [bound(limit.min), bound(limit.max)] : [];
     return { name, kind: kind(type), type, ...(min !== undefined && { min }), ...(max !== undefined && { max }) };
   });
@@ -162,7 +177,9 @@ class ExportMaker extends Border {
       const value = kind === "json" ? partOf(whole, "Some", type) : whole;
       const param = target.params[index];
       if (param?.limit?.values) this.expectText(value, param.limit);
-      else if (param?.limit) this.set(value, { kind: "limit", arg: { kind: "copy", place: value, type }, limit: param.limit });
+      else if (param?.limit?.isLength) this.expectLength(value, param.limit);
+      else if (param?.limit && isExact(type)) this.set(value, { kind: "use", arg: this.exactly(value, param.limit) });
+      else if (param?.limit) this.set(value, { kind: "limit", arg: { kind: "copy", place: value, type }, limit: plainOf(param.limit) });
       if (param?.passing === "own") return { kind: "move", place: value, type };
       kept.push(value);
       return this.refTo(value);
@@ -182,6 +199,21 @@ class ExportMaker extends Border {
     return this.done();
   }
 
+  private expectLength(value: Place, limit: Limit): void {
+    const count = this.local(intType);
+    if (isAdt(value.type, "str")) this.hook("_str_count", [], [this.refTo(value)], count);
+    else this.hook("_list_count", value.type.kind === "adt" ? value.type.args : [], [this.refTo(value)], count);
+    this.set(this.local(intType), { kind: "limit", arg: { kind: "copy", place: count, type: intType }, limit: plainOf(limit) });
+  }
+
+  private exactly(value: Place, limit: Limit): Operand {
+    return keepExact(value, limit, {
+      place: (type) => this.local(type),
+      set: (dest, made) => this.set(dest, made),
+      call: (name, args, dest) => this.hook(name, [], args, dest),
+    });
+  }
+
   // Traps unless the text is one of those that the parameter allows.
   private expectText(text: Place, limit: Limit): void {
     const eq = this.program.solver.trait("eq").methods.get("eq");
@@ -193,7 +225,7 @@ class ExportMaker extends Border {
       const next = this.block();
       this.end({ kind: "if", cond: { kind: "copy", place: answer, type: boolType }, then: done, else: next }, next);
     }
-    this.end({ kind: "trap", reason: `value out of ${showLimit(limit)}` }, done);
+    this.end({ kind: "trap", reason: outOf(limit) }, done);
   }
 
   private out(value: Place, answer: Place): void {

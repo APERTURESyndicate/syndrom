@@ -12,6 +12,7 @@
 ;   syn_lib_lock(), syn_lib_unlock()   in a library: one thread at a time
 ;   memcmp                    of C, with a size of 64 bits
 
+declare i64 @llvm.ctlz.i64(i64, i1 immarg)
 declare i64 @llvm.umin.i64(i64, i64)
 declare i64 @llvm.readcyclecounter()
 declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)
@@ -463,11 +464,12 @@ lost:
   call void @syn_trap_at(ptr @out_of_memory, i64 13, ptr null)
   unreachable
 
-; A small block is not known to the system, and one that becomes small must not be.
+; A small block is not known to the system, and one that becomes small must not be; one of a middle size has to be as big
+; as all the others of its kind.
 check:
   %old_bytes = mul nuw i64 %old, %size
-  %was_small = icmp ule i64 %old_bytes, 512
-  %is_small = icmp ule i64 %bytes, 512
+  %was_small = icmp ule i64 %old_bytes, 16384
+  %is_small = icmp ule i64 %bytes, 16384
   %is_wide = icmp ugt i64 %align, 16
   %any_small = or i1 %was_small, %is_small
   %anew = or i1 %any_small, %is_wide
@@ -525,6 +527,27 @@ exit:
 @heap_shared = internal global [33 x ptr] zeroinitializer, align 16
 @heap_taken = internal global i64 0
 
+; Blocks of a middle size, up to 16384 bytes, come from the system one by one, and a thread keeps the last of them that it
+; has freed: no more than 32 of a kind, the others go back. There are four kinds from one power of two to the next, the
+; first is for 640 bytes.
+@heap_middle = internal thread_local(localexec) global [20 x { ptr, i64 }] zeroinitializer, align 16
+
+; The kind of a middle block, and how big they are.
+define internal { i64, i64 } @heap_kind(i64 %bytes) nounwind alwaysinline {
+  %last = sub i64 %bytes, 1
+  %zeros = call i64 @llvm.ctlz.i64(i64 %last, i1 true)
+  %shift = sub i64 61, %zeros
+  %part = lshr i64 %last, %shift
+  %part.next = add i64 %part, 1
+  %whole = shl i64 %part.next, %shift
+  %row = shl i64 %shift, 2
+  %place = add i64 %row, %part
+  %kind = sub i64 %place, 32
+  %half = insertvalue { i64, i64 } poison, i64 %kind, 0
+  %both = insertvalue { i64, i64 } %half, i64 %whole, 1
+  ret { i64, i64 } %both
+}
+
 ; LLVM may leave out a block that is taken and freed for nothing.
 define internal noalias nonnull align 16 ptr @heap_alloc(i64 %bytes) nounwind noinline allockind("alloc,uninitialized") allocsize(0) "alloc-family"="syn" {
 ;profile  call void @syn_note(i64 %bytes)
@@ -553,7 +576,33 @@ more:
   ret ptr %cut
 
 big:
-  %data = call ptr @heap_ask(i64 %bytes)
+  %is_middle = icmp ule i64 %bytes, 16384
+  br i1 %is_middle, label %middle, label %huge
+
+middle:
+  %both = call { i64, i64 } @heap_kind(i64 %bytes)
+  %kind = extractvalue { i64, i64 } %both, 0
+  %one_at = getelementptr inbounds [20 x { ptr, i64 }], ptr @heap_middle, i64 0, i64 %kind
+  %one = load ptr, ptr %one_at
+  %no_one = icmp eq ptr %one, null
+  br i1 %no_one, label %ask, label %again
+
+again:
+  %one.before = load ptr, ptr %one
+  store ptr %one.before, ptr %one_at
+  %kept_at = getelementptr inbounds i8, ptr %one_at, i64 8
+  %kept = load i64, ptr %kept_at
+  %kept.next = sub i64 %kept, 1
+  store i64 %kept.next, ptr %kept_at
+  ret ptr %one
+
+ask:
+  %whole = extractvalue { i64, i64 } %both, 1
+  br label %huge
+
+huge:
+  %room = phi i64 [ %bytes, %big ], [ %whole, %ask ]
+  %data = call ptr @heap_ask(i64 %room)
   ret ptr %data
 }
 
@@ -652,6 +701,27 @@ share:
   ret void
 
 big:
+  %is_middle = icmp ule i64 %bytes, 16384
+  br i1 %is_middle, label %middle, label %back
+
+middle:
+  %both = call { i64, i64 } @heap_kind(i64 %bytes)
+  %kind = extractvalue { i64, i64 } %both, 0
+  %one_at = getelementptr inbounds [20 x { ptr, i64 }], ptr @heap_middle, i64 0, i64 %kind
+  %kept_at = getelementptr inbounds i8, ptr %one_at, i64 8
+  %kept = load i64, ptr %kept_at
+  %has_room = icmp ult i64 %kept, 32
+  br i1 %has_room, label %keep, label %back
+
+keep:
+  %one = load ptr, ptr %one_at
+  store ptr %one, ptr %data
+  store ptr %data, ptr %one_at
+  %kept.next = add i64 %kept, 1
+  store i64 %kept.next, ptr %kept_at
+  ret void
+
+back:
   call void @raw_free(ptr %data)
   ret void
 

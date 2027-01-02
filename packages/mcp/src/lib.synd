@@ -1,0 +1,657 @@
+// A Model Context Protocol server over standard input and output: one JSON-RPC message on a line.
+//
+// Both ways of the protocol are spoken: the one of 2026-07-28, where every request carries its version, and the one that
+// begins with `initialize`.
+//
+// `print` writes to standard output, which belongs to the protocol. So `serve` starts the program a second time, and the
+// first one only passes messages on: what the second one writes with a mark in front goes to the client, everything else
+// goes to stderr. A trap in a tool then ends only the second program, and the first starts it again.
+use std/json
+use std/io
+use std/proc
+use std/crypto
+
+_MODERN:const "2026-07-28"
+_LEGACY:const ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+_CHILD:const "SYND_MCP_CHILD"
+// A line with an image can be long.
+_MAX_OUT:const 134217728
+
+_PARSE:const -32700
+_INVALID:const -32600
+_NO_METHOD:const -32601
+_BAD_PARAMS:const -32602
+_INTERNAL:const -32603
+_BAD_VERSION:const -32022
+_NO_RESOURCE:const -32002
+
+// What a tool, a resource or a prompt gives back: texts and pictures, in the order they were added.
+struct:pub Reply
+	blocks(list<_Block>):private
+
+struct _Block
+	// Empty for a picture.
+	text(str)
+	// Empty for a text.
+	media(str)
+	data(str)
+
+// A reply with a text.
+fn:pub text words(str):ref -> Reply
+	blocks [_Block (words clone) "" ""]
+	ret Reply blocks
+
+// A reply with a picture: the bytes of the file and its type, such as `image/png`.
+fn:pub image data(buf<u8>):ref media(str):ref -> Reply
+	blocks [_Block "" (media clone) (crypto.base64 data)]
+	ret Reply blocks
+
+impl Reply
+	fn:pub add_text self:mut words(str):ref
+		self.blocks add (_Block (words clone) "" "")
+
+	fn:pub add_image self:mut data(buf<u8>):ref media(str):ref
+		self.blocks add (_Block "" (media clone) (crypto.base64 data))
+
+struct _Tool
+	name(str)
+	description(str)
+	schema(JsonValue)
+	run(func<ref JsonValue, result<Reply, Error>>)
+
+struct _Resource
+	uri(str)
+	name(str)
+	description(str)
+	media(str)
+	read(func<result<Reply, Error>>)
+
+struct _Prompt
+	name(str)
+	description(str)
+	arguments(list<JsonValue>)
+	render(func<ref JsonValue, result<Reply, Error>>)
+
+struct:pub Server
+	name(str)
+	version(str)
+	// What the assistant is told about the server as a whole.
+	instructions(str) ""
+	tools(list<_Tool>):private []
+	resources(list<_Resource>):private []
+	prompts(list<_Prompt>):private []
+
+// A server with nothing in it yet. `serve` does this for you; by hand it is for tests.
+fn:pub server name(str):ref version(str):ref "1.0.0" -> Server
+	ret Server (name clone) (version clone)
+
+// Runs the server until the client closes the input. `setup` adds the tools, resources and prompts. Make this the first
+// line of `main`: what stands before it runs twice.
+fn:pub serve name(str):ref version(str):ref setup(func<mut Server, unit>):own
+	match env _CHILD
+		some mark
+			made server name version
+			setup made:mut
+			_answer_lines made mark
+		none -> _relay
+
+impl Server
+	// A tool whose arguments are a struct. `example` is a value of it: the names and the types are taken from its fields,
+	// and a field that has a default may be left out. `params` says what fields are for, a line each: `"title: the name of the note"`.
+	fn:pub tool<T:Json> self:mut name(str):ref description(str):ref example(T):ref run(func<ref T, result<Reply, Error>>):own params(list<str>):own []
+		schema _schema example params
+		call fn:safe capture [run:own] arguments(JsonValue) -> Reply
+			body json.to_text:pass arguments
+			made T:from_json:pass:safe body
+			ret run:pass made
+		self.tools add (_Tool (name clone) (description clone) schema call)
+
+	// A tool without arguments.
+	fn:pub action self:mut name(str):ref description(str):ref run(func<result<Reply, Error>>):own
+		schema _object
+		schema.set "type" (_str "object")
+		schema.set "additionalProperties" (JsonValue.Bool false)
+		call fn:safe capture [run:own] _arguments(JsonValue) -> Reply
+			ret run:pass
+		self.tools add (_Tool (name clone) (description clone) schema call)
+
+	// Something the client may read by its address, such as `notes://all`.
+	fn:pub resource self:mut uri(str):ref name(str):ref read(func<result<Reply, Error>>):own description(str):ref "" media(str):ref "text/plain"
+		self.resources add (_Resource (uri clone) (name clone) (description clone) (media clone) read)
+
+	// A request that a person can pick in the client. The fields of `example` are its arguments, and all of them are texts.
+	fn:pub prompt<T:Json> self:mut name(str):ref description(str):ref example(T):ref render(func<ref T, result<Reply, Error>>):own params(list<str>):own []
+		schema _schema example params
+		arguments(list<JsonValue>) []
+		required schema.get "required"
+		if :fields schema.get "properties"
+			if :record fields.as_record
+				for key in record.keys
+					assert (fields.at "{key}.type" or JsonValue.Null) == (_str "string"), "mcp: the argument `{key}` of the prompt `{name}` is not a text"
+					one _object
+					one.set "name" (_str key)
+					if :said fields.at "{key}.description"
+						one.set "description" (said clone)
+					one.set "required" (JsonValue.Bool (_holds required key))
+					arguments add one
+		call fn:safe capture [render:own] given(JsonValue) -> Reply
+			body json.to_text:pass given
+			made T:from_json:pass:safe body
+			ret render:pass made
+		self.prompts add (_Prompt (name clone) (description clone) arguments call)
+
+	// The answer to one line from a client, and `none` when it wants no answer.
+	fn:pub answer self:ref line(str):ref -> option<str>
+		request json.parse:safe line
+			on_fail why
+				recover JsonValue.Null
+		if request.is_null
+			ret some (_encode (_failure JsonValue.Null _PARSE "the line is not JSON"))
+		id (request.get "id" or JsonValue.Null).clone
+		method request.get "method" or JsonValue.Null
+		word method.as_text or ""
+		if word.is_empty
+			// An answer of the client to a request: this server sends none.
+			if request.has "result" or request.has "error"
+				ret none
+			ret some (_encode (_failure id _INVALID "a request is an object with `method`"))
+		if !(request.has "id")
+			ret none
+		params (request.get "params" or _object).clone
+		ret some (_encode (self._reply id word params))
+
+	fn _reply self:ref id(JsonValue):own method(str):ref params(JsonValue):ref -> JsonValue
+		version params.get "_meta" or JsonValue.Null
+		asked (version.get "io.modelcontextprotocol/protocolVersion" or JsonValue.Null).clone
+		isModern !asked.is_null or method == "server/discover"
+		if !asked.is_null and asked != (_str _MODERN)
+			data _object
+			supported [_str _MODERN]
+			data.set "supported" (JsonValue.Array supported)
+			data.set "requested" asked
+			failed _failure id _BAD_VERSION "Unsupported protocol version"
+			if :error failed.get "error"
+				whole error.clone
+				whole.set "data" data
+				failed.set "error" whole
+			ret failed
+		result _object
+		isCached false
+		match method
+			"initialize"
+				result.set "protocolVersion" (_str (_agreed params))
+				result.set "capabilities" self._capabilities
+				result.set "serverInfo" self._info
+				if !self.instructions.is_empty
+					result.set "instructions" (_str self.instructions)
+			"server/discover"
+				supported [_str _MODERN]
+				result.set "supportedVersions" (JsonValue.Array supported)
+				result.set "capabilities" self._capabilities
+				if !self.instructions.is_empty
+					result.set "instructions" (_str self.instructions)
+				isCached = true
+			"ping" -> pass
+			"tools/list"
+				result.set "tools" self._list_tools
+				isCached = true
+			"tools/call"
+				wanted (params.get "name" or JsonValue.Null).clone
+				arguments (params.get "arguments" or _object).clone
+				match self._call wanted arguments
+					some done -> result = done
+					none -> ret _failure id _BAD_PARAMS "Unknown tool: {wanted.as_text or ""}"
+			"resources/list"
+				result.set "resources" self._list_resources
+				isCached = true
+			"resources/templates/list"
+				result.set "resourceTemplates" (JsonValue.Array [])
+				isCached = true
+			"resources/read"
+				uri (params.get "uri" or JsonValue.Null).clone
+				code _BAD_PARAMS if isModern else _NO_RESOURCE
+				match self._read uri
+					ok found
+						match found:own
+							some contents -> result.set "contents" contents
+							none -> ret _failure id code "Resource not found: {uri.as_text or ""}"
+					err why -> ret _failure id _INTERNAL why.message
+				isCached = true
+			"prompts/list"
+				result.set "prompts" self._list_prompts
+				isCached = true
+			"prompts/get"
+				wanted (params.get "name" or JsonValue.Null).clone
+				arguments (params.get "arguments" or _object).clone
+				match self._render wanted arguments
+					ok made
+						match made:own
+							some done -> result = done
+							none -> ret _failure id _BAD_PARAMS "Unknown prompt: {wanted.as_text or ""}"
+					err why -> ret _failure id _BAD_PARAMS why.message
+			_ -> ret _failure id _NO_METHOD "Method not found: {method}"
+		if isModern
+			result.set "resultType" (_str "complete")
+			meta _object
+			meta.set "io.modelcontextprotocol/serverInfo" self._info
+			result.set "_meta" meta
+			if isCached
+				result.set "ttlMs" (JsonValue.Integer 0)
+				result.set "cacheScope" (_str "private")
+		answer _object
+		answer.set "jsonrpc" (_str "2.0")
+		answer.set "id" id
+		answer.set "result" result
+		ret answer
+
+	fn _info self:ref -> JsonValue
+		info _object
+		info.set "name" (_str self.name)
+		info.set "version" (_str self.version)
+		ret info
+
+	fn _capabilities self:ref -> JsonValue
+		capabilities _object
+		if !self.tools.is_empty
+			capabilities.set "tools" _object
+		if !self.resources.is_empty
+			capabilities.set "resources" _object
+		if !self.prompts.is_empty
+			capabilities.set "prompts" _object
+		ret capabilities
+
+	fn _list_tools self:ref -> JsonValue
+		all(list<JsonValue>) []
+		for tool:ref in self.tools
+			one _object
+			one.set "name" (_str tool.name)
+			one.set "description" (_str tool.description)
+			one.set "inputSchema" (tool.schema clone)
+			all add one
+		ret JsonValue.Array all
+
+	fn _list_resources self:ref -> JsonValue
+		all(list<JsonValue>) []
+		for resource:ref in self.resources
+			one _object
+			one.set "uri" (_str resource.uri)
+			one.set "name" (_str resource.name)
+			if !resource.description.is_empty
+				one.set "description" (_str resource.description)
+			one.set "mimeType" (_str resource.media)
+			all add one
+		ret JsonValue.Array all
+
+	fn _list_prompts self:ref -> JsonValue
+		all(list<JsonValue>) []
+		for prompt:ref in self.prompts
+			one _object
+			one.set "name" (_str prompt.name)
+			one.set "description" (_str prompt.description)
+			one.set "arguments" (JsonValue.Array (prompt.arguments clone))
+			all add one
+		ret JsonValue.Array all
+
+	// A tool that fails answers with `isError`, so the assistant reads why and may try again.
+	fn _call self:ref name(JsonValue):ref arguments(JsonValue):ref -> option<JsonValue>
+		for tool:ref in self.tools
+			if name != (_str tool.name)
+				next
+			content(list<JsonValue>) []
+			isError false
+			if :field _missing (tool.schema.get "required") arguments
+				isError = true
+				content add (_content (_Block "the argument `{field}` is required" "" ""))
+			else
+				match tool.run arguments
+					ok reply
+						for block in reply.blocks
+							content add (_content block)
+					err why
+						isError = true
+						content add (_content (_Block why.message.clone "" ""))
+			result _object
+			result.set "content" (JsonValue.Array content)
+			result.set "isError" (JsonValue.Bool isError)
+			ret some result
+		ret none
+
+	fn:safe _read self:ref uri(JsonValue):ref -> option<JsonValue>
+		for resource:ref in self.resources
+			if uri != (_str resource.uri)
+				next
+			reply resource.read:pass
+			contents(list<JsonValue>) []
+			for block in reply.blocks
+				one _object
+				one.set "uri" (_str resource.uri)
+				if block.media.is_empty
+					one.set "mimeType" (_str resource.media)
+					one.set "text" (_str block.text)
+				else
+					one.set "mimeType" (_str block.media)
+					one.set "blob" (_str block.data)
+				contents add one
+			ret some (JsonValue.Array contents)
+		ret none
+
+	fn:safe _render self:ref name(JsonValue):ref arguments(JsonValue):ref -> option<JsonValue>
+		for prompt:ref in self.prompts
+			if name != (_str prompt.name)
+				next
+			for one in prompt.arguments
+				word (one.get "name" or JsonValue.Null).as_text or ""
+				if (one.get "required" or JsonValue.Null) == (JsonValue.Bool true) and !(arguments.has word)
+					fail Error.Missing "the argument `{word}` is required"
+			reply prompt.render:pass arguments
+			messages(list<JsonValue>) []
+			for block in reply.blocks
+				one _object
+				one.set "role" (_str "user")
+				one.set "content" (_content block)
+				messages add one
+			result _object
+			result.set "description" (_str prompt.description)
+			result.set "messages" (JsonValue.Array messages)
+			ret some result
+		ret none
+
+fn _object -> JsonValue
+	ret JsonValue.Object (fields.new)
+
+fn _str words(str):ref -> JsonValue
+	ret JsonValue.Text (words clone)
+
+fn _content block(_Block):ref -> JsonValue
+	one _object
+	if block.media.is_empty
+		one.set "type" (_str "text")
+		one.set "text" (_str block.text)
+	else
+		one.set "type" (_str "image")
+		one.set "data" (_str block.data)
+		one.set "mimeType" (_str block.media)
+	ret one
+
+fn _failure id(JsonValue):own code(int) message(str):ref -> JsonValue
+	error _object
+	error.set "code" (JsonValue.Integer code)
+	error.set "message" (_str message)
+	answer _object
+	answer.set "jsonrpc" (_str "2.0")
+	answer.set "id" id
+	answer.set "error" error
+	ret answer
+
+fn _encode message(JsonValue):ref -> str
+	// Only a number that JSON cannot write can stop this, and nothing here holds one that did not come out of JSON.
+	ret json.to_text:safe message or "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":-32603,\"message\":\"the answer cannot be written\"}}}}"
+
+fn _agreed params(JsonValue):ref -> str
+	asked params.get "protocolVersion" or JsonValue.Null
+	word asked.as_text or ""
+	for known in _LEGACY
+		if word == known
+			ret word.clone
+	ret (_LEGACY get 0 or "").clone
+
+fn _holds list(option<ref JsonValue>) word(str):ref -> bool
+	found list or ret false
+	items found.as_list or ret false
+	for item in items
+		if item == (_str word)
+			ret true
+	ret false
+
+// The JSON Schema of a struct. A struct reads a missing number as 0 and a missing text as empty, so a default of that
+// kind cannot be told from none: a field is required when the example gives it a value and reading without it does not.
+// "name: what it is" lines as a map.
+fn _described params(list<str>):ref -> map<str, str>
+	out(map<str, str>) []
+	for line in params
+		colon line.index_of ":"
+		assert colon.is_some, "mcp: a line of `params` is `name: what it is`, not `{line}`"
+		at colon or 0
+		name (line.slice 0 at or "").trim
+		said line.slice (at + 1) (line.len - at - 1) or ""
+		out.(name) = said.trim
+	ret out
+
+fn _schema<T:Json> example(T):ref params(list<str>):ref -> JsonValue
+	full _reread example
+	said_of _described params
+	record full.as_record
+	assert record.is_some, "mcp: the arguments of a tool are a struct"
+	properties _object
+	required(list<JsonValue>) []
+	if :all record
+		for key in all.keys
+			value all.get key or JsonValue.Null
+			one _shape value
+			short all.clone
+			short.del key
+			match T:from_json:safe (_encode (JsonValue.Object short))
+				ok made
+					again _reread made
+					default again.get key or JsonValue.Null
+					if (_is_zero default) and !(_is_zero value)
+						required add (_str key)
+					elif !default.is_null
+						one.set "default" (default clone)
+				err _ -> required add (_str key)
+			if :said said_of.get key
+				one.set "description" (_str said)
+			properties.set (key clone) one
+		for name, _said in said_of
+			assert all.has name, "mcp: `params` describes `{name}`, and the struct has no such field"
+	schema _object
+	schema.set "type" (_str "object")
+	schema.set "properties" properties
+	schema.set "required" (JsonValue.Array required)
+	schema.set "additionalProperties" (JsonValue.Bool false)
+	ret schema
+
+fn _reread<T:Json> value(T):ref -> JsonValue
+	body to_json:safe value or ""
+	ret json.parse:safe body or JsonValue.Null
+
+fn _is_zero value(JsonValue):ref -> bool
+	match value
+		JsonValue.Null -> ret true
+		JsonValue.Bool said -> ret !said
+		JsonValue.Integer number -> ret number == 0
+		JsonValue.Number number -> ret number == 0.0
+		JsonValue.Text said -> ret said.is_empty
+		JsonValue.Array items -> ret items.is_empty
+		JsonValue.Object _ -> ret false
+
+// The first required field that the arguments do not have.
+fn _missing required(option<ref JsonValue>) arguments(JsonValue):ref -> option<str>
+	wanted required or ret none
+	names wanted.as_list or ret none
+	for name in names
+		word name.as_text or ""
+		if !(arguments.has word)
+			ret some word.clone
+	ret none
+
+// The type of a field by what its value looks like.
+fn _shape value(JsonValue):ref -> JsonValue
+	shape _object
+	match value
+		// `none` says nothing about the type, so the field takes anything.
+		JsonValue.Null -> pass
+		JsonValue.Bool _ -> shape.set "type" (_str "boolean")
+		JsonValue.Integer _ -> shape.set "type" (_str "integer")
+		JsonValue.Number _ -> shape.set "type" (_str "number")
+		JsonValue.Text _ -> shape.set "type" (_str "string")
+		JsonValue.Array items
+			shape.set "type" (_str "array")
+			if :first items.get 0
+				shape.set "items" (_shape first)
+		JsonValue.Object all
+			shape.set "type" (_str "object")
+			inner _object
+			for key in all.keys
+				inner.set (key clone) (_shape (all.get key or JsonValue.Null))
+			shape.set "properties" inner
+	ret shape
+
+// The second program: reads requests and marks its answers. After every line comes a bare mark, "done".
+fn _answer_lines server(Server):ref mark(str):ref
+	loop
+		line _next_line or break
+		match server.answer line
+			some said -> print "{mark}{said}"
+			none -> pass
+		print mark
+		io.flush
+
+// The next line of the client; none when it has closed the input. A line that is no text is answered as bad JSON.
+fn _next_line -> option<str>
+	match io.read_line:safe
+		ok line -> ret line
+		err _ -> ret some "?"
+
+// The first program: passes the lines of the client to the second one and its marked lines back.
+fn _relay
+	token rand (100_000_000..999_999_999)
+	mark "\u{1}mcp {token}\u{1}"
+	child(option<proc.Child>) none
+	loop
+		request _next_line or break
+		if request.trim.is_empty
+			next
+		if child.is_none
+			child = _start mark
+		match child.take
+			some running
+				if _exchange running:mut request mark
+					child = some running
+					next
+				code running:mut.wait:safe or -1
+				io.print_err "mcp: the program stopped with code {code}; it will be started again"
+				_apologize request code
+			none -> _apologize request -1
+	match child.take
+		some running
+			running:mut.close_input
+			loop
+				said running:mut.read_line:safe or break
+				_forward said mark
+			code running:mut.wait:safe or 1
+			if code != 0
+				exit code
+		none -> pass
+
+fn _start mark(str):ref -> option<proc.Child>
+	settings proc.options
+	settings.timeout = 0_s
+	settings.max_out = _MAX_OUT
+	settings.env."SYND_MCP_CHILD" = mark.clone
+	path proc.own_path:safe or ""
+	words args
+	match proc.spawn:safe path words settings
+		ok child -> ret some child
+		err why -> io.print_err "mcp: cannot start the program again: {why.message}"
+	ret none
+
+// Sends one line and takes what comes back for it; false when the program has ended.
+fn _exchange child(proc.Child):mut request(str):ref mark(str):ref -> bool
+	whole "{request}\n"
+	child:mut.write:safe whole
+		on_fail _
+			recover unit
+	loop
+		said child:mut.read_line:safe or ret false
+		if said.ends mark
+			_forward said mark
+			ret true
+		_forward said mark
+
+// A marked line is an answer for the client; what stands before the mark, and a line without it, the program printed.
+fn _forward said(str):ref mark(str):ref
+	at said.index_of mark
+	if at.is_none
+		io.print_err said
+		ret
+	start at or 0
+	if start > 0
+		io.print_err (said.slice 0 start or "")
+	from start + mark.len
+	answer said.slice from (said.len - from) or ""
+	if !answer.is_empty
+		print answer
+		io.flush
+
+// The request that ended the program still gets its answer.
+fn _apologize request(str):ref code(int)
+	message json.parse:safe request or JsonValue.Null
+	id message.get "id" or ret
+	print (_encode (_failure id.clone _INTERNAL "the server program stopped while answering (exit code {code}); its stderr says why"))
+	io.flush
+
+struct:json _Add
+	title(str)
+	body(str) ""
+	times(int)<1..9> 2
+	tags(list<str>)
+
+fn:safe _add wanted(_Add) -> Reply
+	if wanted.title == "bad"
+		fail Error.Custom "no such title"
+	ret text "{wanted.title} {wanted.body}{wanted.times}"
+
+fn:safe _picture -> Reply
+	made text "a dot"
+	dot(buf<u8>) [1, 2, 3]
+	made:mut.add_image dot "image/png"
+	ret made
+
+fn _tested -> Server
+	made server "t"
+	made:mut.tool "add" "Adds" (_Add "x") _add params: ["title: the name: of it"]
+	made:mut.action "dot" "A picture" _picture
+	made:mut.resource "t://dot" "Dot" _picture
+	ret made
+
+fn _ask line(str):ref -> str
+	made _tested
+	ret made.answer line or "none"
+
+fn _call arguments(str):ref -> str
+	ret _ask "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"add\",\"arguments\":{arguments}}}}}"
+
+test "the schema of a tool comes from its struct"
+	said _ask "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}}"
+	assert "\"title\":{{\"type\":\"string\",\"description\":\"the name: of it\"}}" in said, said
+	assert "\"times\":{{\"type\":\"integer\",\"default\":2}}" in said, said
+	assert "\"required\":[\"title\"]" in said, said
+
+test "a call, with what may be left out left out"
+	assert "\"text\":\"a 2\"" in (_call "{{\"title\":\"a\"}}")
+	assert "\"isError\":false" in (_call "{{\"title\":\"a\",\"times\":3}}")
+
+test "what is wrong is told to the assistant"
+	assert "the argument `title` is required" in (_call "{{}}")
+	assert "no such title" in (_call "{{\"title\":\"bad\"}}")
+	assert "outside <1..9>" in (_call "{{\"title\":\"a\",\"times\":10}}")
+	assert "`_Add` has no such field" in (_call "{{\"title\":\"a\",\"more\":1}}")
+
+test "a picture in an answer and in a resource"
+	said _ask "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"dot\"}}}}"
+	assert "{{\"type\":\"image\",\"data\":\"AQID\",\"mimeType\":\"image/png\"}}" in said, said
+	read _ask "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{{\"uri\":\"t://dot\"}}}}"
+	assert "\"blob\":\"AQID\"" in read, read
+
+test "errors of the protocol"
+	assert "-32700" in (_ask "not json")
+	assert "-32600" in (_ask "[1]")
+	assert "-32601" in (_ask "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"no\"}}")
+	assert "-32602" in (_ask "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"no\"}}}}")
+	assert "-32002" in (_ask "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{{\"uri\":\"no\"}}}}")
+	assert (_ask "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}") == "none"
+
+test "initialize agrees on a version"
+	assert "\"protocolVersion\":\"2025-03-26\"" in (_ask "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2025-03-26\"}}}}")
+	assert "\"protocolVersion\":\"2025-11-25\"" in (_ask "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"1\"}}}}")

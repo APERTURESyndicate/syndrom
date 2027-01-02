@@ -1,7 +1,7 @@
 import type { Span } from "../diag.ts";
 import { fail } from "../parse/cursor.ts";
 import type { Adt, Fn } from "../sema/defs.ts";
-import { derefType, showType, type Type } from "../sema/types.ts";
+import { derefType, isAdt, showType, type Type } from "../sema/types.ts";
 
 // What the types of Syndrom are called in HLSL, for Direct3D, and in GLSL, for OpenGL. `int` keeps 32 bits there: cards
 // have no wider numbers.
@@ -13,6 +13,7 @@ const vectors: Readonly<Record<string, { name: string; parts: string }>> = {
   vec4: { name: "float4", parts: "xyzw" },
   color_linear: { name: "float4", parts: "rgba" },
 };
+const mostTaken = 4096;
 const allowed = "f32, i32, u32, int, bool, vec2, vec3, vec4, color_linear, Texture, Buffer and structs of these";
 
 export function vectorOf(type: Type): { name: string; parts: string } | undefined {
@@ -56,8 +57,14 @@ function whyNot(type: Type): string {
   if (type.kind === "float") return "this is 64 bits, and the GPU computes in f32";
   if (type.kind === "int") return "the integers of a shader are i32, u32 and int (there it is 32 bits too)";
   if (type.kind === "adt" && type.def.name === "color") return "these are bytes; a colour in a shader is color_linear (on the CPU: `c to_linear`)";
+  if (type.kind === "array" || isAdt(type, "list")) return listAdvice;
+  if (isAdt(type, "option")) return "a shader has no option: give it the value and next to it a `bool` that says whether there is one";
   return `a shader allows ${allowed}`;
 }
+
+// The same words wherever a list turns up.
+export const listAdvice =
+  "a shader reads only lists that are known in advance, constants of numbers, vectors, colors and structs of them: `COLORS:const [...]`; any other list comes to it as a parameter `Buffer`";
 
 export function rejectType(type: Type, what: string, span: Span): never {
   fail("E2101", span, `${what}: ${showType(type)} — ${whyNot(type)}`);
@@ -69,6 +76,9 @@ export class ShaderTypes {
   private readonly names = new Map<Adt, string>();
   private readonly fns = new Map<Fn, string>();
   private readonly items = new Set<string>();
+  private readonly tables = new Map<string, string>();
+  // The room that constant lists take: what Direct3D gives to one shader.
+  private taken = 0;
   readonly texts: string[] = [];
 
   constructor(readonly language: Language) {}
@@ -76,6 +86,23 @@ export class ShaderTypes {
   fnName(fn: Fn): string {
     const name = this.fns.get(fn) ?? `f${this.fns.size}`;
     this.fns.set(fn, name);
+    return name;
+  }
+
+  // A constant list with the function that takes an item out of it. Outside of the list there are zeros, as in a buffer.
+  tableName(type: Type, item: string, items: string[], span: Span): string {
+    const key = `${item}: ${items.join(", ")}`;
+    const known = this.tables.get(key);
+    if (known) return known;
+    this.taken += items.length * leavesOf(type).length;
+    if (this.taken > mostTaken) fail("E6001", span, `the constant lists of a shader take ${this.taken} numbers and vectors, but there is room for ${mostTaken}: put them into a \`Buffer\``);
+    const name = `item${this.tables.size}`;
+    const list = `list${this.tables.size}`;
+    this.tables.set(key, name);
+    const count = items.length;
+    const made = this.language === "hlsl" ? `static const ${item} ${list}[${count}] = { ${items.join(", ")} };` : `const ${item} ${list}[${count}] = ${item}[${count}](${items.join(", ")});`;
+    // The compiler of HLSL refuses a number past the edge even where it is never used.
+    this.texts.push(made, `${item} ${name}(int i) { if (i < 0 || i >= ${count}) return ${this.zero(type, item)}; return ${list}[clamp(i, 0, ${count - 1})]; }`);
     return name;
   }
 

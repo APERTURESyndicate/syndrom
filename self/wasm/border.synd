@@ -1,0 +1,315 @@
+// A module that lies in a file: what stands between it and runtime/wasm/glue.js, which is the same as beside a program
+// made by LLVM. It says by itself why it has stopped, and whole numbers go over the border as wide as they are.
+use table
+use sema/defs as d
+use sema/place
+use sema/program as p
+use sema/types as t
+use sir/export
+use sir/sir as mid
+use wasm/code as c
+use wasm/image as img
+use wasm/module as m
+use wasm/value as v
+
+TRAP_CODE:const 101
+
+// The only number of a value and where it lies in it.
+struct Leaf
+	offset(int)
+	type(t.Type)
+
+// A whole number of up to 32 bits goes as `i32`.
+fn is_short type(t.Type) -> bool
+	match type
+		t.Type.Int bits _ -> ret bits < 64
+		_ -> ret false
+
+fn crossing type(t.Type) kind(c.Kind) -> c.Kind
+	ret c.Kind.I32 if (is_short type) else kind
+
+fn leave code(c.Code):mut type(t.Type)
+	if (is_short type)
+		c.op code:mut c.I32_WRAP
+
+// The other side may leave anything above the number.
+fn enter code(c.Code):mut type(t.Type)
+	match type
+		t.Type.Bool -> c.with_small code:mut 1 c.I32_AND
+		t.Type.Int bits isSigned
+			if bits >= 64
+				ret
+			c.op code:mut (c.I64_EXTEND_S if isSigned else c.I64_EXTEND_U)
+			if bits == 8
+				if isSigned
+					c.op code:mut c.I64_EXTEND8
+				else
+					c.with_whole code:mut 255 c.I64_AND
+			elif bits == 16
+				if isSigned
+					c.op code:mut c.I64_EXTEND16
+				else
+					c.with_whole code:mut 65535 c.I64_AND
+		_ -> pass
+
+fn:pub add e(m.Module):mut to(int) code(c.Code):own -> int
+	m.add_body e:mut to (c.finish code (c.new_code 0))
+	ret to
+
+// A function of `extern "c"`: a structure goes by its address, one with a single number in it as that number.
+fn:pub foreign e(m.Module):mut s(p.Program) library(str) name(str) types(list<t.Type>) gives(t.Type) -> int
+	key "{library}.{name}"
+	match e.own get key
+		some known -> ret known
+		none -> pass
+	shape m.shape_of e:mut s (m.kinds_of e:mut s types) gives
+	code c.new_code shape.params.len
+	to m.add_ref e:mut name (shape.params clone) (shape.results clone)
+	e.own set key to
+	asked(list<c.Kind>) []
+	isEmpty (m.size_of e:mut s gives) == 0
+	isPlaced !isEmpty and (m.kind_of e:mut s gives).is_none
+	result(option<Leaf>) none
+	if isPlaced
+		result = only_number e:mut s gives
+	elif !isEmpty
+		result = some (Leaf 0 (gives clone))
+	at 0
+	if isPlaced
+		// The address where the answer goes: for the function itself, or for what is written below.
+		c.get code:mut 0
+		at = 1
+		if result.is_none
+			asked add c.Kind.I32
+	for type:ref in types
+		if (m.size_of e:mut s type) == 0
+			next
+		c.get code:mut at
+		at += 1
+		match (m.kind_of e:mut s type)
+			some kind
+				leave code:mut type
+				asked add (crossing type kind)
+			none
+				match (only_number e:mut s type)
+					some only
+						v.load_into e:mut s code:mut only.type only.offset
+						leave code:mut only.type
+						asked add (crossing only.type (kind_in e:mut s only.type))
+					none -> asked add c.Kind.I32
+	results(list<c.Kind>) []
+	match result
+		some only -> results add (crossing only.type (kind_in e:mut s only.type))
+		none -> pass
+	c.call code:mut (m.bring e:mut library name asked results)
+	match result
+		some only
+			enter code:mut only.type
+			if isPlaced
+				v.store_into e:mut s code:mut only.type only.offset
+		none -> pass
+	ret add e:mut to code
+
+// The kind of what is known to be one number.
+fn kind_in e(m.Module):mut s(p.Program) type(t.Type) -> c.Kind
+	ret m.kind_of e:mut s type or c.Kind.I32
+
+fn only_number e(m.Module):mut s(p.Program) type(t.Type) -> option<Leaf>
+	all leaves_of e:mut s type 0
+	if all.len != 1
+		ret none
+	ret all.pop
+
+fn leaves_of e(m.Module):mut s(p.Program) type(t.Type) base(int) -> list<Leaf>
+	layout m.layout_of e:mut s type
+	if layout.size == 0
+		ret []
+	if (m.kind_of e:mut s type).is_some
+		ret [Leaf base (type clone)]
+	hasParts true
+	found(list<Leaf>) []
+	match type
+		t.Type.Array item _
+			size m.size_of e:mut s item
+			for at in 0..<(layout.size / size)
+				found add (leaves_of e:mut s item (base + at * size))
+			ret found
+		t.Type.Tuple _ -> pass
+		t.Type.Adt id _ _ -> hasParts = !(d.adt_at s.defs id).isEnum
+		_ -> hasParts = false
+	if !hasParts
+		// What is no number and has no parts takes several words.
+		ret [Leaf base (type clone), Leaf base (type clone)]
+	for at, offset in layout.variants get_clone 0 or []
+		found add (leaves_of e:mut s (d.part_type s.defs type 0 at) (base + offset))
+	ret found
+
+// What the page calls: the beginning, `main` and the functions `:export`.
+fn:pub open e(m.Module):mut s(p.Program):mut start(option<shared<mid.SirFn>>) -> list<m.Entry>
+	entries(list<m.Entry>) []
+	// Nothing here depends on chance, so there is nothing to begin with.
+	begin add e:mut (m.add_ref e:mut "$begin" [] []) (c.new_code 0)
+	entries add (m.Entry "$begin" begin)
+	match start
+		some sir -> entries add (m.Entry "$main" (write_main e:mut s:mut sir))
+		none -> pass
+	fns export.exported_fns s.defs
+	if !fns.is_empty
+		for name in ["take", "free"]
+			match (p.sir_of s:mut (d.lang_fn s.defs "_export_{name}")):own
+				ok sir -> entries add (m.Entry "${name}" (door e:mut s:mut "${name}" sir))
+				err why -> e.wrong = some why
+	for id in fns
+		name (d.fn_at s.defs id).name clone
+		sir shared (export.make_export s:mut id)
+		to door e:mut s:mut name sir
+		entries add (m.Entry name to)
+	ret entries
+
+// A page asks for sound itself: std/os/audio_page.synd. Whether there is any is known when the rest is written.
+fn:pub sound e(m.Module):mut s(p.Program):mut -> list<m.Entry>
+	for one in m.taken e
+		if one.module == "syndrom_page" and (one.names has "sound_listen")
+			match (p.sir_of s:mut (d.std_fn s.defs "std/audio" "_audio_asked")):own
+				ok sir -> ret [m.Entry "$sound" (door e:mut s:mut "$sound" sir)]
+				err why -> e.wrong = some why
+	ret []
+
+fn write_main e(m.Module):mut s(p.Program):mut sir(shared<mid.SirFn>) -> int
+	inner m.instance e:mut s:mut sir []
+	to m.add_ref e:mut "$main" [] [c.Kind.I32]
+	code c.new_code 0
+	c.call code:mut inner
+	got c.local code:mut c.Kind.I64
+	givesCode !(m.ref_at e inner).results.is_empty
+	if givesCode
+		c.put code:mut got
+	if s.defs.canQuit
+		c.get_global code:mut m.STATUS
+		c.with_small code:mut 0 c.I32_GE_S
+		c.open code:mut c.IF
+		c.get_global code:mut m.STATUS
+		c.call code:mut (m.leaving e:mut)
+		c.op code:mut c.UNREACHABLE
+		c.close code:mut
+	if givesCode
+		c.get code:mut got
+		c.with_whole code:mut 255 c.I64_GT_U
+		c.open code:mut c.IF
+		c.small code:mut (m.reason_of e:mut "exit code out of range 0..255")
+		c.small code:mut (m.place_of e:mut sir.span)
+		c.call code:mut (m.host e:mut "halt" [c.Kind.I32, c.Kind.I32] [])
+		c.op code:mut c.UNREACHABLE
+		c.close code:mut
+	c.get code:mut got
+	c.op code:mut c.I32_WRAP
+	ret add e:mut to code
+
+fn shield s(p.Program) code(c.Code):mut by(int)
+	if s.defs.canQuit
+		c.get_global code:mut m.SHIELDS
+		c.with_small code:mut by c.I32_ADD
+		c.put_global code:mut m.SHIELDS
+
+// JavaScript goes on after the call, so `exit` ends the program right where it is. `last` is called when all is done.
+fn:pub door e(m.Module):mut s(p.Program):mut name(str) sir(shared<mid.SirFn>) last(int) -1 -> int
+	inner m.instance e:mut s:mut sir []
+	params(list<c.Kind>) []
+	numbers(list<t.Type>) []
+	for at in 1..sir.paramCount
+		type (table.at sir.locals at).type clone
+		match (m.kind_of e:mut s type)
+			some kind
+				params add (crossing type kind)
+				numbers add type
+			none -> pass
+	gives (table.at sir.locals 0).type clone
+	code c.new_code params.len
+	shield s code:mut 1
+	for at, type:ref in numbers
+		c.get code:mut at
+		enter code:mut type
+	c.call code:mut inner
+	results(list<c.Kind>) []
+	match (m.ref_at e inner).results get_clone 0
+		some kind
+			leave code:mut gives
+			results add (crossing gives kind)
+		none -> pass
+	shield s code:mut -1
+	if last >= 0
+		c.call code:mut last
+	ret add e:mut (m.add_ref e:mut name params results) code
+
+// The texts of the traps, known only when all else is written.
+fn:pub close e(m.Module):mut s(p.Program)
+	halt e.own get "halt"
+	trap e.own get "trap"
+	if halt.is_none and trap.is_none
+		ret
+	head img.str_of e.image:mut "trap: "
+	end img.str_of e.image:mut "\n"
+	why 0
+	if halt.is_some
+		why = list_texts e:mut (e.reasons clone)
+	places(list<str>) [""]
+	for one in e.places
+		places add " at {place.place_text s.defs s.files one}"
+	where list_texts e:mut places
+	if :to halt
+		code c.new_code 2
+		at c.local code:mut c.Kind.I32
+		c.small code:mut head
+		say e:mut code:mut at
+		row code:mut why 0
+		say e:mut code:mut at
+		end_with e:mut to code at where 1 end
+	if :to trap
+		code c.new_code 3
+		at c.local code:mut c.Kind.I32
+		c.small code:mut head
+		say e:mut code:mut at
+		c.small code:mut 2
+		c.get code:mut 0
+		c.get code:mut 1
+		c.call code:mut (m.writing e:mut)
+		c.op code:mut c.DROP
+		end_with e:mut to code at where 2 end
+
+// The place, and the end of the program.
+fn end_with e(m.Module):mut to(int) code(c.Code):own at(int) where(int) place(int) end(int)
+	row code:mut where place
+	say e:mut code:mut at
+	c.small code:mut end
+	say e:mut code:mut at
+	c.small code:mut TRAP_CODE
+	c.call code:mut (m.leaving e:mut)
+	c.op code:mut c.UNREACHABLE
+	drop (add e:mut to code)
+
+// Where each text is, by its number.
+fn list_texts e(m.Module):mut texts(list<str>) -> int
+	ats(list<int>) []
+	for text:ref in texts
+		ats add (img.str_of e.image:mut text)
+	from img.room e.image:mut (texts.len * 8) 8
+	for number, at in ats
+		img.word e.image:mut (from + number * 8) at
+	ret from
+
+// The address of the text whose number is in a parameter.
+fn row code(c.Code):mut from(int) number(int)
+	c.get code:mut number
+	c.with_small code:mut 8 c.I32_MUL
+	c.memory code:mut c.I32_LOAD from
+
+// Writes the text whose address is on the stack.
+fn say e(m.Module):mut code(c.Code):mut at(int)
+	c.put code:mut at
+	c.small code:mut 2
+	c.get code:mut at
+	c.memory code:mut c.I32_LOAD 0
+	c.get code:mut at
+	c.memory code:mut c.I32_LOAD 8
+	c.call code:mut (m.writing e:mut)
+	c.op code:mut c.DROP

@@ -35,7 +35,7 @@ impl Parse for Point
 		parts text split ","
 		if (parts len) != 2
 			fail Error.Convert "two coordinates separated by a comma are needed"
-		ret Point (int.parse:pass (parts.0 or "")) (int.parse:pass (parts.1 or ""))
+		ret Point (int.parse:pass (parts get 0 or "")) (int.parse:pass (parts get 1 or ""))
 
 main
 	cli "tool" version "2.1" about "Files"
@@ -67,6 +67,15 @@ main
 				if verbose
 					ret 7
 	print "after"
+`,
+  card: `!script
+
+cli "card" version "1.0"
+	arg name(str)<1..5> "Whose card"
+	flag tag(list<str>)<min:2> [] "Tags"
+
+	run
+		print name tag
 `,
 };
 
@@ -100,6 +109,7 @@ describe("values", () => {
     ["tool", ["add", "Fast", "a", "b"], "fast [a, b] false false [] big 8 false 3\nafter\n"],
     ["tool", ["-v", "--lvl", "9", "add", "Slow", "-t", "1", "a", "-t=2", "--json", "--kind", "small", "--size=255"], "slow [a] true false [1, 2] small 255 true 9\nafter\n"],
     ["tool", ["move", "1,-2"], "1 -2 -1\nafter\n"],
+    ["card", ["Алиса", "--tag", "ab"], "Алиса [ab]\n"],
     ["tool", ["move", "1,2", "5", "-l", "2"], "1 2 5\nafter\n"],
   ])("%s %j", (name, args, stdout) => {
     expect(run(name, args)).toEqual({ exit: 0, stdout, stderr: "" });
@@ -122,6 +132,8 @@ describe("usage errors: stderr, a hint, code 2", () => {
     ["pack", ["a", "--compress", "--compress"], "synd_pack: option --compress is given twice"],
     ["pack", ["a", "--compress=maybe"], "synd_pack: --compress: expected true or false, not `maybe`"],
     ["pack", ["--help=1"], "synd_pack: option --help takes no value"],
+    ["card", ["Anastasia"], "card: <name>: expected a text from 1 to 5 characters long, not `Anastasia`"],
+    ["card", ["Ann", "--tag", "a"], "card: --tag: expected a text at least 2 characters long, not `a`"],
     ["tool", [], "tool: a command is needed: add, move"],
     ["tool", ["ad"], "tool: unknown command `ad`; did you mean add?"],
     ["tool", ["--json", "add"], "tool: unknown option --json"],

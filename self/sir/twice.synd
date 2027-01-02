@@ -10,27 +10,44 @@ use sema/defs as d
 use sema/program as p
 use sema/types as t
 use sir/flow
+use sir/inside
+use sir/quiet
 use sir/resolve
+use sir/rounds
 use sir/sir as mid
 
 struct:pub Twice
 	// For each block the one that it was made of, first of all those of the function itself; empty when there are no such
 	// loops in it.
-	origin(list<int>):pub
+	origin(list<int>)
 	// By blocks, their ends where these lead to others than in the function itself.
-	terms(map<int, mid.Term>):pub
+	terms(map<int, mid.Term>)
+	// By blocks, their statements where these are not those of the function.
+	written(map<int, inside.Written>)
+	// The variables that the copies need besides those of the function.
+	locals(list<mid.SirLocal>)
+
+// The blocks that are run while no item is missing. `isBroken`: whether one may be missing at all.
+struct Smooth
+	blocks(list<int>)
+	isBroken(bool)
 
 // So many statements at most: a longer round gains little from it.
-_MOST:const 64
+_MOST:const 128
 // So many in a function, and calls so deep in it, still make it small.
 _FEW:const 24
 _DEEP:const 2
 
-fn:pub write_twice s(p.Program):mut sir(mid.SirFn) subst(t.Subst) -> Twice
+fn:pub no_copies -> Twice
 	terms(map<int, mid.Term>)
-	made Twice [] terms
+	written(map<int, inside.Written>)
+	ret Twice [] terms written []
+
+// `silent`: the calls whose error nobody looks at; `known` tells them for other functions.
+fn:pub write_twice s(p.Program):mut known(quiet.Known):mut sir(mid.SirFn) subst(t.Subst) silent(quiet.Quiet) -> Twice
+	made no_copies
 	answers answers_in s.defs sir
-	if answers.is_empty
+	if answers.is_empty and !(has_places s.defs sir)
 		ret made
 	// By blocks, where they lead when an item is missing; -1 for all the others.
 	ways(list<int>) []
@@ -38,31 +55,52 @@ fn:pub write_twice s(p.Program):mut sir(mid.SirFn) subst(t.Subst) -> Twice
 		ways add (missing block answers)
 	size sir.blocks.len
 	loops flow.innermost_loops sir
-	// By loops, the first block of the smooth copy.
+	// By loops, the first block that is run instead of the head.
 	fronts(list<int>) []
 	for one:ref in loops
-		smooth smooth_part s:mut sir one ways subst
-		if smooth.is_empty
+		smooth smooth_part s:mut known:mut sir one ways subst silent
+		if smooth.blocks.is_empty
 			fronts add -1
 			next
-		if made.origin.is_empty
-			for at in 0..(size - 1)
-				made.origin add at
-		rest rest_of sir one smooth ways
-		inRest numbers_of size rest made.origin.len
-		inSmooth numbers_of size smooth (made.origin.len + rest.len)
-		for at in rest
-			copy_block made:mut sir at inRest
-		for at in smooth
-			way table.at ways at
-			if way < 0
-				copy_block made:mut sir at inSmooth
-				next
-			usual table.at inSmooth way
-			table.put inSmooth:mut way (table.at inRest way)
-			copy_block made:mut sir at inSmooth
-			table.put inSmooth:mut way usual
-		fronts add (table.at inSmooth one.head)
+		front one.head
+		rest rest_of sir one smooth.blocks ways
+		inRest numbers_of size rest (count_of made sir)
+		if smooth.isBroken
+			for at in rest
+				copy_block made:mut sir at inRest
+			front = copy_smooth made:mut sir smooth.blocks ways inRest one.head
+		found inside.find_inside s:mut sir subst made.locals:mut one.head smooth.blocks
+		match found
+			some copy
+				asked count_of made sir
+				inCopy numbers_of size smooth.blocks (asked + copy.asks.len)
+				for at, asking:ref in copy.asks
+					to(mid.TermKind) mid.TermKind.Goto (table.at inCopy one.head)
+					match asking.cond
+						some cond -> to = mid.TermKind.If (cond clone) (asked + at + 1) front
+						none -> pass
+					number add_block made:mut sir one.head
+					made.terms set number (mid.Term (table.at sir.blocks one.head).term.span to)
+					from(list<int>) []
+					for _ in asking.stmts
+						from add -1
+					made.written set number (inside.Written (asking.stmts clone) from)
+				_ copy_smooth made:mut sir smooth.blocks ways inRest one.head
+				for at in smooth.blocks
+					number table.at inCopy at
+					match copy.blocks get at
+						some written -> made.written set number (written clone)
+						none -> pass
+					match copy.ways get at
+						some way
+							to mid.TermKind.Goto (table.at inCopy way)
+							made.terms set number (mid.Term (table.at sir.blocks at).term.span to)
+						none -> pass
+				front = asked
+			none -> pass
+		if front == one.head
+			front = -1
+		fronts add front
 	// Whoever comes into such a loop from outside begins with the smooth copy.
 	for at, one:ref in loops
 		front table.at fronts at
@@ -77,8 +115,36 @@ fn:pub write_twice s(p.Program):mut sir(mid.SirFn) subst(t.Subst) -> Twice
 				next
 			changed term clone
 			mid.renumber changed:mut numbers
-			made.terms set number changed:own
+			made.terms set number changed
 	ret made
+
+// How many blocks there are by now.
+fn count_of made(Twice) sir(mid.SirFn) -> int
+	if made.origin.is_empty
+		ret sir.blocks.len
+	ret made.origin.len
+
+// One more block made of this one; what comes back is its number.
+fn add_block made(Twice):mut sir(mid.SirFn) from(int) -> int
+	if made.origin.is_empty
+		for at in 0..(sir.blocks.len - 1)
+			made.origin add at
+	made.origin add from
+	ret made.origin.len - 1
+
+// Copies the smooth part; a missing item leads out of it into the rest. What comes back is where its head is.
+fn copy_smooth made(Twice):mut sir(mid.SirFn) smooth(list<int>) ways(list<int>) inRest(list<int>) head(int) -> int
+	inSmooth numbers_of sir.blocks.len smooth (count_of made sir)
+	for at in smooth
+		way table.at ways at
+		if way < 0
+			copy_block made:mut sir at inSmooth
+			next
+		usual table.at inSmooth way
+		table.put inSmooth:mut way (table.at inRest way)
+		copy_block made:mut sir at inSmooth
+		table.put inSmooth:mut way usual
+	ret table.at inSmooth head
 
 // Every block keeps its number, only those of the part follow one another from `first` on.
 fn numbers_of size(int) part(list<int>) first(int) -> list<int>
@@ -92,11 +158,11 @@ fn numbers_of size(int) part(list<int>) first(int) -> list<int>
 fn copy_block made(Twice):mut sir(mid.SirFn) at(int) numbers(list<int>)
 	term (table.at sir.blocks at).term clone
 	mid.renumber term:mut numbers
-	made.terms set made.origin.len term:own
-	made.origin add at
+	made.terms set (add_block made:mut sir at) term
 
-// The blocks that are run while no item is missing; none when it is not worth it to have them twice.
-fn smooth_part s(p.Program):mut sir(mid.SirFn) one(flow.Loop) ways(list<int>) subst(t.Subst) -> list<int>
+// No blocks when it is not worth it to have them twice.
+fn smooth_part s(p.Program):mut known(quiet.Known):mut sir(mid.SirFn) one(flow.Loop) ways(list<int>) subst(t.Subst) silent(quiet.Quiet) -> Smooth
+	nothing Smooth [] false
 	smooth flow.bits sir.blocks.len
 	queue [one.head]
 	isRound false
@@ -108,14 +174,16 @@ fn smooth_part s(p.Program):mut sir(mid.SirFn) one(flow.Loop) ways(list<int>) su
 			next
 		flow.put smooth:mut at
 		block table.at sir.blocks at
-		for stmt:ref in block.stmts
+		for index, stmt:ref in block.stmts
 			match stmt.kind
 				mid.StmtKind.Dead _ -> next
 				mid.StmtKind.Forget _ -> next
-				mid.StmtKind.Invoke _ _ _ _ -> ret []
+				mid.StmtKind.Invoke _ _ _ _ -> ret nothing
 				mid.StmtKind.Call _ callee typeArgs _ _ _
-					if !(is_asking s.defs stmt) and !(is_small s:mut callee typeArgs subst 0)
-						ret []
+					if !(is_asking s.defs stmt)
+						isQuiet silent.calls has (quiet.spot_of at index)
+						if !(is_small s:mut known:mut callee typeArgs subst isQuiet 0)
+							ret nothing
 				_ -> pass
 			count += 1
 		for to in (mid.next_of block.term)
@@ -127,9 +195,9 @@ fn smooth_part s(p.Program):mut sir(mid.SirFn) one(flow.Loop) ways(list<int>) su
 				isRound = true
 			else
 				queue add to
-	if !isRound or !isBroken or count > _MOST
-		ret []
-	ret all_in smooth sir.blocks.len
+	if !isRound or count > _MOST
+		ret nothing
+	ret Smooth (all_in smooth sir.blocks.len) isBroken
 
 // What is run after a missing item until the round is over.
 fn rest_of sir(mid.SirFn) one(flow.Loop) smooth(list<int>) ways(list<int>) -> list<int>
@@ -224,6 +292,14 @@ fn answers_in defs(d.Defs) sir(mid.SirFn) -> map<int, bool>
 				_ -> pass
 	ret answers
 
+// Whether something is put at once into the place of an item.
+fn has_places defs(d.Defs) sir(mid.SirFn) -> bool
+	for block:ref in sir.blocks
+		for stmt:ref in block.stmts
+			if (rounds.is_place defs stmt) or (rounds.is_wide defs stmt)
+				ret true
+	ret false
+
 fn is_asking defs(d.Defs) stmt(mid.SirStmt) -> bool
 	match stmt.kind
 		mid.StmtKind.Call _ callee _ _ _ _
@@ -248,7 +324,7 @@ fn is_asking defs(d.Defs) stmt(mid.SirStmt) -> bool
 
 // Whether the call becomes a few instructions in the place where it stands. With others in it a loop stays as it is: LLVM
 // copies in what is called in one place rather than what is called in three.
-fn is_small s(p.Program):mut callee(int) typeArgs(list<t.Type>) subst(t.Subst) depth(int) -> bool
+fn is_small s(p.Program):mut known(quiet.Known):mut callee(int) typeArgs(list<t.Type>) subst(t.Subst) isQuiet(bool) depth(int) -> bool
 	args(list<t.Type>) []
 	for type:ref in typeArgs
 		args add (t.substitute type subst)
@@ -257,34 +333,38 @@ fn is_small s(p.Program):mut callee(int) typeArgs(list<t.Type>) subst(t.Subst) d
 		resolve.Resolved.Fn id own
 			it d.fn_of s.defs id
 			// What is cold is never copied in.
-			if (d.has_marker it "inline") or (d.has_marker it "cold")
+			if (it.isStd and (d.has_marker it "inline")) or (d.has_marker it "cold")
 				ret true
 			if (d.has_marker it "hot") or depth > _DEEP
 				ret false
 			match (p.sir_of s:mut id):own
-				ok sir -> ret is_small_inside s:mut sir own depth
+				ok sir -> ret is_small_inside s:mut known:mut sir own isQuiet depth
 				err _ -> ret false
 		_ -> ret false
 
-fn is_small_inside s(p.Program):mut sir(mid.SirFn) typeArgs(list<t.Type>) depth(int) -> bool
+fn is_small_inside s(p.Program):mut known(quiet.Known):mut sir(mid.SirFn) typeArgs(list<t.Type>) isQuiet(bool) depth(int) -> bool
 	count 0
 	for block:ref in sir.blocks
 		for stmt:ref in block.stmts
 			match stmt.kind
 				mid.StmtKind.Dead _ -> next
 				mid.StmtKind.Forget _ -> next
-				mid.StmtKind.Assign _ _ -> pass
-				mid.StmtKind.Call _ _ _ _ _ _ -> pass
-				_ -> ret false
-			count += 1
+				mid.StmtKind.Unwinding _ -> next
+				_ -> count += 1
 	if count > _FEW or !(flow.innermost_loops sir).is_empty
 		ret false
+	silent quiet.quiet_in known:mut s.defs sir isQuiet
 	subst t.subst_of sir.typeParams typeArgs
-	for block:ref in sir.blocks
-		for stmt:ref in block.stmts
+	for at, block:ref in sir.blocks
+		for index, stmt:ref in block.stmts
 			match stmt.kind
 				mid.StmtKind.Call _ callee args _ _ _
-					if !(is_small s:mut callee args subst (depth + 1))
+					if !(is_small s:mut known:mut callee args subst (silent.calls has (quiet.spot_of at index)) (depth + 1))
 						ret false
+				// An error that nobody looks at is empty: there is nothing to release.
+				mid.StmtKind.Drop place _
+					if !(silent.sources has place.local)
+						ret false
+				mid.StmtKind.Invoke _ _ _ _ -> ret false
 				_ -> pass
 	ret true

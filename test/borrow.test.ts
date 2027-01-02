@@ -128,7 +128,7 @@ test("the message names both lines", () => {
 
 describe("ownership through references in the library and in parameters", () => {
   test("a reference out of a map holds the map", () => {
-    const lines = ["ages:map", '\t"Ann" -> "30"', 'anya ages."Ann"'];
+    const lines = ["ages:map", '\t"Ann" -> "30"', 'anya ages get "Ann"'];
     expect(script(...lines, 'ages set "Max" "5"', 'print (anya or "-")')).toEqual(["E3002:5"]);
     expect(script(...lines, 'print (anya or "-")', 'ages set "Max" "5"')).toEqual([]);
   });

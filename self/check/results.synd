@@ -13,22 +13,22 @@ use check/paths
 use check/values
 
 fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
-	ret diag.wrong code span message:own
+	ret diag.wrong code span message
 
 // A value taken apart: what is inside stands in hidden variables, ready to be used by the two arms.
 struct:pub Opened
-	subject(hir.Hir):pub
-	value(int):pub
-	error(option<int>):pub
+	subject(hir.Hir)
+	value(int)
+	error(option<int>)
 
 fn:pub open s(p.Program):mut subject(hir.Hir):own span(diag.Span) -> Opened
 	parts t.args_of subject.type
 	value cx.hidden s:mut "value" (parts get_clone 0 or t.Type.Unit) span
 	error(option<int>) none
 	match (parts get_clone 1)
-		some type -> error = some (cx.hidden s:mut "error" type:own span)
+		some type -> error = some (cx.hidden s:mut "error" type span)
 		none -> pass
-	ret Opened subject:own value error
+	ret Opened subject value error
 
 fn:pub value_in s(p.Program):mut it(Opened) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	if (t.is_unit (cx.local_at s it.value).type)
@@ -40,7 +40,7 @@ fn:pub error_in s(p.Program):mut it(Opened) span(diag.Span) -> result<option<hir
 	match it.error
 		some id
 			error cx.take:pass s:mut (cx.read_local s:mut id span)
-			ret ok (some error:own)
+			ret ok (some error)
 		none -> ret ok none
 
 fn bind s(p.Program):mut id(int) span(diag.Span) -> hir.Pattern
@@ -48,7 +48,7 @@ fn bind s(p.Program):mut id(int) span(diag.Span) -> hir.Pattern
 	mode hir.BindMode.Own
 	if (cx.is_copy s:mut type)
 		mode = hir.BindMode.Copy
-	ret hir.Pattern type:own span (hir.PatternKind.Bind id mode)
+	ret hir.Pattern type span (hir.PatternKind.Bind id mode)
 
 fn:pub close s(p.Program):mut it(Opened):own good(hir.Hir):own bad(hir.Hir):own type(t.Type):own span(diag.Span) -> hir.Hir
 	whole it.subject.type clone
@@ -57,15 +57,15 @@ fn:pub close s(p.Program):mut it(Opened):own good(hir.Hir):own bad(hir.Hir):own 
 	match it.error
 		some id -> inside add (bind s:mut id span)
 		none -> pass
-	failed hir.Pattern whole:own span (hir.PatternKind.Variant 1 inside:own)
-	arms [(hir.Arm fine:own none (shared good:own) span)]
-	arms add (hir.Arm failed:own none (shared bad:own) span)
-	ret hir.make (hir.HirKind.Match (shared (hir.copy it.subject)) true arms:own) type:own span
+	failed hir.Pattern whole span (hir.PatternKind.Variant 1 inside)
+	arms [(hir.Arm fine none (shared good) span)]
+	arms add (hir.Arm failed none (shared bad) span)
+	ret hir.make (hir.HirKind.Match (shared (hir.copy it.subject)) true arms) type span
 
 fn:pub result_of s(p.Program) type(t.Type) -> t.Type
 	parts [(type clone)]
 	parts add (cx.lang_type s "error" [])
-	ret cx.lang_type s "result" parts:own
+	ret cx.lang_type s "result" parts
 
 fn:pub is_wrapped type(t.Type) -> bool
 	ret (t.is_option type) or (t.is_result type)
@@ -101,6 +101,35 @@ fn silent_call s(p.Program):mut it(ast.Expr) -> result<str, diag.Wrong>
 	ret ok ""
 
 // `isIgnored`: `call or unit` on a line of its own, where neither the value nor the error is needed.
+// `x.to_int:safe or 0` gives zero for 3.7, and nothing says so.
+fn warn_fraction s(p.Program):mut subject(hir.Hir)
+	if (cx.module_of s).isStd
+		ret
+	match subject.kind
+		hir.HirKind.Call callee _ args
+			if args.is_empty or !(is_std_fn s callee ["to_int"])
+				ret
+			from cx.strip (hir.copy (table.at args 0))
+			if !(t.is_float (t.deref_type from.type))
+				ret
+			if (is_rounded s from)
+				ret
+			p.warn s:mut false "W2101" subject.span "`to_int:safe` takes a whole number only, and 3.7 gives the fallback value: `round_int`, `floor_int` and `ceil_int` make a whole number of any"
+		_ -> pass
+
+// `x.floor` and `x.floor * 2.0`: whoever wrote it has thought of the fraction.
+fn is_rounded s(p.Program) it(hir.Hir) -> bool
+	value cx.strip (hir.copy it)
+	match value.kind
+		hir.HirKind.Temp inside -> ret is_rounded s inside
+		hir.HirKind.Math op left right _ -> ret op != ast.BinaryOp.Div and ((is_rounded s left) or (is_rounded s right))
+		hir.HirKind.Call maker _ _ -> ret is_std_fn s maker ["floor", "ceil", "round", "trunc"]
+		_ -> ret false
+
+fn is_std_fn s(p.Program) id(int) names(list<str>) -> bool
+	one d.fn_at s.defs id
+	ret one.isStd and (names has one.name)
+
 fn:pub or_else s(p.Program):mut leftExpr(ast.Expr) rightExpr(ast.Expr) want(option<t.Type>) isIgnored(bool) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	silent silent_call:pass s:mut leftExpr
 	if silent != ""
@@ -108,29 +137,36 @@ fn:pub or_else s(p.Program):mut leftExpr(ast.Expr) rightExpr(ast.Expr) want(opti
 	hint(option<t.Type>) none
 	match want
 		some wanted
-			if !(t.is_bool (t.deref_type wanted)) and !(calls.is_flexible s leftExpr)
+			if !(t.is_bool (t.deref_type wanted)) and !(values.is_element leftExpr) and !(calls.is_flexible s leftExpr)
 				hint = wrap_wish s leftExpr wanted
 		none -> pass
-	left cx.strip (values.as_result s (before_or:pass s:mut leftExpr hint))
+	left cx.strip (before_or:pass s:mut leftExpr hint)
 	type left.type clone
 	if (t.is_error type)
 		ret err (diag.quiet span)
 	if !(is_wrapped type)
 		if !(t.is_bool type)
-			ret err (wrong "E2101" left.span "the left side of `or` is a bool, option or result, but this is `{cx.show s type}`")
+			advice "{values.ask_advice s:mut leftExpr}{values.sure_advice s left}"
+			ret err (wrong "E2101" left.span "the left side of `or` is a bool, option or result, but this is `{cx.show s type}`{advice}")
 		match rightExpr.kind
+			// `used.(i) or true` would be true whatever is in the list.
+			ast.ExprKind.Bool value
+				missed values.ask_advice s:mut leftExpr
+				if missed != ""
+					ret err (wrong "E2101" left.span "`or {value}` stands for an element that is not there, but this is a `bool`{missed}")
 			ast.ExprKind.Leave word _ -> ret err (wrong "E2101" rightExpr.span "`or {word}` goes after a value that may be absent, but this is a `bool`: write a line with `if` and `{word}` under it")
 			_ -> pass
 		right values.condition:pass s:mut rightExpr "an operand of `or`"
-		first cx.take:pass s:mut left:own
-		ret ok (hir.make (hir.HirKind.Either (shared first:own) (shared right:own)) t.Type.Bool span)
-	subject cx.take:pass s:mut left:own
+		first cx.take:pass s:mut left
+		ret ok (hir.make (hir.HirKind.Either (shared first) (shared right)) t.Type.Bool span)
+	subject cx.take:pass s:mut left
 	inner t.arg_at type 0
+	warn_fraction s:mut subject
 	if isIgnored
-		opened open s:mut subject:own span
+		opened open s:mut subject span
 		value value_in:pass s:mut opened span
 		_ error_in:pass s:mut opened span
-		ret ok (close s:mut opened:own (cx.block_of [value:own] none span) (cx.unit_at rightExpr.span) t.Type.Unit span)
+		ret ok (close s:mut opened (cx.block_of [value] none span) (cx.unit_at rightExpr.span) t.Type.Unit span)
 	// `items."x" or "none"`: the wanted value decides whether a copied element is meant.
 	other p.expr:pass s:mut rightExpr (some (t.deref_type inner))
 	if (t.is_unit inner) and !(t.is_unit other.type) and !(t.is_never other.type) and !(t.is_error other.type)
@@ -145,12 +181,12 @@ fn:pub or_else s(p.Program):mut leftExpr(ast.Expr) rightExpr(ast.Expr) want(opti
 				wanted = t.deref_type inner
 		_ -> pass
 	if !(t.is_never other.type)
-		other = cx.fit:pass s:mut other:own wanted "the fallback value"
-	opened open s:mut subject:own span
+		other = cx.fit:pass s:mut other wanted "the fallback value"
+	opened open s:mut subject span
 	value value_in:pass s:mut opened span
 	_ error_in:pass s:mut opened span
-	good cx.fit:pass s:mut value:own wanted "the value"
-	ret ok (close s:mut opened:own good:own other:own wanted:own span)
+	good cx.fit:pass s:mut value wanted "the value"
+	ret ok (close s:mut opened good other wanted span)
 
 fn is_plugin_call s(p.Program) it(hir.Hir) -> bool
 	match it.kind
@@ -188,12 +224,12 @@ fn:pub missing_error s(p.Program) span(diag.Span) -> hir.Hir
 
 // `:pass`: gives the value inside or returns the error from the function.
 fn:pub unwrap_pass s(p.Program):mut it(hir.Hir):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
-	place cx.strip (values.as_result s it:own)
+	place cx.strip it
 	type place.type clone
 	if (t.is_error type)
 		ret err (diag.quiet span)
 	if !(is_wrapped type)
-		ret err (wrong "E1101" span "`:pass` works with result and option, but this is `{cx.show s type}`")
+		ret err (wrong "E1101" span "`:pass` works with result and option, but this is `{cx.show s type}`{values.sure_advice s place}")
 	if s.cx.deferDepth > 0
 		ret err (wrong "E1101" span "`:pass` is not allowed in `defer`: handle the error right there with `or` or `on_fail`")
 	kind(option<t.Type>) none
@@ -213,33 +249,33 @@ fn:pub unwrap_pass s(p.Program):mut it(hir.Hir):own span(diag.Span) -> result<hi
 			none -> pass
 	elif !(t.is_result outer)
 		ret err (wrong "E1101" span "`:pass` returns the error to the caller, but `{s.cx.owner.name}` is not declared as `fn:safe`: handle it with `or`, `on_fail` or `match`")
-	subject cx.take:pass s:mut place:own
-	opened open s:mut subject:own span
+	subject cx.take:pass s:mut place
+	opened open s:mut subject span
 	value value_in:pass s:mut opened span
 	cause (error_in:pass s:mut opened span) or (missing_error s span)
 	result_ t.arg_at type 0
 	if isTest
-		ret ok (close s:mut opened:own value:own (values.call_hook s "_fail_test" [] [cause:own] span) result_:own span)
+		ret ok (close s:mut opened value (values.call_hook s "_fail_test" [] [cause] span) result_ span)
 	if isMain
-		ret ok (close s:mut opened:own value:own (end_main s cause:own span) result_:own span)
+		ret ok (close s:mut opened value (end_main s cause span) result_ span)
 	match kind
 		some error
 			wanted t.arg_at outer 1
 			if error != wanted
 				ret err (wrong "E2101" span "`:pass` returns an error of type `{cx.show s error}`, but the function returns `{cx.show s wanted}`")
 		none -> pass
-	left leave_with s:mut cause:own span
-	ret ok (close s:mut opened:own value:own left:own result_:own span)
+	left leave_with s:mut cause span
+	ret ok (close s:mut opened value left result_ span)
 
 // An error that leaves `main` is said in stderr, and the program ends with 1.
 fn:pub end_main s(p.Program) error(hir.Hir):own span(diag.Span) -> hir.Hir
 	end hir.make (hir.HirKind.Ret (shared (cx.int_at 1 span))) t.Type.Never span
-	ret cx.block_of [(values.call_hook s "_say_error" [] [error:own] span)] (some end:own) span
+	ret cx.block_of [(values.call_hook s "_say_error" [] [error] span)] (some end) span
 
 // Ends the function with an error, by way of the blocks that put values back.
 fn:pub leave_with s(p.Program):mut error(hir.Hir):own span(diag.Span) -> hir.Hir
 	if s.cx.undos.len > 0
 		label table.at s.cx.undos (s.cx.undos.len - 1)
-		ret cx.leave s:mut label (some error:own) span
-	whole hir.make (hir.HirKind.Make 1 [error:own]) (s.cx.owner.gives clone) span
-	ret hir.make (hir.HirKind.Ret (shared whole:own)) t.Type.Never span
+		ret cx.leave s:mut label (some error) span
+	whole hir.make (hir.HirKind.Make 1 [error]) (s.cx.owner.gives clone) span
+	ret hir.make (hir.HirKind.Ret (shared whole)) t.Type.Never span

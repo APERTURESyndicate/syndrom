@@ -11,6 +11,7 @@ use table
 use check/calls
 use check/cx
 use check/lambdas
+use check/limits
 use check/literals
 use check/match as patterns
 use check/names
@@ -18,11 +19,12 @@ use check/operators
 use check/paths
 use check/plugins
 use check/results
+use check/slots
 use check/tasks
 use check/values
 
 fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
-	ret diag.wrong code span message:own
+	ret diag.wrong code span message
 
 fn:pub check s(p.Program):mut it(ast.Expr) want(option<t.Type>) -> result<hir.Hir, diag.Wrong>
 	span it.span
@@ -43,53 +45,34 @@ fn:pub check s(p.Program):mut it(ast.Expr) want(option<t.Type>) -> result<hir.Hi
 		ast.ExprKind.Name name -> ret names.name_alone s:mut name want span
 		ast.ExprKind.Field base name -> ret names.field_alone s:mut it base name want
 		ast.ExprKind.Index base at
-			place cx.strip (check:pass s:mut base none)
-			if (t.is_tuple place.type)
-				ret values.tuple_item s place:own at span
-			match (values.own_element:pass s:mut it place (shared (ast.Expr span (ast.ExprKind.Int (wide.of at)) false)))
-				some own -> ret ok own:own
-				none -> pass
-			key cx.int_at at span
-			if s.cx.written.is_some
-				match (values.slot_at:pass s:mut it place key)
-					some slot -> ret ok slot:own
-					none -> pass
-			ret values.element_at s:mut place:own key:own span
-		ast.ExprKind.At base key
-			place cx.strip (check:pass s:mut base none)
-			match (values.own_element:pass s:mut it place key)
-				some own -> ret ok own:own
-				none -> pass
-			wish t.int_type
-			if (t.is_adt place.type t.Lang.Map)
-				wish = t.arg_at place.type 0
-			at check:pass s:mut key (some wish:own)
-			if (t.is_tuple place.type)
-				ret err (wrong "E2101" span "a tuple element is picked by number: pair.0")
-			if s.cx.written.is_some
-				match (values.slot_at:pass s:mut it place at)
-					some slot -> ret ok slot:own
-					none -> pass
-			ret values.element_at s:mut place:own at:own span
-		ast.ExprKind.Slice base from to
+			found slots.item_at:pass s:mut it base (shared (ast.Expr span (ast.ExprKind.Int (wide.of at)) false))
+			ret values.not_asked s:mut found it want
+		ast.ExprKind.At base key -> ret values.not_asked s:mut (slots.item_at:pass s:mut it base key) it want
+		ast.ExprKind.Slice base from to isOpen
 			place cx.strip (check:pass s:mut base none)
 			low cx.settle:pass s:mut (check:pass s:mut from (some t.int_type))
 			high cx.settle:pass s:mut (check:pass s:mut to (some t.int_type))
-			ret cut s:mut place:own low:own high:own span
+			part(result<hir.Hir, diag.Wrong>) cut s:mut place low high isOpen span
+			found part:pass
+			if (t.is_option (t.deref_type found.type))
+				ret slots.present s:mut found "no such part of {values.path_text base}" span
+			ret ok found
 		ast.ExprKind.Generic _ _ -> ret names.marked s:mut it want
 		ast.ExprKind.Marked _ _ -> ret names.marked s:mut it want
 		ast.ExprKind.Seq head args
 			if head.isGrouped and ((is_value head) or (asks_nothing:pass s:mut head))
 				value check:pass s:mut head none
 				if !(t.is_fn (t.deref_type value.type))
-					ret names.receiver_call s:mut value:own "" args want span
+					ret names.receiver_call s:mut value "" args want span
 			ret names.call_target s:mut (names.target_of head) args want span
 		ast.ExprKind.Unary op arg -> ret operators.unary s:mut op arg want span
 		ast.ExprKind.Binary op left right -> ret operators.binary s:mut op left right want span
-		ast.ExprKind.Range from to
+		ast.ExprKind.Range from to isOpen
 			low calls.value_for:pass s:mut from t.int_type "a range end" none
 			high calls.value_for:pass s:mut to t.int_type "a range end" none
-			ret ok (hir.make (hir.HirKind.Make 0 [low:own, high:own]) (cx.lang_type s "range" []) span)
+			if isOpen
+				high = limits.before_of high
+			ret ok (hir.make (hir.HirKind.Make 0 [low, high]) (cx.lang_type s "range" []) span)
 		ast.ExprKind.List items isPairs -> ret values.list_of s:mut items isPairs (values.bare_wish want) span
 		ast.ExprKind.Tuple items -> ret values.tuple_of s:mut items (values.bare_wish want) span
 		ast.ExprKind.Lambda lambda -> ret lambdas.lambda s:mut lambda want span
@@ -127,7 +110,20 @@ fn asks_nothing s(p.Program):mut head(ast.Expr) -> result<bool, diag.Wrong>
 	ret ok false
 
 // `xs.(a..b)` is `xs span a b`.
-fn cut s(p.Program):mut place(hir.Hir):own from(hir.Hir):own to(hir.Hir):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
-	site calls.plain_site "span" [(calls.given from:own), (calls.given to:own)] span
-	site.receiver = some (calls.Receiver place:own "")
-	ret plugins.call_method s:mut site:own span
+// `xs.(2..5)` and `xs.(2..<5)`: the second one has a part of no items as well.
+fn cut s(p.Program):mut place(hir.Hir):own from(hir.Hir):own to(hir.Hir):own isOpen(bool) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	if !isOpen
+		ret part_of s:mut place "span" from to span
+	start cx.hidden s:mut "from" (from.type clone) span
+	kept cx.let_of start from span
+	end cx.fit:pass s:mut to t.int_type "a range end"
+	first cx.fit:pass s:mut (cx.take:pass s:mut (cx.read_local s:mut start span)) t.int_type "a range end"
+	count hir.make (hir.HirKind.Math ast.BinaryOp.Sub (shared end) (shared first) false) t.int_type span
+	begin cx.take:pass s:mut (cx.read_local s:mut start span)
+	part part_of:pass s:mut place "slice" begin count span
+	ret ok (cx.block_of [kept] (some part) span)
+
+fn part_of s(p.Program):mut place(hir.Hir):own name(str) first(hir.Hir):own second(hir.Hir):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	site calls.plain_site name [(calls.given first), (calls.given second)] span
+	site.receiver = some (calls.Receiver place "")
+	ret plugins.call_method s:mut site span

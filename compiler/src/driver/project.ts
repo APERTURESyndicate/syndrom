@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { SynxObject, SynxValue } from "@aperturesyndicate/synx-format";
+import type { Guest } from "../check/needs.ts";
+import { packageRights, parseRights, type PackageRight } from "../packages/allow.ts";
 import { packageFolder } from "../packages/home.ts";
 import { isIntegrity, isPackageName, parseNeed, showNeed, whyNoAlias, type Fixed, type Need } from "../packages/spec.ts";
 import { isHere } from "../packages/store.ts";
@@ -30,8 +32,12 @@ export type Manifest = {
   isHot: boolean;
   system: System;
   deps: Dep[];
+  // What the packages in `deps` may do, by their names there. One that is not here has never been asked about.
+  allow: Map<string, PackageRight[]>;
   // What a program for Windows says about itself.
   stamp: Stamp;
+  // Whether the program has a terminal of its own on Windows, when the file says so.
+  console?: boolean;
   // What goes into the package of a plugin besides its code.
   plugin: { needs: string[]; files: string[] };
 };
@@ -39,8 +45,9 @@ export type Manifest = {
 // A folder with a `project.synx`: what to build and which packages it uses.
 export type Stamp = { icon?: string; title?: string; company?: string; copyright?: string };
 
-export type Project = Omit<Manifest, "deps"> & {
+export type Project = Omit<Manifest, "deps" | "allow"> & {
   packages: Packages;
+  guests: Guest[];
   // Those of them that came from the registry, by name.
   fixed: Fixed[];
 };
@@ -86,7 +93,7 @@ class Reader {
 
   read(text: string): Manifest {
     const data = this.parse(text);
-    this.expectKeys(data, ["project", "deps", "build", "plugin"], "");
+    this.expectKeys(data, ["project", "deps", "allow", "build", "plugin"], "");
     const project = this.record(data.project, "project") ?? this.refuse("there is no `project` section");
     const known = ["name", "version", "language", "entry", "target", "hot_reload", "description", "license", "repository", "keywords"];
     this.expectKeys(project, known, "project.");
@@ -101,7 +108,7 @@ class Reader {
     this.texts(project.keywords, "project.keywords");
     const build = this.record(data.build, "build") ?? {};
     if (build.features !== undefined) this.refuse("build.features: parts of packages cannot be turned on yet, remove this key");
-    this.expectKeys(build, ["optimize", "icon", "title", "company", "copyright"], "build.");
+    this.expectKeys(build, ["optimize", "icon", "title", "company", "copyright", "console"], "build.");
     const stamp: Stamp = {};
     for (const key of ["icon", "title", "company", "copyright"] as const) {
       const said = this.text(build[key], `build.${key}`);
@@ -109,6 +116,10 @@ class Reader {
     }
     const optimize = this.text(build.optimize, "build.optimize") ?? "debug";
     if (optimize !== "debug" && optimize !== "release") this.refuse(`build.optimize is debug or release, not ${optimize}`);
+    const { console } = build;
+    if (console !== undefined && typeof console !== "boolean") this.refuse("build.console is true or false");
+    const system = this.system(this.text(project.target, "project.target") ?? "native");
+    const deps = this.deps(this.record(data.deps, "deps") ?? {});
     return {
       root: this.root,
       title: this.title,
@@ -118,9 +129,11 @@ class Reader {
       entry: this.text(project.entry, "project.entry") ?? "src/main.synd",
       isRelease: optimize === "release",
       isHot,
-      system: this.system(this.text(project.target, "project.target") ?? "native"),
-      deps: this.deps(this.record(data.deps, "deps") ?? {}),
+      system,
+      deps,
+      allow: this.allow(this.record(data.allow, "allow") ?? {}, deps),
       stamp,
+      ...(console !== undefined && { console }),
       plugin: this.plugin(this.record(data.plugin, "plugin") ?? {}),
     };
   }
@@ -158,6 +171,15 @@ class Reader {
       if (why !== undefined) this.refuse(`deps.${alias}: ${why}`);
       return { alias, need };
     });
+  }
+
+  private allow(data: SynxObject, deps: Dep[]): Manifest["allow"] {
+    return new Map(Object.entries(data).map(([alias, value]) => {
+      if (!deps.some((dep) => dep.alias === alias)) this.refuse(`allow.${alias}: there is no ${alias} in deps`);
+      const read = parseRights(this.text(value, `allow.${alias}`) ?? "");
+      if ("odd" in read) this.refuse(`allow.${alias}: ${read.odd === "" ? "write what it may do" : `there is no right ${read.odd}`}; there are: ${packageRights.join(", ")}, or none alone`);
+      return [alias, read.rights];
+    }));
   }
 
   private expectKeys(data: SynxObject, known: string[], prefix: string): void {
@@ -282,8 +304,21 @@ export const folderOf = (root: string, dir: string): string => (isAbsolute(dir) 
 export function linkProject(manifest: Manifest, lock: Lock): Project {
   const linker = new Linker(lock);
   const packages = linker.link(manifest, []);
-  const { deps: _, ...rest } = manifest;
-  return { ...rest, packages, fixed: [...linker.fixed.values()].sort((a, b) => (a.name < b.name ? -1 : 1)) };
+  const { deps: _, allow, ...rest } = manifest;
+  return { ...rest, packages, guests: guestsOf(packages, allow), fixed: [...linker.fixed.values()].sort((a, b) => (a.name < b.name ? -1 : 1)) };
+}
+
+function guestsOf(packages: Packages, allow: Manifest["allow"]): Guest[] {
+  const foldersOfAll = (one: Package, folders: Set<string>): Set<string> => {
+    if (folders.has(one.root)) return folders;
+    folders.add(one.root);
+    for (const inner of one.packages.values()) foldersOfAll(inner, folders);
+    return folders;
+  };
+  return [...packages].map(([alias, one]): Guest => {
+    const allowed = allow.get(alias);
+    return { alias, folders: [...foldersOfAll(one, new Set())], ...(allowed && { allowed }) };
+  });
 }
 
 export type Folder = { path: string; digest: string };
@@ -304,19 +339,26 @@ export function foldersOf(project: Project): Map<string, Folder> {
   return all;
 }
 
-export function digestOf(root: string): string {
-  const hash = createHash("sha256");
+// The files of a package that a program can be built from, by their ways from its folder.
+export function sourcesOf(root: string): string[] {
+  const all: string[] = [];
   const visit = (dir: string): void => {
     for (const entry of readdirSync(join(root, dir), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
       const path = dir ? `${dir}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
         if (!entry.name.startsWith(".") && entry.name !== "out") visit(path);
       } else if (/\.(synd|synx)$/.test(entry.name) && entry.name !== lockName) {
-        hash.update(`${path}\0`).update(readFileSync(join(root, path))).update("\0");
+        all.push(path);
       }
     }
   };
   visit("");
+  return all;
+}
+
+export function digestOf(root: string): string {
+  const hash = createHash("sha256");
+  for (const path of sourcesOf(root)) hash.update(`${path}\0`).update(readFileSync(join(root, path))).update("\0");
   return hash.digest("hex");
 }
 

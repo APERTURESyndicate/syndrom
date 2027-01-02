@@ -1,0 +1,423 @@
+// The two sides of a game and its rules, as the compiler tells of them: what the module says about itself, and the Rust
+// code for the game. compiler/src/driver/game-glue.ts writes the same.
+use std/text as letters
+use diag
+use packages/version as ver
+use table
+use driver/c_glue
+use driver/js
+use sema/defs as d
+use sema/pack
+use sema/program as p
+use sema/sizes
+use sema/types as t
+
+fn hex value(u64) -> str
+	digits "{value:x}"
+	ret "{"0" repeat (16 - digits.bytes)}{digits}"
+
+fn note_of files(diag.Files) span(diag.Span) -> str
+	ret (c_glue.note_above files span) join "\n"
+
+// The types of the program that a value of this type may have in it, each once, in the order of the first meeting.
+fn types_in defs(d.Defs) type(t.Type) found(list<int>):mut
+	match type
+		t.Type.Array item _ -> types_in defs item found:mut
+		t.Type.Adt id _ args
+			for arg:ref in args
+				types_in defs arg found:mut
+			adt d.adt_at defs id
+			if adt.isStd or found has id
+				ret
+			found add id
+			for variant:ref in adt.variants
+				for field:ref in variant.fields
+					types_in defs field.type found:mut
+		_ -> pass
+
+fn types_of defs(d.Defs) fns(list<int>) -> list<int>
+	found(list<int>) []
+	for id in fns
+		one d.fn_at defs id
+		for param:ref in one.params
+			types_in defs param.type found:mut
+		types_in defs one.okType found:mut
+	ret found
+
+// ---- What a module says about itself: the section `syndrom.rules`, and about a game the same,
+// so that the two can be compared and a difference can be named. ----
+
+fn limits_in limit(option<shared<t.Limit>>) parts(list<str>):mut
+	match limit
+		some one
+			match one.values
+				some values
+					parts add "\"values\":[{(values map js.quoted) join ","}]"
+					ret
+				none -> pass
+			// Numbers come as texts, as `print` shows them: so nothing of an `Fx` or a `decimal` is lost.
+			match one.min
+				some min -> parts add "\"min\":{js.quoted (t.show_scalar min)}"
+				none -> pass
+			match one.max
+				some max -> parts add "\"max\":{js.quoted (t.show_scalar max)}"
+				none -> pass
+		none -> pass
+
+fn field_in defs(d.Defs) name(str) type(t.Type) limit(option<shared<t.Limit>>) -> list<str>
+	parts ["\"name\":{js.quoted name}", "\"type\":{js.quoted (d.show defs type)}"]
+	limits_in limit parts:mut
+	ret parts
+
+fn record parts(list<str>) -> str
+	ret "{{{parts join ","}}}"
+
+fn fields_in defs(d.Defs) variant(d.Variant) -> str
+	fields(list<str>) []
+	for field:ref in variant.fields
+		fields add (record (field_in defs field.name field.type field.limit))
+	ret "\"fields\":[{fields join ","}]"
+
+fn type_in defs(d.Defs) files(diag.Files) adt(d.Adt) -> str
+	parts ["\"name\":{js.quoted adt.name}", "\"about\":{js.quoted (note_of files adt.span)}"]
+	if !adt.params.is_empty
+		names(list<str>) []
+		for param in adt.params
+			names add (js.quoted (d.param_at defs param).name)
+		parts add "\"params\":[{names join ","}]"
+	if !adt.isEnum
+		for variant:ref in adt.variants
+			parts add (fields_in defs variant)
+		ret record parts
+	variants(list<str>) []
+	for variant:ref in adt.variants
+		variants add (record ["\"name\":{js.quoted variant.name}", (fields_in defs variant)])
+	parts add "\"variants\":[{variants join ","}]"
+	ret record parts
+
+// In the order of their names.
+fn sorted defs(d.Defs) fns(list<d.GameFn>) -> list<d.GameFn>
+	all fns clone
+	all sort_by (fn one(ref d.GameFn) => (d.fn_at defs one.fn_id).name clone)
+	ret all
+
+fn shape_text shape(u64) -> str
+	ret "\"shape\":{js.quoted (hex shape)}"
+
+fn function_in defs(d.Defs) files(diag.Files) one(d.Fn) -> list<str>
+	params(list<str>) []
+	for param:ref in one.params
+		parts field_in defs param.name param.type param.limit
+		parts add (shape_text (pack.shape_of defs param.type))
+		params add (record parts)
+	parts ["\"name\":{js.quoted one.name}", "\"about\":{js.quoted (note_of files one.span)}", "\"params\":[{params join ","}]"]
+	parts add ["\"returns\":{js.quoted (d.show defs one.okType)}", (shape_text (pack.shape_of defs one.okType)), "\"fails\":{one.isSafe}"]
+	ret parts
+
+fn taken_in defs(d.Defs) files(diag.Files) fns(list<d.GameFn>) -> str
+	all(list<str>) []
+	for game:ref in (sorted defs fns)
+		parts ["\"from\":{js.quoted game.game}"]
+		parts add (function_in defs files (d.fn_at defs game.fn_id))
+		all add (record parts)
+	ret "[{all join ","}]"
+
+fn all_types_in defs(d.Defs) files(diag.Files) fns(list<int>) -> str
+	types(list<str>) []
+	for id in (types_of defs fns)
+		types add (type_in defs files (d.adt_at defs id))
+	ret "[{types join ","}]"
+
+// `taken` are the functions of the game that the module calls.
+fn:pub describe_rules defs(d.Defs) files(diag.Files) taken(list<d.GameFn>) -> str
+	gives(list<str>) []
+	fns(list<int>) []
+	for given in defs.gameExports
+		fns add given.fn_id
+		gives add (record (function_in defs files (d.fn_at defs given.fn_id)))
+	for game:ref in taken
+		fns add game.fn_id
+	ret record ["\"layout\":{pack.LAYOUT}", "\"syndrom\":{js.quoted ver.OWN}", "\"takes\":{taken_in defs files taken}", "\"gives\":[{gives join ","}]", "\"types\":{all_types_in defs files fns}"]
+
+// As rules would tell of themselves that take everything. Without the version of the compiler: the file stays the same.
+fn describe_game defs(d.Defs) files(diag.Files) given(list<d.GameFn>) -> str
+	fns(list<int>) []
+	for game:ref in given
+		fns add game.fn_id
+	ret record ["\"layout\":{pack.LAYOUT}", "\"takes\":{taken_in defs files given}", "\"gives\":[]", "\"types\":{all_types_in defs files fns}"]
+
+// ---- Rust ----
+
+WORDS_OF_RUST:const " as async await break const continue dyn else enum extern false fn for gen if impl in let loop match mod move mut pub ref return static struct trait true type unsafe use where while abstract become box do final macro override priv try typeof unsized virtual yield "
+// These cannot be written with `r#`.
+CLOSED_IN_RUST:const " self Self super crate _ "
+
+fn name_in_rust name(str) -> str
+	if CLOSED_IN_RUST has " {name} "
+		ret "{name}_"
+	if WORDS_OF_RUST has " {name} "
+		ret "r#{name}"
+	ret name clone
+
+fn text_in_rust text(str) -> str
+	out "\""
+	for sign in text.chars
+		code sign.code 0 or 0
+		if sign == "\"" or sign == "\\"
+			out add "\\"
+		if code < 32 or code == 127
+			out add "\\u{{{code:x}}}"
+		else
+			out add sign
+	out add "\""
+	ret out
+
+fn library_in_rust adt(d.Adt) -> str
+	match adt.lang
+		"str" -> ret "String"
+		"fx" -> ret "Fx"
+		"decimal" -> ret "Decimal"
+		"option" -> ret "Option"
+		"list" -> ret "Vec"
+		"buf" -> ret "Vec"
+		"map" -> ret "Map"
+		"set" -> ret "Set"
+		"box" -> ret "Box"
+		_ -> ret adt.name clone
+
+fn type_in_rust defs(d.Defs) type(t.Type) -> str
+	match type
+		t.Type.Int bits isSigned -> ret "{"i" if isSigned else "u"}{bits}"
+		t.Type.Float bits -> ret "f{bits}"
+		t.Type.Unit -> ret "()"
+		t.Type.Param id -> ret (d.param_at defs id).name clone
+		t.Type.Array item size
+			match size
+				t.Type.Count value -> ret "[{type_in_rust defs item}; {value}]"
+				_ -> ret "[{type_in_rust defs item}; {type_in_rust defs size}]"
+		t.Type.Adt id _ args
+			adt d.adt_at defs id
+			own ""
+			if adt.isStd
+				own = library_in_rust adt
+			else
+				own = name_in_rust adt.name
+			if args.is_empty
+				ret own
+			inner(list<str>) []
+			for arg:ref in args
+				inner add (type_in_rust defs arg)
+			ret "{own}<{inner join ", "}>"
+		_ -> ret d.show defs type
+
+fn comment_in_rust lines(list<str>) indent(str) -> str
+	out ""
+	for line:ref in lines
+		out add indent
+		out add "///"
+		if line != ""
+			out add " {line}"
+		out add "\n"
+	ret out
+
+fn limit_note field(d.FieldDef) -> list<str>
+	match field.limit
+		some limit -> ret ["The rules take {t.show_limit limit}."]
+		none -> ret []
+
+fn params_in_rust defs(d.Defs) known(sizes.Sizes) adt(d.Adt) bound(str) -> str
+	if adt.params.is_empty
+		ret ""
+	names(list<str>) []
+	for param in adt.params
+		name(ref str) (d.param_at defs param).name
+		if (sizes.is_number known param)
+			names add "const {name}: usize"
+		else
+			names add "{name}{bound}"
+	ret "<{names join ", "}>"
+
+fn definition_in_rust s(p.Program) adt(d.Adt) -> str
+	defs(ref d.Defs) s.defs
+	kind "enum" if adt.isEnum else "struct"
+	out comment_in_rust (c_glue.note_above s.files adt.span) ""
+	out add "#[derive(Clone, Debug, PartialEq)]\npub {kind} {name_in_rust adt.name}{params_in_rust defs s.sizes adt ""} {{\n"
+	for variant:ref in adt.variants
+		if !adt.isEnum
+			for field:ref in variant.fields
+				note c_glue.note_above s.files field.span
+				note add (limit_note field)
+				out add (comment_in_rust note "    ")
+				out add "    pub {name_in_rust field.name}: {type_in_rust defs field.type},\n"
+			next
+		note c_glue.note_above s.files variant.span
+		fields(list<str>) []
+		for field:ref in variant.fields
+			for line:ref in (limit_note field)
+				note add "`{field.name}`: {line}"
+			fields add "{name_in_rust field.name}: {type_in_rust defs field.type}"
+		out add (comment_in_rust note "    ")
+		out add "    {name_in_rust variant.name}"
+		if !fields.is_empty
+			out add " {{ {fields join ", "} }}"
+		out add ",\n"
+	out add "}}\n"
+	ret out
+
+// A type that leads back to itself is known there by its name: see `shape_of` in sema/pack.synd.
+fn shape_in_rust defs(d.Defs) adt(d.Adt) type(t.Type) -> str
+	if pack.leads_to defs adt.id type
+		ret "name_shape({text_in_rust (d.show defs type)})"
+	ret "<{type_in_rust defs type}>::shape()"
+
+fn packing_in_rust s(p.Program) adt(d.Adt) -> str
+	defs(ref d.Defs) s.defs
+	own name_in_rust adt.name
+	names(list<str>) []
+	for param in adt.params
+		names add ((d.param_at defs param).name clone)
+	inner ""
+	if !names.is_empty
+		inner = "<{names join ", "}>"
+	kind "enum" if adt.isEnum else "struct"
+	shape "        let shape = name_shape({text_in_rust "{kind} {adt.name}"});\n"
+	packs ""
+	reads ""
+	for at, variant:ref in adt.variants
+		if adt.isEnum
+			shape add "        let shape = with_shape(shape, name_shape({text_in_rust variant.name}));\n"
+		fields(list<str>) []
+		for field:ref in variant.fields
+			shape add "        let shape = with_shape(with_shape(shape, name_shape({text_in_rust field.name})), {shape_in_rust defs adt field.type});\n"
+			fields add (name_in_rust field.name)
+		if !adt.isEnum
+			reads add "        Ok(Self {{\n"
+			for one:ref in fields
+				packs add "        self.{one}.pack(out);\n"
+				reads add "            {one}: Pack::unpack(from)?,\n"
+			reads add "        }})\n"
+			next
+		title "{own}::{name_in_rust variant.name}"
+		packs add "            {title}"
+		if !fields.is_empty
+			packs add " {{ {fields join ", "} }}"
+		packs add " => {{\n                {at}u8.pack(out);\n"
+		reads add "            {at} => {title}"
+		if !fields.is_empty
+			reads add " {{\n"
+		for one:ref in fields
+			packs add "                {one}.pack(out);\n"
+			reads add "                {one}: Pack::unpack(from)?,\n"
+		if !fields.is_empty
+			reads add "            }}"
+		packs add "            }}\n"
+		reads add ",\n"
+	if adt.isEnum
+		packs = "        match self {{\n{packs}        }}\n"
+		reads = "        Ok(match u8::unpack(from)? {{\n{reads}            number => return Err(Wrong::variant({text_in_rust adt.name}, number)),\n        }})\n"
+	out "impl{params_in_rust defs s.sizes adt ": Pack"} Pack for {own}{inner} {{\n"
+	out add "    fn shape() -> u64 {{\n{shape}        shape\n    }}\n\n"
+	out add "    fn pack(&self, out: &mut Out) {{\n{packs}    }}\n\n"
+	out add "    fn unpack(from: &mut Bytes<'_>) -> Result<Self, Wrong> {{\n{reads}    }}\n}}\n"
+	ret out
+
+// How a parameter comes over the border: as a number of WebAssembly, or as the place and the size of a block.
+fn raw_in_rust type(t.Type) -> option<str>
+	match type
+		t.Type.Int bits _ -> ret some ("i64" if bits == 64 else "i32")
+		t.Type.Bool -> ret some "i32"
+		t.Type.Adt _ lang _
+			if lang == t.Lang.Fx
+				ret some "i64"
+			ret none
+		_ -> ret none
+
+fn take_in_rust defs(d.Defs) type(t.Type) plain_(str) name(str) -> str
+	match type
+		t.Type.Int _ _
+			own type_in_rust defs type
+			if own == plain_
+				ret name clone
+			ret "{name} as {own}"
+		t.Type.Bool -> ret "{name} != 0"
+		_ -> ret "Fx::from_bits({name})"
+
+fn method_in_rust defs(d.Defs) files(diag.Files) one(d.Fn) -> str
+	params ""
+	for param:ref in one.params
+		params add ", {name_in_rust param.name}: {type_in_rust defs param.type}"
+	okType type_in_rust defs one.okType
+	back ""
+	if one.isSafe
+		back = " -> Result<{okType}, String>"
+	elif !(t.is_unit one.okType)
+		back = " -> {okType}"
+	ret "{comment_in_rust (c_glue.note_above files one.span) "    "}    fn {name_in_rust one.name}(&mut self{params}){back};\n"
+
+fn link_in_rust defs(d.Defs) one(d.Fn) game(str) -> str
+	params ""
+	reads ""
+	values(list<str>) []
+	for at, param:ref in one.params
+		match (raw_in_rust param.type)
+			some plain_
+				params add ", a{at}: {plain_}"
+				reads add "                let v{at} = {take_in_rust defs param.type plain_ "a{at}"};\n"
+			none
+				params add ", a{at}: i32, n{at}: i32"
+				reads add "                let v{at} = take(&mut inside, a{at}, n{at})?;\n"
+		values add "v{at}"
+	call "inside.data_mut().game.{name_in_rust one.name}({values join ", "})"
+	plain_ "i64"
+	end ""
+	if (t.is_unit one.okType) and !one.isSafe
+		plain_ = "()"
+		end = "                {call};\n                Ok(())\n"
+	else
+		way(option<str>) none
+		if !one.isSafe
+			way = raw_in_rust one.okType
+		last "give(&mut inside, &made)"
+		match way
+			some given
+				plain_ = given clone
+				own type_in_rust defs one.okType
+				plain "made as {plain_}"
+				if own == "Fx"
+					plain = "made.to_bits()"
+				elif own == plain_
+					plain = "made"
+				last = "Ok({plain})"
+			none -> pass
+		end = "                let made = {call};\n                {last}\n"
+	ret "            linker.func_wrap({text_in_rust game}, {text_in_rust one.name}, |mut inside: Inside<'_, G>{params}| -> Answer<{plain_}> {{\n{reads}{end}            }})?;\n"
+
+// The whole file. `source` is how its first line calls the description.
+fn:pub write_rust s(p.Program) source(str) -> str
+	defs(ref d.Defs) s.defs
+	given(list<d.GameFn>) defs.gameFns | filter <game != d.GAME_BEFORE>
+	fns(list<int>) []
+	for game:ref in given
+		fns add game.fn_id
+	found types_of defs fns
+	// Rules give and take types that no function of the game has: these are in the same file.
+	for adt:ref in defs.adts
+		if adt.module == (d.entry_of defs)
+			type d.self_type adt
+			if (pack.unpackable defs type true).is_none
+				types_in defs type found:mut
+	parts ["// Written by `synd build --emit rust {c_glue.one_line source}`: change that file and write this one again.\n#![allow(clippy::all, non_camel_case_types, non_snake_case, unused_imports, unused_mut)]\n\nuse syndrom_rules::glue::*;\n"]
+	for id in found
+		parts add (definition_in_rust s (d.adt_at defs id))
+		parts add (packing_in_rust s (d.adt_at defs id))
+	if fns.is_empty
+		ret parts join "\n"
+	methods(list<str>) []
+	links ""
+	for game:ref in given
+		one d.fn_at defs game.fn_id
+		methods add (method_in_rust defs s.files one)
+		links add (link_in_rust defs one game.game)
+	parts add "/// What the game gives to its rules.\npub trait Game: Send + 'static {{\n{methods join "\n"}}}\n"
+	parts add "/// For `Rules::load`.\npub fn api<G: Game>() -> Api<G> {{\n    Api {{\n        about: {text_in_rust (describe_game defs s.files given)},\n        link: |linker| {{\n{links}            Ok(())\n        }},\n    }}\n}}\n"
+	ret parts join "\n"

@@ -12,9 +12,13 @@ import { isSecret } from "../sema/secret.ts";
 import { isBoxed, isOption, isResult, type Solver } from "../sema/solve.ts";
 import {
   derefType,
+  floatType,
   hasPart,
   intRange,
+  intType,
   isAdt,
+  isDecimal,
+  isFx,
   isNumber,
   neverType,
   refOf,
@@ -26,9 +30,8 @@ import {
   unitType,
   type Limit,
   type Type,
+  type TypeOf,
 } from "../sema/types.ts";
-import { isDecimal } from "./decimals.ts";
-import { Bounds, type Way } from "./bounds.ts";
 import { intervalOf, limitOf } from "./limits.ts";
 
 // The same mistake seen again: the statement is given up without another message.
@@ -67,7 +70,7 @@ export type Owner = {
   gives?: Type;
 };
 
-export type NewLocal = Partial<Pick<Local, "limit" | "isFixed" | "isHidden" | "known" | "range" | "isSecret" | "isTemp">>;
+export type NewLocal = Partial<Pick<Local, "limit" | "isFixed" | "isHidden" | "known" | "range" | "isSecret" | "isTemp" | "isWalk">>;
 
 // Values that stand for something several tasks share.
 export const isHandle = (type: Type): boolean => ["chan", "shared", "mutex", "weak", "server", "websocket"].some((lang) => isAdt(type, lang));
@@ -122,8 +125,7 @@ export class Cx {
   protected isDrawn = false;
   // What stands on the left of `=`.
   protected written: ast.Expr | undefined;
-  readonly bounds = new Bounds();
-  private readonly unknown = new Set<string>();
+  protected readonly unknown = new Set<string>();
 
   constructor(
     readonly program: Program,
@@ -140,6 +142,11 @@ export class Cx {
   // Whether the code that is being checked runs in the compiler itself.
   get isBuildTime(): boolean {
     return this.buildDepth > 0 || (this.fn?.markers.has("comptime") ?? false);
+  }
+
+  // What a number with a point is when nothing says what it should be.
+  get fraction(): Type {
+    return this.program.isRules && !this.module.isStd ? this.program.langType("fx") : floatType;
   }
 
   // Whether the code that is being checked is for the card.
@@ -160,7 +167,7 @@ export class Cx {
   scoped<T>(run: () => T): T {
     this.scopes.push(new Map());
     try {
-      return this.bounds.scoped(run);
+      return run();
     } finally {
       this.scopes.pop();
     }
@@ -220,7 +227,8 @@ export class Cx {
       fail("E2001", name.span, `\`${name.name}\` is already declared${line}: ${advice}; ${change}`);
     }
     const def = this.program.names.find(this.module, name.name);
-    if (def && !isImplied(def) && def.span.file === this.module.file && def.kind !== "const" && !isShadow) {
+    // A function gives its name away: inside of the block it is the variable.
+    if (def && !isImplied(def) && def.span.file === this.module.file && def.kind !== "const" && def.kind !== "fn" && !isShadow) {
       scope?.set(name.name, "broken");
       const what = describeDef(def, name.name);
       fail("E2001", name.span, `${what} is already on line ${def.span.line}: the variable needs another name`);
@@ -236,6 +244,26 @@ export class Cx {
 
   lookup(name: string): Local | "broken" | undefined {
     return this.scopes.findLast((scope) => scope.has(name))?.get(name);
+  }
+
+  // Lines `count 0` that were read as calls of a function `count`, and the blocks they stand in. `isWrong`: the function
+  // does not take that. `isSettled`: a right call of a function of the program that gives nothing, as `hello "Ann"` is.
+  // Such a line is never a variable: the call would be gone without a word.
+  protected readonly calledLines: { name: string; line: ast.Stmt; scope: Scope; isWrong: boolean; isSettled: boolean }[] = [];
+
+  // `count += 1` and `print count` mean a variable. `isSure`: no function can be meant here.
+  protected asksVariable(name: string, isSure: boolean): void {
+    const known = this.calledLines.findLast((one) => one.name === name && this.scopes.includes(one.scope));
+    if (known && !known.isSettled && (isSure || known.isWrong)) this.program.meansVariable(known.line);
+  }
+
+  // The function that cannot be called here because a variable has its name.
+  protected hiddenFn(name: string): string | undefined {
+    const local = this.lookup(name);
+    const def = this.program.names.find(this.module, name);
+    if (!local || local === "broken" || def?.kind !== "fn") return undefined;
+    const from = def.span.file === this.module.file ? `from line ${def.span.line}` : "of the library";
+    return `\`${name}\` is the variable from line ${local.span.line} here, and it hides the function ${from}: to call the function, give the variable another name`;
   }
 
   // Reads the name as a variable; one of an outer function is captured on the way.
@@ -309,7 +337,8 @@ export class Cx {
     const type = this.program.langType("option", source.type);
     const local: Local = { ...this.hidden(source.name, type, span), frame: parent };
     const inner: Local = { ...this.hidden(source.name, type, span), frame };
-    const real: Local = { ...source, id: this.program.newId(), isHidden: true, frame };
+    // It keeps its name: what happens to it inside the task is told about the variable of the source.
+    const real: Local = { ...source, id: this.program.newId(), frame };
     this.locals.push(local, inner, real);
     const held = this.take({ kind: "local", local: source, type: source.type, span });
     const value: Hir = { kind: "make", variant: 0, fields: [held], type, span };
@@ -378,11 +407,21 @@ export class Cx {
     return place;
   }
 
-  // The value inside a `box` or a `shared`.
+  // What `unbox` gives for a value of this type.
+  insideOf(type: Type): Type {
+    const [inner] = type.kind === "adt" ? type.args : [];
+    if (!inner) throw new Error("insideOf: not a box");
+    return isAdt(type, "view") ? this.program.langType("list", inner) : inner;
+  }
+
+  // The value inside a `box` or a `shared`, and the list that a `view` stands for.
   unbox(place: Hir): Hir {
     const { type } = place;
-    const [inner] = type.kind === "adt" ? type.args : [];
-    if (!inner) throw new Error("unbox: not a box");
+    const inner = this.insideOf(type);
+    if (isAdt(type, "view") && type.kind === "adt") {
+      const fn = this.program.langFn("_view_items");
+      return this.strip(this.temp({ kind: "call", fn, typeArgs: type.args, args: [this.borrow(place, false)], type: refOf(inner, false), span: place.span }));
+    }
     if (isAdt(type, "atomic")) {
       const fn = this.program.langFn("_atomic_read");
       return { kind: "call", fn, typeArgs: [inner], args: [this.borrow(place, false)], type: inner, span: place.span };
@@ -441,6 +480,8 @@ export class Cx {
   }
 
   private expectShown(base: Hir, span: Span): void {
+    const made = base.kind === "temp" ? base.value : undefined;
+    if (made?.kind === "call" && made.fn.name === "_view_items") fail("E3002", span, "a `view` only looks at the items of others: change the list itself, or make one of your own with `… clone`");
     if (isAdt(base.type, "shared")) fail("E3002", span, "a value in `shared` is shared and read-only: keep what changes in a `mutex`");
     if (base.kind === "static") fail("E3002", span, "the value of a constant cannot be changed: copy it into a variable with `… clone`");
     if (base.kind === "if") fail("E3002", span, "a choice of two only looks at what it chooses: to change one of them, use the branches of an `if` line");
@@ -455,12 +496,7 @@ export class Cx {
   }
 
   // Checks that the place may be written or borrowed as `:mut`, and remembers that it is.
-  expectMutable(place: Hir, span: Span, way?: Way): void {
-    this.bounds.change(place, way);
-    this.expectOpenPlace(place, span);
-  }
-
-  private expectOpenPlace(place: Hir, span: Span): void {
+  expectMutable(place: Hir, span: Span): void {
     switch (place.kind) {
       case "local": {
         const { local } = place;
@@ -475,16 +511,16 @@ export class Cx {
         const { type } = place.base;
         const field = type.kind === "adt" ? type.def.variants[place.variant]?.fields[place.index] : undefined;
         if (field?.isConst) fail("E3002", span, `field \`${field.name}\` is declared \`:const\`: it cannot change after creation`);
-        this.expectOpenPlace(place.base, span);
+        this.expectMutable(place.base, span);
         return;
       }
       case "item":
-        this.expectOpenPlace(place.base, span);
+        this.expectMutable(place.base, span);
         return;
       case "deref": {
         const { base } = place;
         if (isAdt(base.type, "box") || isAdt(base.type, "locked")) {
-          this.expectOpenPlace(base, span);
+          this.expectMutable(base, span);
           return;
         }
         this.expectSole(place, span);
@@ -509,7 +545,8 @@ export class Cx {
   }
 
   borrow(hir: Hir, isMut: boolean, span: Span = hir.span, isLent = false): Hir {
-    const place = this.strip(hir);
+    const place = isMut ? this.placed(this.strip(hir)) : this.strip(hir);
+    if (isMut && place.kind === "local") this.captured.delete(place.local);
     if (isMut) this.expectMutable(place, span);
     if (isMut && !isLent) this.expectFree(place, span);
     const packed = unalignedField(place);
@@ -525,11 +562,31 @@ export class Cx {
     return { kind: "ref", place: isPlace(place) ? place : this.temp(place), isMut, type, span };
   }
 
+  // `xs.(i)` gives an element for reading. About to change, it is asked for once more, as a place in the list itself.
+  placed(place: Hir): Hir {
+    if (place.kind !== "field" && place.kind !== "item" && place.kind !== "deref") return place;
+    const { base } = place;
+    const slot = base.kind === "call" && base.fn.module.isStd ? slotOf.get(base.fn.name) : undefined;
+    if (base.kind !== "call" || !slot) {
+      const inner = this.placed(base);
+      return inner === base ? place : { ...place, base: inner };
+    }
+    const [holder, ...rest] = base.args;
+    if (!holder) throw new Error("placed: an element of nothing");
+    const lent = this.borrow(lookedAt(holder), true, place.span, true);
+    const fn = this.program.langFn(slot);
+    const type = substitute(fn.ret, substOf(fn.typeParams, base.typeArgs));
+    return this.strip({ kind: "call", fn, typeArgs: base.typeArgs, args: [lent, ...rest], type, span: place.span });
+  }
+
+  // What the function in a variable has captured, as long as nothing has changed the variable.
+  protected readonly captured = new Map<Local, string>();
+
   temp(value: Hir): Hir {
     return { kind: "temp", value, type: value.type, span: value.span };
   }
 
-  // `folder args.1 or "."`: what the variable looks at must live as long as the variable, so a value made on the way
+  // `folder args get 1 or "."`: what the variable looks at must live as long as the variable, so a value made on the way
   // moves into a hidden variable next to it. `made` gets the declarations.
   keepTemps(hir: Hir, made: Hir[]): Hir {
     const keep = (inner: Hir): Hir => this.keepTemps(inner, made);
@@ -610,14 +667,27 @@ export class Cx {
     }
     if (hir.kind === "deref" && hir.base.kind === "local") {
       const { name } = hir.base.local;
+      this.giveToTask(hir);
       if (type.kind === "adt" && !this.solver.has(type, "clone")) {
         fail("E3001", span, `\`${name}\` is a reference to a value owned elsewhere, and \`${showType(type)}\` has no copies: take it from its owner, as \`for ${name} in items:own\` does, or pass a reference`);
       }
       fail("E3001", span, `\`${name}\` is a reference to a value owned elsewhere: copy it with \`${name} clone\` or pass a reference`);
     }
     const name = placeText(hir);
-    if (name === "…") fail("E3001", span, "this is a reference to a value owned elsewhere: copy it with `… clone`, or get the element as a copy with `xs get_clone 0`");
+    if (type.kind === "fn" && name !== "…") {
+      const call = type.params.length > 0 ? `, or call it with its ${type.params.length === 1 ? "argument" : `${type.params.length} arguments`}` : "";
+      fail("E3001", span, `\`${name}\` is the function itself here, and it stays in its place: copy it with \`${name} clone\`${call}`);
+    }
+    if (name === "…") fail("E3001", span, "this is a reference to a value owned elsewhere: copy it with `… clone`");
     fail("E3001", span, `a part of a value cannot be moved on its own: copy it with \`${name} clone\` or take a \`${name}:ref\` reference`);
+  }
+
+  // A task that gives away a variable of the outside has it from the start: the body is checked once more with that known.
+  protected giveToTask(place: Hir): void {
+    if (place.kind !== "deref" || place.base.kind !== "local" || !this.frame.handles) return;
+    const { local } = place.base;
+    const from = this.frame.captures.find(({ inner }) => inner === local);
+    if (from?.mode === "ref" && from.outer.type.kind !== "ref") this.program.givesAway(place.span);
   }
 
   // A choice of two values gives a reference to one of them. Whoever wants the value itself takes it where it lies.
@@ -667,7 +737,7 @@ export class Cx {
     const place = this.strip(hir);
     if (place.type === want) return this.take(place);
     if (this.turnsInto(place, want)) {
-      return { kind: "convert", arg: this.take(place), type: want, span };
+      return isFx(want) ? this.toFx(place, want) : { kind: "convert", arg: this.take(place), type: want, span };
     }
     if (isBoxed(place.type) && this.solver.isCopy(want)) return this.fit(this.unbox(place), want, what);
     if (want.kind === "dyn" && place.type.kind !== "dyn" && this.solver.has(place.type, want.trait, want.args)) {
@@ -678,10 +748,27 @@ export class Cx {
     this.mismatch(hir, want, what);
   }
 
-  // Whether the number is one of the other type as well: any number of its type is, or this one is proved to be.
+  // A whole number becomes an exact one with a fraction.
+  toFx(place: Hir, type: Type): Hir {
+    return { kind: "call", fn: this.program.langFn("_fx_of"), typeArgs: [place.type], args: [this.take(place)], type, span: place.span };
+  }
+
+  // Vectors, colors and the like keep their numbers in `f32`, and nobody has to say so at every call: what the library takes
+  // in that type may be an ordinary number.
+  soften(hir: Hir, want: Type): Hir {
+    const [place, to] = [this.strip(hir), derefType(want)];
+    if (to.kind !== "float" || to.bits !== 32 || place.type.kind !== "float" || place.type.bits === 32) return hir;
+    return { kind: "convert", arg: this.take(place), type: to, span: hir.span };
+  }
+
+  // Whether the number is one of the other type as well: any number of its type is, or this one is proved to be. A whole
+  // number goes wherever a fractional one is wanted.
   private turnsInto(place: Hir, want: Type): boolean {
     const { type } = place;
-    if (!isNumber(type) || !isNumber(want) || type.kind !== want.kind) return false;
+    if (isFx(want)) return type.kind === "int";
+    if (!isNumber(type) || !isNumber(want)) return false;
+    if (type.kind === "int" && want.kind === "float") return true;
+    if (type.kind !== want.kind) return false;
     if (widens(type, want)) return true;
     const known = intervalOf(place);
     if (want.kind !== "int" || !known) return false;
@@ -718,18 +805,24 @@ export class Cx {
   }
 
   private conversion(has: Type, want: Type): string {
+    if (has.kind === "fn" && has.params.length > 0 && want.kind !== "fn") return `; ${uncalled(has)}`;
     if (isAdt(want, "str") && isAdt(has, "buf")) return "; `to_text:safe` makes text from bytes";
     if (isAdt(has, "box") && has.kind === "adt" && has.args[0] === want) return "; `take` gets the value out of a `box`: (name:own take)";
     if (isAdt(want, "str") && this.solver.has(has, "display")) return "; `to_str` gives a string";
     if (isAdt(want, "sqlquery") && isAdt(has, "str")) return '; the `q:sql "… {id}"` marker builds a query, and for text known only when the program runs use `db.sql:safe text params`';
     if (isDecimal(want) && isNumber(has)) return `; to convert, write \`x.to_decimal${has.kind === "float" ? ":pass" : ""}\``;
+    if (isDecimal(want) && isFx(has)) return "; to convert, write `x.to_decimal`";
+    if (isFx(want) && (isNumber(has) || isDecimal(has))) return "; to convert, write `x.to_fx`";
+    if (isFx(want) && isAdt(has, "str")) return "; `to_fx:safe` reads a number from a string";
+    if (isFx(has) && isNumber(want)) return want.kind === "float" ? "; to convert, write `to_float`" : "; a whole number is made by `round_int`, `floor_int` or `ceil_int`";
     if (isDecimal(want) && isAdt(has, "str")) return "; `to_decimal:safe` reads a number from a string";
     if (isDecimal(has) && isNumber(want)) return `; to convert, write \`${want.kind === "float" ? "to_float" : "to_int:safe"}\``;
     if (want.kind === "float" && isNumber(has)) return `; to convert, write ${toFloat(want)}`;
-    if (want.kind === "int" && has.kind === "float") return "; to convert, write `to_int:safe`";
-    if (isNumber(want) && isAdt(has, "str")) return `; \`to_${want.kind}:safe\` reads a number from a string`;
-    if (want.kind === "int" && has.kind === "int") return `; to narrow it, write \`to_${want.key}:safe\``;
+    if (want.kind === "int" && has.kind === "float") return "; a whole number is made by `round_int`, `floor_int` or `ceil_int`";
+    if (isNumber(want) && isAdt(has, "str")) return `; \`to_${showType(want)}:safe\` reads a number from a string`;
+    if (want.kind === "int" && has.kind === "int") return `; to narrow it, write \`to_${want.key}:safe\`, or \`wrap_${want.key}\` to keep only the low bits`;
     if (want.kind === "bool" && has.kind === "int") return "; write the comparison `x != 0`";
+    if (isAdt(has, "view") && this.insideOf(has) === want) return "; `clone` makes a list of its own from a `view`";
     if (isAdt(want, "box") && want.args[0]?.kind === "dyn") return `; ${showType(want.args[0])} holds the value itself and needs no \`box\``;
     if (isAdt(want, "box") && !isAdt(has, "box")) return "; `box` puts a value in a box: box (…)";
     if (want.kind === "dyn" && has.kind !== "dyn" && this.solver.has(has, want.trait, want.args)) {
@@ -737,6 +830,27 @@ export class Cx {
     }
     return "";
   }
+}
+
+// Somebody has written the name of a function and forgotten what it takes.
+export function uncalled({ params }: TypeOf<"fn">): string {
+  return `this is the function itself, and a call gives it its ${params.length === 1 ? "argument" : `${params.length} arguments`}`;
+}
+
+// What gives an element for reading, and what gives its place.
+const slotOf = new Map([
+  ["_list_item", "_list_slot"],
+  ["_array_item", "_array_slot"],
+  ["_buf_item", "_buf_slot"],
+  ["_grid_item", "_grid_slot"],
+  ["_map_item", "_map_item_mut"],
+  ["_map_item_said", "_map_item_said_mut"],
+]);
+export const slotNames: ReadonlySet<string> = new Set([...slotOf.values(), "_map_slot"]);
+
+// The place behind a reference that was made to look at it.
+function lookedAt(hir: Hir): Hir {
+  return hir.kind === "ref" || hir.kind === "copy" ? hir.place : hir;
 }
 
 // The method that brings a number to this type.

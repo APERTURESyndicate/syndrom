@@ -34,10 +34,22 @@ export function joinSpans(from: Span, to: Span): Span {
 
 // What stands in place of a type in other languages.
 const typeAdvice = new Map([
-  ["(", ": a tuple is `tuple<int, str>`"],
+  ["(", ": a tuple is `(int, str)`"],
+  ["fn", ": a function is `func<int, bool>`, with its result last"],
   ["[", ": a list is `list<int>`"],
   ["*", ": an address is `ptr<int>`"],
 ]);
+
+// The index of the first token on the outer level that passes the test.
+export function findOuter(tokens: Token[], test: (token: Token) => boolean): number {
+  let depth = 0;
+  return tokens.findIndex((token) => {
+    if (depth === 0 && test(token)) return true;
+    if (isOp(token, "(", "[")) depth++;
+    else if (isOp(token, ")", "]")) depth--;
+    return false;
+  });
+}
 
 // Reads the tokens of one line; types and markers are read here because expressions contain them too.
 export class Cursor {
@@ -79,6 +91,9 @@ export class Cursor {
   private failDeep(): never {
     fail("E1101", this.peek()?.span ?? this.lastSpan(), `an expression goes no more than ${mostDeep} levels deep, and every operator in a row is a level: put a part of it into a variable`);
   }
+
+  // The code stands in `{…}` of a string.
+  isInText = false;
 
   startValue(): void {
     this.valueAt = this.pos;
@@ -128,12 +143,15 @@ export class Cursor {
     return { name: token.text, span: token.span };
   }
 
-  // The variables of a loop: `item`, `i, item`, `(name, age)` or `i, (name, age)`.
+  // The variables of a loop: `item`, `i, item`, `(name, age)`, `i, (name, age)` and, over a grid, `x, y, cell`.
   readBindings(shape: string): Binding[] {
-    const first = this.readBinding(shape);
-    const comma = this.takeOp(",");
-    if (comma && first.parts) fail("E1101", first.name.span, "only the item is taken apart, and it goes last: `for at, (name, age) in people`");
-    return comma ? [first, this.readBinding(shape)] : [first];
+    const all = [this.readBinding(shape)];
+    while (all.length < 3 && this.takeOp(",")) {
+      const before = all.at(-1);
+      if (before?.parts) fail("E1101", before.name.span, "only the item is taken apart, and it goes last: `for at, (name, age) in people`");
+      all.push(this.readBinding(shape));
+    }
+    return all;
   }
 
   private readBinding(shape: string): Binding {
@@ -195,7 +213,7 @@ export class Cursor {
     if (isOp(extra, "!") && !extra.spaceBefore && before?.kind === "id") fail("E1101", extra.span, "`!` is not written after a name");
     if (extra.text === "as" && next?.kind === "id") fail("E1101", extra.span, `converting to another type is a method: \`x.to_${next.text}\``);
     if (isKw(extra, "if", "match")) fail("E1101", extra.span, notValue(extra.text));
-    if (extra.text === "step" && this.tokens.some((token) => isOp(token, ".."))) fail("E1101", extra.span, "`step` is only in a loop: `for i in 0..100 step 10`");
+    if (extra.text === "step" && this.tokens.some((token) => isOp(token, "..", "..<"))) fail("E1101", extra.span, "`step` is only in a loop: `for i in 0..100 step 10`");
     if (extra.kind === "str" && !extra.spaceBefore && before?.kind === "id") {
       fail("E1101", before.span, `no letter is needed before a string: \`{x}\` values go into any string`);
     }
@@ -218,7 +236,12 @@ export class Cursor {
 
   isMarker(): boolean {
     const name = this.peek(1);
-    return isOp(this.peek(), ":") && this.isGlued() && (name?.kind === "id" || name?.kind === "kw") && this.isGlued(1);
+    return !this.isBased() && isOp(this.peek(), ":") && this.isGlued() && (name?.kind === "id" || name?.kind === "kw") && this.isGlued(1);
+  }
+
+  // `{n:x}` ends with how the number is written, not with a marker.
+  isBased(): boolean {
+    return this.isInText && this.pos + 2 === this.tokens.length && /^[0-9]*[xXb]$/.test(this.peek(1)?.text ?? "");
   }
 
   readMarkers(): Marker[] {
@@ -249,6 +272,7 @@ export class Cursor {
       const to = this.readType();
       return { kind: "ref", to, isMut: token.text === "mut", span: joinSpans(token.span, to.span) };
     }
+    if (isOp(token, "(") && !isOp(this.peek(1), ")")) return this.readTupleType(token);
     const isWord = token?.kind === "id" || isKw(token, "unit", "task");
     if (!isWord) fail("E1101", token?.span ?? this.lastSpan(), `a type name is expected${typeAdvice.get(token?.text ?? "") ?? ""}`);
     this.pos++;
@@ -263,6 +287,16 @@ export class Cursor {
     return { kind: "name", path, args, span: joinSpans(token.span, this.lastSpan()) };
   }
 
+  // `(int, str)` is `tuple<int, str>`.
+  private readTupleType(open: Token): TypeExpr {
+    this.pos++;
+    const items: TypeExpr[] = [];
+    do items.push(this.readType());
+    while (this.takeOp(","));
+    if (!this.takeOp(")") || items.length < 2) fail("E1101", open.span, "parentheses in a type are a tuple of two types or more: `(int, str)`");
+    return { kind: "tuple", items, span: joinSpans(open.span, this.lastSpan()) };
+  }
+
   // `<…>` in front of the cursor holds a limit and not type arguments: `<0..100>`, `<min:1>`, `<enum: a>`.
   isConstraint(): boolean {
     if (!isOp(this.peek(), "<")) return false;
@@ -274,7 +308,7 @@ export class Cursor {
       if (isOp(token, "<", "(", "[")) depth++;
       else if (isOp(token, ">", ")", "]")) {
         if (depth-- === 0) return false;
-      } else if (depth === 0 && isOp(token, "..")) return true;
+      } else if (depth === 0 && isOp(token, "..", "..<")) return true;
     }
   }
 

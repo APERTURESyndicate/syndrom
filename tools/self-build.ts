@@ -2,7 +2,7 @@
 // All three have to be the same file, byte by byte:  bun tools/self-build.ts [--debug]
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { exe } from "./self-check.ts";
 
 const root = join(import.meta.dir, "..");
@@ -23,10 +23,15 @@ function build(name: string, compiler: string[], out: string): string {
   return out;
 }
 
-mkdirSync(folder, { recursive: true });
+// A program for Windows says in its properties what its file is called, so all three have one name.
+const placeOf = (generation: string): string => {
+  mkdirSync(join(folder, generation), { recursive: true });
+  return join(folder, generation, basename(exe));
+};
+
 const first = build("TypeScript builds Syndrom", [process.execPath, join(root, "compiler", "src", "cli.ts")], exe);
-const second = build("Syndrom builds itself", [first], join(folder, "second.exe"));
-const third = build("and once more", [second], join(folder, "third.exe"));
+const second = build("Syndrom builds itself", [first], placeOf("second"));
+const third = build("and once more", [second], placeOf("third"));
 const [one, two, three] = [first, second, third].map((path) => readFileSync(path)) as [Buffer, Buffer, Buffer];
 if (!one.equals(two) || !two.equals(three)) {
   console.error("the files differ");

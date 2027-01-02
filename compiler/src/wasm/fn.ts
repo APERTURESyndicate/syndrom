@@ -1,7 +1,7 @@
 import type { Span } from "../diag.ts";
 import type { ArithOp, CompareOp } from "../parse/ast.ts";
 import type { Fn } from "../sema/defs.ts";
-import { intRange, isNumber, partType, showLimit, showType, substitute, substOf, unitType, type Limit, type Type, type TypeOf } from "../sema/types.ts";
+import { intRange, isNumber, outOf, partType, showType, substitute, substOf, unitType, type PlainLimit, type Type, type TypeOf } from "../sema/types.ts";
 import { resolveCall } from "../sir/resolve.ts";
 import { nextOf, operandsOf, type Operand, type Place, type Rvalue, type SirFn, type SirStmt, type Term } from "../sir/sir.ts";
 import { Code, type FnRef, type Kind, type OfMemory, type Plain } from "./code.ts";
@@ -626,10 +626,10 @@ export class FnWriter {
         this.assign(stmt.dest, stmt.value, stmt.span);
         return;
       case "call":
-        this.whole(stmt.isWhole, () => this.call(stmt.fn, stmt.typeArgs.map((type) => this.mono(type)), stmt.args, stmt.dest, stmt.span));
+        this.whole(stmt.hold === "whole", () => this.call(stmt.fn, stmt.typeArgs.map((type) => this.mono(type)), stmt.args, stmt.dest, stmt.span));
         return;
       case "invoke":
-        this.whole(stmt.isWhole, () => this.invoke(stmt.callee, stmt.args, stmt.dest));
+        this.whole(stmt.hold === "whole", () => this.invoke(stmt.callee, stmt.args, stmt.dest));
         return;
       case "drop": {
         const type = this.mono(stmt.place.type);
@@ -1008,7 +1008,7 @@ export class FnWriter {
     code.release("i64", got);
   }
 
-  private limit(type: Type, limit: Limit, span: Span): void {
+  private limit(type: Type, limit: PlainLimit, span: Span): void {
     const { code } = this;
     const kind = this.module.kindOf(type) ?? "i64";
     const { min, max, mode } = limit;
@@ -1041,7 +1041,7 @@ export class FnWriter {
       this.constant(border, type);
       this.compare(isInside, type);
       code.op("i32.eqz");
-      this.haltIf(`value out of ${showLimit(limit)}`, span);
+      this.haltIf(outOf(limit), span);
     }
     code.get(got);
     code.release(kind, got);
@@ -1094,8 +1094,7 @@ export class FnWriter {
     // Whoever never comes back gives nothing, wherever it stands; with `exit` it does come back, on the way out.
     const ret = fn.ret.kind === "never" ? fn.ret : this.mono(dest.type);
     if (found.kind === "foreign") {
-      const kinds = args.flatMap((arg) => module.kindOf(this.typeOf(arg)) ?? []);
-      const to = module.foreign(fn, kinds, module.kindOf(ret));
+      const to = module.foreign(fn, args.map((arg) => this.typeOf(arg)), ret);
       if (typeof to === "string") this.halt(to, span);
       else this.arrive(ret, dest, args, () => code.call(to));
       return;

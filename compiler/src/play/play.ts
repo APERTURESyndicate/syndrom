@@ -22,7 +22,8 @@ export type Ready = {
 const encoder = new TextEncoder();
 const placeOf = (span: Span | undefined): string => (span ? ` at ${span.file}:${span.line}:${span.col}` : "");
 
-export const playground: System = { ...systems.wasm, title: "the playground" };
+// A program in the playground prints; it has no window.
+export const playground: System = { ...systems.wasm, files: "plugin", title: "the playground" };
 
 export function prepare(path: string, mode: PlayMode | "parse", options: AnalyzeOptions = {}): Ready {
   try {

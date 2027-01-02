@@ -18,9 +18,9 @@ main
 	if words.len < 2
 		print "usage: synd run -- <model> <question>"
 		ret
-	chat (ai.claude (env "ANTHROPIC_API_KEY" or "") (words.0 or "")).chat "Answer in one sentence."
+	chat (ai.claude (env "ANTHROPIC_API_KEY" or "") words.0).chat "Answer in one sentence."
 	chat:mut.add_tool (ai.tool:pass "time_now" "The time now" "{{\"type\":\"object\",\"properties\":{{}}}}" time_now)
-	answer chat:mut.stream:pass (words.1 or "") fn piece
+	answer chat:mut.stream:pass words.1 fn piece
 		io.write piece
 		io.flush
 	print ""

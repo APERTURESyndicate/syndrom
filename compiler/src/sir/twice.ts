@@ -1,7 +1,10 @@
 import { substitute, substOf, type Subst } from "../sema/types.ts";
 import { innermostLoops, type Loop } from "./flow.ts";
+import { findInside } from "./inside.ts";
+import type { Quiet } from "./quiet.ts";
 import { resolveCall } from "./resolve.ts";
-import { nextOf, type Block, type Operand, type SirFn, type SirStmt, type Term } from "./sir.ts";
+import { isPlace, isWide } from "./rounds.ts";
+import { nextOf, type Block, type Operand, type SirFn, type SirLocal, type SirStmt, type Term } from "./sir.ts";
 import type { SirStore } from "./store.ts";
 
 // A loop that asks lists for items usually goes on when one is missing: `xs get i or 0`, `ys set_at:safe i x or unit`. As a
@@ -14,6 +17,8 @@ export type Twice = {
   blocks: Block[];
   // For each of them the block that it was made of.
   origin: number[];
+  // The variables of the function and those that the copies need besides.
+  locals: SirLocal[];
 };
 
 type Call = SirStmt & { kind: "call" };
@@ -22,7 +27,7 @@ type Call = SirStmt & { kind: "call" };
 type Ways = (number | undefined)[];
 
 // So many statements at most: a longer round gains little from it.
-const MOST = 64;
+const MOST = 128;
 // So many in a function, and calls so deep in it, still make it small.
 const FEW = 24;
 const DEEP = 2;
@@ -34,19 +39,23 @@ const askers = new Map([
   ["std/text", new Set(["byte"])],
 ]);
 
+type QuietOf = (sir: SirFn, isQuiet: boolean) => Quiet | undefined;
+
 const isAsking = (stmt: SirStmt): stmt is Call => stmt.kind === "call" && (askers.get(stmt.fn.module.path)?.has(stmt.fn.name) ?? false);
 
-// Nothing when there are no such loops.
-export function writeTwice(store: SirStore, sir: SirFn, subst: Subst): Twice | undefined {
+// `quiet`: the calls whose error nobody looks at; `quietOf` tells them for other functions. Nothing when there are no such
+// loops.
+export function writeTwice(store: SirStore, sir: SirFn, subst: Subst, quiet: Quiet | undefined, quietOf: QuietOf): Twice | undefined {
   // The variables that receive the answers.
   const answers = new Set(sir.blocks.flatMap(({ stmts }) => stmts.filter(isAsking).map(({ dest }) => dest.local)));
-  if (answers.size === 0) return undefined;
+  if (answers.size === 0 && !sir.blocks.some(({ stmts }) => stmts.some((stmt) => isPlace(stmt) || isWide(stmt)))) return undefined;
   const ways = sir.blocks.map((block) => missing(block, answers));
   const blocks = [...sir.blocks];
   const origin = sir.blocks.map((_, at) => at);
-  const copy = (numbers: number[], to: (next: number, from: number) => number): void => {
+  const locals = [...sir.locals];
+  const copy = (numbers: number[], to: (next: number, from: number) => number, changed?: Map<number, Block>): void => {
     for (const at of numbers) {
-      const { stmts, term } = blocks[at]!;
+      const { stmts, term } = changed?.get(at) ?? blocks[at]!;
       blocks.push({ stmts, term: renumbered(term, (next) => to(next, at)) });
       origin.push(at);
     }
@@ -55,14 +64,31 @@ export function writeTwice(store: SirStore, sir: SirFn, subst: Subst): Twice | u
   const starts = new Map<number, number>();
   const loops = innermostLoops(sir);
   for (const loop of loops) {
-    const smooth = smoothPart(sir, loop, ways, (call) => isAsking(call) || isSmall(store, call, subst));
-    if (!smooth) continue;
+    const part = smoothPart(sir, loop, ways, (call) => isAsking(call) || isSmall(store, quietOf, call, subst, quiet?.calls.has(call) ?? false));
+    if (!part) continue;
+    const { smooth, isBroken } = part;
     const rest = restOf(sir, loop, smooth.map((at) => ways[at]));
     const [restAt, smoothAt] = [blocks.length, blocks.length + rest.length];
     const inRest = (next: number): number => (rest.includes(next) ? restAt + rest.indexOf(next) : next);
+    // Where the smooth copy that begins at `start` goes on.
+    const goOn = (start: number) => (next: number, from: number): number =>
+      next === ways[from] || !smooth.includes(next) ? inRest(next) : start + smooth.indexOf(next);
     copy(rest, inRest);
-    copy(smooth, (next, from) => (next === ways[from] || !smooth.includes(next) ? inRest(next) : smoothAt + smooth.indexOf(next)));
-    starts.set(loop.head, smoothAt + smooth.indexOf(loop.head));
+    let begin = loop.head;
+    if (isBroken) {
+      copy(smooth, goOn(smoothAt));
+      begin = smoothAt + smooth.indexOf(loop.head);
+      starts.set(loop.head, begin);
+    }
+    const inside = findInside(store.program, sir, subst, locals, loop.head, smooth);
+    if (!inside) continue;
+    const [askAt, insideAt] = [blocks.length, blocks.length + inside.count];
+    for (const block of inside.ask(askAt, insideAt + smooth.indexOf(loop.head), begin)) {
+      blocks.push(block);
+      origin.push(loop.head);
+    }
+    copy(smooth, goOn(insideAt), inside.blocks);
+    starts.set(loop.head, askAt);
   }
   if (starts.size === 0) return undefined;
   // Whoever comes into such a loop from outside begins with the smooth copy.
@@ -74,11 +100,12 @@ export function writeTwice(store: SirStore, sir: SirFn, subst: Subst): Twice | u
       blocks[at] = { stmts, term: renumbered(term, (next) => (next === head ? start : next)) };
     });
   }
-  return { blocks, origin };
+  return { blocks, origin, locals };
 }
 
-// The blocks that are run while no item is missing, when it is worth it to have them twice.
-function smoothPart(sir: SirFn, { head, body }: Loop, ways: Ways, isShort: (call: Call) => boolean): number[] | undefined {
+// The blocks that are run while no item is missing, when it is worth it to have them twice. `isBroken`: whether one may be
+// missing at all.
+function smoothPart(sir: SirFn, { head, body }: Loop, ways: Ways, isShort: (call: Call) => boolean): { smooth: number[]; isBroken: boolean } | undefined {
   const smooth = new Set<number>();
   const queue = [head];
   let isRound = false;
@@ -99,7 +126,7 @@ function smoothPart(sir: SirFn, { head, body }: Loop, ways: Ways, isShort: (call
       else queue.push(next);
     }
   }
-  return isRound && isBroken && count <= MOST ? [...smooth].sort((a, b) => a - b) : undefined;
+  return isRound && count <= MOST ? { smooth: [...smooth].sort((a, b) => a - b), isBroken } : undefined;
 }
 
 // What is run after a missing item until the round is over.
@@ -134,18 +161,23 @@ function missing({ stmts, term }: Block, answers: Set<number>): number | undefin
 
 // Whether the call becomes a few instructions in the place where it stands. With others in it a loop stays as it is: LLVM
 // copies in what is called in one place rather than what is called in three.
-function isSmall(store: SirStore, { fn, typeArgs }: Call, subst: Subst, depth = 0): boolean {
+function isSmall(store: SirStore, quietOf: QuietOf, { fn, typeArgs }: Call, subst: Subst, isQuiet: boolean, depth = 0): boolean {
   const found = resolveCall(store.program, fn, typeArgs.map((arg) => substitute(arg, subst)));
   if (found.kind !== "fn") return found.kind === "intrinsic";
-  const { markers } = found.fn;
+  const { markers, module } = found.fn;
   // What is cold is never copied in.
-  if (markers.has("inline") || markers.has("cold")) return true;
+  if ((markers.has("inline") && module.isStd) || markers.has("cold")) return true;
   if (markers.has("hot") || depth > DEEP) return false;
   const sir = store.of(found.fn);
-  const stmts = sir.blocks.flatMap((block) => block.stmts).filter(({ kind }) => kind !== "dead" && kind !== "forget");
+  const stmts = sir.blocks.flatMap((block) => block.stmts).filter(({ kind }) => kind !== "dead" && kind !== "forget" && kind !== "unwinding");
   if (stmts.length > FEW || innermostLoops(sir).length > 0) return false;
+  const quiet = quietOf(sir, isQuiet);
   const inner = substOf(sir.typeParams, found.typeArgs);
-  return stmts.every((stmt) => (stmt.kind === "call" ? isSmall(store, stmt, inner, depth + 1) : stmt.kind === "assign"));
+  return stmts.every((stmt) => {
+    if (stmt.kind === "call") return isSmall(store, quietOf, stmt, inner, quiet?.calls.has(stmt) ?? false, depth + 1);
+    // An error that nobody looks at is empty: there is nothing to release.
+    return stmt.kind === "assign" || (stmt.kind === "drop" && quiet?.sources.has(stmt.place.local) === true);
+  });
 }
 
 function renumbered(term: Term, to: (at: number) => number): Term {

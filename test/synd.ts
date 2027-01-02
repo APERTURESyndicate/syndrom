@@ -26,8 +26,8 @@ export const command: string[] = commandOf(process.env);
 // ---- What self/debug/compile.synd answers ----
 
 type Found = { code: string; message: string; file: string; line: number; col: number; len: number };
-type What = "check" | "program" | "tests" | "profiled" | "hot";
-type Order = { what: What; system?: System; isRelease?: boolean; isTraced?: boolean; isDebug?: boolean; out?: string; ir?: string };
+type What = "check" | "program" | "tests" | "profiled" | "hot" | "wasm-file";
+type Order = { what: What; system?: System; isRelease?: boolean; isTraced?: boolean; isDebug?: boolean; isNamed?: boolean; out?: string; ir?: string };
 type Answer = {
   warnings: Diag[];
   tests: { title: string; isIsolated: boolean; line: number }[];
@@ -35,11 +35,11 @@ type Answer = {
   shapes: Record<string, string>;
 };
 
-const orderOf = (file: string, { what, system, isRelease = false, isTraced = false, isDebug = false, out = "", ir = "" }: Order): string[] => [
+const orderOf = (file: string, { what, system, isRelease = false, isTraced = false, isDebug = false, isNamed = false, out = "", ir = "" }: Order): string[] => [
   exe,
   "debug",
   "compile",
-  JSON.stringify({ file, system: system?.name ?? "", what, isRelease, isTraced, isDebug, out, ir }),
+  JSON.stringify({ file, system: system?.name ?? "", what, isRelease, isTraced, isDebug, isNamed, out, ir }),
 ];
 
 const diagOf = ({ code, message, file, line, col, len }: Found): Diag => ({ code, message, span: { file, line, col, len } });
@@ -93,6 +93,12 @@ export function compileProgram(file: string, target: Target = {}): string {
 export async function buildExe(file: string, out: string, { release, ...target }: Target & { release: boolean }): Promise<void> {
   if (isSelf) await ask(file, { ...target, what: "program", isRelease: release, isTraced: !release, out });
   else await build.buildExe(file, out, { ...target, release });
+}
+
+// A program for a page without LLVM.
+export async function buildQuick(file: string, out: string, target: Target): Promise<void> {
+  if (isSelf) await ask(file, { ...target, what: "wasm-file", out });
+  else await build.buildQuick(file, out, target);
 }
 
 // The program that does the test whose number stands in SYNDROM_TEST.

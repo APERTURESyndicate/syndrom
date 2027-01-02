@@ -2,6 +2,7 @@
 // compared, copied and used as a key without looking anything up.
 use diag
 use wide
+use sema/exact
 
 // The types of the standard library that the compiler itself speaks of. All others, and all of the program, are `Other`.
 enum:pub:copy:json Lang
@@ -33,6 +34,9 @@ enum:pub:copy:json Lang
 	Synxvalue
 	Hasher
 	Gen
+	View
+	Grid
+	Fx
 
 // By the name of the declaration in small letters.
 fn:pub lang_of name(str) -> Lang
@@ -64,6 +68,9 @@ fn:pub lang_of name(str) -> Lang
 		"synxvalue" -> ret Lang.Synxvalue
 		"hasher" -> ret Lang.Hasher
 		"gen" -> ret Lang.Gen
+		"view" -> ret Lang.View
+		"grid" -> ret Lang.Grid
+		"fx" -> ret Lang.Fx
 		_ -> ret Lang.Other
 
 enum:pub:json Type
@@ -91,12 +98,12 @@ enum:pub:json Type
 
 // A contract with what stands for its parameters: `Into<str>`.
 struct:pub:json TraitRef
-	id(int):pub
-	args(list<Type>):pub
+	id(int)
+	args(list<Type>)
 
 fn:pub dyn_of wanted(TraitRef):own -> Type
 	match wanted:own
-		TraitRef id args -> ret Type.Dyn id (shared args:own)
+		TraitRef id args -> ret Type.Dyn id (shared args)
 
 // A copy of a type that lies in a `shared`.
 fn:pub copy type(Type) -> Type
@@ -115,22 +122,22 @@ fn:pub float_type -> Type
 	ret Type.Float 64
 
 fn:pub tuple_of items(list<Type>):own -> Type
-	ret Type.Tuple (shared items:own)
+	ret Type.Tuple (shared items)
 
 fn:pub array_of item(Type):own size(Type):own -> Type
-	ret Type.Array (shared item:own) (shared size:own)
+	ret Type.Array (shared item) (shared size)
 
 fn:pub ptr_of to(Type):own -> Type
-	ret Type.Ptr (shared to:own)
+	ret Type.Ptr (shared to)
 
 fn:pub fn_type params(list<Type>):own gives(Type):own -> Type
-	ret Type.Fn (shared params:own) (shared gives:own)
+	ret Type.Fn (shared params) (shared gives)
 
 fn:pub ref_of to(Type):own isMut(bool) -> Type
 	match to
 		Type.Error -> ret Type.Error
 		Type.Never -> ret Type.Never
-		_ -> ret Type.Ref (shared to:own) isMut
+		_ -> ret Type.Ref (shared to) isMut
 
 // Questions about the shape of a type, for places where a `match` would be too much.
 
@@ -207,6 +214,13 @@ fn:pub is_adt type(Type) lang(Lang) -> bool
 fn:pub is_decimal type(Type) -> bool
 	ret is_adt type Lang.Decimal
 
+fn:pub is_fx type(Type) -> bool
+	ret is_adt type Lang.Fx
+
+// Both kinds of numbers that are structures of the library and still are written as numbers.
+fn:pub is_exact type(Type) -> bool
+	ret (is_decimal type) or (is_fx type)
+
 fn:pub is_str type(Type) -> bool
 	ret is_adt type Lang.Str
 
@@ -216,10 +230,11 @@ fn:pub is_option type(Type) -> bool
 fn:pub is_result type(Type) -> bool
 	ret is_adt type Lang.Result
 
-// A value on the heap that is used like the value itself: `box<T>` and the read-only `shared<T>`.
+// A value on the heap that is used like the value itself: `box<T>` and the read-only `shared<T>`. A `view<T>` is used like
+// a list.
 fn:pub is_boxed type(Type) -> bool
 	match type
-		Type.Adt _ lang _ -> ret lang == Lang.Box or lang == Lang.Shared or lang == Lang.Locked or lang == Lang.Atomic
+		Type.Adt _ lang _ -> ret lang == Lang.Box or lang == Lang.Shared or lang == Lang.Locked or lang == Lang.Atomic or lang == Lang.View
 		_ -> ret false
 
 // The number of a structure or an enumeration.
@@ -262,8 +277,8 @@ fn:pub arg_at type(Type) at(int) -> Type
 
 // Parameters and what they stand for, in the same order.
 struct:pub Subst
-	params(list<int>):pub
-	args(list<Type>):pub
+	params(list<int>)
+	args(list<Type>)
 
 fn:pub no_subst -> Subst
 	ret Subst [] []
@@ -360,8 +375,8 @@ fn:pub number_name type(Type) -> str
 		_ -> ret "?"
 
 struct:pub:json:copy Bounds
-	min(wide.Wide):pub
-	max(wide.Wide):pub
+	min(wide.Wide)
+	max(wide.Wide)
 
 fn:pub int_range bits(int) isSigned(bool) -> Bounds
 	if isSigned
@@ -369,17 +384,20 @@ fn:pub int_range bits(int) isSigned(bool) -> Bounds
 		ret Bounds (wide.negate top) (wide.sub top (wide.of 1))
 	ret Bounds (wide.of 0) (wide.sub (wide.shift_left (wide.of 1) bits) (wide.of 1))
 
-// A number or a bool that is known while the program is built.
+// A number or a bool that is known while the program is built. A number of `Fx` or `decimal` is only an end of a limit:
+// it never goes through a `float`.
 enum:pub:copy:json Scalar
 	Int value(wide.Wide)
 	Float value(float)
 	Bool value(bool)
+	Exact value(exact.Exact)
 
 fn:pub show_scalar value(Scalar) -> str
 	match value
 		Scalar.Int whole -> ret wide.show whole
 		Scalar.Float number -> ret wide.show_float number
 		Scalar.Bool answer -> ret "{answer}"
+		Scalar.Exact number -> ret exact.show number
 
 enum:pub:copy:json LimitMode
 	Strict
@@ -388,13 +406,20 @@ enum:pub:copy:json LimitMode
 
 // The allowed values of a place. The type of a place does not include its limit.
 struct:pub:json Limit
-	min(option<Scalar>):pub
-	max(option<Scalar>):pub
-	values(option<list<str>>):pub
-	mode(LimitMode):pub
-	span(diag.Span):pub
+	min(option<Scalar>)
+	max(option<Scalar>)
+	values(option<list<str>>)
+	mode(LimitMode)
+	// The bounds are those of the length: how many characters a `str` has, how many items a `list`.
+	isLength(bool)
+	span(diag.Span)
+	// How the limit is written in the program, when what is compared is something else: the steps of an `Fx`.
+	shown(option<str>) none
 
 fn:pub show_limit limit(Limit) -> str
+	match limit.shown
+		some shown -> ret shown clone
+		none -> pass
 	match limit.values
 		some values -> ret "<enum: {values join ", "}>"
 		none -> pass
@@ -407,6 +432,11 @@ fn:pub show_limit limit(Limit) -> str
 			match limit.max
 				some max -> ret "<max:{show_scalar max}>"
 				none -> ret "<>"
+
+// What a program says that has met a value outside of its limit.
+fn:pub out_of limit(Limit) -> str
+	what "length" if limit.isLength else "value"
+	ret "{what} out of {show_limit limit}"
 
 // Whether every value of `inner` is allowed by `outer`, so that no check is needed between them.
 fn:pub is_within inner(option<shared<Limit>>) outer(option<shared<Limit>>) -> bool
@@ -441,11 +471,16 @@ fn reaches inner(option<Scalar>) outer(option<Scalar>) isMin(bool) -> bool
 						ret !(is_less value border)
 					ret !(is_less border value)
 
-fn is_less a(Scalar) b(Scalar) -> bool
+// Both are ends for one type.
+fn:pub is_less a(Scalar) b(Scalar) -> bool
 	match a
 		Scalar.Int x
 			match b
 				Scalar.Int y -> ret wide.less x y
+				_ -> pass
+		Scalar.Exact x
+			match b
+				Scalar.Exact y -> ret (exact.cmp x y) < 0
 				_ -> pass
 		_ -> pass
 	ret (number_of a) < (number_of b)
@@ -454,4 +489,15 @@ fn:pub number_of border(Scalar) -> float
 	match border
 		Scalar.Int value -> ret wide.to_float value
 		Scalar.Float value -> ret value
-		Scalar.Bool _ -> ret 0.0
+		_ -> ret 0.0
+
+// Whether an end lies below zero, and whether above it.
+fn:pub is_below_zero border(Scalar) -> bool
+	match border
+		Scalar.Exact value -> ret wide.is_negative value.units
+		_ -> ret (number_of border) < 0.0
+
+fn:pub is_above_zero border(Scalar) -> bool
+	match border
+		Scalar.Exact value -> ret !(wide.is_negative value.units) and !(wide.is_zero value.units)
+		_ -> ret (number_of border) > 0.0

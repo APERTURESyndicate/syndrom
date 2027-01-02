@@ -28,6 +28,8 @@ export type Local = {
   range?: { min: bigint; max: bigint };
   // Bound by a pattern whose condition is being checked: the arm is not chosen yet, so the value is only looked at.
   isLooked?: boolean;
+  // What a `for` goes over, looked at from the first turn to the last.
+  isWalk?: boolean;
   // Written `:name value`: nobody can take the value away.
   isTemp?: boolean;
 };
@@ -66,11 +68,13 @@ export type Hir = { type: Type; span: Span } & (
   | { kind: "copy" | "move"; place: Hir }
   // `limit`: of the place, for an argument of a function that does not know it. The function gets a copy, and what it
   // has left there is checked before it goes into the place.
-  | { kind: "ref"; place: Hir; isMut: boolean; limit?: Limit }
+  // `isGrowing`: the one who gets it adds one item and does nothing else.
+  | { kind: "ref"; place: Hir; isMut: boolean; limit?: Limit; isGrowing?: boolean }
   | { kind: "call"; fn: Fn; typeArgs: Type[]; args: Hir[] }
   | { kind: "invoke"; callee: Hir; args: Hir[] }
   | { kind: "fnValue"; fn: Fn; typeArgs: Type[] }
-  | { kind: "make"; variant: number; fields: Hir[] }
+  // `order`: the numbers of the fields as their values are written, when that is not the order of the fields.
+  | { kind: "make"; variant: number; fields: Hir[]; order?: number[] }
   | { kind: "negate" | "not"; arg: Hir }
   // `isProved`: the result is known to fit, as in the counter of a loop.
   | { kind: "math"; op: ArithOp; left: Hir; right: Hir; isProved?: boolean }

@@ -6,11 +6,11 @@ use sema/defs as d
 use sema/types as t
 
 struct:pub Vector
-	name(str):pub
-	parts(str):pub
+	name(str)
+	parts(str)
 
 fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
-	ret diag.wrong code span message:own
+	ret diag.wrong code span message
 
 fn is_of defs(d.Defs) type(t.Type) path(str) name(str) -> bool
 	match (d.adt_of defs type)
@@ -78,24 +78,34 @@ fn:pub plain_struct defs(d.Defs) type(t.Type) -> option<ref d.Adt>:ref<defs>
 			ret some adt
 		none -> ret none
 
+// The same words wherever a list turns up.
+LIST_ADVICE:pub:const "a shader reads only lists that are known in advance, constants of numbers, vectors, colors and structs of them: `COLORS:const [...]`; any other list comes to it as a parameter `Buffer`"
+// The numbers and vectors in the constant lists of one shader: what Direct3D gives to it.
+MOST_TAKEN:const 4096
+
 fn why_not defs(d.Defs) type(t.Type) -> str
 	match type
 		t.Type.Float _ -> ret "this is 64 bits, and the GPU computes in f32"
 		t.Type.Int _ _ -> ret "the integers of a shader are i32, u32 and int (there it is 32 bits too)"
+		t.Type.Array _ _ -> ret LIST_ADVICE clone
 		_ -> pass
 	match (d.adt_of defs type)
 		some adt
 			if adt.name == "color"
 				ret "these are bytes; a colour in a shader is color_linear (on the CPU: `c to_linear`)"
 		none -> pass
+	if (t.is_adt type t.Lang.List)
+		ret LIST_ADVICE clone
+	if (t.is_adt type t.Lang.Option)
+		ret "a shader has no option: give it the value and next to it a `bool` that says whether there is one"
 	ret "a shader allows f32, i32, u32, int, bool, vec2, vec3, vec4, color_linear, Texture, Buffer and structs of these"
 
 fn:pub reject_type defs(d.Defs) type(t.Type) what(str) span(diag.Span) -> diag.Wrong
 	ret wrong "E2101" span "{what}: {d.show defs type} — {why_not defs type}"
 
 struct:pub Leaf
-	type(t.Type):pub
-	path(list<int>):pub
+	type(t.Type)
+	path(list<int>)
 
 // The numbers and vectors that a value consists of, in the order of its fields.
 fn:pub leaves_of defs(d.Defs) outer(t.Type) -> list<Leaf>
@@ -111,7 +121,7 @@ fn add_leaves defs(d.Defs) outer(t.Type) path(list<int>) made(list<Leaf>):mut
 				inner path clone
 				inner add at
 				add_leaves defs field.type inner made:mut
-		none -> made add (Leaf type:own (path clone))
+		none -> made add (Leaf type (path clone))
 
 // How many numbers of four bytes a value takes in a buffer.
 fn:pub words_of defs(d.Defs) type(t.Type) -> int
@@ -142,17 +152,21 @@ fn:pub expect_item defs(d.Defs) type(t.Type) span(diag.Span) -> result<unit, dia
 
 // The names of types in one shader and the structures that it has met, each with a maker of its values.
 struct:pub Names
-	isGlsl(bool):pub
-	known(map<int, str>)
+	isGlsl(bool)
+	known(map<int, str>):private
 	// The functions that have a number.
-	fns(list<int>)
+	fns(list<int>):private
 	// The types that buffers have been read or written with.
-	items(list<str>)
-	texts(list<str>):pub
+	items(list<str>):private
+	texts(list<str>)
+	// The functions of constant lists, by what is in them.
+	tables(map<str, str>):private
+	taken(int):private
 
 fn:pub no_names isGlsl(bool) -> Names
 	known(map<int, str>)
-	ret Names isGlsl known [] [] []
+	tables(map<str, str>)
+	ret Names isGlsl known [] [] [] tables 0
 
 fn:pub fn_name names(Names):mut id(int) -> str
 	match names.fns index_of id
@@ -165,7 +179,7 @@ fn:pub fn_name names(Names):mut id(int) -> str
 fn:pub name_of defs(d.Defs) names(Names):mut outer(t.Type) what(str) span(diag.Span) -> result<str, diag.Wrong>
 	type t.deref_type outer
 	match (scalar_of type)
-		some name -> ret ok name:own
+		some name -> ret ok name
 		none -> pass
 	match (vector_of defs type)
 		some vector -> ret ok (word_of vector.name names.isGlsl)
@@ -191,7 +205,30 @@ fn struct_name defs(d.Defs) names(Names):mut adt(d.Adt) what(str) span(diag.Span
 	names.known set adt.id (name clone)
 	names.texts add "struct {name} {{ {params join "; "}; }};"
 	names.texts add "{name} new_{name}({params join ", "}) {{ {name} s; {sets join " "} return s; }}"
-	ret ok name:own
+	ret ok name
+
+// A constant list with the function that takes an item out of it. Outside of the list there are zeros, as in a buffer.
+fn:pub table_name defs(d.Defs) names(Names):mut type(t.Type) item(str) items(list<str>) span(diag.Span) -> result<str, diag.Wrong>
+	all items join ", "
+	key "{item}: {all}"
+	match (names.tables get key)
+		some known -> ret ok (known clone)
+		none -> pass
+	names.taken += items.len * (leaves_of defs type).len
+	if names.taken > MOST_TAKEN
+		ret err (wrong "E6001" span "the constant lists of a shader take {names.taken} numbers and vectors, but there is room for {MOST_TAKEN}: put them into a `Buffer`")
+	name "item{names.tables.len}"
+	list_ "list{names.tables.len}"
+	names.tables set key (name clone)
+	count items.len
+	if names.isGlsl
+		names.texts add "const {item} {list_}[{count}] = {item}[{count}]({all});"
+	else
+		names.texts add "static const {item} {list_}[{count}] = {{ {all} }};"
+	nothing zero:pass defs names:mut type item span
+	// The compiler of HLSL refuses a number past the edge even where it is never used.
+	names.texts add "{item} {name}(int i) {{ if (i < 0 || i >= {count}) return {nothing}; return {list_}[clamp(i, 0, {count - 1})]; }}"
+	ret ok name
 
 // A value of nothing but zeros.
 fn:pub zero defs(d.Defs) names(Names):mut outer(t.Type) name(str) span(diag.Span) -> result<str, diag.Wrong>
@@ -222,7 +259,7 @@ fn:pub zero defs(d.Defs) names(Names):mut outer(t.Type) name(str) span(diag.Span
 fn:pub item_name defs(d.Defs) names(Names):mut type(t.Type) what(str) span(diag.Span) -> result<str, diag.Wrong>
 	name name_of:pass defs names:mut type what span
 	if !names.isGlsl or (names.items has name)
-		ret ok name:own
+		ret ok name
 	names.items add (name clone)
 	size 0
 	made load:pass defs names:mut type size:mut what span
@@ -232,7 +269,7 @@ fn:pub item_name defs(d.Defs) names(Names):mut type(t.Type) what(str) span(diag.
 	nothing zero:pass defs names:mut type name span
 	names.texts add "{name} syn_get_{name}(int b, int at) {{ int i = syn_place(b, at, {size}); if (i < 0) return {nothing}; return {made}; }}"
 	names.texts add "void syn_set_{name}(int b, int at, {name} v) {{ int i = syn_place(b, at, {size}); if (i < 0) return; {sets join " "} }}"
-	ret ok name:own
+	ret ok name
 
 fn load defs(d.Defs) names(Names):mut type(t.Type) count(int):mut what(str) span(diag.Span) -> result<str, diag.Wrong>
 	match (scalar_of type)
@@ -242,7 +279,7 @@ fn load defs(d.Defs) names(Names):mut type(t.Type) count(int):mut what(str) span
 			match word
 				"float" -> ret ok "uintBitsToFloat{from}"
 				"int" -> ret ok "int{from}"
-				_ -> ret ok from:own
+				_ -> ret ok from
 		none -> pass
 	own name_of:pass defs names:mut type what span
 	parts(list<str>) []

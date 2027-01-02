@@ -4,7 +4,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isWindows } from "./host.ts";
+import { isMac, isWindows } from "./host.ts";
 import { removeFolder } from "./remove.ts";
 import { command } from "./synd.ts";
 
@@ -33,7 +33,7 @@ const cases: [string, string[]][] = [
   ["synd ch", ["check"]],
   ["synd build --r", ["--release"]],
   ["synd build --d", ["--deny-warnings", "--diagnostic-format"]],
-  ["synd build --target w", ["windows-x64", "wasm", "wasm-plugin"]],
+  ["synd build --target w", ["windows-x64", "wasm", "wasm-plugin", "wasm-rules"]],
   ["synd new x --template s", ["server"]],
   ["synd completions ", ["powershell", "bash", "zsh"]],
   ["synd packages ", ["open", "clean"]],
@@ -170,7 +170,8 @@ Read-Offers 'synd run "pla'
 const curly = oddNames.filter((name) => /[\u2018-\u201c]/.test(name));
 test.if(bash !== "" && existsSync(bash)).each([
   ["C", ["plain.synd"]],
-  ["C.UTF-8", [...curly, "plain.synd"]],
+  // The bash of macOS is too old to take these quotes for letters.
+  ["C.UTF-8", [...(isMac ? [] : curly), "plain.synd"]],
 ])(
   "bash without compopt escapes the names, %s",
   (locale, plain) => {
@@ -179,7 +180,8 @@ test.if(bash !== "" && existsSync(bash)).each([
     writeFileSync(
       join(folder, "ask.bash"),
       `source ./complete.bash
-enable -n compopt
+# The bash of macOS has none to begin with.
+enable -n compopt 2> /dev/null
 COMP_WORDS=(synd run ''); COMP_CWORD=2; _synd
 for one in "\${COMPREPLY[@]}"; do
     eval "set -- $one"

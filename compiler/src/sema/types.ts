@@ -1,5 +1,6 @@
 import type { Span } from "../diag.ts";
 import type { Adt, Trait } from "./defs.ts";
+import { compareExact, showExact, type Exact } from "./exact.ts";
 
 // `role` is told by the use: `list<T>` makes `T` a type and `array<int, N>` makes `N` a number (`sizes.ts`).
 export type TypeParam = { id: number; name: string; bounds: TraitRef[]; role?: "size" | "type" };
@@ -185,6 +186,11 @@ export function isAdt(type: Type, lang: string): type is LangType {
   return type.kind === "adt" && type.def.lang === lang;
 }
 
+export const isDecimal = (type: Type): type is LangType => isAdt(type, "decimal");
+export const isFx = (type: Type): type is LangType => isAdt(type, "fx");
+// Both kinds of numbers that are structures of the library and still are written as numbers.
+export const isExact = (type: Type): type is LangType => isDecimal(type) || isFx(type);
+
 export function derefType(type: Type): Type {
   let to = type;
   while (to.kind === "ref") to = to.to;
@@ -196,27 +202,56 @@ export function intRange(type: TypeOf<"int">): { min: bigint; max: bigint } {
   return type.isSigned ? { min: -size / 2n, max: size / 2n - 1n } : { min: 0n, max: size - 1n };
 }
 
+// An end of a limit: a whole number, a `float`, or a number of `Fx` or `decimal`, which never goes through a `float`.
+export type Border = bigint | number | Exact;
+
 // The allowed values of a place. The type of a place does not include its limit.
-export type Limit = {
-  min?: bigint | number;
-  max?: bigint | number;
+export type Limit<B extends Border = Border> = {
+  min?: B;
+  max?: B;
   values?: string[];
   mode: "strict" | "clamp" | "wrap";
+  // The bounds are those of the length: how many characters a `str` has, how many items a `list`.
+  isLength?: true;
+  // How the limit is written in the program, when what is compared is something else: the steps of an `Fx`.
+  shown?: string;
   span: Span;
 };
 
-export function showLimit(limit: Limit): string {
-  if (limit.values) return `<enum: ${limit.values.join(", ")}>`;
-  if (limit.min !== undefined && limit.max !== undefined) return `<${limit.min}..${limit.max}>`;
-  return limit.min !== undefined ? `<min:${limit.min}>` : `<max:${limit.max}>`;
+// What the back ends know: a limit of an integer or of a `float`.
+export type PlainLimit = Limit<bigint | number>;
+
+export const showBorder = (border: Border): string => (typeof border === "object" ? showExact(border) : String(border));
+
+// A whole number as it is, an exact one without its point.
+export const unitsOf = (border: Border): bigint => (typeof border === "object" ? border.units : BigInt(border));
+
+// Both are ends for one type.
+export function isBelow(a: Border, b: Border): boolean {
+  if (typeof a === "object" && typeof b === "object") return compareExact(a, b) < 0;
+  return a < b;
 }
+
+// Below zero, zero or above it.
+export const signOf = (border: Border): number => Math.sign(Number(typeof border === "object" ? border.units : border));
+
+export function showLimit(limit: Limit): string {
+  const { min, max, values, shown } = limit;
+  if (shown !== undefined) return shown;
+  if (values) return `<enum: ${values.join(", ")}>`;
+  if (min !== undefined && max !== undefined) return `<${showBorder(min)}..${showBorder(max)}>`;
+  return min !== undefined ? `<min:${showBorder(min)}>` : `<max:${max === undefined ? "" : showBorder(max)}>`;
+}
+
+// What a program says that has met a value outside of its limit.
+export const outOf = (limit: Limit): string => `${limit.isLength ? "length" : "value"} out of ${showLimit(limit)}`;
 
 // Whether every value of `inner` is allowed by `outer`, so that no check is needed between them.
 export function isWithin(inner: Limit | undefined, outer: Limit | undefined): boolean {
   if (!outer) return true;
   if (!inner) return false;
   if (outer.values) return inner.values !== undefined && inner.values.every((value) => outer.values?.includes(value));
-  const isLowOk = outer.min === undefined || (inner.min !== undefined && inner.min >= outer.min);
-  const isHighOk = outer.max === undefined || (inner.max !== undefined && inner.max <= outer.max);
+  const isLowOk = outer.min === undefined || (inner.min !== undefined && !isBelow(inner.min, outer.min));
+  const isHighOk = outer.max === undefined || (inner.max !== undefined && !isBelow(outer.max, inner.max));
   return isLowOk && isHighOk;
 }

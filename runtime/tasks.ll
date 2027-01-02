@@ -1,12 +1,15 @@
 ; The part of the runtime that only programs with tasks have: words of a thread and the way into a fiber.
 ; The scheduler itself is written in Syndrom: std/core/task.synd.
 
-; 0 - the task is being cut short: every function that sees it releases what it has and returns;
-; 1 - how many calls in progress have to end before that may begin; 2 - the task that runs; 3 - its worker;
-; 4 - the fiber that runs, where the system does not know that itself; 5 - whether this thread is the one that writes out
-; what has been printed; 6 - what a trap leaves its words in when it ends only what runs under `_guarded`; 7 - how many calls
-; in progress cannot be left in the middle by a trap.
+; 0 - nothing; 1 - how many calls in progress have to end before the task may be cut short, those of a `defer` on the
+; ordinary way out in the high half; 2 - the task that runs; 3 - its worker; 4 - the fiber that runs, where the system does
+; not know that itself; 5 - whether this thread is the one that writes out what has been printed; 6 - what a trap leaves its
+; words in when it ends only what runs under `_guarded`; 7 - how many calls in progress cannot be left in the middle by a
+; trap.
 @syn_tls = internal thread_local(localexec) global [8 x i64] zeroinitializer, align 8
+; 1 - the task is being cut short: every function that sees it releases what it has and returns. It stands by itself, and
+; nobody takes its address, so LLVM knows that no other store changes it.
+@syn_cut = internal thread_local(localexec) global i64 0, align 8
 
 declare nonnull ptr @llvm.threadlocal.address.p0(ptr nonnull)
 
@@ -18,8 +21,8 @@ define internal ptr @syn_words() nounwind alwaysinline {
 }
 
 define internal i1 @syn_is_cut() nounwind alwaysinline {
-  %words = call ptr @llvm.threadlocal.address.p0(ptr @syn_tls)
-  %flag = load i64, ptr %words
+  %cut = call ptr @llvm.threadlocal.address.p0(ptr @syn_cut)
+  %flag = load i64, ptr %cut
   %is_cut = icmp ne i64 %flag, 0
   ret i1 %is_cut
 }
@@ -51,7 +54,8 @@ define internal void @syn_shield(i64 %by) nounwind alwaysinline {
 ;guard  br i1 %is_noted, label %leave, label %hard
 ;guard
 ;guardleave:
-;guard  store i64 1, ptr %words
+;guard  %cut = call ptr @llvm.threadlocal.address.p0(ptr @syn_cut)
+;guard  store i64 1, ptr %cut
 ;guard  ret void
 ;guard
 ;guardhard:
@@ -70,8 +74,8 @@ define internal void @syn_shield(i64 %by) nounwind alwaysinline {
 
 ; While the frame is being released, its task may wait again and cannot be cut short a second time.
 define internal void @syn_unwinding(i64 %flag, i64 %by) nounwind alwaysinline {
-  %words = call ptr @llvm.threadlocal.address.p0(ptr @syn_tls)
-  store i64 %flag, ptr %words
+  %cut = call ptr @llvm.threadlocal.address.p0(ptr @syn_cut)
+  store i64 %flag, ptr %cut
   call void @syn_shield(i64 %by)
   ret void
 }
@@ -117,8 +121,9 @@ define internal i1 @syn_run(ptr %value) nounwind noinline {
   %env = load ptr, ptr %env_at
   call void %code(ptr %env)
   %is_cut = call i1 @syn_is_cut()
-  %words = call ptr @syn_words()
-  store i64 0, ptr %words
+  %cut = call ptr @llvm.threadlocal.address.p0(ptr @syn_cut)
+  store i64 0, ptr %cut
+;quit  %words = call ptr @syn_words()
 ;quit  %task_at = getelementptr inbounds i8, ptr %words, i64 16
 ;quit  %task = load i64, ptr %task_at
 ;quit  %asker = load atomic i64, ptr @syn_quit_task seq_cst, align 8
@@ -142,7 +147,8 @@ define internal void @syn_quit(i64 %code) nounwind cold noinline {
   %words = call ptr @syn_words()
   %depth_at = getelementptr inbounds i8, ptr %words, i64 8
   %depth = load i64, ptr %depth_at
-  %is_free = icmp eq i64 %depth, 0
+  %calls = and i64 %depth, 4294967295
+  %is_free = icmp eq i64 %calls, 0
   br i1 %is_free, label %leave, label %now
 
 leave:
@@ -192,7 +198,8 @@ define internal i32 @syn_begin(ptr %value) nounwind {
   ret i32 0
 }
 
-; What the thread has kept goes to the others: the blocks, and the rest of the big one as blocks of 512 bytes.
+; What the thread has kept goes to the others: the blocks, and the rest of the big one as blocks of 512 bytes. Those of a
+; middle size go back to the system.
 define internal void @heap_leave() nounwind noinline {
 entry:
   %left_at = getelementptr inbounds i8, ptr @heap_kept, i64 8
@@ -223,7 +230,27 @@ size:
 next:
   %step.next = add i64 %step, 1
   %is_last = icmp eq i64 %step, 32
-  br i1 %is_last, label %exit, label %size
+  br i1 %is_last, label %kind, label %size
+
+kind:
+  %kind.at = phi i64 [ 0, %next ], [ %kind.at, %free ], [ %kind.next, %empty ]
+  %one_at = getelementptr inbounds [20 x { ptr, i64 }], ptr @heap_middle, i64 0, i64 %kind.at
+  %one = load ptr, ptr %one_at
+  %no_one = icmp eq ptr %one, null
+  br i1 %no_one, label %empty, label %free
+
+free:
+  %one.before = load ptr, ptr %one
+  store ptr %one.before, ptr %one_at
+  call void @raw_free(ptr %one)
+  br label %kind
+
+empty:
+  %kept_at = getelementptr inbounds i8, ptr %one_at, i64 8
+  store i64 0, ptr %kept_at
+  %kind.next = add i64 %kind.at, 1
+  %is_all = icmp eq i64 %kind.next, 20
+  br i1 %is_all, label %exit, label %kind
 
 exit:
   ret void

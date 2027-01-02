@@ -68,7 +68,7 @@ export class Builder {
 
   // A part that is dropped or copied is never left half-done.
   call(dest: Place, fn: Fn, typeArgs: Type[], args: Operand[]): void {
-    this.push({ kind: "call", dest, fn, typeArgs, args, isWhole: true });
+    this.push({ kind: "call", dest, fn, typeArgs, args, hold: "whole" });
   }
 
   set(dest: Place, value: Rvalue): void {
@@ -112,7 +112,8 @@ class Maker extends Builder {
     };
     const shape = shapes[what];
     if (!shape) throw new Error(`glue: ${what}`);
-    super(program, what, shape.params, shape.ret, type.kind === "adt" ? type.def.span : noSpan);
+    const span = type.kind === "fn" ? program.langFn("_clone_fn").span : noSpan;
+    super(program, what, shape.params, shape.ret, type.kind === "adt" ? type.def.span : span);
   }
 
   private param(at: number): Place {
@@ -230,8 +231,12 @@ class Maker extends Builder {
     }
     const copyOf = (place: Place, to: Place): void => {
       const args = [this.refTo(place)];
-      this.call(to, this.method("clone", "clone"), [place.type], args);
+      this.call(to, place.type.kind === "fn" ? this.program.langFn("_clone_fn") : this.method("clone", "clone"), [place.type], args);
     };
+    if (type.kind === "fn") {
+      copyOf(self, dest);
+      return this.done();
+    }
     if (type.kind === "array") {
       this.eachItem(type.size, (index) => copyOf(this.itemOf(self, index), this.itemOf(dest, index)));
       return this.done();

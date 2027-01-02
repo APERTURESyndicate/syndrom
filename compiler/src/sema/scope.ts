@@ -41,6 +41,8 @@ export const basicTypes: ReadonlyMap<string, Type> = new Map<string, Type>([
     [`u${bits}`, intOf(bits, false)],
   ]),
 ]);
+// In the rules of a game.
+export const noFloats = (name: string): string => `rules have no \`${name}\`: it may come out differently on another machine. Write \`Fx\`, an exact number with a fraction, or \`decimal\` for money`;
 const builtTypes = ["array", "tuple", "func", "ptr", "dyn"];
 // What people coming from other languages write.
 const otherNames: Record<string, string> = {
@@ -116,6 +118,7 @@ export class Names {
       const isOfCore = (module.path === "std/math" && isOfNumber(name.name)) || (module.path === "std/text" && isOfText(name.name));
       if (isAddedBy(module.path, name.name) || isOfCore) fail("E2001", name.span, `\`${name.name}\` is a method and goes after the value: \`x.${name.name}\``);
       const near = closestName(name.name, [...module.scope.keys()].filter((known) => !isInside(known)));
+      if (!near && !module.isStd && module.writtenFor) fail("E2001", name.span, `\`before\` has only the functions \`:export\` of this file, and \`${name.name}\` is not one of them: declare it under \`extern host "before"\` and call it \`${name.name}\``);
       fail("E2001", name.span, `the module ${module.path} has no \`${name.name}\`${near ? `; did you mean \`${near}\`?` : module.isStd ? `; \`synd doc ${module.path}\` shows what it has` : ""}`);
     }
     if (!def.isPub && module !== from && !(module.isStd && from.isStd)) {
@@ -133,6 +136,7 @@ export class Names {
       const basic = basicTypes.get(first.name);
       if (basic) {
         this.expectArgs(expr, 0);
+        if (basic.kind === "float" && scope.module.isRules) fail("E2101", expr.span, noFloats(first.name));
         return basic;
       }
       if (first.name === "Self" && scope.self) return scope.self;
@@ -183,7 +187,7 @@ export class Names {
 
   private typeNames(module: Module): string[] {
     const all = [...module.scope.entries(), ...this.offered(module), ...(module.shared?.names ?? [])];
-    return all.filter(([, def]) => def.kind === "adt").map(([name]) => name);
+    return all.filter(([, def]) => def.kind === "adt" || def.kind === "alias").map(([name]) => name);
   }
 
   // A function of the module does not hide a type of the library with the same name.

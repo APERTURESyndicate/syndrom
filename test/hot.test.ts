@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isMac } from "./host.ts";
 import { removeFolder } from "./remove.ts";
 import { hasLinux, linuxPath, linuxShell } from "./wsl.ts";
 import { command, compileHot } from "./synd.ts";
@@ -91,7 +92,7 @@ main
 	print "end ${main}{state.count > 3}"
 `;
 
-describe("hot reloading", () => {
+describe.skipIf(isMac)("hot reloading", () => {
   test("dyn both outside and inside `:hot`: the tables are not mixed up, and the kind of a function does not change from build to build", () => {
     const file = join(dir, "voices.synd");
     const lines = [

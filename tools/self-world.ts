@@ -12,7 +12,7 @@ import { Layouts, type Layout } from "../compiler/src/llvm/layout.ts";
 import { ModuleEmitter, type Output } from "../compiler/src/llvm/module.ts";
 import type { Adt, Const, Def, FieldDef, Fn, Impl, Module, ParamDef, Trait } from "../compiler/src/sema/defs.ts";
 import type { Arm, Body, Frame, Hir, Label, Local, Pattern } from "../compiler/src/sema/hir.ts";
-import type { Limit, TraitRef, Type, TypeParam } from "../compiler/src/sema/types.ts";
+import type { Border, Limit, TraitRef, Type, TypeParam } from "../compiler/src/sema/types.ts";
 import { makeGlue, type Glue } from "../compiler/src/sir/glue.ts";
 import { resolveCall } from "../compiler/src/sir/resolve.ts";
 import { hostSystem, findSystem } from "../compiler/src/system.ts";
@@ -58,7 +58,7 @@ export type Shape = Record<string, unknown> | string;
 const make = (name: string, fields: Record<string, unknown>): Shape => ({ [name]: fields });
 const upper = (name: string): string => name.charAt(0).toUpperCase() + name.slice(1);
 
-const langs = "str list map set buf range option result error box shared weak locked atomic mutex chan task _children map_drain duration response sqlquery sqlname synxvalue hasher gen decimal".split(" ");
+const langs = "str list map set buf range option result error box shared weak locked atomic mutex chan task _children map_drain duration response sqlquery sqlname synxvalue hasher gen decimal view grid fx".split(" ");
 const langOf = ({ lang }: Adt): string =>
   lang !== undefined && langs.includes(lang) ? lang.split("_").map(upper).join("") : "Other";
 
@@ -73,6 +73,9 @@ const scalar = (value: bigint | number | boolean): Shape =>
     : typeof value === "number"
       ? make("Float", { value: new Fraction(value) })
       : make("Bool", { value });
+
+const borderIn = (border: Border): Shape =>
+  typeof border === "object" ? make("Exact", { value: { isFx: border.kind === "fx", units: wide(border.units), places: border.places } }) : scalar(border);
 
 // Hands out numbers in the order in which things are met.
 class Numbers<T> {
@@ -103,20 +106,22 @@ export class World {
   private readonly statics = new Numbers<StaticData>();
   private params = new Numbers<TypeParam>();
   private sirCount = 0;
+  private readonly around: Set<Fn>;
 
   constructor(
     private readonly program: Program,
     private readonly checked?: Checked,
   ) {
+    this.around = new Set([...program.gameFns, ...program.gameExports].map(({ fn }) => fn));
     for (const module of program.modules) {
       this.modules.of(module);
       this.files.of(module.file);
     }
-    for (const fn of program.fns) {
-      this.fns.of(fn);
-      // Code of markers has a module of its own that the program does not list.
-      this.modules.of(fn.module);
-    }
+    for (const fn of program.fns) this.fns.of(fn);
+    // Code of markers has a module of its own that the program does not list. What a game gives has moved into one that
+    // was written later than the others.
+    const ofGame = new Set(program.gameFns.map(({ fn }) => fn));
+    for (const fn of [...program.fns.filter((fn) => !ofGame.has(fn)), ...ofGame]) this.modules.of(fn.module);
     for (const adt of program.adts) this.adts.of(adt);
     for (const trait of program.solver.traits) this.traits.of(trait);
     for (const impl of program.solver.impls) this.impls.of(impl);
@@ -125,7 +130,7 @@ export class World {
     for (const def of this.defs.all) if (def.kind === "const") this.consts.of(def.const);
     const params = [
       ...this.adts.all.flatMap((adt) => adt.params),
-      ...this.traits.all.flatMap((trait) => [trait.self, ...trait.params]),
+      ...this.traits.all.flatMap((trait) => [trait.self, ...trait.params, ...[...trait.methods.values()].flatMap((fn) => fn.typeParams)]),
       ...this.impls.all.flatMap((impl) => impl.params),
       ...this.fns.all.flatMap((fn) => fn.typeParams),
     ];
@@ -154,7 +159,7 @@ export class World {
       }),
       start: main && this.body(main),
       startSir: mainSir && this.sir(mainSir),
-      tests: tests.map(({ title, isIsolated, span, body, module }) => ({ title, isIsolated, module: this.modules.of(module), span: this.span(span), body: this.body(body) })),
+      tests: tests.map(({ title, isIsolated, isTried, span, body, module }) => ({ title, isIsolated, isTried, module: this.modules.of(module), span: this.span(span), body: this.body(body) })),
       testSirs: testSirs.map((sir) => this.sir(sir)),
       profilePlaces: program.profilePlaces.map(({ name, isFn, span }) => ({ name, isFn, span: this.span(span) })),
     };
@@ -191,6 +196,7 @@ export class World {
         path: module.path,
         file: this.files.of(module.file),
         isStd: module.isStd,
+        isRules: module.isRules ?? false,
         root: module.home?.root ?? "",
         scope: scope(module.scope),
         allowsUnsafe: module.allowsUnsafe,
@@ -243,18 +249,32 @@ export class World {
       hasTasks: program.hasTasks,
       canQuit: program.canQuit,
       hasGuard: program.hasGuard,
+      hasInstant: program.hasInstant,
       hasGaps: program.hasGaps,
       isProfiled: program.isProfiled,
       isTraced: program.isTraced,
       isDebug: program.isDebug,
       isCovered: program.isCovered,
+      console: "Always",
+      isNamed: program.isNamed,
+      isRules: program.isRules,
+      isInGame: program.isInGame,
+      root: program.root,
+      gameFns: program.gameFns.map(({ fn, game }) => ({ fn_id: this.fns.of(fn), game })),
+      gameExports: program.gameExports.map(({ fn, around }) => ({ fn_id: this.fns.of(fn), around: this.fns.of(around) })),
+      gameLog: program.gameLog && this.fns.of(program.gameLog),
+      written: [...program.writtenLines].map(([file, places]) => ({ file: this.files.of(file), places: places.map((place) => this.span(place)) })),
     };
   }
 
   private defKind(def: Def, sets: Numbers<Fn[]>): Shape {
     switch (def.kind) {
-      case "fn":
-        return make("Fns", { set: sets.of(def.fns) });
+      case "fn": {
+        // The other compiler gives the code around the functions of a game the very sets that the program has.
+        const [first] = def.fns;
+        const own = first && this.around.has(first) ? sets.all.find((fns) => fns.includes(first)) : undefined;
+        return make("Fns", { set: sets.of(own ?? def.fns) });
+      }
       case "adt":
         return make("Adt", { id: this.adts.of(def.adt) });
       case "alias":
@@ -392,13 +412,15 @@ export class World {
 
   private limit(limit: Limit | undefined): Shape | null {
     if (!limit) return null;
-    const { min, max, values, mode, span } = limit;
+    const { min, max, values, mode, isLength = false, span, shown } = limit;
     return {
-      min: min === undefined ? null : scalar(min),
-      max: max === undefined ? null : scalar(max),
+      min: min === undefined ? null : borderIn(min),
+      max: max === undefined ? null : borderIn(max),
       values,
       mode: upper(mode),
+      isLength,
       span: this.span(span),
+      shown,
     };
   }
 
@@ -504,7 +526,7 @@ export class World {
         case "move":
           return make(upper(hir.kind), { place: one(hir.place) });
         case "ref":
-          return make("Ref", { place: one(hir.place), isMut: hir.isMut, limit: this.limit(hir.limit) });
+          return make("Ref", { place: one(hir.place), isMut: hir.isMut, lent: hir.limit ? { limit: this.limit(hir.limit), isGrowing: hir.isGrowing ?? false } : null });
         case "call":
           return make("Call", { callee: this.fns.of(hir.fn), typeArgs: this.types(hir.typeArgs), args: all(hir.args) });
         case "invoke":
@@ -512,6 +534,7 @@ export class World {
         case "fnValue":
           return make("FnValue", { callee: this.fns.of(hir.fn), typeArgs: this.types(hir.typeArgs) });
         case "make":
+          if (hir.order) return make("MakeInOrder", { variant: hir.variant, fields: all(hir.fields), order: hir.order });
           return make("Make", { variant: hir.variant, fields: all(hir.fields) });
         case "negate":
         case "not":
@@ -573,6 +596,7 @@ export class World {
         frame: frames.has(local.frame) ? frames.of(local.frame) : 0,
         isSecret: local.isSecret ?? false,
         isTemp: local.isTemp ?? false,
+        isWalk: local.isWalk ?? false,
         known: maybe(local.known),
         range: local.range && { min: wide(local.range.min), max: wide(local.range.max) },
       })),
@@ -588,7 +612,7 @@ export class World {
       module: this.modules.of(sir.module),
       isStd: sir.module.isStd,
       typeParams: sir.typeParams.map((param) => this.params.of(param)),
-      locals: sir.locals.map(({ type, span, name, stands, isTrial = false, limit }) => ({ type: this.type(type), span: this.span(span), name, stands, isTrial, limit: this.limit(limit) })),
+      locals: sir.locals.map(({ type, span, name, stands, isTrial = false, isWalk = false, limit }) => ({ type: this.type(type), span: this.span(span), name, stands, isTrial, isWalk, limit: this.limit(limit) })),
       paramCount: sir.paramCount,
       blocks: sir.blocks.map(({ stmts, term }) => ({ stmts: stmts.map((stmt) => ({ span: this.span(stmt.span), kind: this.stmt(stmt) })), term: { span: this.span(term.span), kind: this.term(term) } })),
       span: this.span(sir.span),
@@ -664,9 +688,9 @@ export class World {
       case "assign":
         return make("Assign", { dest: this.place(stmt.dest), value: this.rvalue(stmt.value) });
       case "call":
-        return make("Call", { dest: this.place(stmt.dest), callee: this.fns.of(stmt.fn), typeArgs: this.types(stmt.typeArgs), args: args(stmt.args), isWhole: stmt.isWhole ?? false, isTail: stmt.isTail ?? false });
+        return make("Call", { dest: this.place(stmt.dest), callee: this.fns.of(stmt.fn), typeArgs: this.types(stmt.typeArgs), args: args(stmt.args), hold: upper(stmt.hold ?? "free"), isTail: stmt.isTail ?? false });
       case "invoke":
-        return make("Invoke", { dest: this.place(stmt.dest), callee: this.operand(stmt.callee), args: args(stmt.args), isWhole: stmt.isWhole ?? false });
+        return make("Invoke", { dest: this.place(stmt.dest), callee: this.operand(stmt.callee), args: args(stmt.args), hold: upper(stmt.hold ?? "free") });
       case "drop":
         return make("Drop", { place: this.place(stmt.place), flag: stmt.flag });
       case "forget":

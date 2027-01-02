@@ -77,6 +77,8 @@ struct:racy _Timer
 	// Its place among the timers of the worker; below zero when it is not there.
 	index(int)
 	job(ptr<_Task>)
+	// In a `test:instant` many wait for the very same moment: then whoever has begun first is first.
+	number(int) 0
 
 // Threads that take new tasks from one queue: those of `task:parallel` and those for calls that block.
 struct:racy _Pool
@@ -114,6 +116,81 @@ fn:inline _unlock place(ptr<int>)
 	if _has_tasks
 		if _has_threads
 			_os_unlock place
+
+// `test:instant`: nobody waits for real. Such a test has a clock of its own, which stands still while anything can run and
+// then goes straight to the next moment that somebody waits for. All its tasks live on one thread, and which of those
+// that can run goes next depends on chance alone, so that the same seed gives the same run.
+struct _Instant
+	// Nanoseconds since 1970: what both the clock and the calendar show.
+	now(int)
+	// What the next choice depends on; zero in the first try, where the tasks take turns as they do elsewhere.
+	chance(u64)
+	// How many times there was something to choose from.
+	choices(int) 0
+	// How many at the head of the queue have started a task that runs now.
+	lead(int) 0
+	// How many timers there have been.
+	timers(int) 0
+
+// It begins on 2000-01-01 at 00:00 UTC.
+_INSTANT_FROM:const 946684800000000000
+// Of a longer queue only so many take part, or a test with thousands of tasks would take minutes.
+_MOST_CHOICES:const 16
+
+impl _Instant
+	fn _next_below self:mut count(int) -> int
+		self.chance = _xor self.chance (_shl self.chance 13)
+		self.chance = _xor self.chance (_shr self.chance 7)
+		self.chance = _xor self.chance (_shl self.chance 17)
+		ret _cast<int, u64> ((_shr self.chance 11) % (_cast<u64, int> count))
+
+fn:inline _is_instant -> bool
+	if _has_instant
+		ret (_load (_word _INSTANT)) != 0
+	ret false
+
+fn:inline _my_instant -> ptr<_Instant>
+	ret _bit_cast<ptr<_Instant>, int> (_load (_word _INSTANT))
+
+fn _instant_begin chance(u64)
+	_store (_word _INSTANT) (_bit_cast<int, ptr<_Instant>> (_new (_Instant _INSTANT_FROM chance)))
+	// `select` begins with another channel each time.
+	_store (_word _TURN) 0
+
+// Returns how many times the tasks could have taken turns in another order.
+fn _instant_end -> int
+	if !_is_instant
+		ret 0
+	instant _my_instant
+	choices (_ref instant).choices
+	_free instant 1
+	_store (_word _INSTANT) 0
+	ret choices
+
+// Nanoseconds since some moment: the time by which the program waits.
+fn:inline _now_ns -> int
+	if _is_instant
+		ret (_ref _my_instant).now
+	ret _os_now
+
+// Nanoseconds since 1970.
+fn:inline _clock_ns -> int
+	if _is_instant
+		ret (_ref _my_instant).now
+	ret _os_clock
+
+// Without tasks there is nobody else to run meanwhile.
+fn _sleep_ns ns(int)
+	if _is_instant
+		instant _ref_mut _my_instant
+		instant.now = _sat_add instant.now ns
+		ret
+	_os_sleep_ns ns
+
+// What comes from outside takes real time, and no two runs of the test would be the same.
+fn:inline:track _not_instant what(str):ref
+	if _is_instant
+		_trap "a `test:instant` cannot {what}: that takes real time. Make it an ordinary `test`"
 
 // The task that runs now.
 fn:inline _here -> ptr<_Task>
@@ -189,6 +266,9 @@ impl _Worker
 		self.last = job
 
 	fn _put_first self:mut job(ptr<_Task>)
+		if _is_instant
+			instant _ref_mut _my_instant
+			instant.lead += 1
 		_follow job self.first
 		if _is_null self.first
 			self.last = job
@@ -199,6 +279,8 @@ impl _Worker
 		// Those who are always ready must not keep the others from being woken.
 		if self.turns % 64 == 0
 			self._look_around
+		if _is_instant
+			self._choose
 		job self.first
 		if _is_null job
 			if !(_is_null self.pool)
@@ -206,6 +288,35 @@ impl _Worker
 			ret job
 		self.first = (_ref job).following
 		ret job
+
+	// Puts one of those that can run before the others. Whoever has started a task goes on before them all, as ever.
+	fn _choose self:mut
+		instant _ref_mut _my_instant
+		if instant.lead > 0
+			instant.lead -= 1
+			ret
+		count 0
+		at self.first
+		while !(_is_null at) and count < _MOST_CHOICES
+			count += 1
+			at = (_ref at).following
+		if count < 2
+			ret
+		instant.choices += 1
+		if instant.chance == 0
+			ret
+		skip (instant._next_below count)
+		if skip == 0
+			ret
+		before self.first
+		for _ in 1..<skip
+			before = (_ref before).following
+		job (_ref before).following
+		_follow before (_ref job).following
+		if _is_same self.last job
+			self.last = before
+		_follow job self.first
+		self.first = job
 
 	// The next of the parallel tasks that nobody has begun.
 	fn _take_new self:mut -> ptr<_Task>
@@ -248,6 +359,11 @@ impl _Worker
 
 	// Timers: a heap with the nearest one at the top.
 	fn _set self:mut timer(ptr<_Timer>)
+		if _is_instant
+			instant _ref_mut _my_instant
+			instant.timers += 1
+			one _ref_mut timer
+			one.number = instant.timers
 		self.timers._push timer
 		self._lift (self.timers.len - 1)
 
@@ -261,7 +377,7 @@ impl _Worker
 		timer _load (_at self.timers.data at)
 		while at > 0
 			above _load (_at self.timers.data ((at - 1) / 2))
-			if (_ref above).at <= (_ref timer).at
+			if !(_is_sooner timer above)
 				break
 			self._put_timer at above
 			at = (at - 1) / 2
@@ -278,10 +394,10 @@ impl _Worker
 			if below + 1 < size
 				one _load (_at self.timers.data below)
 				two _load (_at self.timers.data (below + 1))
-				if (_ref two).at < (_ref one).at
+				if _is_sooner two one
 					below += 1
 			nearest _load (_at self.timers.data below)
-			if (_ref timer).at <= (_ref nearest).at
+			if !(_is_sooner nearest timer)
 				break
 			self._put_timer at nearest
 			at = below
@@ -312,7 +428,7 @@ impl _Worker
 
 	fn _look_around self:mut
 		if self.timers.len > 0
-			self._fire _os_now
+			self._fire _now_ns
 		if _has_threads or self.pending > 0
 			self._receive 0 false
 
@@ -344,7 +460,7 @@ impl _Worker
 	fn _wait self:mut
 		now 0
 		if self.timers.len > 0
-			now = _os_now
+			now = _now_ns
 			self._fire now
 			if !(_is_null self.first)
 				ret
@@ -353,6 +469,12 @@ impl _Worker
 		until 0
 		if isTimed
 			until = (_ref (_load self.timers.data)).at
+		if _is_instant
+			if !isTimed
+				_stuck
+			instant _ref_mut _my_instant
+			instant.now = until
+			ret
 		if !_has_threads and self.pending == 0
 			if !isTimed
 				_stuck
@@ -371,6 +493,12 @@ impl _Worker
 		self._receive ms isOut
 		if !(_is_null self.pool)
 			_leave_idle (_addr_mut self:mut)
+
+fn:inline _is_sooner one(ptr<_Timer>) two(ptr<_Timer>) -> bool
+	if _has_instant
+		if (_ref one).at == (_ref two).at
+			ret (_ref one).number < (_ref two).number
+	ret (_ref one).at < (_ref two).at
 
 // Nobody can go on. The place is where the first task waits: it is the one that keeps the program running.
 fn:cold _stuck
@@ -485,7 +613,7 @@ fn:cold _guard_note data(ptr<u8>) size(int) place(ptr<u8>) -> bool
 	owner one.owner
 	if !(_is_null owner)
 		if one.lost.is_none
-			one.lost = some text:own
+			one.lost = some text
 		if !(_is_same owner _here) and (_atomic_swap (_ref owner)._cancelled 0 2)
 			_wake owner
 	_unlock (_addr one.lock)
@@ -518,12 +646,12 @@ fn:cut _guarded<T> body(func<T>):ref -> result<T, str>
 	// Only the trap of another task has asked this one to leave.
 	drop (_atomic_swap (_ref _here)._cancelled 2 0)
 	match lost:own
-		some wrong -> ret err wrong:own
+		some wrong -> ret err wrong
 		none -> pass
 	if isCut
 		_raise
 	match made:own
-		some value -> ret ok value:own
+		some value -> ret ok value
 		none -> _trap "a call without a result"
 
 // Lets the task go on, or keeps it from its next wait. It may look for nothing: whoever waits checks what for.
@@ -632,6 +760,11 @@ fn _pool at(int) limit(int) -> ptr<_Pool>
 	ret _bit_cast<ptr<_Pool>, int> (_atomic_load place)
 
 fn _start_parallel run(func<unit>):take -> ptr<_Task>
+	if _is_instant
+		worker (_ref _here).worker
+		job _new_task run worker
+		(_ref_mut worker)._put_last job
+		ret job
 	ret _start_in (_pool _POOL _os_processors) run
 
 fn _start_in to(ptr<_Pool>) run(func<unit>):take -> ptr<_Task>
@@ -773,7 +906,7 @@ fn _join_until job(ptr<_Task>) place(ptr<u8>) timer(_Timer):mut -> bool
 	ret isOver
 
 fn _timer_after ns(int) -> _Timer
-	ret _Timer (_sat_add _os_now ns) (-1) _here
+	ret _Timer (_sat_add _now_ns ns) (-1) _here
 
 impl _Timer
 	fn _set self:mut
@@ -799,7 +932,7 @@ fn:cut _task_sleep ns(int) place(ptr<u8>)
 // The same without leaving: whoever calls it looks at `_must_leave` itself.
 fn _nap ns(int)
 	if !_has_tasks
-		_os_sleep_ns ns
+		_sleep_ns ns
 		ret
 	timer _timer_after ns
 	timer._set
@@ -857,7 +990,7 @@ fn:cut _blocking<T> body(func<T>):take -> T
 fn:cut _aside<T> body(func<T>):take isCalledOff(bool) -> T
 	drop _here
 	_cut_here
-	if _is_alone
+	if _is_alone or _is_instant
 		ret body
 	slot _new<option<T>> none
 	bill _null<int>
@@ -885,7 +1018,7 @@ fn:cut _aside<T> body(func<T>):take isCalledOff(bool) -> T
 		_profile_pay bill
 	_cut_here
 	match made:own
-		some value -> ret value:own
+		some value -> ret value
 		none -> _trap "a call without a result"
 
 fn:cut _fill_there<T> slot(ptr<option<T>>) body(func<T>):ref bill(ptr<int>)
@@ -897,8 +1030,8 @@ fn:cut _fill_there<T> slot(ptr<option<T>>) body(func<T>):ref bill(ptr<int>)
 
 // A task that somebody owns: it does not outlive its handle.
 struct:pub _Job<T>
-	core(ptr<_Task>)
-	slot(ptr<option<T>>)
+	core(ptr<_Task>):private
+	slot(ptr<option<T>>):private
 
 fn:cut _spawn<T> body(func<T>):take isParallel(bool) -> _Job<T>
 	slot _new<option<T>> none
@@ -910,12 +1043,12 @@ fn:cut _spawn<T> body(func<T>):take isParallel(bool) -> _Job<T>
 // A task runs once, so what it has captured by `:own` can leave the closure.
 fn _take_given<T> held(option<T>):mut -> T
 	match held.take
-		some value -> ret value:own
+		some value -> ret value
 		none -> _trap "a task has been started twice"
 
 fn:cut _fill<T> slot(ptr<option<T>>) body(func<T>):ref
 	made body
-	_store slot (some made:own)
+	_store slot (some made)
 
 // The same with a body that may fail: its error is seen by whoever awaits it.
 fn:cut _spawn_safe<T> body(func<result<T, Error>>):take isParallel(bool) -> _Job<result<T, Error>>
@@ -932,7 +1065,7 @@ fn:cut _fill_safe<T> slot(ptr<option<result<T, Error>>>) body(func<result<T, Err
 		err wrong
 			me _ref_mut _here
 			me.lost = some "{wrong}"
-	_store slot (some made:own)
+	_store slot (some made)
 
 fn:cold _say_lost core(ptr<_Task>)
 	if (_atomic_load (_ref _here)._cancelled) != 0
@@ -960,7 +1093,7 @@ fn _result_of<T> job(_Job<T>):ref -> result<T, Error>
 	made _load job.slot
 	_store job.slot none
 	match made:own
-		some value -> ret ok value:own
+		some value -> ret ok value
 		none -> ret err (Error.TaskCancelled "the task is cancelled")
 
 fn:cut:track _await<T> job(_Job<T>):take -> result<T, Error>
@@ -978,8 +1111,8 @@ fn:cut:track _await_for<T> job(_Job<T>):take ns(int) -> result<T, Error>
 
 fn _flat<T> made(result<result<T, Error>, Error>):take -> result<T, Error>
 	match made:own
-		ok inner -> ret inner:own
-		err wrong -> ret err wrong:own
+		ok inner -> ret inner
+		err wrong -> ret err wrong
 
 fn:track _ms_to_ns ms(int) -> int
 	if ms < 0
@@ -1051,19 +1184,21 @@ impl Drop for _Children
 
 // How many pieces the work goes into: more than there are cores, so that one long piece holds up nobody.
 fn _pieces size(int) -> int
+	if _is_instant
+		ret size min 16
 	ret size min (_os_processors * 4)
 
 fn:cut:track _whole<T> job(_Job<T>):take -> T
-	match (_await job:own):own
-		ok value -> ret value:own
+	match (_await job):own
+		ok value -> ret value
 		err wrong -> _trap "{wrong}"
 
 // What the pieces have made, one after another.
 fn:cut:track _gather<U> jobs(list<_Job<list<U>>>):take size(int) -> list<U>
 	made _list_new<U> size
 	for job in jobs:own
-		for one in (_whole job:own):own
-			made._push one:own
+		for one in (_whole job):own
+			made._push one
 	ret made
 
 fn:cut _map_piece<T, U> data(ptr<T>) work(ptr<func<ref T, U>>) from(int) till(int) -> list<U>
@@ -1105,7 +1240,7 @@ impl<T:Sync> list<T>
 				jobs(list<_Job<list<U>>>) _list_new<_Job<list<U>>> parts
 				for part in 0..(parts - 1)
 					jobs._push (_spawn<list<U>> (fn => _map_piece data work (size * part / parts) (size * (part + 1) / parts)) true)
-				ret _gather jobs:own size
+				ret _gather jobs size
 		ret _map_piece data work 0 size
 
 impl<T:Copy+Sync> list<T>
@@ -1119,7 +1254,7 @@ impl<T:Copy+Sync> list<T>
 				jobs(list<_Job<list<U>>>) _list_new<_Job<list<U>>> parts
 				for part in 0..(parts - 1)
 					jobs._push (_spawn<list<U>> (fn => _copied_piece data work (size * part / parts) (size * (part + 1) / parts)) true)
-				ret _gather jobs:own size
+				ret _gather jobs size
 		ret _copied_piece data work 0 size
 
 impl<T:Send> list<T>
@@ -1135,7 +1270,7 @@ impl<T:Send> list<T>
 				for part in 0..(parts - 1)
 					jobs._push (_spawn<unit> (fn => _change_piece data work (size * part / parts) (size * (part + 1) / parts)) true)
 				for job in jobs:own
-					_whole job:own
+					_whole job
 				ret
 		_change_piece data work 0 size
 
@@ -1144,6 +1279,8 @@ impl Send for str
 impl Sync for str
 impl<T:Send> Send for list<T>
 impl<T:Sync> Sync for list<T>
+impl<T:Send> Send for Grid<T>
+impl<T:Sync> Sync for Grid<T>
 impl<T:Send> Send for buf<T>
 impl<T:Sync> Sync for buf<T>
 impl<T:Send> Send for set<T>

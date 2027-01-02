@@ -449,7 +449,7 @@ impl _Parser
 				fail _wrong from "group `{name}` already exists"
 		while self.names.len < number
 			self.names add ""
-		self.names add name:own
+		self.names add name
 
 	// What follows (?: true when the bracket closes right after the flags.
 	fn:safe _flags self:mut from(int) -> bool
@@ -1191,6 +1191,11 @@ impl _Machine
 // What searches write to. One search at a time uses the one of the expression, the others make their own.
 struct _Memory
 	isBusy(int) 0
+	// The end of the line that was read last, -1 when a search begins.
+	lineEnd(int)
+	// How many lines have been read since then, and how much before them has not been.
+	lines(int)
+	saved(int)
 	forward(_Machine)
 	back(_Machine)
 	whole(_Machine)
@@ -1206,24 +1211,33 @@ struct _RegexParts
 	prefix(str)
 	isPlain(bool)
 	firsts(list<u8>)
+	few(list<u64>)
 	isFromStart(bool)
+	needed(str)
+	isOfLine(bool)
 	wrong(str) ""
 
 struct:pub Regex
-	forward(_Program)
-	back(_Program)
+	forward(_Program):private
+	back(_Program):private
 	// The class of every byte: bytes of one class are the same for the automaton. And a byte of every class, then -1.
-	classes(list<u8>)
-	samples(list<int>)
-	groups(int)
-	names(list<str>)
+	classes(list<u8>):private
+	samples(list<int>):private
+	groups(int):private
+	names(list<str>):private
 	// Every match begins with this text; `isPlain` when the match is exactly it.
-	prefix(str)
-	isPlain(bool)
+	prefix(str):private
+	isPlain(bool):private
 	// Without a prefix: 1 for every byte that can begin a match; empty when there are too many of them.
-	firsts(list<u8>)
-	isFromStart(bool)
-	memory(ptr<_Memory>)
+	firsts(list<u8>):private
+	// Up to three of such bytes, each of them eight times in a word; empty when there are more.
+	few(list<u64>):private
+	isFromStart(bool):private
+	// A text that every match has somewhere, when it is longer than the prefix. With `isOfLine` no match goes over the end
+	// of a line, so only the lines with this text have to be read.
+	needed(str):private
+	isOfLine(bool):private
+	memory(ptr<_Memory>):private
 
 // Checks the pattern and prepares the automaton.
 fn:pub:safe compile pattern(str):ref -> Regex
@@ -1246,8 +1260,8 @@ fn _regex_of parts(_RegexParts):ref -> Regex
 
 fn _regex_made parts(_RegexParts):take -> Regex
 	match parts:own
-		_RegexParts forward back classes samples groups names prefix isPlain firsts isFromStart _
-			made Regex forward:own back:own classes:own samples:own groups names:own prefix:own isPlain firsts:own isFromStart _null
+		_RegexParts forward back classes samples groups names prefix isPlain firsts few isFromStart needed isOfLine _
+			made Regex forward back classes samples groups names prefix isPlain firsts few isFromStart needed isOfLine _null
 			made.memory = _alloc<_Memory> 1
 			_store made.memory made._new_memory
 			ret made
@@ -1279,7 +1293,16 @@ fn:safe _regex_read pattern(str):ref -> _RegexParts
 	firsts(list<u8>) []
 	if prefix.len == 0
 		firsts = _firsts_of forward
-	ret _RegexParts forward:own back:own classes:own samples:own parser.groups (parser.names clone) prefix:own (isWhole and parser.groups == 0) firsts:own (_is_from_start parser root)
+	few _few_of firsts
+	isFromStart _is_from_start parser root
+	run ""
+	needed ""
+	if !isFromStart
+		_take_needed parser root run:mut needed:mut
+		_end_run run:mut needed:mut
+		if needed.len <= prefix.len
+			needed clear
+	ret _RegexParts forward back classes samples parser.groups (parser.names clone) prefix (isWhole and parser.groups == 0) firsts few isFromStart needed (_is_of_line parser)
 
 fn:cold _too_big -> Error
 	ret Error.Decode "the pattern needs too large an automaton, the limit is {_MAX_OPS} states"
@@ -1309,6 +1332,44 @@ fn _take_prefix parser(_Parser) at(int) out(str):mut -> bool
 	if node.kind == _REPEAT and node.b > 0
 		drop (_take_prefix parser node.a out:mut)
 	ret false
+
+// Finds the longest text that every match has. `run` is the one that stands right before this place.
+fn _take_needed parser(_Parser) at(int) run(str):mut best(str):mut
+	node parser._node at
+	if node.kind == _GROUP
+		_take_needed parser node.a run:mut best:mut
+		ret
+	if node.kind == _SEQUENCE
+		part node.a
+		while part >= 0
+			_take_needed parser part run:mut best:mut
+			part = (parser._node part).more
+		ret
+	if node.kind == _CHARS and node.b == 1
+		range _load (_at parser.sets.data node.a)
+		if (_low range) == (_high range)
+			run._put_code (_low range)
+			ret
+	if node.kind == _REPEAT and node.b > 0
+		_take_needed parser node.a run:mut best:mut
+	// Nothing of this kind stands in the way of two texts next to each other.
+	if node.kind != _EMPTY and node.kind != _PLACE
+		_end_run run:mut best:mut
+
+fn _end_run run(str):mut best(str):mut
+	if run.len > best.len
+		best = run clone
+	run clear
+
+// Whether the pattern has no place for the end of a line.
+fn _is_of_line parser(_Parser) -> bool
+	for node in parser.nodes
+		if node.kind == _CHARS
+			for at in node.a..(node.a + node.b - 1)
+				range _load (_at parser.sets.data at)
+				if (_low range) <= 10 and (_high range) >= 10
+					ret false
+	ret true
 
 // Whether a match can only begin where the text does.
 fn _is_from_start parser(_Parser) at(int) -> bool
@@ -1351,7 +1412,7 @@ fn _classes_of program(_Program) -> list<u8>, list<int>
 			samples add byte
 		classes add (_cast<u8, int> (samples.len - 1))
 	samples add -1
-	ret classes:own, samples:own
+	ret classes, samples
 
 fn _firsts_of program(_Program) -> list<u8>
 	found(list<u8>) []
@@ -1381,7 +1442,26 @@ fn _firsts_of program(_Program) -> list<u8>
 		count += _cast<int, u8> mark
 	if count > 128
 		ret []
-	ret found:own
+	ret found
+
+fn _few_of firsts(list<u8>):ref -> list<u64>
+	found(list<u64>) []
+	for at in 0..(firsts.len - 1)
+		if (_load (_at firsts.data at)) != 0
+			if found.len == 3
+				ret []
+			found add (_wrap_mul (_cast<u64, int> at) _ONES)
+	// A search looks for three of them anyway.
+	while found.len > 0 and found.len < 3
+		found add (_load found.data)
+	ret found
+
+// The highest bit of every byte here that is one of the three; the lowest of these bits is right for sure.
+fn:inline _some_of word(u64) few(ptr<u64>) -> u64
+	a _xor word (_load few)
+	b _xor word (_load (_at few 1))
+	c _xor word (_load (_at few 2))
+	ret _and (_or (_or (_and (_wrap_sub a _ONES) (_xor a 0xFFFFFFFFFFFFFFFF)) (_and (_wrap_sub b _ONES) (_xor b 0xFFFFFFFFFFFFFFFF))) (_and (_wrap_sub c _ONES) (_xor c 0xFFFFFFFFFFFFFFFF))) _TOPS
 
 impl Drop for Regex
 	fn drop self:mut
@@ -1390,7 +1470,7 @@ impl Drop for Regex
 
 impl Clone for Regex
 	fn clone self:ref -> Regex
-		made Regex (self.forward clone) (self.back clone) (self.classes clone) (self.samples clone) self.groups (self.names clone) (self.prefix clone) self.isPlain (self.firsts clone) self.isFromStart _null
+		made Regex (self.forward clone) (self.back clone) (self.classes clone) (self.samples clone) self.groups (self.names clone) (self.prefix clone) self.isPlain (self.firsts clone) (self.few clone) self.isFromStart (self.needed clone) self.isOfLine _null
 		made.memory = _alloc<_Memory> 1
 		_store made.memory made._new_memory
 		ret made
@@ -1404,10 +1484,14 @@ impl Regex
 	fn _new_memory self:ref -> _Memory
 		width self.samples.len + 1
 		canSkip self.prefix.len > 0 or self.firsts.len > 0
-		ret _Memory 0 (_Machine _FORWARD width canSkip) (_Machine _BACK width false) (_Machine _WHOLE width false)
+		ret _Memory 0 -1 0 0 (_Machine _FORWARD width canSkip) (_Machine _BACK width false) (_Machine _WHOLE width false)
 
 	fn _borrow self:ref -> ptr<_Memory>
 		if _atomic_swap (_addr (_ref self.memory).isBusy) 0 1
+			known _ref_mut self.memory
+			known.lineEnd = -1
+			known.lines = 0
+			known.saved = 0
 			ret self.memory
 		own _alloc<_Memory> 1
 		_store own self._new_memory
@@ -1420,28 +1504,73 @@ impl Regex
 		_drop_at memory
 		_free memory 1
 
-	// The next place where a match can begin, or -1.
-	fn _skip self:ref text(str) from(int) -> int
+	// The next place before `size` where a match can begin, or -1.
+	fn _skip self:ref text(str) from(int) size(int) -> int
 		if self.prefix.len > 0
-			ret text._search self.prefix from
+			ret (_view text.data size)._search self.prefix from
 		firsts self.firsts.data
 		at from
-		while at < text.len
+		// Often it is right here.
+		near (from + 16) min size
+		while at < near
+			if (_load (_at firsts (_cast<int, u8> (text._byte at)))) != 0
+				ret at
+			at += 1
+		if self.few.len > 0
+			few self.few.data
+			while at + 16 <= size
+				place _at text.data at
+				low _some_of (_load64 place) few
+				if low != 0
+					ret at + (_trailing_zeros low) / 8
+				high _some_of (_load64 (_at place 8)) few
+				if high != 0
+					ret at + 8 + (_trailing_zeros high) / 8
+				at += 16
+		while at < size
 			if (_load (_at firsts (_cast<int, u8> (text._byte at)))) != 0
 				ret at
 			at += 1
 		ret -1
 
 	// Where the leftmost match at or after `from` ends, or -1. With `isAny` — where some match ends.
-	fn _end_of self:ref machine(_Machine):mut text(str) from(int) isAny(bool) -> int
+	fn _end_of self:ref all(_Memory):mut text(str) from(int) isAny(bool) -> int
+		if self.needed.len == 0
+			ret self._end_before all.forward:mut text from text.len isAny
+		at from
+		loop
+			// When nearly every line has the text, looking for it is work for nothing.
+			if all.lines >= 16 and all.saved < all.lines * 64
+				ret self._end_before all.forward:mut text at text.len isAny
+			found text._search self.needed at
+			if found < 0
+				ret -1
+			if !self.isOfLine
+				ret self._end_before all.forward:mut text from text.len isAny
+			start found
+			while start > at and (text._byte (start - 1)) != 10
+				start -= 1
+			if all.lineEnd < found
+				all.lineEnd = text._search "\n" found
+				if all.lineEnd < 0
+					all.lineEnd = text.len
+			all.lines += 1
+			all.saved += start - at
+			// The automaton sees a match one byte after its end.
+			end self._end_before all.forward:mut text start ((all.lineEnd + 1) min text.len) isAny
+			if end >= 0
+				ret end
+			at = all.lineEnd + 1
+
+	// The same for a match that is seen before `size`.
+	fn _end_before self:ref machine(_Machine):mut text(str) from(int) size(int) isAny(bool) -> int
 		machine._open self.forward
-		size text.len
 		data text.data
 		classes self.classes.data
 		edge self.samples.len - 1
 		at from
 		if machine.isSkipping
-			at = self._skip text at
+			at = self._skip text at size
 			if at < 0
 				ret -1
 		state (_load (_at machine.starts.data (_side (_byte_or_edge text (at - 1)))))
@@ -1460,6 +1589,8 @@ impl Regex
 				state = value
 				at += 1
 			if at >= size
+				if size < text.len
+					ret last
 				value = machine._cell (state + edge)
 				if value == 0
 					value = machine._step self.forward self.samples state edge
@@ -1482,7 +1613,7 @@ impl Regex
 					ret at
 			at += 1
 			if (_and marks _IS_START) != 0
-				at = self._skip text at
+				at = self._skip text at size
 				if at < 0
 					ret last
 				state = (_load (_at machine.starts.data (_side (_byte_or_edge text (at - 1))))) abs
@@ -1538,7 +1669,7 @@ impl Regex
 				ret -1, -1
 			ret at, at + self.prefix.len
 		all _ref_mut memory
-		end self._end_of all.forward:mut text from false
+		end self._end_of all:mut text from false
 		if end < 0
 			ret -1, -1
 		if self.isFromStart
@@ -1565,7 +1696,7 @@ impl Regex
 		if self.isPlain and self.prefix.len > 0
 			ret (text._search self.prefix 0) >= 0
 		memory self._borrow
-		end self._end_of (_ref_mut memory).forward:mut text 0 true
+		end self._end_of (_ref_mut memory):mut text 0 true
 		self._return memory
 		ret end >= 0
 
@@ -1837,12 +1968,12 @@ fn _swap_lists a(list<int>):mut b(list<int>):mut
 	second _addr_mut b:mut
 	kept _load first
 	_store first (_load second)
-	_store second kept:own
+	_store second kept
 
 // The groups of one match.
 struct:pub Captures
-	parts(list<option<str>>)
-	names(list<str>)
+	parts(list<option<str>>):private
+	names(list<str>):private
 
 impl Captures
 	// How many groups the expression has, together with the match itself.

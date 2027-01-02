@@ -13,8 +13,6 @@ const isTest = process.argv.includes("--test");
 const lists = join(root, "out", "installer");
 const setup = isTest ? join(lists, "test-setup.exe") : join(releases, `syndrom-${version}-windows-x64-setup.exe`);
 const sign = isTest ? undefined : process.env.SYNDROM_SIGN;
-// The same program under other names: the installer makes these itself.
-const linkers = ["lld-link.exe", "ld.lld.exe", "ld64.lld.exe", "wasm-ld.exe"].map((name) => join("llvm", name));
 
 function fail(why: string): never {
   console.error(why);
@@ -42,7 +40,6 @@ if (!existsSync(join(source, "llvm", "lld.exe"))) fail(`${source} has no LLVM: b
 const files = readdirSync(source, { recursive: true, withFileTypes: true })
   .filter((entry) => entry.isFile())
   .map((entry) => relative(source, join(entry.parentPath, entry.name)))
-  .filter((path) => !linkers.includes(path))
   .sort();
 const folders = [...new Set(files.flatMap((path) => {
   const above: string[] = [];
@@ -59,7 +56,7 @@ const installed = ["", ...folders].flatMap((folder) => {
 });
 const inPlace = (path: string): string => `"$INSTDIR\\${path.replaceAll("$", "$$")}"`;
 // Deeper folders go first: a folder leaves only when it is empty.
-const removed = [...linkers, ...files].map((path) => `Delete ${inPlace(path)}`).concat(folders.toReversed().map((folder) => `RMDir ${inPlace(folder)}`));
+const removed = files.map((path) => `Delete ${inPlace(path)}`).concat(folders.toReversed().map((folder) => `RMDir ${inPlace(folder)}`));
 writeFileSync(join(lists, "install.nsh"), `\ufeff${installed.join("\r\n")}\r\n`);
 writeFileSync(join(lists, "uninstall.nsh"), `\ufeff${removed.join("\r\n")}\r\n`);
 

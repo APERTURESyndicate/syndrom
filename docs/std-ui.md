@@ -33,6 +33,8 @@ frame _dt
 	gpu.present win
 ```
 
+`gpu.window:safe "Card" 480 320 wait true` draws only when something happens, and in between the program sleeps: [a window that sleeps](std-gpu.md#a-window-that-sleeps).
+
 ## A component
 
 `ui Name parameters` (or `ui:pub`) with a tree of elements below. The name starts with a capital letter.

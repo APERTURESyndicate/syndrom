@@ -152,7 +152,8 @@ class Debugging {
   // Where `synd test` starts a test: in the project, or `test:isolated` in an empty folder.
   async testFolder(file, title, made) {
     const lines = (await readFile(file, "utf8")).split(/\r?\n/);
-    if (!lines.some((line) => line.startsWith(`test:isolated ${JSON.stringify(title)}`))) return projectAbove(dirname(file)) ?? dirname(file);
+    const wanted = [":isolated", ":isolated:instant", ":instant:isolated"].map((markers) => `test${markers} ${JSON.stringify(title)}`);
+    if (!lines.some((line) => wanted.some((start) => line.startsWith(start)))) return projectAbove(dirname(file)) ?? dirname(file);
     return mkdtemp(join(made, "test-"));
   }
 

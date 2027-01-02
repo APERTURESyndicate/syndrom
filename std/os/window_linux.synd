@@ -32,11 +32,23 @@ extern "c" "libX11"
 	fn XFlush display(ptr<u8>) -> i32
 	fn XSync display(ptr<u8>) isEmptied(i32) -> i32
 	fn XFree data(ptr<u8>) -> i32
+	fn XSetSelectionOwner display(ptr<u8>) what(int) window(int) time(int) -> i32
+	fn XGetSelectionOwner display(ptr<u8>) what(int) -> int
+	fn XConvertSelection display(ptr<u8>) what(int) type(int) property(int) window(int) time(int) -> i32
+	fn XCheckTypedWindowEvent display(ptr<u8>) window(int) kind(i32) to(ptr<int>) -> i32
+	fn XDeleteProperty display(ptr<u8>) window(int) name(int) -> i32
+	fn XConnectionNumber display(ptr<u8>) -> i32
 	fn XkbGetMap display(ptr<u8>) which(u32) device(u32) -> ptr<ptr<u8>>
 	fn XkbGetNames display(ptr<u8>) which(u32) about(ptr<ptr<u8>>) -> i32
 	fn XkbFreeKeyboard about(ptr<ptr<u8>>) which(u32) isAll(i32)
 	fn XkbKeycodeToKeysym display(ptr<u8>) key(u8) group(i32) level(i32) -> int
 	fn XkbSetDetectableAutoRepeat display(ptr<u8>) isOn(i32) isDone(ptr<i32>) -> i32
+	fn XGrabPointer display(ptr<u8>) window(int) isOurs(i32) mask(u32) mouse(i32) keys(i32) inside(int) cursor(int) time(int) -> i32
+	fn XUngrabPointer display(ptr<u8>) time(int) -> i32
+	fn XWarpPointer display(ptr<u8>) from(int) to(int) x(i32) y(i32) width(u32) height(u32) toX(i32) toY(i32) -> i32
+	fn XCreateBitmapFromData display(ptr<u8>) window(int) bits(ptr<u8>) width(u32) height(u32) -> int
+	fn XCreatePixmapCursor display(ptr<u8>) picture(int) mask(int) front(ptr<int>) back(ptr<int>) x(u32) y(u32) -> int
+	fn XFreePixmap display(ptr<u8>) picture(int) -> i32
 	fn XRefreshKeyboardMapping event(ptr<int>) -> i32
 	fn XSetLocaleModifiers list(ptr<u8>) -> ptr<u8>
 	fn XOpenIM display(ptr<u8>) base(ptr<u8>) name(ptr<u8>) class(ptr<u8>) -> ptr<u8>
@@ -81,6 +93,12 @@ struct:racy _XDesk
 	window(ptr<_GpuWindow>)
 	isMapped(bool)
 	isInside(bool)
+	// Whether the window has the keyboard.
+	isFocused(bool)
+	// The pointer that nobody sees; zero until it is needed.
+	noCursor(int)
+	// The pointer has been sent back to the middle, and the server has not told about it yet.
+	isReturning(bool)
 	// What the keys mean by their places on the keyboard, and what each of those that are held has meant.
 	keys(array<u8, 256>)
 	held(array<u8, 256>)
@@ -125,7 +143,7 @@ fn _x_desk -> ptr<_XDesk>
 	times(array<int, 256>)
 	nothing _null<u8>
 	display _x_open
-	made _new (_XDesk display 0 0 0 (_null<_GpuWindow>) false false keys held times nothing nothing [] 0 "" 0 0 0 0 0 0 0 0)
+	made _new (_XDesk display 0 0 0 (_null<_GpuWindow>) false false false 0 false keys held times nothing nothing [] 0 "" 0 0 0 0 0 0 0 0)
 	_store (_word _GPU_LISTENER) (_bit_cast<int, ptr<_XDesk>> made)
 	if !(_is_null display)
 		(_ref_mut made)._begin
@@ -310,6 +328,7 @@ fn:safe _os_window_new title(str):ref look(_GpuWindowLook) -> ptr<_GpuWindow>
 	desk.window = made
 	desk.isInside = false
 	desk.isMapped = false
+	desk.isFocused = false
 	desk.shape = 0
 	desk.posted clear
 	window _ref_mut made
@@ -347,7 +366,7 @@ impl _XDesk
 		// What was drawn stays at the upper left corner while the size changes.
 		_store (_at about._first 4) 1
 		// Keys, buttons, the mouse, its coming and going, the size, the keyboard and what is written on the window.
-		_store (_at about._first 9) 0x62007F
+		_store (_at about._first 9) 0x62807F
 		_store (_at about._first 12) (XCreateColormap self.display self.root visual 0)
 		ret XCreateWindow self.display self.root 0 0 (_to_u32 look.width) (_to_u32 look.height) 0 depth 1 visual 0x2818 about._first
 
@@ -398,6 +417,7 @@ impl _GpuWindow
 	fn _leave self:mut
 		if !self._is_open
 			ret
+		self._let_mouse
 		desk _ref_mut _x_desk
 		number self._number
 		self.handle = _null<u8>
@@ -529,8 +549,15 @@ impl _XDesk
 			ret
 		whole _ptr_cast<i32, int> event
 		if kind >= 4 and kind <= 8
-			window.mouseX = _to_f32 (_cast<int, i32> (_load (_at whole 16)))
-			window.mouseY = _to_f32 (_cast<int, i32> (_load (_at whole 17)))
+			x _cast<int, i32> (_load (_at whole 16))
+			y _cast<int, i32> (_load (_at whole 17))
+			if kind == 6 and window.isCaught
+				self._hear_caught window:mut x y
+				ret
+			window._point (_to_f32 x) (_to_f32 y)
+		// The mouse comes and goes, so does the keyboard, the window is uncovered, shown or sized.
+		if kind >= 7 and kind <= 22
+			window.isStale = true
 		match kind
 			4 -> self._hear_button window:mut (_cast<int, i32> (_load (_at whole 21))) true
 			5 -> self._hear_button window:mut (_cast<int, i32> (_load (_at whole 21))) false
@@ -538,12 +565,14 @@ impl _XDesk
 			7 -> self.isInside = true
 			8 -> self.isInside = false
 			9
+				self.isFocused = true
 				if !(_is_null self.input)
 					XSetICFocus self.input
 			10
 				// Not while somebody only holds the keyboard for a moment.
 				mode _load (_at whole 10)
 				if mode != 1 and mode != 2
+					self.isFocused = false
 					window._let_all_go
 					if !(_is_null self.input)
 						XUnsetICFocus self.input
@@ -551,6 +580,7 @@ impl _XDesk
 			28
 				if (_load (_at event 5)) == self.wmState
 					window.isMinimized = self._is_put_away window._number
+					window.isStale = true
 			30 -> self._give_clip event
 			33
 				if (_load (_at event 5)) == self.protocols and (_load (_at event 7)) == self.leaving
@@ -560,6 +590,28 @@ impl _XDesk
 	fn _hear_close self:ref window(_GpuWindow):mut
 		window.isLeaving = true
 		window._tell _GPU_CLOSE 0 0.0 0.0
+
+	// The pointer never gets to the edge: once it is far from the middle, it is sent back.
+	fn _hear_caught self:mut window(_GpuWindow):mut x(int) y(int)
+		middleX window.width / 2
+		middleY window.height / 2
+		if self.isReturning and x == middleX and y == middleY
+			self.isReturning = false
+			window.homeX = x
+			window.homeY = y
+			ret
+		if window.homeX >= 0
+			window._shift (_to_f32 (x - window.homeX)) (_to_f32 (y - window.homeY))
+		window.homeX = x
+		window.homeY = y
+		isFar ((x - middleX) abs) * 4 > window.width or ((y - middleY) abs) * 4 > window.height
+		if isFar and !self.isReturning and !window.isHidden
+			self._center window
+
+	fn _center self:mut window(_GpuWindow):ref
+		self.isReturning = true
+		XWarpPointer self.display 0 window._number 0 0 0 0 (_to_i32 (window.width / 2)) (_to_i32 (window.height / 2))
+		XFlush self.display
 
 	// Four and five are the wheel: every step of it is a press.
 	fn _hear_button self:ref window(_GpuWindow):mut number(int) isDown(bool)
@@ -653,6 +705,36 @@ impl _XDesk
 		XSendEvent self.display asker 0 0 answer._first
 		XFlush self.display
 
+// The mouse belongs to the window: it is heard by its moves alone, and its pointer is neither seen nor leaves the window.
+// False while another window has the keyboard, or when the server refuses.
+fn _os_mouse_catch window(_GpuWindow):mut -> bool
+	desk _ref_mut _x_desk
+	if !desk.isFocused or !desk.isMapped
+		ret false
+	display desk.display
+	number window._number
+	if desk.noCursor == 0
+		bits(array<int, 1>)
+		black(array<int, 2>)
+		dot XCreateBitmapFromData display number (_ptr_cast<u8, int> bits._first) 8 8
+		desk.noCursor = XCreatePixmapCursor display dot dot black._first black._first 0 0
+		XFreePixmap display dot
+	// Presses, releases and moves come to the window.
+	if (XGrabPointer display number 1 0x4C 1 1 number desk.noCursor 0) != 0
+		ret false
+	desk._center window
+	ret true
+
+fn _os_mouse_let _window(_GpuWindow):mut
+	desk _ref_mut _x_desk
+	desk.isReturning = false
+	XUngrabPointer desk.display 0
+	XFlush desk.display
+
+// Whether the mouse is over this window and not over another one or the desktop.
+fn _os_mouse_is_in _window(ptr<u8>) -> bool
+	ret (_ref _x_desk).isInside
+
 // Hands what has come over to the window.
 fn _os_window_pump
 	desk _ref_mut _x_desk
@@ -668,11 +750,22 @@ fn _os_window_pump
 		at += 1
 	desk.posted clear
 
+// Sleeps until the server says something, but not longer than this.
+fn _os_window_wait ms(int)
+	desk _ref _x_desk
+	if _is_null desk.display or desk.posted.len > 0 or (XPending desk.display) > 0
+		ret
+	_os_poll (XConnectionNumber desk.display) false ms
+
 impl _XDesk
 	fn _hear_test self:mut window(_GpuWindow):mut event(_GpuEvent)
+		if event.kind == _X_SHIFT
+			window._shift event.x event.y
+			ret
 		if event.kind >= _GPU_MOUSE_CLICK and event.kind <= _GPU_MOUSE_MOVE
-			window.mouseX = event.x
-			window.mouseY = event.y
+			if event.kind == _GPU_MOUSE_MOVE and window.isCaught
+				ret
+			window._point event.x event.y
 		if event.kind == _GPU_KEY_PRESS or event.kind == _GPU_KEY_RELEASE
 			window._key event.code (event.kind == _GPU_KEY_PRESS)
 		elif event.kind == _GPU_MOUSE_CLICK or event.kind == _GPU_MOUSE_RELEASE
@@ -683,6 +776,9 @@ impl _XDesk
 			self._hear_close window:mut
 		else
 			window._tell event.kind 0 event.x event.y
+
+// A kind of event of our own, for tests: the mouse has moved so far.
+_X_SHIFT:const 0
 
 // For tests: the window hears it in its next turn, after what the server has said.
 fn _os_window_post kind(int) code(int) x(f32) y(f32)
@@ -696,6 +792,9 @@ fn _os_window_send_key _window(_GpuWindow):ref code(int) isDown(bool)
 
 fn _os_window_send_mouse _window(_GpuWindow):ref x(int) y(int)
 	_os_window_post _GPU_MOUSE_MOVE 0 (_to_f32 x) (_to_f32 y)
+
+fn _os_window_send_shift _window(_GpuWindow):ref x(int) y(int)
+	_os_window_post _X_SHIFT 0 (_to_f32 x) (_to_f32 y)
 
 fn _os_window_send_button _window(_GpuWindow):ref number(int) isDown(bool) x(int) y(int)
 	kind _GPU_MOUSE_RELEASE
@@ -714,3 +813,99 @@ fn _os_window_send_text _window(_GpuWindow):ref text(str):ref
 
 fn _os_window_send_close _window(_GpuWindow):ref
 	_os_window_post _GPU_CLOSE 0 0.0 0.0
+
+// How long another program may take to give its text, in milliseconds.
+_X_PATIENCE:const 1000
+
+// Waits for one kind of message to the window; the others stay for their turn.
+fn _x_wait_for display(ptr<u8>) window(int) kind(i32) event(ptr<int>) -> bool
+	until _os_now + _X_PATIENCE * 1000000
+	loop
+		if (XCheckTypedWindowEvent display window kind event) != 0
+			ret true
+		left (until - _os_now) / 1000000
+		if left <= 0
+			ret false
+		_os_poll (XConnectionNumber display) false (left min 20)
+
+// Takes what lies in a property of the window, whole, and removes it. `type` is what it turned out to be, zero when there
+// is no such property.
+fn _x_take display(ptr<u8>) window(int) property(int) type(int):mut -> buf<u8>
+	made _buf_new<u8> 0
+	type = 0
+	from 0
+	loop
+		typeRoom(array<int, 1>)
+		bits(array<i32, 1>)
+		count(array<int, 1>)
+		left(array<int, 1>)
+		room(array<int, 1>)
+		if (XGetWindowProperty display window property from 65536 0 0 typeRoom._first bits._first count._first left._first (_ptr_cast<ptr<u8>, int> room._first)) != 0
+			break
+		type = _load typeRoom._first
+		data _bit_cast<ptr<u8>, int> (_load room._first)
+		// Numbers of 32 bits lie in eight bytes each; only bytes are text.
+		size 0
+		if (_load bits._first) == 8
+			size = _load count._first
+		if !(_is_null data)
+			made.items._reserve size
+			_copy_mem (_at made.items.data made.items.len) data size
+			made.items.len += size
+			XFree data
+		if (_load left._first) == 0 or size == 0
+			break
+		from += size / 4
+	// What was not there stays alone: the other program may be writing it right now.
+	if type != 0
+		XDeleteProperty display window property
+		XFlush display
+	ret made
+
+// The text in the clipboard, or an empty one.
+fn _os_clipboard window(ptr<u8>) -> str
+	desk _ref _x_desk
+	number _bit_cast<int, ptr<u8>> window
+	owner XGetSelectionOwner desk.display desk.clipboard
+	if owner == 0
+		ret ""
+	if owner == number
+		ret desk.clip clone
+	property _x_atom desk.display "SYNDROM_CLIP"
+	parts _x_atom desk.display "INCR"
+	XConvertSelection desk.display desk.clipboard desk.utf8 property number 0
+	XFlush desk.display
+	event(array<int, 24>)
+	if !(_x_wait_for desk.display number 31 event._first) or (_load (_at event._first 7)) == 0
+		ret ""
+	type 0
+	bytes _x_take desk.display number property type:mut
+	if type == parts
+		// A long text comes in parts, each when the one before it has been taken; the last one is empty.
+		bytes.items.len = 0
+		loop
+			if !(_x_wait_for desk.display number 28 event._first)
+				break
+			if (_load (_at event._first 5)) != property
+				(_ref_mut _x_desk)._hear event._first
+				next
+			if (_load (_ptr_cast<i32, int> (_at event._first 7))) != 0
+				next
+			part _x_take desk.display number property type:mut
+			// The news of a part may come after the part itself has been taken.
+			if type == 0
+				next
+			if part.items.len == 0
+				break
+			bytes.items._reserve part.items.len
+			_copy_mem (_at bytes.items.data bytes.items.len) part.items.data part.items.len
+			bytes.items.len += part.items.len
+	ret (_clean_text bytes.items.data bytes.items.len) replace "\r\n" "\n"
+
+// The text stays with this program: others ask it when they want to paste.
+fn _os_set_clipboard window(ptr<u8>) text(str):ref -> bool
+	desk _ref_mut _x_desk
+	number _bit_cast<int, ptr<u8>> window
+	desk.clip = text replace "\r\n" "\n"
+	XSetSelectionOwner desk.display desk.clipboard number 0
+	ret (XGetSelectionOwner desk.display desk.clipboard) == number

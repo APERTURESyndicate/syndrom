@@ -33,6 +33,8 @@ struct:racy _Audio
 	isAsleep(int)
 	latency(int)
 	errors(ptr<chan<Error>>)
+	// Where there are no threads: what is mixed waits here until the system takes it.
+	spare(ptr<f32>)
 
 // The sound system of the program; it is made when it is needed first and lives as long as the program.
 fn _audio -> ptr<_Audio>
@@ -46,7 +48,7 @@ fn _audio -> ptr<_Audio>
 			match _os_env "SYNDROM_TEST"
 				some _ -> mode = _AUDIO_SILENT
 				none -> pass
-			made _new (_Audio _mix_new mode false _os_audio_bell _os_audio_bell 0 0 0 0 0 0 0 30 (_null<chan<Error>>))
+			made _new (_Audio _mix_new mode false _os_audio_bell _os_audio_bell 0 0 0 0 0 0 0 30 (_null<chan<Error>>) (_null<f32>))
 			word = _bit_cast<int, ptr<_Audio>> made
 			_atomic_store place word
 		_unlock (_word _AUDIO_LOCK)
@@ -55,6 +57,15 @@ fn _audio -> ptr<_Audio>
 fn _audio_start place(ptr<_Audio>)
 	one _ref_mut place
 	if one.hasThreads or one.mode == _AUDIO_BY_HAND
+		ret
+	if _OS_AUDIO_ASKS
+		one.hasThreads = true
+		one.spare = _alloc<f32> (_AUDIO_SPARE * 2)
+		if one.mode == _AUDIO_SILENT
+			one.output = 1
+		else
+			_audio_open_asked one:mut
+		_os_audio_listen (one.mode != _AUDIO_DEVICE)
 		ret
 	// Before the lock is taken: until there are threads, locks do nothing.
 	_audio_have_threads
@@ -210,6 +221,30 @@ fn _audio_look_after place(ptr<_Audio>)
 				_atomic_store (_addr one.isMoved) 1
 				_os_audio_ring one.bell
 
+// ---- Without threads ----
+
+fn _audio_open_asked one(_Audio):mut
+	device _os_audio_nothing
+	_audio_open one:mut device:mut
+
+// The system wants so many frames more: this is what both threads do elsewhere. Null when nothing sounds.
+fn _audio_asked frames(i32) -> ptr<f32>
+	one _ref_mut _audio
+	mixer _ref_mut one.mixer
+	if (_atomic_put (_addr one.isMoved) 0) != 0
+		_audio_open_asked one:mut
+	_audio_tend one mixer:mut
+	code _atomic_put (_addr one.trouble) 0
+	if code != 0
+		_audio_tell one (_os_audio_error (_cast<i32, int> code))
+	if mixer._is_idle
+		ret _null<f32>
+	mixer._render one.spare ((_cast<int, i32> frames) min _AUDIO_SPARE)
+	if (_atomic_load (_addr mixer.ends)) != 0
+		// Whoever has waited for a voice may want its place at once.
+		_audio_tend one mixer:mut
+	ret one.spare
+
 fn _audio_tend one(_Audio):ref mixer(_mix_Mixer):mut -> bool
 	wrongs(list<Error>) []
 	hasStreams mixer._tend wrongs:mut
@@ -253,11 +288,11 @@ fn:pub latency ms(int)<10..500>
 
 // A sound that is in memory whole. Copies share it.
 struct:pub Sound
-	core(shared<_audio_Source>)
+	core(shared<_audio_Source>):private
 
 // Music that is read from the disk while it plays.
 struct:pub Stream
-	core(shared<_audio_Source>)
+	core(shared<_audio_Source>):private
 
 impl Clone for Sound
 	fn clone self:ref -> Sound
@@ -313,7 +348,42 @@ fn _audio_sound whole(_audio_Whole):ref -> Sound
 		if side == 2
 			_store (_at planes.data (frames + at)) (_load (_at whole.samples.data (at * 2 + 1)))
 		at += 1
-	ret Sound (shared<_audio_Source>.new (_audio_Source planes:own side whole.rate frames (_null<u8>) 0 ""))
+	ret Sound (shared<_audio_Source>.new (_audio_Source planes side whole.rate frames (_null<u8>) 0 ""))
+
+// A sound that the program has made itself: samples from -1 to 1, `rate` of them in a second. With `channels 2` they lie
+// in pairs, left and right.
+fn:pub:track from_samples samples(list<float>):ref rate(int)<1000..768000> channels(int)<1..2> 1 -> Sound
+	ret _audio_from<float> samples rate channels (fn v => _cast<f32, float> v)
+
+fn:pub:track from_samples samples(buf<float>):ref rate(int)<1000..768000> channels(int)<1..2> 1 -> Sound
+	ret _audio_from<float> samples.items rate channels (fn v => _cast<f32, float> v)
+
+fn:pub:track from_samples samples(list<f32>):ref rate(int)<1000..768000> channels(int)<1..2> 1 -> Sound
+	ret _audio_from<f32> samples rate channels (fn v => v)
+
+fn:pub:track from_samples samples(buf<f32>):ref rate(int)<1000..768000> channels(int)<1..2> 1 -> Sound
+	ret _audio_from<f32> samples.items rate channels (fn v => v)
+
+// As files hold them: 16 bits with a sign, or 8 bits around 128.
+fn:pub:track from_samples samples(buf<i16>):ref rate(int)<1000..768000> channels(int)<1..2> 1 -> Sound
+	ret _audio_from<i16> samples.items rate channels (fn v => (_cast<f32, i16> v) / 32768.0)
+
+fn:pub:track from_samples samples(buf<u8>):ref rate(int)<1000..768000> channels(int)<1..2> 1 -> Sound
+	ret _audio_from<u8> samples.items rate channels (fn v => (_cast<f32, int> ((_cast<int, u8> v) - 128)) / 128.0)
+
+fn:track _audio_from<T> samples(list<T>):ref rate(int) channels(int) level_of(func<T, f32>) -> Sound
+	if samples.len % channels != 0
+		_trap "from_samples: two channels need an even number of samples, and there are {samples.len}"
+	wave(list<f32>) _list_new<f32> samples.len
+	at 0
+	while at < samples.len
+		level level_of (_load (_at samples.data at))
+		// One sample that is no number would silence everything that plays.
+		if !(level - level == 0.0)
+			level = 0.0
+		wave._push level
+		at += 1
+	ret _audio_sound (_audio_Whole wave channels rate)
 
 // Opens a WAV or Ogg Vorbis file; it stays open while the stream or a voice of it lives.
 fn:pub:safe:cut stream path(str):ref -> Stream
@@ -328,7 +398,7 @@ fn:safe _audio_stream path(str):ref -> Stream
 			source.channels = track.channels
 			source.rate = track.rate
 		err wrong -> fail _audio_about path wrong
-	ret Stream (shared<_audio_Source>.new source:own)
+	ret Stream (shared<_audio_Source>.new source)
 
 impl Sound
 	fn:pub length self:ref -> duration
@@ -339,7 +409,7 @@ impl Sound
 
 // One sounding of a sound. The sound goes on without its handle: `voice.stop` ends it.
 struct:pub Voice
-	at(int)
+	at(int):private
 
 impl Send for Voice
 impl Sync for Voice
@@ -349,7 +419,7 @@ impl Drop for Voice
 		if self.at >= 0
 			(_ref (_ref _audio).mixer)._let_voice self.at
 
-fn:safe _audio_begin core(shared<_audio_Source>):ref volume(float) pitch(float) bus(str):ref isLoop(bool) -> Voice
+fn:safe _audio_begin core(shared<_audio_Source>):ref volume(float) pitch(float) bus(str):ref pan(float) isLoop(bool) -> Voice
 	source _ref (_audio_of core)
 	isStream !(_is_null source.file)
 	if source.frames == 0 and !isStream
@@ -373,6 +443,7 @@ fn:safe _audio_begin core(shared<_audio_Source>):ref volume(float) pitch(float) 
 	voice.volume = _mix_wish volume 0
 	voice.said = _bit_cast<int, float> volume
 	voice.pitch = _bit_cast<int, float> pitch
+	voice.pan = _bit_cast<int, float> pan
 	if isStream
 		voice.ring = _mix_ring source.channels source.rate
 		ring _ref voice.ring
@@ -388,15 +459,15 @@ fn:safe _audio_begin core(shared<_audio_Source>):ref volume(float) pitch(float) 
 	ret Voice at
 
 // Never waits. What has gone wrong is told to `audio.error`, and the voice is silent.
-fn _audio_begin_anyhow core(shared<_audio_Source>):ref volume(float) pitch(float) bus(str):ref isLoop(bool) -> Voice
-	match _audio_begin:safe core volume pitch bus isLoop
-		ok voice -> ret voice:own
+fn _audio_begin_anyhow core(shared<_audio_Source>):ref volume(float) pitch(float) bus(str):ref pan(float) isLoop(bool) -> Voice
+	match _audio_begin:safe core volume pitch bus pan isLoop
+		ok voice -> ret voice
 		err wrong
 			_audio_tell (_ref _audio) wrong
 			ret Voice -1
 
 // Begins once it is known that there is a device to play on.
-fn:safe:cut _audio_begin_surely core(shared<_audio_Source>):ref volume(float) pitch(float) bus(str):ref isLoop(bool) -> Voice
+fn:safe:cut _audio_begin_surely core(shared<_audio_Source>):ref volume(float) pitch(float) bus(str):ref pan(float) isLoop(bool) -> Voice
 	source _ref (_audio_of core)
 	if source.frames > 0 or !(_is_null source.file)
 		place _audio
@@ -415,41 +486,42 @@ fn:safe:cut _audio_begin_surely core(shared<_audio_Source>):ref volume(float) pi
 				_pause 1000000 (_null<u8>)
 			if (_atomic_load output) == 2
 				fail _os_audio_error (_cast<i32, int> one.reason)
-	ret _audio_begin:pass core volume pitch bus isLoop
+	ret _audio_begin:pass core volume pitch bus pan isLoop
 
-// Plays a sound from its beginning; `pitch` 2.0 is twice as fast and an octave higher.
-fn:pub:track play sound(Sound):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "sfx" -> Voice
+// Plays a sound from its beginning; `pitch` 2.0 is twice as fast and an octave higher, `pan` -1.0 is on the left and 1.0
+// on the right.
+fn:pub:track play sound(Sound):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "sfx" pan(float)<-1.0..1.0> 0.0 -> Voice
 	_audio_test_bus bus
-	ret _audio_begin_anyhow sound.core volume pitch bus false
+	ret _audio_begin_anyhow sound.core volume pitch bus pan false
 
-fn:pub:track play stream(Stream):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "music" -> Voice
+fn:pub:track play stream(Stream):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "music" pan(float)<-1.0..1.0> 0.0 -> Voice
 	_audio_test_bus bus
-	ret _audio_begin_anyhow stream.core volume pitch bus false
+	ret _audio_begin_anyhow stream.core volume pitch bus pan false
 
-fn:pub:safe:cut:track play sound(Sound):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "sfx" -> Voice
+fn:pub:safe:cut:track play sound(Sound):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "sfx" pan(float)<-1.0..1.0> 0.0 -> Voice
 	_audio_test_bus bus
-	ret _audio_begin_surely:pass sound.core volume pitch bus false
+	ret _audio_begin_surely:pass sound.core volume pitch bus pan false
 
-fn:pub:safe:cut:track play stream(Stream):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "music" -> Voice
+fn:pub:safe:cut:track play stream(Stream):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "music" pan(float)<-1.0..1.0> 0.0 -> Voice
 	_audio_test_bus bus
-	ret _audio_begin_surely:pass stream.core volume pitch bus false
+	ret _audio_begin_surely:pass stream.core volume pitch bus pan false
 
 // The same again and again without a gap, until it is stopped.
-fn:pub:track loop sound(Sound):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "sfx" -> Voice
+fn:pub:track loop sound(Sound):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "sfx" pan(float)<-1.0..1.0> 0.0 -> Voice
 	_audio_test_bus bus
-	ret _audio_begin_anyhow sound.core volume pitch bus true
+	ret _audio_begin_anyhow sound.core volume pitch bus pan true
 
-fn:pub:track loop stream(Stream):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "music" -> Voice
+fn:pub:track loop stream(Stream):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "music" pan(float)<-1.0..1.0> 0.0 -> Voice
 	_audio_test_bus bus
-	ret _audio_begin_anyhow stream.core volume pitch bus true
+	ret _audio_begin_anyhow stream.core volume pitch bus pan true
 
-fn:pub:safe:cut:track loop sound(Sound):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "sfx" -> Voice
+fn:pub:safe:cut:track loop sound(Sound):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "sfx" pan(float)<-1.0..1.0> 0.0 -> Voice
 	_audio_test_bus bus
-	ret _audio_begin_surely:pass sound.core volume pitch bus true
+	ret _audio_begin_surely:pass sound.core volume pitch bus pan true
 
-fn:pub:safe:cut:track loop stream(Stream):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "music" -> Voice
+fn:pub:safe:cut:track loop stream(Stream):ref volume(float)<0.0..1.0> 1.0 pitch(float)<0.001..1000.0> 1.0 bus(str):ref "music" pan(float)<-1.0..1.0> 0.0 -> Voice
 	_audio_test_bus bus
-	ret _audio_begin_surely:pass stream.core volume pitch bus true
+	ret _audio_begin_surely:pass stream.core volume pitch bus pan true
 
 fn _audio_ms time(duration) -> int
 	ret time.ns / 1000000
@@ -481,6 +553,16 @@ impl Voice
 	fn:pub:track pitch self:ref value(float)<0.001..1000.0>
 		if self.at >= 0
 			_atomic_store (_addr (_ref self._core).pitch) (_bit_cast<int, float> value)
+
+	fn:pub pan self:ref -> float
+		if self.at < 0
+			ret 0.0
+		ret _bit_cast<float, int> (_atomic_load (_addr (_ref self._core).pan))
+
+	// Where it sounds: -1.0 - only on the left, 0.0 - in the middle, 1.0 - only on the right.
+	fn:pub:track pan self:ref value(float)<-1.0..1.0>
+		if self.at >= 0
+			_atomic_store (_addr (_ref self._core).pan) (_bit_cast<int, float> value)
 
 	// Comes to another volume gradually.
 	fn:pub:track fade self:ref volume(float)<0.0..1.0> ms(int)
@@ -534,6 +616,10 @@ impl Voice
 		worker _ref_mut _my_worker
 		while (_atomic_load state) != _MIX_OVER
 			_cut_here
+			if _OS_AUDIO_ASKS
+				// Nobody else is there who could wake it up.
+				_pause 5000000 _place
+				next
 			_hold me
 			if !(_atomic_swap waiter 0 mine)
 				// Another task waits for the same voice.

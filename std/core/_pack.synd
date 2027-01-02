@@ -1,0 +1,412 @@
+// Values as bytes: `town.to_bytes`, `Town:from_bytes:safe data`, and everything that goes between rules and their game.
+// docs/rules.md describes the layout. The code for the types of a program is made by compiler/src/sema/pack.ts.
+//
+// The first byte of what `to_bytes` gives is the number of the layout, the next eight are the shape of the type: a number
+// made of its name and of the names and types of its fields. What was written for another shape is not read.
+_PACK_LAYOUT:const 1
+_PACK_HEAD:const 9
+// How many lists, maps, sets and boxes may stand in one another. Without an end to it a few bytes of a stranger would
+// take the whole stack. hosts/rust has the same number.
+_PACK_DEEPEST:const 128
+
+trait _Pack
+	fn _pack self:ref out(_Out):mut
+	fn:safe _unpack from(_Bytes):mut -> Self
+	fn _shape -> u64
+	// Whether the bytes of a value in memory are those of the layout: numbers.
+	fn:inline _is_row -> bool
+		ret false
+
+// Where a value is written.
+struct _Out
+	bytes(buf<u8>)
+	// How many lists, maps, sets and boxes are open.
+	depth(int)
+	isTooDeep(bool)
+
+impl _Out
+	// Whether the value may go on. Whoever has asked for the bytes is told at the end, in the place where they have asked.
+	fn:inline _enter self:mut -> bool
+		if self.depth == _PACK_DEEPEST
+			self.isTooDeep = true
+			ret false
+		self.depth += 1
+		ret true
+
+_TOO_DEEP:const "nested too deeply: more than 128 lists, maps, sets and boxes in one another"
+
+// What is still to be read.
+struct _Bytes
+	at(ptr<u8>)
+	left(int)
+	depth(int)
+
+impl _Bytes
+	fn:safe:inline _enter self:mut
+		if self.depth == _PACK_DEEPEST
+			fail _pack_wrong _TOO_DEEP
+		self.depth += 1
+
+	fn:safe:inline _take self:mut size(int) -> ptr<u8>
+		if size > self.left
+			fail _pack_short
+		place self.at
+		self.at = _at place size
+		self.left -= size
+		ret place
+
+	// How many items follow. Each takes a byte at least, so a wrong number cannot ask for more memory than there are bytes.
+	fn:safe _take_count self:mut -> int
+		count _cast<int, u32> (_unpacked<u32> (self._take:pass 4))
+		if count > self.left
+			fail _pack_short
+		ret count
+
+fn:cold _pack_wrong text(str):ref -> Error
+	ret Error.Decode (text clone)
+
+fn:cold _pack_short -> Error
+	ret _pack_wrong "the bytes end too early"
+
+fn:cold _pack_variant type(str):ref number(int) -> Error
+	ret _pack_wrong "`{type}` has no variant number {number}"
+
+fn:cold _pack_limit field(str):ref limit(str):ref -> Error
+	ret _pack_wrong "`{field}` is outside {limit}"
+
+// Room for so many more bytes, which the caller fills.
+fn:inline _pack_room out(_Out):mut size(int) -> ptr<u8>
+	out.bytes.items._reserve size
+	place _at out.bytes.items.data out.bytes.items.len
+	out.bytes.items.len += size
+	ret place
+
+// Numbers go with the lowest byte first and stand where the one before them has ended.
+fn:inline _packed<T> to(ptr<u8>) value(T)
+	_copy_mem to (_ptr_cast<u8, T> (_addr value)) _size_of<T>
+
+fn:inline _unpacked<T:_Num> from(ptr<u8>) -> T
+	made _cast<T, int> 0
+	_copy_mem (_ptr_cast<u8, T> (_addr_mut made:mut)) from _size_of<T>
+	ret made
+
+fn:inline _packed_bool to(ptr<u8>) value(bool)
+	byte(u8) 0
+	if value
+		byte = 1
+	_store to byte
+
+fn:safe:inline _unpacked_bool from(ptr<u8>) -> bool
+	byte _load from
+	if byte > 1
+		fail _pack_wrong "a `bool` is 0 or 1, not {byte}"
+	ret byte == 1
+
+// Shapes.
+fn:inline _shape_with shape(u64) part(u64) -> u64
+	ret _wrap_mul (_xor (_or (_shl shape 5) (_shr shape 59)) part) 0x9E3779B97F4A7C15
+
+fn _shape_name name(str):ref -> u64
+	made(u64) 0xCBF29CE484222325
+	at 0
+	while at < name.len
+		made = _wrap_mul (_xor made (_cast<u64, u8> (name._byte at))) 0x100000001B3
+		at += 1
+	ret made
+
+impl<T:_Int> _Pack for T
+	fn:inline _pack self:ref out(_Out):mut
+		_packed<T> (_pack_room out:mut _size_of<T>) self
+
+	fn:safe:inline _unpack from(_Bytes):mut -> T
+		ret _unpacked<T> (from._take:pass _size_of<T>)
+
+	fn _shape -> u64
+		ret _shape_name (_type_name<T>)
+
+	fn:inline _is_row -> bool
+		ret true
+
+impl<T:_Float> _Pack for T
+	fn:inline _pack self:ref out(_Out):mut
+		_packed<T> (_pack_room out:mut _size_of<T>) self
+
+	fn:safe:inline _unpack from(_Bytes):mut -> T
+		ret _unpacked<T> (from._take:pass _size_of<T>)
+
+	fn _shape -> u64
+		ret _shape_name (_type_name<T>)
+
+	fn:inline _is_row -> bool
+		ret true
+
+impl _Pack for bool
+	fn:inline _pack self:ref out(_Out):mut
+		_packed_bool (_pack_room out:mut 1) self
+
+	fn:safe:inline _unpack from(_Bytes):mut -> bool
+		ret _unpacked_bool:pass (from._take:pass 1)
+
+	fn _shape -> u64
+		ret _shape_name "bool"
+
+impl _Pack for Fx
+	fn:inline _pack self:ref out(_Out):mut
+		_packed<int> (_pack_room out:mut 8) self.to_bits
+
+	fn:safe:inline _unpack from(_Bytes):mut -> Fx
+		ret Fx.from_bits (_unpacked<int> (from._take:pass 8))
+
+	fn _shape -> u64
+		ret _shape_name "Fx"
+
+	fn:inline _is_row -> bool
+		ret true
+
+fn:inline _packed_decimal to(ptr<u8>) value(decimal)
+	_packed<int> to value.units
+	_store (_at to 8) (_cast<u8, int> value.places)
+
+fn:safe _unpacked_decimal from(ptr<u8>) -> decimal
+	units _unpacked<int> from
+	places _cast<int, u8> (_load (_at from 8))
+	if units <= -_TOP or units >= _TOP or places > _MOST
+		fail _pack_wrong "these nine bytes are not a `decimal`"
+	ret _decimal_from units places
+
+impl _Pack for decimal
+	fn _pack self:ref out(_Out):mut
+		_packed_decimal (_pack_room out:mut 9) self
+
+	fn:safe _unpack from(_Bytes):mut -> decimal
+		ret _unpacked_decimal:pass (from._take:pass 9)
+
+	fn _shape -> u64
+		ret _shape_name "decimal"
+
+fn _pack_raw out(_Out):mut data(ptr<u8>) count(int) size(int)
+	if count > 4294967295
+		_trap "more than 4294967295 items do not fit into bytes"
+	place _pack_room out:mut (4 + size)
+	_packed<u32> place (_cast<u32, int> count)
+	_copy_mem (_at place 4) data size
+
+impl _Pack for str
+	fn _pack self:ref out(_Out):mut
+		_pack_raw out:mut self.data self.len self.len
+
+	fn:safe _unpack from(_Bytes):mut -> str
+		size from._take_count:pass
+		data from._take:pass size
+		if (_utf8_until data size) != size
+			fail _pack_wrong "a text is not UTF-8"
+		ret _str_of data size
+
+	fn _shape -> u64
+		ret _shape_name "str"
+
+impl<T:_Pack> _Pack for list<T>
+	fn _pack self:ref out(_Out):mut
+		if !out._enter
+			ret
+		if T._is_row
+			_pack_raw out:mut (_ptr_cast<u8, T> self.data) self.len (self.len * _size_of<T>)
+			out.depth -= 1
+			ret
+		_pack_raw out:mut (_null<u8>) self.len 0
+		at 0
+		while at < self.len
+			item _ref (_at self.data at)
+			item._pack out:mut
+			at += 1
+		out.depth -= 1
+
+	fn:safe _unpack from(_Bytes):mut -> list<T>
+		from._enter:pass
+		count from._take_count:pass
+		if T._is_row
+			data from._take:pass (count * _size_of<T>)
+			row _list_new<T> count
+			_copy_mem (_ptr_cast<u8, T> row.data) data (count * _size_of<T>)
+			row.len = count
+			from.depth -= 1
+			ret row
+		// A wrong number cannot ask for more memory than there are bytes: the rest comes as the items are really there.
+		size(int) _size_of<T>
+		made _list_new<T> (count min (from.left / (size max 1)))
+		for _ in 1..count
+			made._push (T._unpack:pass from:mut)
+		from.depth -= 1
+		ret made
+
+	fn _shape -> u64
+		ret _shape_with (_shape_name "list") T._shape
+
+// The same bytes as those of a list.
+impl<T:_Pack+Copy> _Pack for buf<T>
+	fn _pack self:ref out(_Out):mut
+		self.items._pack out:mut
+
+	fn:safe _unpack from(_Bytes):mut -> buf<T>
+		ret buf<T> (_unpack_part<list<T>>:pass from:mut)
+
+	fn _shape -> u64
+		ret _shape_part<list<T>>
+
+impl<T:_Pack, N> _Pack for array<T, N>
+	fn _pack self:ref out(_Out):mut
+		at 0
+		while at < _count<N>
+			item _ref (_at self._first at)
+			item._pack out:mut
+			at += 1
+
+	fn:safe _unpack from(_Bytes):mut -> array<T, N>
+		made _list_new<T> _count<N>
+		for _ in 1.._count<N>
+			made._push (T._unpack:pass from:mut)
+		whole _load (_ptr_cast<array<T, N>, T> made.data)
+		made.len = 0
+		ret whole
+
+	fn _shape -> u64
+		ret _shape_with (_shape_with (_shape_name "array") T._shape) (_cast<u64, int> _count<N>)
+
+impl<T:_Pack> _Pack for option<T>
+	fn _pack self:ref out(_Out):mut
+		match self
+			some value
+				_packed_bool (_pack_room out:mut 1) true
+				value._pack out:mut
+			none -> _packed_bool (_pack_room out:mut 1) false
+
+	fn:safe _unpack from(_Bytes):mut -> option<T>
+		if !(_unpacked_bool:pass (from._take:pass 1))
+			ret none
+		ret some (T._unpack:pass from:mut)
+
+	fn _shape -> u64
+		ret _shape_with (_shape_name "option") T._shape
+
+impl<T:_Pack> _Pack for box<T>
+	fn _pack self:ref out(_Out):mut
+		if !out._enter
+			ret
+		inner _ref self.data
+		inner._pack out:mut
+		out.depth -= 1
+
+	fn:safe _unpack from(_Bytes):mut -> box<T>
+		from._enter:pass
+		made box.new (T._unpack:pass from:mut)
+		from.depth -= 1
+		ret made
+
+	fn _shape -> u64
+		ret T._shape
+
+// The pairs go in their own order, the one in which they have come into the map.
+impl<K:_Pack+Eq+Hash, V:_Pack> _Pack for map<K, V>
+	fn _pack self:ref out(_Out):mut
+		if !out._enter
+			ret
+		_pack_raw out:mut (_null<u8>) self.len 0
+		at 0
+		while at < self.len
+			entry _ref (_at self.entries at)
+			entry.key._pack out:mut
+			entry.value._pack out:mut
+			at += 1
+		out.depth -= 1
+
+	fn:safe _unpack from(_Bytes):mut -> map<K, V>
+		from._enter:pass
+		made map<K, V>
+		for _ in 1..from._take_count:pass
+			key K._unpack:pass from:mut
+			value V._unpack:pass from:mut
+			if (made._insert key value).is_some
+				fail _pack_wrong "a key of a map stands there twice"
+		from.depth -= 1
+		ret made
+
+	fn _shape -> u64
+		ret _shape_with (_shape_with (_shape_name "map") K._shape) V._shape
+
+impl<T:_Pack+Eq+Hash> _Pack for set<T>
+	fn _pack self:ref out(_Out):mut
+		if !out._enter
+			ret
+		_pack_raw out:mut (_null<u8>) self.all.len 0
+		at 0
+		while at < self.all.len
+			entry _ref (_at self.all.entries at)
+			entry.key._pack out:mut
+			at += 1
+		out.depth -= 1
+
+	fn:safe _unpack from(_Bytes):mut -> set<T>
+		from._enter:pass
+		made set<T>
+		for _ in 1..from._take_count:pass
+			if (made.all._insert (T._unpack:pass from:mut) unit).is_some
+				fail _pack_wrong "an item of a set stands there twice"
+		from.depth -= 1
+		ret made
+
+	fn _shape -> u64
+		ret _shape_with (_shape_name "set") T._shape
+
+impl _Pack for unit
+	fn _pack self:ref out(_Out):mut
+		pass
+
+	fn:safe _unpack from(_Bytes):mut -> unit
+		pass
+
+	fn _shape -> u64
+		ret _shape_name "unit"
+
+// For code that is made by the compiler: a type behind another name has no functions there.
+fn:safe:inline _unpack_part<T:_Pack> from(_Bytes):mut -> T
+	ret T._unpack:pass from:mut
+
+fn _shape_part<T:_Pack> -> u64
+	ret T._shape
+
+// Whole values.
+fn:inline:track _pack_done out(_Out):take -> buf<u8>
+	if out.isTooDeep
+		_trap _TOO_DEEP
+	match out:own
+		_Out bytes _ _ -> ret bytes
+
+fn:track _pack_whole<T:_Pack> value(T):ref -> buf<u8>
+	out _Out (_buf_new<u8> 64) 0 false
+	value._pack out:mut
+	ret _pack_done out
+
+fn:safe _unpack_whole<T:_Pack> data(ptr<u8>) size(int) -> T
+	from _Bytes data size 0
+	made T._unpack:pass from:mut
+	if from.left > 0
+		fail _pack_wrong "{from.left} bytes are left over"
+	ret made
+
+impl<T:_Pack> T
+	// The value as bytes, for a file or for another program: `Town:from_bytes:safe data` reads them.
+	fn:pub:late:track to_bytes self:ref -> buf<u8>
+		out _Out (_buf_new<u8> 64) 0 false
+		place _pack_room out:mut _PACK_HEAD
+		_store place (_cast<u8, int> _PACK_LAYOUT)
+		_packed<u64> (_at place 1) T._shape
+		self._pack out:mut
+		ret _pack_done out
+
+fn:safe _read_bytes<T:_Pack> data(buf<u8>):ref -> T
+	size data.items.len
+	if size < _PACK_HEAD or (_load data.items.data) != (_cast<u8, int> _PACK_LAYOUT)
+		fail _pack_wrong "these bytes do not come from `to_bytes`, or a newer version has written them"
+	if (_unpacked<u64> (_at data.items.data 1)) != T._shape
+		fail _pack_wrong "these bytes were written for another `{_type_name<T>}`: its fields have changed since then"
+	ret _unpack_whole<T>:pass (_at data.items.data _PACK_HEAD) (size - _PACK_HEAD)

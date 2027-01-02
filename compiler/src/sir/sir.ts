@@ -2,7 +2,7 @@ import type { Span } from "../diag.ts";
 import type { ArithOp, CompareOp } from "../parse/ast.ts";
 import type { StaticData } from "../interp/static.ts";
 import type { Fn, Module } from "../sema/defs.ts";
-import { intOf, type Limit, type Type, type TypeParam } from "../sema/types.ts";
+import { intOf, type Limit, type PlainLimit, type Type, type TypeParam } from "../sema/types.ts";
 
 // The middle form of a function: blocks of simple statements over numbered variables. Moves, borrows and releases
 // are statements of their own here, so ownership is checked on this form, once for every generic function.
@@ -34,7 +34,7 @@ export type Rvalue =
   | { kind: "math"; op: ArithOp; left: Operand; right: Operand; isProved: boolean }
   | { kind: "compare"; op: CompareOp; left: Operand; right: Operand }
   | { kind: "convert"; arg: Operand }
-  | { kind: "limit"; arg: Operand; limit: Limit }
+  | { kind: "limit"; arg: Operand; limit: PlainLimit }
   | { kind: "make"; variant: number; fields: Operand[] }
   // The number of the variant that an enumeration holds.
   | { kind: "tag"; place: Place }
@@ -43,13 +43,17 @@ export type Rvalue =
   | { kind: "closure"; body: SirFn; env: Operand }
   | { kind: "dyn"; arg: Operand };
 
+// What holds off a cancellation of the task during a call. "whole" - the call has to end first. "deferred" - the call is
+// made by a `defer` on the ordinary way out, which is a release too; unlike the first, it does not keep `exit` from
+// releasing the rest.
+export type Hold = "whole" | "deferred";
+
 export type SirStmt = { span: Span } & (
   | { kind: "assign"; dest: Place; value: Rvalue }
-  // `isWhole`: cancelling the task waits until the call is over.
   // `isTail`: the function has nothing left to do or to release after it.
-  | { kind: "call"; dest: Place; fn: Fn; typeArgs: Type[]; args: Operand[]; isWhole?: boolean; isTail?: boolean }
+  | { kind: "call"; dest: Place; fn: Fn; typeArgs: Type[]; args: Operand[]; hold?: Hold; isTail?: boolean }
   // Calls a value of a function type; `callee` is a reference to it.
-  | { kind: "invoke"; dest: Place; callee: Operand; args: Operand[]; isWhole?: boolean }
+  | { kind: "invoke"; dest: Place; callee: Operand; args: Operand[]; hold?: Hold }
   // Releases the value; when the variable may be empty, `flag` tells whether it is not.
   | { kind: "drop"; place: Place; flag?: number }
   // The variable has passed its value on in another way than by a move.
@@ -76,8 +80,9 @@ export type Term = { span: Span } & (
 
 export type Block = { stmts: SirStmt[]; term: Term };
 
-// `stands`: the name of the variable whose value is kept here for a while. With `isTrial` a function changes it here first.
-export type SirLocal = { type: Type; span: Span; name?: string; stands?: string; isTrial?: boolean; limit?: Limit };
+// `stands`: the name of the variable whose value is kept here for a while. With `isTrial` a function changes it here first,
+// with `isWalk` a loop goes over what it looks at.
+export type SirLocal = { type: Type; span: Span; name?: string; stands?: string; isTrial?: boolean; isWalk?: boolean; limit?: Limit };
 
 // Variable 0 receives the result, the parameters follow it.
 export type SirFn = {

@@ -1,0 +1,221 @@
+// What the packages of a project reach outside the program: files, the network, other programs, variables of the
+// environment and code that is not checked. It follows from their calls down to the library, whose functions have their
+// rights in std/rights.synx. What is in doubt counts.
+use diag
+use check/analyze
+use driver/load
+use packages/allow
+use table
+use parse/ast
+use sema/defs as d
+use sema/hir
+use sema/loaded
+use sema/program as p
+use sema/types as t
+
+// The first place that needs the right, and the package it lies in; that is empty for the one from `deps`.
+struct:pub Need
+	right(str)
+	span(diag.Span)
+	through(str)
+
+// The best place so far. They are compared by `order`: whether it is another package, the module, the line and the column.
+struct Place
+	span(diag.Span)
+	order(tuple<int, int, int, int>)
+	module(int)
+
+struct Look
+	own(str)
+	folders(list<str>)
+	table(map<str, list<str>>)
+	// The modules by the numbers of their files.
+	places(map<int, int>)
+	found(map<str, Place>)
+	seen(set<int>)
+	waiting(list<int>)
+	unchecked(set<int>)
+	// The same for every way that leads to a file: see `load.key_of`.
+	keys(map<str, str>)
+	// The way leads through a function that was left out of this check.
+	isBlind(bool)
+
+// `std/net.Identity.load`, then `std/net.Identity`, then `std/net`.
+fn rights_of_library state(p.Program) rights(map<str, list<str>>) it(d.Fn) -> list<str>
+	path(ref str) (d.module_at state.defs it.module).path
+	type ""
+	match it.owner
+		d.Owner.Impl id
+			match t.adt_id (d.impl_at state.defs id).type
+				some adt -> type = ".{(d.adt_at state.defs adt).name}"
+				none -> pass
+		_ -> pass
+	for name in ["{path}{type}.{it.name}", "{path}{type}", path clone]
+		match rights get name
+			some found -> ret found clone
+			none -> pass
+	ret []
+
+fn is_in s(Look):mut state(p.Program) module(int) folders(list<str>) -> bool
+	one d.module_at state.defs module
+	if one.isStd
+		ret false
+	file key s:mut (table.at state.files.names one.file)
+	root key s:mut one.root
+	for folder:ref in folders
+		if is_of root file (key s:mut folder)
+			ret true
+	ret false
+
+fn key s(Look):mut path(str) -> str
+	match s.keys get path
+		some known -> ret known clone
+		none -> pass
+	made (load.key_of path) replace "\\" "/"
+	s.keys set (path clone) (made clone)
+	ret made
+
+// A file of the package is its code also when the program has opened it by a path of its own, `use ../geo/src/lib`. A
+// project that lies inside the package, such as an example, is not a part of it, and only the files in its own folder are
+// its own. `root` is the folder of the package or the project that has opened the file.
+fn is_of root(str) file(str) folder(str) -> bool
+	ret root == folder or ((is_inside file folder) and !((is_inside root folder) and (is_inside file root)))
+
+fn is_inside path(str) folder(str) -> bool
+	ret path starts "{folder}/"
+
+// The place in the package itself is the best, then the first one in the order of the files.
+fn note s(Look):mut state(p.Program) right(str) span(diag.Span)
+	module s.places get_clone span.file or state.defs.modules.len
+	isOther 1
+	if module < state.defs.modules.len and (is_in s:mut state module [s.own clone])
+		isOther = 0
+	order(tuple<int, int, int, int>) (isOther, module, span.line, span.col)
+	match s.found get right
+		some old
+			if old.order <= order
+				ret
+		none -> pass
+	s.found set (right clone) (Place span order module)
+
+fn trust s(Look):mut state(p.Program) module(int)
+	tree(shared<ast.Program>) (table.at state.trees module) clone
+	match tree.unsafeSpan
+		some span
+			if (s.unchecked add module)
+				note s:mut state "native" span
+		none -> pass
+
+fn reach s(Look):mut id(int)
+	if (s.seen add id)
+		s.waiting add id
+
+fn meet s(Look):mut state(p.Program) callee(int) span(diag.Span)
+	it d.fn_at state.defs callee
+	if it.isStd
+		for right in rights_of_library state s.table it
+			note s:mut state right span
+	else
+		// Whatever it calls is a part of what it does, also a file that lies elsewhere.
+		reach s:mut callee
+
+fn look s(Look):mut state(p.Program) it(hir.Hir)
+	match it.kind
+		hir.HirKind.Call callee _ _ -> meet s:mut state callee it.span
+		hir.HirKind.FnValue callee _ -> meet s:mut state callee it.span
+		_ -> pass
+	for inner:ref in hir.children_of it
+		look s:mut state inner
+
+// `tests` are those that run together with the program: a package on the disk brings its own, one of the registry does not.
+fn:pub needs_of state(p.Program) guest(loaded.Guest) rights(map<str, list<str>>) tests(list<analyze.Test>) -> list<Need>
+	ret needs_in state (look_around state guest rights tests)
+
+fn look_around state(p.Program) guest(loaded.Guest) rights(map<str, list<str>>) tests(list<analyze.Test>) -> Look
+	s Look
+		own guest.folders get_clone 0 or ""
+		folders guest.folders clone
+		table rights clone
+	mine(list<str>) [s.own clone]
+	folders s.folders clone
+	for module:ref in state.defs.modules
+		if module.id < state.defs.loaded
+			s.places set module.file module.id
+	for id in 0..(state.defs.loaded - 1)
+		if is_in s:mut state id mine
+			trust s:mut state id
+	// A method may be called through a contract or by the program itself, so it counts for all who have its package.
+	for it:ref in state.defs.fns
+		if (is_in s:mut state it.module mine) or (it.owner != d.Owner.None and (is_in s:mut state it.module folders))
+			reach s:mut it.id
+	// The default of a field or a parameter goes into the code of whoever leaves the value out.
+	for one:ref in state.defaultValues
+		if is_in s:mut state one.module mine
+			look s:mut state one.value
+	for one:ref in tests
+		if is_in s:mut state one.module folders
+			trust s:mut state one.module
+			look s:mut state one.body.value
+	at 0
+	while at < s.waiting.len
+		it d.fn_at state.defs (table.at s.waiting at)
+		at += 1
+		trust s:mut state it.module
+		if it.foreign.is_some
+			note s:mut state "native" it.span
+		match table.at state.bodies it.id
+			some body -> look s:mut state body.value
+			none
+				if p.is_skipped state it.id
+					s.isBlind = true
+	ret s
+
+fn needs_in state(p.Program) s(Look) -> list<Need>
+	needs(list<Need>) []
+	for right in allow.RIGHTS split " "
+		match s.found get right
+			some place
+				through ""
+				if place.order.0 == 1 and place.module < state.defs.modules.len
+					through = package_of (d.module_at state.defs place.module)
+				needs add (Need (right clone) place.span through)
+			none -> pass
+	ret needs
+
+// `@ann/colors/src/lib` and `pkg/geo/src/lib`; a file that the program has opened itself is of no package.
+fn package_of module(d.Module) -> str
+	parts module.path split "/"
+	if d.is_from_registry module
+		ret "{parts get 0 or ""}/{parts get 1 or ""}"
+	if (parts get 0 or "") != "pkg"
+		ret ""
+	ret (parts get 1 or "") clone
+
+fn rights_in needs(list<Need>) -> list<str>
+	ret needs map (fn need(ref Need) => need.right clone)
+
+// What the packages of the project do and project.synx does not allow.
+fn:pub judge state(p.Program):mut tests(list<analyze.Test>) -> list<diag.Diag>
+	diags(list<diag.Diag>) []
+	guests(loaded.Guests) state.guests clone or (loaded.Guests [] (map<str, list<str>>))
+	for guest:ref in guests.all
+		around look_around state guest guests.table tests
+		state.again.isBlind = state.again.isBlind or around.isBlind
+		needs needs_in state around
+		allowed guest.allowed clone or []
+		lacking(list<Need>) []
+		for need:ref in needs
+			if !(allowed has need.right)
+				lacking add (need clone)
+		if lacking.is_empty
+			next
+		wanted allowed clone
+		for right:own in rights_in needs
+			wanted add right
+		command "synd allow {guest.alias} {allow.show (allow.in_order wanted)}"
+		for need:ref in lacking
+			way ""
+			if !need.through.is_empty
+				way = " through `{need.through}`"
+			diags add (diag.Diag "E9001" need.span "the package `{guest.alias}` {allow.doing need.right}{way}, and project.synx does not say that it may; to allow it: {command}")
+	ret diags

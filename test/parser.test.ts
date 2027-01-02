@@ -273,8 +273,8 @@ describe("top-level declarations", () => {
   });
 
   test("struct", () => {
-    expect(items("struct:pub Player<T>\n\tname(str)\n\thp(int)<0..100> 100\n\titems(list<T>):pub []")).toEqual([
-      "struct:pub Player<T> { name(str); hp(int)<0..100>=100; items(list<T>):pub=[] }",
+    expect(items("struct:pub Player<T>\n\tname(str)\n\thp(int)<0..100> 100\n\titems(list<T>):private []")).toEqual([
+      "struct:pub Player<T> { name(str); hp(int)<0..100>=100; items(list<T>):private=[] }",
     ]);
     expect(items("struct P\n\tpass")).toEqual(["struct P {  }"]);
     for (const bad of ["struct P", "struct\n\tx(int)", "struct P\n\tx int", "struct P\n\tx: int", "struct P\n\tx(int<0..5>)"]) {
@@ -470,7 +470,7 @@ describe("blocks", () => {
   });
 
   test("form errors", () => {
-    const bad = ["if", "while", "loop 1", "for", "for i", "for 1 in 0..2", "for i on 0..2", "for i in", "for i in ..2", "for a, b, c in x"];
+    const bad = ["if", "while", "loop 1", "for", "for i", "for 1 in 0..2", "for i on 0..2", "for i in", "for i in ..2", "for a, b, c, d in x"];
     for (const line of bad) expect([line, codes(`!script\n${line}\n\tpass`)]).toEqual([line, ["E1101"]]);
     for (const line of ["break 1", "next 1", "pass 1", "fail", "recover", "assert"]) {
       expect([line, codes(`!script\n${line}`)]).toEqual([line, ["E1101"]]);

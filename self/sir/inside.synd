@@ -1,0 +1,437 @@
+// A loop that goes over numbers one after another mostly asks for items at places like `y * width + x`: their first and
+// their last place tell about all the others. So one look before the loop is enough to know that every item is there and
+// that no sum on the way to it is too big for its type, and the loop itself needs no checks. What is found here is one more
+// copy of the loop, with the questions that decide whether it may be taken; when it may not, the loop is run as before.
+use std/math
+use std/mem
+use diag
+use table
+use wide
+use parse/ast
+use sema/defs as d
+use sema/program as p
+use sema/types as t
+use sir/flow
+use sir/rounds
+use sir/sir as mid
+use sir/twins
+
+// The statements of a block that is not one of the function.
+struct:pub Written
+	stmts(list<mid.SirStmt>)
+	// By statements, where each of them stands in its block of the function; -1 for what is new.
+	from(list<int>)
+
+struct:pub Asking
+	stmts(list<mid.SirStmt>)
+	// When it holds, the next block follows; without it that is so in any case.
+	cond(option<mid.Operand>)
+
+struct:pub Inside
+	// The questions, block after block; the last one leads into the copy.
+	asks(list<Asking>)
+	// What the copy has instead of these blocks, and where they lead when that is not as before.
+	blocks(map<int, Written>)
+	ways(map<int, int>)
+
+// Where the items of a list lie and how many there are.
+struct Spot
+	data(mid.Operand)
+	size(mid.Operand)
+
+struct Work
+	// How many variables the function has, and those that are new.
+	first(int)
+	locals(list<mid.SirLocal>)
+	stmts(list<mid.SirStmt>)
+	asks(list<Asking>)
+	// All the answers of a kind, put together bit by bit: so there are two questions, however many there are to ask.
+	answers(option<mid.Operand>)
+	span(diag.Span)
+	// By lists.
+	spots(map<int, Spot>)
+	// What has been worked out for the first and for the last round.
+	made(map<tuple<int, bool>, mid.Operand>)
+	tested(set<tuple<bool, rounds.Fact>>)
+
+// So big at most that the difference of two of them still is a number: 2^62 - 2.
+_LIMIT:const 4611686018427387902
+// Every number that the questions begin with has to be less than this power of two; a smaller limit would turn away
+// ordinary sizes.
+_LARGEST:const 61
+_SMALLEST:const 20
+
+// `locals`: the new variables, to which more are added.
+fn:pub find_inside s(p.Program):mut sir(mid.SirFn) subst(t.Subst) locals(list<mid.SirLocal>):mut head(int) blocks(list<int>) -> option<Inside>
+	match (rounds.find_round s:mut sir subst head blocks):own
+		some round
+			bits bits_of round
+			if bits < _SMALLEST
+				ret none
+			ret some (write s:mut sir locals:mut head blocks round:mut bits)
+		none -> ret none
+
+// How large the numbers may be so that nothing made of them is too big.
+fn bits_of round(rounds.Round) -> int
+	bits _LARGEST
+	numbers numbers_in round
+	while bits >= _SMALLEST
+		isTooBig false
+		limit (1) shift_left bits
+		for number in numbers
+			if (size_of round number limit) > _LIMIT
+				isTooBig = true
+				break
+		if !isTooBig
+			ret bits
+		bits -= 1
+	ret bits
+
+fn numbers_in round(rounds.Round) -> list<int>
+	numbers(list<int>) []
+	for one in round.sums
+		numbers add one.2
+	for one in round.asked
+		numbers add one.at
+		numbers add one.last
+	for one in round.facts
+		numbers add one.left
+		numbers add one.right
+	numbers add round.bound.last
+	ret numbers
+
+// How big the number can be when the ones that it is made of are within the limit; more than `_LIMIT` is all the same.
+fn size_of round(rounds.Round) number(int) limit(int) -> int
+	match (table.at round.evens.all number).kind
+		rounds.EvenKind.Round
+			bound round.bound
+			ret cut ((cut (limit + (size_of round bound.last limit))) + bound.add.abs + bound.step)
+		rounds.EvenKind.Size _ -> ret limit
+		rounds.EvenKind.Leaf _ -> ret limit
+		rounds.EvenKind.Number value
+			if value > _LIMIT or value < -_LIMIT
+				ret _LIMIT + 1
+			ret value.abs
+		rounds.EvenKind.Math op left right
+			a size_of round left limit
+			b size_of round right limit
+			if op != ast.BinaryOp.Mul
+				ret cut (a + b)
+			if a == 0 or b == 0
+				ret 0
+			if a > (_LIMIT + 1) / b
+				ret _LIMIT + 1
+			ret cut (a * b)
+
+fn cut size(int) -> int
+	ret size min (_LIMIT + 1)
+
+fn write s(p.Program):mut sir(mid.SirFn) locals(list<mid.SirLocal>):mut head(int) blocks(list<int>) round(rounds.Round):mut bits(int) -> Inside
+	spots(map<int, Spot>)
+	made(map<tuple<int, bool>, mid.Operand>)
+	tested(set<tuple<bool, rounds.Fact>>)
+	w Work sir.locals.len (mem.take locals:mut) [] [] none (table.at sir.blocks head).term.span spots made tested
+	start mid.copy_of (mid.local_place round.counter (t.int_type))
+	for one in round.asked
+		enter w:mut s.defs round one.home
+	for one in round.sizes
+		enter w:mut s.defs round one.2
+	leaves(list<mid.Operand>) []
+	seen(set<int>)
+	for number in (numbers_in round)
+		collect w:mut s.defs round number leaves:mut seen:mut
+	// Whether every number is from -2^bits to 2^bits: with 2^bits added no higher bit is left.
+	limit (1) shift_left bits
+	is_short w:mut s.defs start limit
+	for leaf:ref in leaves
+		is_short w:mut s.defs leaf limit
+	whole call w:mut s.defs "_cast" [(t.u64_type), (t.int_type)] [(answers_of w)] (t.u64_type)
+	ask w:mut ast.BinaryOp.Lt whole (mid.const_int (limit * 2) (t.u64_type))
+	// From here on no sum is too big.
+	if round.bound.isAsked
+		last at_round w:mut round rounds.ROUND true
+		at_least w:mut s.defs last (start clone)
+	for one in round.facts
+		always w:mut s.defs round one
+	zero rounds.number_of round.evens:mut 0
+	for one in round.asked
+		size rounds.size_in round.evens:mut one.home
+		always w:mut s.defs round (rounds.Fact one.at false zero)
+		always w:mut s.defs round (rounds.Fact one.last true size)
+	ask w:mut ast.BinaryOp.Ge (answers_of w) (mid.const_int 0 (t.int_type))
+	changed(map<tuple<int, int>, list<mid.SirStmt>>)
+	for one in round.asked
+		changed set (one.block, one.index) (asked_now w:mut s.defs sir round one)
+	for one in round.sizes
+		stmt stmt_at sir one.0 one.1
+		match (flow.dest_of stmt)
+			some dest
+				size mid.Rvalue.Use ((spot_at w one.2).size clone)
+				changed set (one.0, one.1) [(mid.SirStmt stmt.span (mid.StmtKind.Assign (dest clone) size))]
+			none -> pass
+	for one in round.sums
+		stmt stmt_at sir one.0 one.1
+		match stmt.kind
+			mid.StmtKind.Assign dest value
+				match value
+					mid.Rvalue.Math op left right _
+						proved mid.Rvalue.Math op (left clone) (right clone) true
+						changed set (one.0, one.1) [(mid.SirStmt stmt.span (mid.StmtKind.Assign (dest clone) proved))]
+					_ -> pass
+			_ -> pass
+	written(map<int, Written>)
+	for at in blocks
+		written set at (rewrite (table.at sir.blocks at) at changed)
+	match (twins.twins_of s.defs sir head blocks round)
+		some pair -> leap w:mut s.defs round pair start
+		none -> pass
+	w.asks add (Asking (mem.take w.stmts:mut) none)
+	match w:own
+		Work _ all _ asks _ _ _ _ _
+			locals = all
+			ret Inside asks written (round.ways clone)
+
+fn stmt_at sir(mid.SirFn) block(int) index(int) -> mid.SirStmt:ref<sir>
+	ret table.at (table.at sir.blocks block).stmts index
+
+fn rewrite block(mid.Block) at(int) changed(map<tuple<int, int>, list<mid.SirStmt>>) -> Written
+	made Written [] []
+	for index, stmt:ref in block.stmts
+		match changed get (at, index)
+			some others
+				for other:ref in others
+					made.stmts add (other clone)
+					made.from add -1
+			none
+				made.stmts add (stmt clone)
+				made.from add index
+	ret made
+
+// Writing.
+
+fn fresh w(Work):mut type(t.Type):own -> mid.Place
+	w.locals add (mid.SirLocal (type clone) w.span none none false none)
+	ret mid.local_place (w.first + w.locals.len - 1) type
+
+fn push w(Work):mut kind(mid.StmtKind):own
+	w.stmts add (mid.SirStmt w.span kind)
+
+// Calls an operation of the prelude; what comes back reads its result.
+fn call w(Work):mut defs(d.Defs) name(str) typeArgs(list<t.Type>):own args(list<mid.Operand>):own type(t.Type):own -> mid.Operand
+	dest fresh w:mut type
+	push w:mut (mid.StmtKind.Call (dest clone) (d.lang_fn defs name) typeArgs args mid.Hold.Free false)
+	ret mid.copy_of dest
+
+fn set w(Work):mut type(t.Type):own value(mid.Rvalue):own -> mid.Operand
+	dest fresh w:mut type
+	push w:mut (mid.StmtKind.Assign (dest clone) value)
+	ret mid.copy_of dest
+
+fn sum w(Work):mut op(ast.BinaryOp) left(mid.Operand):own right(mid.Operand):own -> mid.Operand
+	ret set w:mut (t.int_type) (mid.Rvalue.Math op left right true)
+
+fn spot_at w(Work) home(int) -> Spot:ref<w>
+	match w.spots get home
+		some spot -> ret spot
+		none -> pass
+	print "bug in the compiler: the list {home} is not known"
+	exit 70
+
+// Reads once where the items of the list lie and how many there are.
+fn enter w(Work):mut defs(d.Defs) round(rounds.Round) number(int)
+	if w.spots has number
+		ret unit
+	home table.at round.evens.homes number
+	item home.item clone
+	match home.type
+		t.Type.Array _ count
+			whole(t.Type) home.type clone
+			ref_ set w:mut (t.ref_of (whole clone) false) (mid.Rvalue.Ref (home.owner clone) false)
+			first call w:mut defs "_addr" [(whole clone)] [ref_] (t.ptr_of (whole clone))
+			data call w:mut defs "_ptr_cast" [(item clone), whole] [first] (t.ptr_of (item clone))
+			size call w:mut defs "_count" [(t.copy count)] [] (t.int_type)
+			w.spots set number (Spot data size)
+		_
+			owner home.owner clone
+			if (t.is_adt home.type t.Lang.Buf)
+				owner = mid.field_place owner 0 0 (d.part_type defs owner.type 0 0)
+			from mid.copy_of (mid.field_place owner 0 0 (d.part_type defs owner.type 0 0))
+			many mid.copy_of (mid.field_place owner 0 1 (d.part_type defs owner.type 0 1))
+			data set w:mut (t.ptr_of (item clone)) (mid.Rvalue.Use from)
+			size set w:mut (t.int_type) (mid.Rvalue.Use many)
+			w.spots set number (Spot data size)
+
+// The numbers that nobody knows before the loop is reached.
+fn collect w(Work):mut defs(d.Defs) round(rounds.Round) number(int) leaves(list<mid.Operand>):mut seen(set<int>):mut
+	match (table.at round.evens.all number).kind
+		rounds.EvenKind.Math _ left right
+			collect w:mut defs round left leaves:mut seen:mut
+			collect w:mut defs round right leaves:mut seen:mut
+		rounds.EvenKind.Size home
+			enter w:mut defs round home
+			if (seen add number)
+				leaves add ((spot_at w home).size clone)
+		rounds.EvenKind.Leaf local
+			if (seen add number)
+				leaves add (mid.copy_of (mid.local_place local (t.int_type)))
+		_ -> pass
+
+// Questions.
+
+fn join w(Work):mut defs(d.Defs) value(mid.Operand):own
+	match (mem.take w.answers:mut):own
+		some before -> w.answers = some (call w:mut defs "_or" [(t.int_type)] [before, value] (t.int_type))
+		none -> w.answers = some value
+
+fn answers_of w(Work) -> mid.Operand
+	match w.answers
+		some all -> ret all clone
+		none -> ret mid.const_int 0 (t.int_type)
+
+fn ask w(Work):mut op(ast.BinaryOp) left(mid.Operand):own right(mid.Operand):own
+	answer set w:mut t.Type.Bool (mid.Rvalue.Compare op left right)
+	w.asks add (Asking (mem.take w.stmts:mut) (some answer))
+	w.answers = none
+
+fn is_short w(Work):mut defs(d.Defs) arg(mid.Operand) limit(int)
+	moved call w:mut defs "_wrap_add" [(t.int_type)] [(arg clone), (mid.const_int limit (t.int_type))] (t.int_type)
+	join w:mut defs moved
+
+// The sign of the difference shows whether one of them is below the other.
+fn at_least w(Work):mut defs(d.Defs) big(mid.Operand):own small(mid.Operand):own
+	if (is_zero small)
+		join w:mut defs big
+	else
+		join w:mut defs (sum w:mut ast.BinaryOp.Sub big small)
+
+fn is_zero arg(mid.Operand) -> bool
+	match arg.kind
+		mid.OperandKind.Const value
+			match value
+				t.Scalar.Int whole -> ret wide.is_zero whole
+				_ -> ret false
+		_ -> ret false
+
+// The difference of the two sides changes evenly as well, so its ends tell about all the rounds.
+fn always w(Work):mut defs(d.Defs) round(rounds.Round) fact(rounds.Fact)
+	left table.at round.evens.all fact.left
+	right table.at round.evens.all fact.right
+	ends [false, true]
+	if left.isSteady and right.isSteady
+		ends = [false]
+	else
+		match left.slope
+			some a
+				match right.slope
+					some b
+						if a == 0 or b == 0
+							ends = [(fact.isLess and b < a) or (!fact.isLess and a < b)]
+					none -> pass
+			none -> pass
+	for isLast in ends
+		if !(w.tested add (isLast, fact))
+			next
+		if fact.isLess
+			room sum w:mut ast.BinaryOp.Sub (at_round w:mut round fact.right isLast) (mid.const_int 1 (t.int_type))
+			at_least w:mut defs room (at_round w:mut round fact.left isLast)
+		else
+			big at_round w:mut round fact.left isLast
+			at_least w:mut defs big (at_round w:mut round fact.right isLast)
+
+// What the number is in the first or in the last round.
+fn at_round w(Work):mut round(rounds.Round) number(int) isLast(bool) -> mid.Operand
+	one table.at round.evens.all number
+	match one.kind
+		rounds.EvenKind.Number value -> ret mid.const_int value (t.int_type)
+		rounds.EvenKind.Leaf local -> ret mid.copy_of (mid.local_place local (t.int_type))
+		rounds.EvenKind.Size home -> ret (spot_at w home).size clone
+		_ -> pass
+	key (number, isLast and !one.isSteady)
+	match w.made get_clone key
+		some known -> ret known
+		none -> pass
+	value mid.copy_of (mid.local_place round.counter (t.int_type))
+	match one.kind
+		rounds.EvenKind.Math op left right
+			a at_round w:mut round left isLast
+			b at_round w:mut round right isLast
+			value = sum w:mut op a b
+		_
+			if isLast
+				value = at_round w:mut round round.bound.last true
+				if round.bound.add != 0
+					value = sum w:mut ast.BinaryOp.Add value (mid.const_int round.bound.add (t.int_type))
+				// Longer steps may end before the last number.
+				if round.bound.step > 1
+					start mid.copy_of (mid.local_place round.counter (t.int_type))
+					whole sum w:mut ast.BinaryOp.Sub (value clone) start
+					over sum w:mut ast.BinaryOp.Rem whole (mid.const_int round.bound.step (t.int_type))
+					value = sum w:mut ast.BinaryOp.Sub value over
+	w.made set key (value clone)
+	ret value
+
+// The copy.
+
+// The same call without the question whether there is such an item.
+fn asked_now w(Work):mut defs(d.Defs) sir(mid.SirFn) round(rounds.Round) one(rounds.Asked) -> list<mid.SirStmt>
+	stmt stmt_at sir one.block one.index
+	item (table.at round.evens.homes one.home).item clone
+	match stmt.kind
+		mid.StmtKind.Call dest callee _ args hold isTail
+			data (spot_at w one.home).data clone
+			seat rounds.seat_of defs callee
+			at call w:mut defs "_at" [(item clone)] [data, ((table.at args (seat + 1)) clone)] (t.ptr_of (item clone))
+			if (rounds.is_wide defs stmt)
+				isSaved rounds.is_saved defs callee
+				vector dest.type clone
+				if isSaved
+					vector = (table.at args 0).type clone
+				lanes call w:mut defs "_ptr_cast" [(vector clone), (item clone)] [at] (t.ptr_of (vector clone))
+				kind mid.StmtKind.Call (dest clone) (d.lang_fn defs "_load") [(vector clone)] [(lanes clone)] hold isTail
+				if isSaved
+					kind = mid.StmtKind.Call (dest clone) (d.lang_fn defs "_store") [vector] [lanes, ((table.at args 0) clone)] hold isTail
+				w.stmts add (mid.SirStmt stmt.span kind)
+				ret mem.take w.stmts:mut
+			if (rounds.is_place defs stmt)
+				hook "_ref"
+				if (t.is_mut_ref dest.type)
+					hook = "_ref_mut"
+				slot mid.StmtKind.Call (dest clone) (d.lang_fn defs hook) [item] [at] hold isTail
+				w.stmts add (mid.SirStmt stmt.span slot)
+				ret mem.take w.stmts:mut
+			got mid.Operand t.Type.Unit mid.OperandKind.Unit
+			if args.len > 2
+				_ call w:mut defs "_store" [item] [at, ((table.at args 2) clone)] t.Type.Unit
+			else
+				got = item_at w:mut defs dest item at
+			w.stmts add (mid.SirStmt stmt.span (mid.StmtKind.Assign (dest clone) (mid.Rvalue.Make 0 [got])))
+		_ -> pass
+	ret mem.take w.stmts:mut
+
+// The item itself, or a reference to it; an item may be a reference as well.
+fn item_at w(Work):mut defs(d.Defs) dest(mid.Place) item(t.Type) at(mid.Operand):own -> mid.Operand
+	type item clone
+	if (t.is_option dest.type)
+		type = t.arg_at dest.type 0
+	if type == item or !(t.is_ref type)
+		ret call w:mut defs "_load" [(item clone)] [at] (item clone)
+	name "_ref"
+	if (t.is_mut_ref type)
+		name = "_ref_mut"
+	ret call w:mut defs name [(item clone)] [at] type
+
+// Goes at once over the bytes that are the same.
+fn leap w(Work):mut defs(d.Defs) round(rounds.Round) pair(tuple<int, int>) start(mid.Operand)
+	first place_of w:mut defs round pair.0
+	second place_of w:mut defs round pair.1
+	most sum w:mut ast.BinaryOp.Sub (at_round w:mut round rounds.ROUND true) (start clone)
+	count call w:mut defs "_same_bytes" [] [first, second, most] (t.int_type)
+	counter mid.local_place round.counter (t.int_type)
+	push w:mut (mid.StmtKind.Assign counter (mid.Rvalue.Math ast.BinaryOp.Add (start clone) count true))
+
+fn place_of w(Work):mut defs(d.Defs) round(rounds.Round) number(int) -> mid.Operand
+	one table.at round.asked number
+	item (table.at round.evens.homes one.home).item clone
+	data (spot_at w one.home).data clone
+	index at_round w:mut round one.at false
+	ret call w:mut defs "_at" [(item clone)] [data, index] (t.ptr_of (item clone))

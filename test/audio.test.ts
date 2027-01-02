@@ -293,6 +293,17 @@ describe.concurrent("mixer", () => {
     }
   }
 
+  test("samples of the program: floats, 16 and 8 bits, two channels", async () => {
+    const { left, right } = await scene("samples", "");
+    const part = (from: number): number[] => [...left.slice(from, from + 8), ...right.slice(from, from + 8)];
+    const near = (from: number, values: number[]): void => part(from).forEach((value, at) => expect(value).toBeCloseTo(values[at] ?? 0, 2));
+    const [lefts, rights] = [[0.25, 0.5, 0, 0, 0, 0, 0, 0], [-0.125, -0.5, 0.125, 0, 0, 0, 0, 0]];
+    for (const from of [0, 8, 16]) near(from, [...lefts, ...rights]);
+    // One channel sounds on both sides; infinity and what is no number are silence.
+    near(24, [0.25, -0.125, 0.5, -0.5, 0, 0.0625, 0, 0, 0.25, -0.125, 0.5, -0.5, 0, 0.0625, 0, 0]);
+    near(32, [0, 0, 0.25, 0.25, 0.25, 0.125, 0, 0, 0, 0, 0.25, 0.25, 0.25, 0.125, 0, 0]);
+  }, caseTimeoutMs);
+
   const ones = (count: number, value = 1): Float32Array => new Float32Array(count).fill(value);
 
   test("volume and fade change without clicks", async () => {
@@ -303,6 +314,18 @@ describe.concurrent("mixer", () => {
     }
     expect(steepest(left)).toBeLessThan(0.012);
   }, caseTimeoutMs);
+
+  for (const [name, options, pitch] of [["as it is", {}, 1], ["bent", {}, 1.3], ["two channels", { channels: 2 }, 1], ["two channels bent", { channels: 2 }, 1.3]] as const) {
+    test(`from the left to the right: ${name}`, async () => {
+      const { said, left, right } = await scene("pan", wav(ones(48000, 0.5), options), { pitch });
+      expect(said).toBe("-0.25");
+      for (const [at, a, b] of [[999, 0.5, 0.5], [1999, 0, 0.5], [2999, 0.5, 0.375], [3999, 0, 0], [4999, 0.5, 0]] as const) {
+        expect(left[at]).toBeCloseTo(a, 4);
+        expect(right[at]).toBeCloseTo(b, 4);
+      }
+      expect(Math.max(steepest(left), steepest(right))).toBeLessThan(0.015);
+    }, caseTimeoutMs);
+  }
 
   test("a long fade runs right to the very end", async () => {
     const { left } = await scene("slow", wav(ones(48000, 0.5)));

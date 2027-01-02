@@ -170,7 +170,7 @@ test.skipIf(!hasLinux || only !== undefined || part !== 0)(
     ]);
     expect(child.stderr.toString()).toBe("");
     const cases: Case[] = [];
-    await eachOf(["fs", "fs-tasks", "io", "zip", "log", "net", "proc", "proc-tasks", "https"], async (name) => {
+    await eachOf(["fs", "fs-tasks", "io", "zip", "log", "net", "proc", "proc-tasks", "https", "server-files", "server-forms"], async (name) => {
       const id = `${name}-cut.elf`;
       const tests = await buildTests(`conformance/std/${name}.synd`, join(out, id), { release: true, system });
       tests.forEach((one, at) => cases.push({ id: `${id}@${at}`, folder: one.isIsolated ? "-" : linuxPath(root), index: `${at}` }));
@@ -246,7 +246,7 @@ test.skipIf(!hasLinuxScreen || only !== undefined || part !== 0)(
       "  one take",
       "  kill $!; wait $! 2> /dev/null; cat owner.out",
       "}",
-      "{ one hear; one theme; GTK_THEME=Adwaita:dark one theme; shared give; shared parts; one take; } > desk.out",
+      "{ one hear; one look; one theme; GTK_THEME=Adwaita:dark one theme; shared give; shared parts; one take; } > desk.out",
       'cp desk.out "$1" && rm -rf "$work"',
       "",
     ];
@@ -256,6 +256,7 @@ test.skipIf(!hasLinuxScreen || only !== undefined || part !== 0)(
       "press Space, text ` `, repeat Space, text ` `, release Space, press Up, release Up, press Num1, release Num1, press End, release End, " +
         "press Space, release Space, |, move 7.0 8.0, left 9.0 10.0, right 11.0 12.0, wheel 1.0, wheel -1.0, inside true, press Enter, " +
         "inside false, release Enter, |, close",
+      "0.0 0.0 true, 30.0 -10.0 true, 0.0 0.0 true, 0.0 0.0 false, move 7.0 8.0, left 7.0 8.0, 0.0 0.0 true",
       "dark: false",
       "dark: true",
       "15 letters: первая",

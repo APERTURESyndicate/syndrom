@@ -1,0 +1,106 @@
+use std/fs
+use std/io
+use std/net
+
+fn:safe wait_for port(int)
+	loop
+		match net.connect:safe "127.0.0.1" port
+			ok _ -> ret
+			err _ -> sleep 10
+
+fn:safe ask url(str) range(str) "" tag(str) "" method(str) "GET" -> net.Response
+	options net.RequestOptions.default
+	if range != ""
+		options.headers set "range" (range clone)
+	if tag != ""
+		options.headers set "if-none-match" (tag clone)
+	ret net.request:pass method url options
+
+fn said it(net.Response) name(str) -> str
+	ret it.header name or "-"
+
+fn piece data(buf<u8>) from(int) to(int) -> buf<u8>
+	ret data slice from (to - from + 1) or ("" to_buf)
+
+test:isolated "file_response: a file from memory and from the disk, whole and in parts"
+	port 27831
+	song(buf<u8>) []
+	for i in 0..199999
+		song add ((i % 251).to_u8:pass)
+	fs.mkdir:pass "music"
+	out io.create:pass "music/song.mp3"
+	out.write:pass song
+	out.close:pass
+	task
+		server port
+			route get "/memory"
+				ret (file_response song "song.mp3")
+			route get "/disk"
+				ret (file_response "music/song.mp3")
+			route post "/memory"
+				ret (file_response song "song.mp3")
+			route get "/made"
+				ret 201 (file_response song "song.mp3")
+			route get "/gone"
+				ret 200 (file_response "music/none.mp3")
+			route get "/folder"
+				ret (file_response "music")
+			route get "/empty"
+				nothing(buf<u8>) []
+				ret (file_response nothing "nothing.txt")
+	wait_for:pass port
+	for path in ["memory", "disk"]
+		url "http://127.0.0.1:{port}/{path}"
+		whole ask:pass url
+		assert whole.status == 200 and whole.bytes == song
+		assert (said whole "content-type") == "audio/mpeg" and (said whole "content-length") == "200000"
+		assert (said whole "accept-ranges") == "bytes" and (said whole "content-disposition") == "-"
+		for (range, from, to) in [("bytes=100-199", 100, 199), ("bytes=199998-", 199998, 199999), ("bytes=-3", 199997, 199999), ("bytes=0-0", 0, 0), ("bytes=100000-99999999999999999999", 100000, 199999), ("bytes=-999999", 0, 199999), ("bytes= 5 - 6 ", 5, 6)]
+			part ask:pass url range
+			assert part.status == 206, "{range}"
+			assert (said part "content-range") == "bytes {from}-{to}/200000", "{range}"
+			assert part.bytes == (piece song from to), "{range}"
+		for range in ["bytes=200000-", "bytes=-0", "bytes=5-4", "bytes=a-b", "bytes=-", "bytes=1", "bytes=1-2-3", "bytes=+1-2", "bytes=99999999999999999999-"]
+			past ask:pass url range
+			assert past.status == 416 and past.bytes.is_empty, "{range}"
+			assert (said past "content-range") == "bytes */200000", "{range}"
+		// Two parts at once and other units are not refused: all of it goes out.
+		for range in ["bytes=0-1,5-6", "lines=1-2"]
+			assert (ask:pass url range).status == 200, "{range}"
+		head ask:pass url "bytes=0-1" "" "HEAD"
+		assert head.status == 200 and (said head "content-length") == "200000" and head.bytes.is_empty
+		tag said whole "etag"
+		kept ask:pass url "" tag
+		assert kept.status == 304 and kept.bytes.is_empty and (said kept "etag") == tag
+		options net.RequestOptions.default
+		options.headers set "range" "bytes=1-2"
+		options.headers set "if-range" (tag clone)
+		assert (net.get:pass url options).status == 206
+		// The file has changed since the first part of it was taken.
+		options.headers set "if-range" "\"other\""
+		assert (net.get:pass url options).status == 200
+	base "http://127.0.0.1:{port}"
+	assert (ask:pass "{base}/memory" "bytes=0-1" "" "POST").status == 200
+	made ask:pass "{base}/made" "bytes=0-1"
+	assert made.status == 201 and made.bytes.len == 200000
+	gone ask:pass "{base}/gone"
+	assert gone.status == 404 and gone.body == "Not Found"
+	assert (ask:pass "{base}/folder").status == 404
+	empty ask:pass "{base}/empty"
+	assert empty.status == 200 and (said empty "content-length") == "0"
+	assert (ask:pass "{base}/empty" "bytes=0-").status == 416
+
+test:isolated "file_response: the name of a download"
+	fs.mkdir:pass "stored"
+	write_file:pass "stored/83af.bin" "text"
+	data "a" to_buf
+	name net.file_response data "report.csv" download: true
+	assert (said name "content-disposition") == "attachment; filename=\"report.csv\"" and (said name "content-type") starts "text/csv"
+	for (given, wanted) in [("my song (1).mp3", "filename=\"my song (1).mp3\""), ("Отчёт.pdf", "filename=\"_____.pdf\"; filename*=UTF-8''%D0%9E%D1%82%D1%87%D1%91%D1%82.pdf"), ("a\"b.txt", "filename=\"a_b.txt\"; filename*=UTF-8''a%22b.txt"), ("50%41.txt", "filename=\"50_41.txt\"; filename*=UTF-8''50%2541.txt"), ("../x/../y\r\nset-cookie: a=b.txt", "filename=\"yset-cookie_ a=b.txt\""), ("..", "filename=\"file\"")]
+		made net.file_response data given download: true
+		assert (said made "content-disposition") == "attachment; {wanted}", "{given}"
+	stored net.file_response "stored/83af.bin" download: true
+	assert (said stored "content-disposition") == "attachment; filename=\"83af.bin\""
+	other net.file_response "stored/83af.bin" download: true name: "notes.txt"
+	assert (said other "content-disposition") == "attachment; filename=\"notes.txt\""
+	assert (net.file_response "stored/none.bin" download: true).status == 404

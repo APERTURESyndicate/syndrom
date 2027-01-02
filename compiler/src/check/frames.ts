@@ -38,8 +38,18 @@ const windowEvents: Readonly<Record<string, WindowEvent>> = {
 };
 const anyCode = -1n;
 // They read or write files on the spot; other functions that wait are marked with `:cut`.
-const slowCalls = new Set(["read_file", "write_file", "load_texture"]);
+const slowCalls = new Set(["read_file", "read_bytes", "write_file", "write_bytes", "save", "_save_synx", "_save_json", "load_texture"]);
 const f32Type = floatOf(32);
+
+// Parameters of std/gpu that take a name from a list, the list in std/gpu.synd, `A=65 B=66 …`, and what a message calls it.
+const namedInputs = {
+  key: { list: "_GPU_KEYS", what: "key" },
+  button: { list: "_GPU_BUTTONS", what: "mouse button" },
+  align: { list: "_GPU_ALIGNS", what: "align" },
+  anchor: { list: "_GPU_ANCHORS", what: "anchor" },
+} as const;
+type Named = keyof typeof namedInputs;
+const isNamed = (name: string): name is Named => Object.hasOwn(namedInputs, name);
 
 type On = ast.StmtOf<"on">;
 // All that one loop consists of. `errors` is `on gpu.error err`.
@@ -233,9 +243,9 @@ export abstract class Frames extends Servers {
     return this.inputCode("key", text, word.span);
   }
 
-  // The lists of names stand in std/gpu.synd: `A=65 B=66 …`.
-  private inputCode(choice: "key" | "button", name: string, span: Span): bigint {
-    const def = this.gpuModule(span, name).scope.get(choice === "key" ? "_GPU_KEYS" : "_GPU_BUTTONS");
+  private inputCode(choice: Named, name: string, span: Span): bigint {
+    const { list, what } = namedInputs[choice];
+    const def = this.gpuModule(span, name).scope.get(list);
     const decl = def?.kind === "const" ? def.const.decl : undefined;
     const text = decl?.kind === "decl" && decl.init ? textOf(decl.init) : undefined;
     if (!text) throw new Error(`frames: no list of names for ${choice}`);
@@ -245,15 +255,15 @@ export abstract class Frames extends Servers {
     const isSame = (known: string): boolean => known.toLowerCase() === name.toLowerCase();
     const near = [...codes.keys()].find(isSame) ?? closestName(name, [...codes.keys()]);
     const all = choice === "key" ? "key names are listed in docs/std-gpu.md" : `there are: ${[...codes.keys()].join(", ")}`;
-    fail("E7001", span, `there is no ${choice === "key" ? "key" : "mouse button"} \`${name}\`; ${near ? `did you mean \`${near}\`?` : all}`);
+    fail("E7001", span, `there is no ${what} \`${name}\`; ${near ? `did you mean \`${near}\`?` : all}`);
   }
 
-  override checkInputName(fn: Fn, bound: Bound[]): void {
+  override checkInputNames(fn: Fn, bound: Bound[]): void {
     if (this.module.isStd) return;
     for (const { param, arg } of bound) {
       const text = arg && textOf(arg.value);
       if (text === undefined || !arg) continue;
-      if (param.name === "key" || param.name === "button") this.inputCode(param.name, text, arg.value.span);
+      if (isNamed(param.name)) this.inputCode(param.name, text, arg.value.span);
     }
   }
 
@@ -278,11 +288,11 @@ export abstract class Frames extends Servers {
     }
   }
 
-  override checkSlow(fn: Fn, span: Span): void {
+  override checkSlow(fn: Fn, name: string, span: Span): void {
     if (this.timedIn !== this.frame || !fn.module.isStd) return;
     const isSlow = fn.module.path === library ? slowCalls.has(fn.name) : (fn.markers.has("cut") && fn.name !== "exit") || slowCalls.has(fn.name);
     if (!isSlow) return;
-    const message = `\`${fn.name}\` in a frame holds up the picture until it finishes: move it into a \`task\` or before the loop`;
+    const message = `\`${name}\` in a frame holds up the picture until it finishes: move it into a \`task\` or before the loop`;
     this.program.warnings.push({ code: "W7001", span, message });
   }
 

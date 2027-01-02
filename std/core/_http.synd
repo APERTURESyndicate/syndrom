@@ -126,7 +126,7 @@ fn _http_decode text(str):ref isForm(bool) -> option<str>
 			at += 1
 	if (_utf8_until out.data out.len) < out.len
 		ret none
-	ret some out:own
+	ret some out
 
 // `a=1&b=two`; of several values of one name the last one stays.
 fn _http_query text(str):ref -> option<map<str, str>>
@@ -142,8 +142,8 @@ fn _http_query text(str):ref -> option<map<str, str>>
 			some name
 				match value:own
 					none -> ret none
-					some word -> all set name:own word:own
-	ret some all:own
+					some word -> all set name word
+	ret some all
 
 // `a=1; b=two`.
 fn _http_cookies text(str):ref -> map<str, str>
@@ -154,8 +154,121 @@ fn _http_cookies text(str):ref -> map<str, str>
 			word _http_bare part (end + 1) part.len
 			if word.len >= 2 and (word._byte 0) == 34 and (word._byte (word.len - 1)) == 34
 				word = _http_cut word 1 (word.len - 1)
-			all set (_http_bare part 0 end) word:own
+			all set (_http_bare part 0 end) word
 	ret all
+
+// ---- Parameters of headers ----
+
+// Whether these very bytes stand there.
+fn _http_starts text(str):ref at(int) part(str):ref -> bool
+	ret at + part.len <= text.len and (_compare_mem (_at text.data at) part.data part.len) == 0
+
+// Whether `text/html; charset=utf-8` is `text/html`.
+fn _http_is_kind value(str):ref kind(str):ref -> bool
+	ret _http_same (_http_bare value 0 (_http_find value 59 0 value.len)) kind
+
+// The parameter of a header that is written `form-data; name="photo"; filename="a;b.png"`. Browsers write a quote and the
+// ends of lines in a name as %22, %0D and %0A, other programs put a backslash before a quote.
+fn _http_param value(str):ref name(str):ref -> option<str>
+	at _http_find value 59 0 value.len
+	while at < value.len
+		from at + 1
+		at = from
+		while at < value.len and (value._byte at) != 61 and (value._byte at) != 59
+			at += 1
+		isIt _http_same (_http_bare value from at) name
+		if at < value.len and (value._byte at) == 61
+			at += 1
+			while at < value.len and ((value._byte at) == 32 or (value._byte at) == 9)
+				at += 1
+			if at < value.len and (value._byte at) == 34
+				word _str_new 32
+				at += 1
+				while at < value.len and (value._byte at) != 34
+					if (value._byte at) == 92 and at + 1 < value.len and ((value._byte (at + 1)) == 34 or (value._byte (at + 1)) == 92)
+						at += 1
+					written -1
+					if (_http_starts value at "%22") or (_http_goes_on value at "%0d") or (_http_goes_on value at "%0a")
+						written = (_http_hex (value._byte (at + 1))) * 16 + (_http_hex (value._byte (at + 2)))
+					if written >= 0
+						word._put_byte (_cast<u8, int> written)
+						at += 3
+						next
+					word._put_byte (value._byte at)
+					at += 1
+				at = _http_find value 59 at value.len
+				if isIt
+					ret some word
+			else
+				end _http_find value 59 at value.len
+				if isIt
+					ret some (_http_bare value at end)
+				at = end
+	ret none
+
+// The value of `filename*`: `UTF-8'en'%E2%82%AC.txt`. None when it is broken or in letters that nobody writes any more.
+fn _http_wide value(str):ref -> option<str>
+	first _http_find value 39 0 value.len
+	second _http_find value 39 ((first + 1) min value.len) value.len
+	if second == value.len or !(_http_same (_http_cut value 0 first) "utf-8")
+		ret none
+	ret _http_decode (_http_cut value (second + 1) value.len) false
+
+// ---- Names of files ----
+
+// Names that Windows keeps for devices, whatever follows the dot.
+fn _http_is_device text(str):ref -> bool
+	name ((text split ".") get 0 or "").trim_end.upper
+	if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"] has name
+		ret true
+	ret name.len == 4 and (name starts "COM" or name starts "LPT") and (name._byte 3) >= 48 and (name._byte 3) <= 57
+
+// A name that a stranger has chosen, made fit to stand behind a folder of one's own: the last part of its path without
+// control characters, never empty. Windows reads more into a name than others do: `a:b` is a part of the file `a`, a dot
+// or a space at the end does not count, and `nul` is a device.
+fn _http_file_name text(str):ref -> str
+	from 0
+	at 0
+	while at < text.len
+		if (text._byte at) == 47 or (text._byte at) == 92
+			from = at + 1
+		at += 1
+	out _str_new (text.len - from)
+	at = from
+	while at < text.len
+		byte text._byte at
+		if byte == 0xC2 and at + 1 < text.len and (text._byte (at + 1)) < 0xA0
+			// U+0080..U+009F control as well.
+			at += 1
+		elif byte == 58
+			out._put_byte 95
+		elif byte >= 32 and byte != 127
+			out._put_byte byte
+		at += 1
+	name (out.trim) trim_end ". "
+	if name.is_empty
+		ret "file"
+	if _http_is_device name
+		ret "_{name}"
+	ret name
+
+// The header with which a browser keeps an answer as a file. What could be misread is `_` in the plain name, and then the
+// right one follows as RFC 8187 writes it.
+fn _http_attachment given(str):ref -> str
+	name _http_file_name given
+	plain _str_new name.len
+	at 0
+	while at < name.len
+		byte name._byte at
+		if byte < 128 and byte != 34 and byte != 37
+			plain._put_byte byte
+		elif byte < 128 or byte >= 192
+			plain._put_byte 95
+		at += 1
+	out "attachment; filename=\"{plain}\""
+	if plain != name
+		out add "; filename*=UTF-8''{_http_encode name}"
+	ret out
 
 // ---- Addresses ----
 
@@ -531,10 +644,10 @@ fn:safe _http_header head(_http_Head):mut line(str):ref isStrict(bool)
 	if !(_http_is_value value)
 		fail _http_wrong_head "a control character in `{name}`"
 	if name == "set-cookie"
-		head.cookies add value:own
+		head.cookies add value
 		ret
 	match head.headers get_mut name
-		none -> head.headers set name:own value:own
+		none -> head.headers set name value
 		some old
 			isSingle ["host", "content-length", "transfer-encoding", "authorization", "content-type"] has name
 			if isStrict and isSingle
@@ -716,6 +829,6 @@ fn _http_parts path(str):ref -> option<list<str>>
 		end _http_find path 47 at path.len
 		match _http_decode (_http_cut path at end) false
 			none -> ret none
-			some part -> made add part:own
+			some part -> made add part
 		at = end + 1
-	ret some made:own
+	ret some made

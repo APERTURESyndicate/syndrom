@@ -2,9 +2,11 @@ import { DiagError, type Diag } from "../diag.ts";
 import { findImpure } from "../interp/purity.ts";
 import type { Program } from "../sema/collect.ts";
 import { intType, unitType } from "../sema/types.ts";
+import { findEndless } from "../sir/inline.ts";
 import type { Cancel } from "../sir/lower.ts";
 import type { SirFn } from "../sir/sir.ts";
 import { analyze, type Analysis, type AnalyzeOptions } from "./analyze.ts";
+import { findUneven } from "./rules.ts";
 
 export type Checked = Analysis & { mainSir?: SirFn; testSirs: SirFn[] };
 
@@ -26,6 +28,6 @@ export function checkOwners(analysis: Analysis): Checked & { diags: Diag[] } {
   const testSirs = tests.map(({ title, module, span, body }) => {
     return store.lower(body, { module, typeParams: [], ret: unitType, name: `test \`${title}\``, span, cancel: firstTask(program) });
   });
-  const diags = [...store.diags, ...findImpure(program, store)];
+  const diags = [...store.diags, ...findImpure(program, store), ...findEndless(program, store), ...findUneven(program, store)];
   return { ...analysis, testSirs, ...(mainSir && { mainSir }), diags };
 }

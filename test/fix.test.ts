@@ -105,8 +105,38 @@ const kinds: [string, string, string[], string][] = [
   [
     "a marker that the call lacks",
     lines("fn grow xs(list<int>):mut", "\txs add 1", "", "fn last xs(list<int>):own -> int", "\tret xs.len", "", "main", "\tys [1]", "\tgrow ys", "\tprint (last ys)"),
-    ["added `:mut`", "added `:own`"],
-    lines("fn grow xs(list<int>):mut", "\txs add 1", "", "fn last xs(list<int>):own -> int", "\tret xs.len", "", "main", "\tys [1]", "\tgrow ys:mut", "\tprint (last ys:own)"),
+    ["added `:mut`"],
+    lines("fn grow xs(list<int>):mut", "\txs add 1", "", "fn last xs(list<int>):own -> int", "\tret xs.len", "", "main", "\tys [1]", "\tgrow ys:mut", "\tprint (last ys)"),
+  ],
+  [
+    "an element that is asked for as in older programs",
+    lines("main", "\txs [5, 7]", "\tn 1", '\tages(map<str, int>) ["Ann" -> 4]', "\tprint xs.(n)! (xs.0 or 1) (xs.(n + 1) or 2)", '\tprint (ages."Bob" or 3)'),
+    ["removed `!`", "`xs.0` -> `xs get 0`", "`xs.(n + 1)` -> `xs get (n + 1)`", '`ages."Bob"` -> `ages get "Bob"`'],
+    lines("main", "\txs [5, 7]", "\tn 1", '\tages(map<str, int>) ["Ann" -> 4]', "\tprint xs.(n) (xs get 0 or 1) (xs get (n + 1) or 2)", '\tprint (ages get "Bob" or 3)'),
+  ],
+  [
+    "an element behind parentheses and under them",
+    lines("main", '\tline "a=1;b=2"', "\txs [5, 7, 9]", "\tn 1", "\tfield(Grid<int>) Grid 2 2 7", "\tseen [true]", "\tprint (seen.(n) or false)", '\tfrom ((line split ";").0 or "") split "="', "\tprint (from.(1) or \"\") (xs.((n + 1) % xs.len) or 0) (field.(n, (n + 1) % 2) or 0)", '\tprint ((line split ";").1 or "")'),
+    ['`(line split ";").0` -> `(line split ";") get 0`', "`from.(1)` -> `from get 1`", "`xs.((n + 1) % xs.len)` -> `xs get ((n + 1) % xs.len)`", "`field.(n, (n + 1) % 2)` -> `field get n ((n + 1) % 2)`"],
+    lines("main", '\tline "a=1;b=2"', "\txs [5, 7, 9]", "\tn 1", "\tfield(Grid<int>) Grid 2 2 7", "\tseen [true]", "\tprint (seen get n or false)", '\tfrom ((line split ";") get 0 or "") split "="', "\tprint (from get 1 or \"\") (xs get ((n + 1) % xs.len) or 0) (field get n ((n + 1) % 2) or 0)", '\tprint ((line split ";") get 1 or "")'),
+  ],
+  [
+    "an element of what a method gives, and one for an option",
+    lines("fn pick names(list<str>):ref at(int) -> option<ref str>:ref<names>", "\tret names.(at)", "", "main", '\tbody "a"', '\tprint (body.lines.0 or "")', "\tif :name pick [body] 0", "\t\tprint name"),
+    ["`names.(at)` -> `names get at`", "`body.lines.0` -> `(body.lines) get 0`"],
+    lines("fn pick names(list<str>):ref at(int) -> option<ref str>:ref<names>", "\tret names get at", "", "main", '\tbody "a"', '\tprint ((body.lines) get 0 or "")', "\tif :name pick [body] 0", "\t\tprint name"),
+  ],
+  [
+    "a struct that is open with all of its fields",
+    lines("struct:open Point", "\tx(int)", "\ty(int):private 0", "", "struct:pub Box", "\tside(int):pub", "", "main", "\tprint (Point 1) (Box 2)"),
+    ["`:open` -> `:pub`", "removed `:pub`"],
+    lines("struct:pub Point", "\tx(int)", "\ty(int):private 0", "", "struct:pub Box", "\tside(int)", "", "main", "\tprint (Point 1) (Box 2)"),
+  ],
+  [
+    "a number that always fits",
+    lines("main", "\tb(u8) 200", "\tn b.to_int or 0 // wide", "\tprint n (b.to_u32 or 1)"),
+    ["removed `or` (2 places)"],
+    lines("main", "\tb(u8) 200", "\tn b.to_int // wide", "\tprint n (b.to_u32)"),
   ],
 ];
 

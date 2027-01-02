@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isMac } from "./host.ts";
 import { removeFolder } from "./remove.ts";
 import { command } from "./synd.ts";
 
@@ -36,7 +37,8 @@ describe.each(["start.md", "start.ru.md"])("the examples from docs/%s work", (fi
     "%s",
     (_, { how, source, output }) => {
       const cwd = mkdtempSync(join(dir, "own-"));
-      writeFileSync(join(cwd, "example.synd"), source);
+      // What the guide says about the library of C on other systems.
+      writeFileSync(join(cwd, "example.synd"), isMac ? source.replace('"msvcrt.dll"', '"libc"') : source);
       const { stdout, stderr } = Bun.spawnSync([...command, how || "run", "example.synd"], { cwd, env: process.env });
       expect(stderr.toString()).toBe("");
       if (output !== undefined) expect(stdout.toString()).toBe(output);

@@ -41,7 +41,7 @@ function unusedNames(file: LintFile, report: Report): void {
   const lines = source.split("\n");
   const owned = program.items.flatMap((item): Owned[] => {
     if (item.kind === "fn") return [{ item, name: item.name, markers: item.markers, what: "function", is: "called" }];
-    if (item.kind === "struct" || item.kind === "enum") return [{ item, name: item.name, markers: item.markers, what: "a type", is: "used" }];
+    if (item.kind === "struct" || item.kind === "enum" || item.kind === "alias") return [{ item, name: item.name, markers: item.markers, what: "a type", is: "used" }];
     return [];
   });
   const consts = program.consts.flatMap((item): Owned[] => {
@@ -99,7 +99,8 @@ function names({ ast: program }: LintFile, report: Report): void {
     } else if (item.kind === "enum") {
       type(item.name, "a type");
       for (const variant of item.variants) type(variant.name, "a variant");
-    } else if (item.kind === "trait") type(item.name, "a contract");
+    } else if (item.kind === "alias") type(item.name, "a type");
+    else if (item.kind === "trait") type(item.name, "a contract");
     else if (item.kind === "fn") fn(item);
     else if (item.kind === "impl") item.methods.forEach(fn);
   }

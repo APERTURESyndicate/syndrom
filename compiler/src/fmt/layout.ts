@@ -95,6 +95,15 @@ export function splitLines(text: string, tokens: Token[]): Line[] {
   return new Splitter().run(text, tokens);
 }
 
+// `some x ->` with a block below is written without the arrow, like any other block.
+export function dropArrows(lines: Line[]): void {
+  const code = lines.filter((line) => line.kind === "code");
+  code.forEach((line, at) => {
+    const next = code[at + 1];
+    if (isSign(line.words.at(-1), "->") && next && !next.isContinued && next.indent > line.indent) line.words.pop();
+  });
+}
+
 // Markers are reordered in the lines that declare something; a field is told by the `struct` above it.
 export function orderMarkers(lines: Line[]): void {
   let isStruct = false;

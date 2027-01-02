@@ -54,10 +54,7 @@ export function emitIntrinsic(e: FnEmitter, name: string, typeArgs: Type[], args
   const plain = wrapping[name];
   if (plain) return give(e.temp(`${plain} ${ll()} ${value(0)}, ${value(1)}`));
   const over = overflowing[name];
-  if (over) {
-    const pair = e.intrinsic(`${sign}${over}.with.overflow`, ll(), [value(0), value(1)], `{ ${ll()}, i1 }`);
-    return give(e.temp(`extractvalue { ${ll()}, i1 } ${pair}, 1`));
-  }
+  if (over && type.kind === "int") return give(e.exact(over, value(0), value(1), type).isOver);
   const saturated = saturating[name];
   if (saturated) return give(e.intrinsic(`${sign}${saturated}`, ll(), [value(0), value(1)]));
   if (name === "_abs" && type.kind === "int") {
@@ -221,6 +218,8 @@ export function emitIntrinsic(e: FnEmitter, name: string, typeArgs: Type[], args
       return flag(e.module.program.hasTasks);
     case "_has_guard":
       return flag(e.module.program.hasGuard);
+    case "_has_instant":
+      return flag(e.module.program.hasInstant);
     case "_is_profiled":
       return flag(e.module.program.isProfiled);
     case "_is_traced":

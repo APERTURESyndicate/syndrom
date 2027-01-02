@@ -1,0 +1,160 @@
+// A `mem.Pool` and its `mem.Id` in SYNX and JSON. The files are read together with std/mem when a program knows either
+// format: both loaders, compiler/src/driver/load.ts and self/driver/load.synd, see to it.
+use std/mem
+
+// An id is one number: 1, 2, 3 for the places of a new pool, and much more once a place has been taken anew. Zero finds
+// nothing.
+_ID_TURNS:const 4294967296
+
+fn _id_number slot(u32) turn(u32) -> int
+	if turn == 0
+		ret 0
+	ret (_cast<int, u32> (turn / 2)) * _ID_TURNS + (_cast<int, u32> slot) + 1
+
+fn:safe _id_parts value(SynxValue):take -> tuple<u32, u32>
+	number i64._from_data:pass value
+	if number == 0
+		ret (mem._NO_SLOT, (_cast<u32, int> 0))
+	slot number % _ID_TURNS - 1
+	turn number / _ID_TURNS
+	if number < 0 or slot < 0 or turn > 2147483647
+		fail _wrong "{number} is not an id of a pool"
+	ret ((_cast<u32, int> slot), (_cast<u32, int> (turn * 2 + 1)))
+
+impl<T> _Data for mem.Id<T>
+	fn:safe _from_data value(SynxValue):take -> mem.Id<T>
+		slot, turn _id_parts:pass value
+		ret mem.Id<T> slot turn
+
+	fn:safe _to_data self:ref -> SynxValue
+		ret SynxValue.Integer (_id_number self.slot self.turn)
+
+	fn:safe _to_json self:ref out(str):mut
+		(_id_number self.slot self.turn).fmt out:mut
+
+impl<T> _Json for mem.Id<T>
+	pass
+
+impl<T> _Synx for mem.Id<T>
+	pass
+
+// The values, the id of each, and the ids that the next values will get, in their order. So whatever keeps an id finds
+// the same value in the pool that has been read, and what has gone is not found there either.
+impl<T:_Data> _Data for mem.Pool<T>
+	fn:safe _from_data value(SynxValue):take -> mem.Pool<T>
+		// A plain list becomes a pool too: so a program may turn to pools and still read its old files.
+		if (_kind_of value) == "a list"
+			made(mem.Pool<T>)
+			all _items_from<list<T>>:pass value
+			for one in all:own
+				made add one
+			ret made
+		left _open_record:pass value
+		items(list<T>) []
+		ids(list<SynxValue>) []
+		free(list<SynxValue>) []
+		loop
+			match left._next
+				none -> break
+				some one
+					match one:own
+						field key part place _
+							match key
+								"items" -> items = _in_field<list<T>>:pass key place part
+								"ids" -> ids = _in_field<list<SynxValue>>:pass key place part
+								"free" -> free = _in_field<list<SynxValue>>:pass key place part
+								_ -> fail _wrong_key key place "Pool"
+		if items.len != ids.len
+			fail _under "ids" 0 (_wrong "a pool has an id for every item: there are {items.len} items and {ids.len} ids")
+		ret _pool_of:pass items ids free
+
+	fn:safe _to_data self:ref -> SynxValue
+		ids, free _pool_ids self
+		all(fields<SynxValue>) fields.new
+		all set "items" (self.items._to_data:pass)
+		all set "ids" (ids._to_data:pass)
+		all set "free" (free._to_data:pass)
+		ret SynxValue.Record all
+
+	fn:safe _to_json self:ref out(str):mut
+		ids, free _pool_ids self
+		out add "{{\"items\":"
+		self.items._to_json:pass out:mut
+		out add ",\"ids\":"
+		ids._to_json:pass out:mut
+		out add ",\"free\":"
+		free._to_json:pass out:mut
+		out._put_byte 125
+
+impl<T:_Json> _Json for mem.Pool<T>
+	pass
+
+impl<T:_Synx> _Synx for mem.Pool<T>
+	pass
+
+// The second list is of the free places; one that has served all its turns has a minus and is never used again.
+fn _pool_ids<T> pool(mem.Pool<T>):ref -> tuple<list<int>, list<int>>
+	ids(list<int>) _list_new<int> pool.items.len
+	for at in 0..<pool.items.len
+		slot _load (_at pool.owners.data at)
+		ids._push (_id_number slot (_ref (_at pool.slots.data (_cast<int, u32> slot))).turn)
+	free(list<int>) []
+	next_ pool.free
+	while next_ != mem._NO_SLOT
+		place _ref (_at pool.slots.data (_cast<int, u32> next_))
+		free._push (_id_number next_ (place.turn + 1))
+		next_ = place.at
+	if ids.len + free.len < pool.slots.len
+		for at in 0..<pool.slots.len
+			if (_ref (_at pool.slots.data at)).turn == 0
+				free._push (-1 - at)
+	ret (ids, free)
+
+// A file may say anything, so nothing is taken on trust: every place is there, and only once.
+fn:safe _pool_of<T> items(list<T>):own ids(list<SynxValue>):own free(list<SynxValue>):own -> mem.Pool<T>
+	count ids.len + free.len
+	if count >= mem._LAST_TURN
+		fail _wrong "a pool holds no more than {mem._LAST_TURN} values"
+	made(mem.Pool<T>)
+	made.slots reserve count
+	made.owners reserve ids.len
+	isTaken(list<bool>) _zeros<bool> count
+	while made.slots.len < count
+		made.slots._push (mem._Slot 0 0)
+	for at, one in ids:own
+		slot, turn _id_parts:safe one
+			on_fail wrong
+				fail _under "ids" 0 (_under "{at}" 0 wrong)
+		if turn == 0
+			fail _under "ids" 0 (_under "{at}" 0 (_wrong "0 is the id of nothing"))
+		_take_place:pass isTaken:mut slot "ids" at
+		_store (_at made.slots.data (_cast<int, u32> slot)) (mem._Slot (_cast<u32, int> at) turn)
+		made.owners._push slot
+	// Every free place knows the next one, so the last one goes first.
+	at free.len - 1
+	while at >= 0
+		number i64._from_data:safe (_load (_at free.data at))
+			on_fail wrong
+				fail _under "free" 0 (_under "{at}" 0 wrong)
+		if number < 0
+			_take_place:pass isTaken:mut (_cast<u32, int> ((-1 - number) min mem._NO_SLOT)) "free" at
+		else
+			slot, turn _id_parts:safe (SynxValue.Integer number)
+				on_fail wrong
+					fail _under "free" 0 (_under "{at}" 0 wrong)
+			if turn == 0
+				fail _under "free" 0 (_under "{at}" 0 (_wrong "0 is the id of nothing"))
+			_take_place:pass isTaken:mut slot "free" at
+			_store (_at made.slots.data (_cast<int, u32> slot)) (mem._Slot made.free (turn - 1))
+			made.free = slot
+		at -= 1
+	made.items = items
+	ret made
+
+fn:safe _take_place isTaken(list<bool>):mut slot(u32) list_name(str):ref at(int)
+	place _cast<int, u32> slot
+	if place >= isTaken.len
+		fail _under list_name 0 (_under "{at}" 0 (_wrong "the pool has no place {place + 1}, the last one is {isTaken.len}"))
+	if _load (_at isTaken.data place)
+		fail _under list_name 0 (_under "{at}" 0 (_wrong "place {place + 1} of the pool is taken twice"))
+	_store (_at isTaken.data place) true

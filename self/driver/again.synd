@@ -1,0 +1,462 @@
+// The second check of a program is short. What the first one has found lies in `SYND_HOME/checks`, in two files:
+//   <key>.answer   what was said, and everything that the check has asked of the disk
+//   <key>.bodies   the outlines of the files, and for every body whether there was anything to say about it
+// When the disk answers the same again, the first file is the whole check. When only bodies of functions have changed,
+// those are checked, and the other functions that had nothing wrong are not even read; whatever was said about a body is
+// found anew, so its lines are always right. Anything else is checked from the beginning.
+//
+// What a body may depend on besides the declarations is another body: through a value computed while the program is
+// built, a constant made of such a value, a shader. Whoever has asked for one is checked every time. `Again` in
+// `sema/program` gathers that.
+use std/fs
+use std/mem
+use std/text
+use check/analyze
+use check/whole
+use diag
+use driver/load
+use driver/pages
+use driver/pieces
+use driver/words
+use interp/memory as ram
+use lex/lexer
+use parse/parser
+use parts
+use sema/loaded
+use sema/program as p
+use seen
+use sema/defs as d
+use table
+
+// The values that are computed during a check have 256 MB in all. Who comes near that is checked from the beginning, for
+// only then it is known what they take together.
+MOST_TAKEN:const:pub 67108864
+// So many functions whose middle form was not looked at are too many to read them in case it is needed.
+MOST_LATE:const 100
+
+struct:pub Outcome
+	isFine(bool)
+	// The warnings of a program without mistakes, and otherwise the mistakes.
+	diags(list<diag.Diag>)
+	files(diag.Files)
+	// Everything on the disk that the program is made of, and every file that was looked for.
+	sources(list<str>)
+	asked(list<str>)
+	// The program itself, when it was checked just now; in `isWhole` whether nothing was left out of it.
+	checked(option<parts.Checked>)
+	// What was done for it, in words; `SYNDROM_AGAIN=show` prints them, and `SYNDROM_AGAIN=off` checks from the beginning.
+	how(str)
+
+struct Answer
+	isFine(bool)
+	diags(list<diag.Diag>)
+	names(list<str>)
+	sources(list<str>)
+	asked(list<str>)
+	sights(list<seen.Sight>)
+
+struct Module
+	file(str)
+	sum(str)
+	outline(str)
+	// What a package does is asked of all its functions together.
+	isOpen(bool)
+	pieces(list<pieces.Piece>)
+
+struct Bodies
+	// The other texts: those of the library, of messages and of data.
+	texts(list<seen.Sight>)
+	modules(list<Module>)
+	// All modules with their files, by their numbers.
+	order(list<str>)
+	// Files whose bodies others look into.
+	needed(list<str>)
+	taken(int)
+
+// ---- Nothing has changed ----
+
+fn remembered s(pages.Store) eyes(seen.Eyes):mut -> option<Outcome>
+	data pages.read_page:safe s "answer" or ret none
+	known Answer:from_bytes:safe data or ret none
+	for one:ref in known.sights
+		if !(seen.is_same eyes:mut one)
+			ret none
+	ret some (Outcome known.isFine (known.diags clone) (diag.Files (known.names clone)) (known.sources clone) (known.asked clone) none "nothing has changed")
+
+// ---- Only bodies have changed ----
+
+struct Planned
+	plan(shared<loaded.Plan>)
+	hollow(map<str, str>)
+	modules(list<Module>)
+	order(list<str>)
+	needed(list<str>)
+	taken(int)
+	// A file cannot be read as a program, and there is nothing to say but that.
+	isBroken(bool)
+	// Nobody has looked at the middle form of most functions, so this check is good only to find mistakes in types.
+	isForTypes(bool)
+
+// The outline of a file that has changed; an empty one when the file has mistakes.
+struct Fresh
+	outline(pieces.Outline)
+	isBroken(bool)
+	hasQuestions(bool)
+
+fn no_outline -> pieces.Outline
+	ret pieces.Outline "" [] []
+
+fn read_fresh text(str) -> Fresh
+	match lexer.lex_file 0 (text clone)
+		ok code
+			match parser.parse_program 0 (shared code)
+				ok tree -> ret Fresh (pieces.outline_of tree (words.words_of text)) false (!tree.code.inspects.is_empty)
+				err _ -> pass
+		err _ -> pass
+	ret Fresh (no_outline) true false
+
+// What was known of the bodies goes to the same bodies in the new text.
+fn:pub carry_over old(list<pieces.Piece>) fresh(list<pieces.Piece>):mut -> bool
+	functions(list<pieces.Piece>) []
+	tests(map<str, ref pieces.Piece>)
+	for one:ref in old
+		if one.isTest
+			tests set (one.sum clone) one
+		else
+			functions add (one clone)
+	at 0
+	for one:mut in fresh:mut
+		if one.isTest
+			match tests get one.sum
+				some before
+					one.isTyped = before.isTyped
+					one.isOwned = before.isOwned
+				none -> pass
+			next
+		match functions get at
+			some before
+				if before.sum == one.sum
+					one.isTyped = before.isTyped
+					one.isOwned = before.isOwned
+			none -> ret false
+		at += 1
+	ret at == functions.len
+
+fn skips_in modules(list<Module>) isForTypes(bool) -> map<str, set<int>>
+	skips(map<str, set<int>>)
+	for module:ref in modules
+		lines(set<int>)
+		for one:ref in module.pieces
+			if one.isTyped and (one.isOwned or isForTypes) and module.isOpen
+				lines add one.line
+		skips set (module.file clone) lines
+	ret skips
+
+fn late_in modules(list<Module>) -> int
+	count 0
+	for module:ref in modules
+		for one:ref in module.pieces
+			if one.isTyped and !one.isOwned
+				count += 1
+	ret count
+
+fn planned s(pages.Store) eyes(seen.Eyes):mut -> option<Planned>
+	data pages.read_page:safe s "bodies" or ret none
+	known Bodies:from_bytes:safe data or ret none
+	for one:ref in known.texts
+		if (seen.sum_of eyes:mut one.path) != one.answer
+			ret none
+	modules(list<Module>) []
+	same(set<str>)
+	isBroken false
+	for module:own in (known.modules clone)
+		sum seen.sum_of eyes:mut module.file
+		if sum == module.sum
+			same add (module.file clone)
+			modules add module
+			next
+		content ""
+		match eyes.given get module.file
+			some given -> content = given.text clone
+			none -> ret none
+		fresh read_fresh content
+		if fresh.isBroken
+			isBroken = true
+			modules add (Module (module.file clone) sum "" false [])
+			next
+		if fresh.hasQuestions or fresh.outline.sum != module.outline or !(carry_over module.pieces fresh.outline.pieces:mut)
+			ret none
+		modules add (Module (module.file clone) sum (fresh.outline.sum clone) module.isOpen (fresh.outline.pieces clone))
+	isForTypes (late_in modules) > MOST_LATE
+	skips skips_in modules isForTypes
+	hollow(map<str, str>)
+	names(set<str>)
+	for module:ref in modules
+		if !(same has module.file) or known.needed has module.file
+			next
+		lines(set<int>) skips get_clone module.file or []
+		if lines.is_empty
+			next
+		match eyes.given get module.file
+			some given
+				hollow set (module.file clone) (pieces.hollow given.text module.pieces lines)
+				names add (module.file clone)
+			none -> ret none
+	plan shared (loaded.Plan skips names)
+	ret some (Planned plan hollow modules (known.order clone) (known.needed clone) known.taken isBroken isForTypes)
+
+// ---- The check ----
+
+// From now on the loader writes down what it asks of the disk.
+fn:pub look loader(load.Loader):mut
+	loader.eyes = seen.closed
+	loader.eyes.isOpen = true
+	loader.hollow clear
+	loader.plan = none
+
+fn:pub order_of files(diag.Files) modules(list<d.Module>) -> list<str>
+	order(list<str>) []
+	for module:ref in modules
+		order add "{module.path} {files.names get module.file or ""}"
+	ret order
+
+fn:pub sources_of file(str) all(loaded.Loaded) -> list<str>
+	sources(list<str>) [file clone]
+	locales(list<str>) []
+	for module:ref in all.modules
+		if module.isStd
+			next
+		sources add ((table.at all.files.names module.file) clone)
+		match module.data
+			some data
+				match data.locales
+					some found
+						for one:ref in found.files
+							locales add (one.file clone)
+					none -> pass
+			none -> pass
+	sources add locales
+	ret sources unique
+
+fn is_inside file(str) folder(str) -> bool
+	root (load.key_of folder) replace "\\" "/"
+	ret ((load.key_of file) replace "\\" "/") starts "{root}/"
+
+// Whether the functions of the file may be left out one by one.
+fn:pub is_open state(p.Program) module(d.Module) file(str) -> bool
+	if (module.path starts "pkg/") or (module.path starts "@")
+		ret false
+	match state.guests
+		some guests
+			for one:ref in guests.all
+				for folder:ref in one.folders
+					if is_inside file folder
+						ret false
+		none -> pass
+	ret true
+
+// The functions by the modules and the lines that they begin in; -1 where more than one does.
+fn:pub functions_in state(p.Program) -> map<str, int>
+	places(map<str, int>)
+	for it:ref in state.defs.fns
+		if it.isStd
+			next
+		match it.decl
+			some decl
+				key p.test_key it.module decl.span
+				if places has key
+					places set key -1
+				else
+					places set key it.id
+			none -> pass
+	ret places
+
+// Writes down what this check has found out about the bodies that it has looked at.
+fn:pub judge_pieces state(p.Program) module(int) all(list<pieces.Piece>):mut skipped(set<int>) functions(map<str, int>)
+	for one:mut in all:mut
+		key p.test_key module (diag.Span 0 one.line 0 0)
+		if skipped has one.line
+			// An editor looks at the middle form later, one function after another.
+			if !one.isTest and !one.isOwned
+				one.isOwned = state.again.isOwned get (functions get_clone key or -1) or false
+			next
+		one.isTyped = false
+		one.isOwned = false
+		if one.isShared
+			next
+		if one.isTest
+			one.isTyped = state.again.typedTests has key
+			one.isOwned = state.again.ownedTests has key
+		else
+			id functions get_clone key or -1
+			one.isTyped = state.again.isTyped get id or false
+			one.isOwned = one.isTyped and (state.again.isOwned get id or false)
+
+fn:pub is_settled state(p.Program) -> bool
+	again(ref p.Again) state.again
+	ret again.lacking.is_empty and !again.isBlind
+
+fn bodies_of loader(load.Loader):mut state(p.Program) planned(option<Planned>) -> option<Bodies>
+	if !(is_settled state) or state.again.isBroken or state.defs.isRules
+		ret none
+	taken ram.taken state.machine.memory
+	needed(list<str>) []
+	old(map<str, ref Module>)
+	match planned
+		some before
+			taken += before.taken
+			needed = before.needed clone
+			for one:ref in before.modules
+				old set (one.file clone) one
+		none
+			if taken > MOST_TAKEN
+				ret none
+	functions functions_in state
+	modules(list<Module>) []
+	own(set<str>)
+	for module:ref in state.defs.modules
+		if module.id >= state.defs.loaded
+			break
+		if module.isStd or module.data.is_some
+			next
+		file(ref str) table.at state.files.names module.file
+		own add (file clone)
+		if state.again.needed has module.id and !(needed has file)
+			needed add (file clone)
+		outline ""
+		all(list<pieces.Piece>) []
+		isOpen false
+		skipped(set<int>)
+		match old get file
+			some before
+				outline = before.outline clone
+				all = before.pieces clone
+				isOpen = before.isOpen
+			none
+				fresh pieces.outline_of (table.at state.trees module.id) (loader.said get_clone module.file or ret none)
+				outline = fresh.sum clone
+				all = fresh.pieces clone
+				isOpen = is_open state module file
+		match planned
+			some before -> skipped = before.plan.skips get_clone file or skipped
+			none -> pass
+		judge_pieces state module.id all:mut skipped functions
+		modules add (Module (file clone) (seen.sum_of loader.eyes:mut file) outline isOpen all)
+	texts(list<seen.Sight>) []
+	for one:ref in loader.eyes.sights
+		if one.kind == seen.Kind.Text and !(own has one.path)
+			texts add (one clone)
+	ret some (Bodies texts modules (order_of state.files (state.defs.modules take state.defs.loaded)) needed taken)
+
+fn:pub has_questions all(loaded.Loaded) -> bool
+	match all.trees get (all.trees.len - 1)
+		some tree -> ret !tree.code.inspects.is_empty
+		none -> ret false
+
+fn save s(pages.Store) it(Outcome) eyes(seen.Eyes) more(list<seen.Sight>)
+	sights eyes.sights clone
+	sights add (more clone)
+	isNew !(fs.exists:safe (pages.path_of s "answer") or false)
+	answer Answer it.isFine (it.diags clone) (it.files.names clone) (it.sources clone) (it.asked clone) sights
+	pages.write_page:safe s "answer" answer.to_bytes or unit
+	if isNew
+		pages.tidy s
+
+// None when the plan has turned out to be wrong: then everything is checked from the beginning.
+fn go loader(load.Loader):mut store(option<pages.Store>) file(str) site(load.Site) why(analyze.Purpose) planned(option<Planned>) given(map<str, seen.Given>):own -> option<Outcome>
+	loader.eyes = seen.closed
+	loader.eyes.isOpen = store.is_some
+	loader.eyes.given = given
+	loader.hollow clear
+	loader.plan = none
+	match planned
+		some known
+			loader.hollow = known.hollow clone
+			loader.plan = some (known.plan clone)
+		none -> pass
+	match load.load loader:mut file site
+		err diags
+			match planned
+				some known
+					if !known.isBroken
+						ret none
+				none -> pass
+			made Outcome false diags (loader.files clone) [file clone] (loader.asked clone) none "the files cannot be read as a program"
+			match store
+				some s
+					if !loader.eyes.isConfused
+						save s made loader.eyes []
+				none -> pass
+			ret some made
+		ok all
+			match planned
+				some known
+					if known.isBroken or (has_questions all) or (order_of all.files all.modules) != known.order
+						ret none
+				none -> pass
+			hasQuestions has_questions all
+			sources sources_of file all
+			ret finish loader:mut store file why planned all sources hasQuestions
+
+fn finish loader(load.Loader):mut store(option<pages.Store>) file(str) why(analyze.Purpose) planned(option<Planned>) all(loaded.Loaded):own sources(list<str>):own hasQuestions(bool) -> option<Outcome>
+	checked parts.judged all why
+	state(ref p.Program) checked.state
+	match planned
+		some known
+			isShort known.isForTypes and state.diags.is_empty
+			if !(is_settled state) or isShort or known.taken + (ram.taken state.machine.memory) > MOST_TAKEN * 2
+				ret none
+		none -> pass
+	sources add (state.embedded clone)
+	isFine state.diags.is_empty
+	diags state.diags clone
+	if isFine
+		diags = state.warnings clone
+	made Outcome isFine diags (state.files clone) (sources unique) (loader.asked clone) none (words_for state planned.is_some)
+	match store
+		some s
+			if !loader.eyes.isConfused and !state.eyes.isConfused and !hasQuestions
+				save s made loader.eyes state.eyes.sights
+				match bodies_of loader:mut state planned
+					some bodies -> pages.write_page:safe s "bodies" bodies.to_bytes or unit
+					none -> fs.remove:safe (pages.path_of s "bodies") or unit
+		none -> pass
+	made.checked = some checked
+	ret some made
+
+fn:pub words_for state(p.Program) isPlanned(bool) -> str
+	if !isPlanned
+		ret "from the beginning"
+	left 0
+	for isSkipped in state.again.skipped
+		if isSkipped
+			left += 1
+	ret "without {left + state.again.skippedTests} bodies"
+
+// The check of a program, as short as it can be.
+fn:pub check loader(load.Loader):mut file(str) site(load.Site) why(analyze.Purpose) -> Outcome
+	place site clone
+	place.isHot = why.isHot
+	store(option<pages.Store>) none
+	if !((env "SYNDROM_AGAIN" or "") has "off")
+		match pages.open:safe loader.library.root file place why []
+			ok found -> store = some found
+			err _ -> pass
+	eyes seen.closed
+	match store
+		some s
+			match remembered s eyes:mut
+				some known -> ret known
+				none -> pass
+			match planned s eyes:mut
+				some plan
+					match go loader:mut store file place why (some plan) (eyes.given clone)
+						some made -> ret made
+						none -> pass
+				none -> pass
+		none -> pass
+	match go loader:mut store file place why none (mem.take eyes.given:mut)
+		some made -> ret made
+		none -> pass
+	print "bug in the compiler: a check without a plan has come to nothing"
+	exit 70

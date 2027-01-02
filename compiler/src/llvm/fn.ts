@@ -4,21 +4,22 @@ import {
   intRange,
   isNumber,
   partType,
-  showLimit,
+  outOf,
   showType,
   substitute,
   substOf,
-  type Limit,
+  type PlainLimit,
   type Subst,
   type Type,
   type TypeOf,
 } from "../sema/types.ts";
 import { changes } from "../sir/clean.ts";
 import { callsOnce } from "../sir/flow.ts";
-import { nextOf, type Operand, type Place, type Rvalue, type SirFn, type SirStmt, type Term } from "../sir/sir.ts";
+import { nextOf, type Hold, type Operand, type Place, type Rvalue, type SirFn, type SirStmt, type Term } from "../sir/sir.ts";
+import { findQuiet, type Quiet } from "../sir/quiet.ts";
 import { findScopes, runOrder, seenAfter, type Scopes } from "../sir/scopes.ts";
 import { findPassing, type Passing as PassingThrough } from "../sir/stops.ts";
-import { writeTwice } from "../sir/twice.ts";
+import { writeTwice, type Twice } from "../sir/twice.ts";
 import { namedArguments, Registers, type Passing } from "./abi.ts";
 import { emitIntrinsic } from "./intrinsics.ts";
 import type { Layout } from "./layout.ts";
@@ -34,9 +35,9 @@ const floatOps: Record<ArithOp, string> = { "+": "fadd", "-": "fsub", "*": "fmul
 const equalities: Partial<Record<CompareOp, string>> = { "==": "eq", "!=": "ne" };
 const orders: Partial<Record<CompareOp, string>> = { "<": "lt", ">": "gt", "<=": "le", ">=": "ge" };
 
-// `isSoft`: a trap in it may cut it short instead of ending the program.
-export function emitFn(module: ModuleEmitter, sir: SirFn, typeArgs: Type[], symbol: string, signature: Signature, isSoft: boolean): string {
-  return new FnEmitter(module, sir, typeArgs, symbol, signature, isSoft).emit();
+// `isSoft`: a trap in it may cut it short instead of ending the program. `isQuiet`: nobody looks at the error it gives.
+export function emitFn(module: ModuleEmitter, sir: SirFn, typeArgs: Type[], symbol: string, signature: Signature, isSoft: boolean, isQuiet: boolean): string {
+  return new FnEmitter(module, sir, typeArgs, symbol, signature, isSoft, isQuiet).emit();
 }
 
 export class FnEmitter {
@@ -76,6 +77,10 @@ export class FnEmitter {
   private seen: number[] = [];
   private marked: string | undefined;
   private readonly passing: PassingThrough;
+  private readonly quiet: Quiet | undefined;
+  private readonly twice: Twice | undefined;
+  // The variables that never hold a real error.
+  private readonly hollow: Set<number> | undefined;
   // A function with `yield` is a coroutine for LLVM: its variables lie in a frame of their own on the heap.
   private readonly isGen: boolean;
   // The numbers among them, by the names that their places would have.
@@ -88,17 +93,28 @@ export class FnEmitter {
     private readonly symbol: string,
     private readonly signature: Signature,
     private readonly isSoft: boolean,
+    isQuiet: boolean,
   ) {
     this.subst = substOf(sir.typeParams, typeArgs);
-    this.types = sir.locals.map((local) => this.mono(local.type));
+    this.quiet = module.quietOf(sir, isQuiet);
+    const { isNamed } = module.program;
+    const isOpen = module.program.isDebug && !sir.module.isStd && sir.span.line > 0;
+    // Every line is in the program once for a debugger.
+    this.twice = isOpen ? undefined : writeTwice(module.store, sir, this.subst, this.quiet, (other, isOther) => module.quietIn(other, isOther));
+    this.types = (this.twice?.locals ?? sir.locals).map((local) => this.mono(local.type));
     this.passing = findPassing(sir);
+    this.hollow = this.quiet && module.hollowIn(this.quiet, this.subst);
     this.isGen = sir.fn?.isGen === true;
     this.isChecked = signature.isTracked || !sir.module.path.startsWith("std/core/");
     this.isTraced = module.program.isTraced && !sir.module.isStd && sir.span.line > 0;
-    if (module.debug && !sir.module.isStd && sir.span.line > 0) {
+    if (module.debug && (isOpen || isNamed)) {
       const isShort = sir.isClosure && sir.blocks.every(({ stmts, term }) => [...stmts, term].every(({ span }) => span.line === sir.span.line));
       this.info = module.debug.fn(symbol, module.title(sir, symbol), sir.span, isShort);
       this.body = module.debug.body(this.info, sir.span);
+      // LLVM throws all the names away when a call has no place. What the compiler has made itself stands in no line.
+      if (!isOpen) this.place = `, !dbg !DILocation(line: ${sir.span.line}, scope: ${this.body})`;
+    }
+    if (isOpen) {
       this.scopes = findScopes(sir);
       // A debugger reads variables from memory.
       sir.locals.forEach(({ name }, id) => {
@@ -109,7 +125,7 @@ export class FnEmitter {
     }
     const ends = sir.blocks.filter(({ term }) => term.kind === "ret" || term.kind === "unwound");
     // A debugger would go to the line of another way out.
-    this.isMeeting = !this.info && ends.length > 1 && this.layout(signature.ret).pieces?.length === 2;
+    this.isMeeting = !isOpen && ends.length > 1 && this.layout(signature.ret).pieces?.length === 2;
   }
 
   mono(type: Type): Type {
@@ -159,7 +175,7 @@ export class FnEmitter {
     });
     if (signature.isTracked) params.push("ptr %place");
     for (const step of prologue) step();
-    if (this.info) this.declareAll();
+    if (this.scopes) this.declareAll();
     if (this.isTraced) {
       this.allocas.push("  %path = alloca [24 x i8], align 8");
       this.line(`call void @syn_call_in(ptr %path, ptr ${this.module.callName(sir, this.symbol)})`);
@@ -171,13 +187,12 @@ export class FnEmitter {
     this.line("br label %b0");
     const once = callsOnce(sir);
     const clean = this.isSoft ? this.module.cleanOf(sir) : undefined;
-    // Every line is in the program once for a debugger.
-    const twice = this.info ? undefined : writeTwice(this.module.store, sir, this.subst);
+    const { twice } = this;
     const blocks = twice?.blocks ?? sir.blocks;
     // By blocks, a line from which control comes there.
     const from: (Span | undefined)[] = [];
-    if (this.info) for (const { term } of blocks) for (const to of nextOf(term)) from[to] ??= term.span;
-    for (const number of this.info ? runOrder(sir) : blocks.keys()) {
+    if (this.scopes) for (const { term } of blocks) for (const to of nextOf(term)) from[to] ??= term.span;
+    for (const number of this.scopes ? runOrder(sir) : blocks.keys()) {
       const block = blocks[number];
       if (!block) continue;
       const at = twice?.origin[number] ?? number;
@@ -195,7 +210,7 @@ export class FnEmitter {
       this.isClean = this.isSoft && (clean?.[at] ?? true);
       for (const stmt of block.stmts) {
         this.statement(stmt);
-        if (this.info) this.seen = seenAfter(sir, this.seen, stmt);
+        if (this.scopes) this.seen = seenAfter(sir, this.seen, stmt);
         if (clean && this.isClean && changes(this.module.program, sir, stmt)) this.isClean = false;
       }
       this.terminator(block.term, isMain);
@@ -206,7 +221,10 @@ export class FnEmitter {
     }
     if (this.isGen) this.closeGen();
     const markers = sir.fn?.markers;
-    const attributes = this.isGen ? "#0 presplitcoroutine" : markers?.has("cold") ? "#2" : markers?.has("inline") || sir.isClosure ? "#1" : "#0";
+    // The library only asks for it, and in a program `:inline` is a promise.
+    const isPromised = markers?.has("inline") === true && !sir.fn?.module.isStd;
+    const isAsked = markers?.has("inline") || sir.isClosure;
+    const attributes = this.isGen ? "#0 presplitcoroutine" : markers?.has("cold") ? "#2" : isPromised ? "#0 alwaysinline" : isAsked ? "#1" : "#0";
     // A debugger names the functions of the library too, and without lines only what other objects see has a name.
     const linkage = isMain ? "" : module.debug && !this.info ? "hidden " : "internal ";
     const info = this.info ? ` !dbg ${this.info}` : "";
@@ -457,15 +475,19 @@ export class FnEmitter {
         this.assign(this.placeAddress(stmt.dest), this.mono(stmt.dest.type), stmt.value, span);
         return;
       case "call": {
+        if (this.quiet?.errors.has(stmt)) {
+          this.emptyError(this.placeAddress(stmt.dest), this.mono(stmt.dest.type));
+          return;
+        }
         const isSoft = this.canLeave || (this.isClean && stmt.isTail === true);
         if (!this.sir.module.isStd) this.module.expectNoExit(stmt.fn, span);
-        const callee = this.module.calleeOf(stmt.fn, stmt.typeArgs.map((type) => this.mono(type)), isSoft);
-        this.cuttable(cutKey(callee), stmt.isWhole, isSoft, callee.kind === "virtual", () => this.call(callee, stmt.args, stmt.dest, span));
+        const callee = this.module.calleeOf(stmt.fn, stmt.typeArgs.map((type) => this.mono(type)), isSoft, this.quiet?.calls.has(stmt));
+        this.cuttable(cutKey(callee), stmt.hold, isSoft, callee.kind === "virtual", () => this.call(callee, stmt.args, stmt.dest, span));
         return;
       }
       case "invoke": {
         const type = this.typeOf(stmt.callee);
-        this.cuttable(valueKey(type.kind === "ref" ? type.to : type), stmt.isWhole, this.canLeave, true, () => this.invoke(stmt.callee, stmt.args, stmt.dest));
+        this.cuttable(valueKey(type.kind === "ref" ? type.to : type), stmt.hold, this.canLeave, true, () => this.invoke(stmt.callee, stmt.args, stmt.dest));
         return;
       }
       case "unwinding":
@@ -485,15 +507,15 @@ export class FnEmitter {
   }
 
   // `isOpen`: nobody knows here what is called, so it may be something that a trap cuts short.
-  private cuttable(key: string | undefined, isWhole: boolean | undefined, isSoft: boolean, isOpen: boolean, call: () => void): void {
+  private cuttable(key: string | undefined, hold: Hold | undefined, isSoft: boolean, isOpen: boolean, call: () => void): void {
     const { cuts, program } = this.module;
     if (key) this.module.deep.link(this.symbol, key);
     this.lastCall = key;
     this.isLastSoft = isSoft;
     if (!cuts || !key) return call();
-    if (!isWhole) cuts.addCall(this.symbol, key);
+    if (hold !== "whole") cuts.addCall(this.symbol, key);
     if (isSoft) cuts.addRisk(this.symbol, key);
-    const marks = [...(isWhole ? [cuts.whole(key)] : []), ...(program.hasGuard && isOpen && !isSoft ? [cuts.firm(key)] : [])];
+    const marks = [...(hold ? [cuts.whole(key, hold)] : []), ...(program.hasGuard && isOpen && !isSoft ? [cuts.firm(key)] : [])];
     for (const mark of marks) this.line(mark.open);
     call();
     for (const mark of marks.toReversed()) this.line(mark.close);
@@ -502,6 +524,8 @@ export class FnEmitter {
   private drop(place: Place, flag: number | undefined): void {
     const type = this.mono(place.type);
     if (!this.module.needsDrop(type)) return;
+    // Of a result only the value is left to release.
+    if (this.hollow?.has(place.local) && !(type.kind === "adt" && type.def.lang === "result" && type.args[0] && this.module.needsDrop(type.args[0]))) return;
     const next = this.label();
     if (flag !== undefined) {
       const isFull = this.temp(`trunc nuw i8 ${this.load("i8", { base: `%l${flag}`, offset: 0, align: 1 })} to i1`);
@@ -613,6 +637,13 @@ export class FnEmitter {
     else if (tag.kind === "niche" && type.def.lang === "result") this.assumeFull(this.at(dest, tag.offset));
   }
 
+  // An error without a word, for those who do not look at it.
+  private emptyError(dest: Address, type: Type): void {
+    const text = this.module.program.langType("str");
+    for (const at of [0, 1]) this.put(this.at(dest, this.module.layouts.offsetOf(type, 0, at)), { kind: "str", text: "", type: text });
+    this.store("ptr", "null", this.at(dest, this.module.layouts.offsetOf(type, 0, 2)));
+  }
+
   // Whoever has got an error asks first whether it is one: LLVM is told that it is, or it reckons with both answers.
   private assumeFull(address: Address): void {
     this.module.declare("llvm.assume", "declare void @llvm.assume(i1)");
@@ -673,10 +704,29 @@ export class FnEmitter {
     }
     const name = overflowOps[op];
     if (isProved || !this.isChecked) return this.temp(`${name} ${isProved ? `n${sign}w ` : ""}${ll} ${left}, ${right}`);
-    const pair = this.intrinsic(`${sign}${name}.with.overflow`, ll, [left, right], `{ ${ll}, i1 }`);
-    const result = this.temp(`extractvalue { ${ll}, i1 } ${pair}, 0`);
-    this.trapIf(this.temp(`extractvalue { ${ll}, i1 } ${pair}, 1`), "integer overflow", span);
+    const { result, isOver } = this.exact(name, left, right, type);
+    this.trapIf(isOver, "integer overflow", span);
     return result;
+  }
+
+  // The result of `add`, `sub` or `mul`, and whether it has left the range of its type. WebAssembly has no product of 128
+  // bits, and LLVM would call a function for every check, so there a known factor becomes a range for the other one, and
+  // `syn_mul_s` looks first whether both are near zero.
+  exact(name: string, left: string, right: string, type: TypeOf<"int">): { result: string; isOver: string } {
+    const ll = `i${type.bits}`;
+    const sign = type.isSigned ? "s" : "u";
+    const isWide = name === "mul" && type.bits === 64 && this.module.system.family === "wasm";
+    const both = [left, right];
+    const at = isWide && type.isSigned ? both.findIndex((text) => /^-?[1-9]\d*$/.test(text)) : -1;
+    if (at >= 0) {
+      const [least, most] = factorsOf(BigInt(both[at] ?? ""));
+      const moved = this.temp(`sub i64 ${both[1 - at]}, ${least}`);
+      return { isOver: this.temp(`icmp ugt i64 ${moved}, ${most - least}`), result: this.temp(`mul i64 ${left}, ${right}`) };
+    }
+    const pair = isWide
+      ? this.temp(`call { i64, i1 } @syn_mul_${sign}(i64 ${left}, i64 ${right})`)
+      : this.intrinsic(`${sign}${name}.with.overflow`, ll, both, `{ ${ll}, i1 }`);
+    return { result: this.temp(`extractvalue { ${ll}, i1 } ${pair}, 0`), isOver: this.temp(`extractvalue { ${ll}, i1 } ${pair}, 1`) };
   }
 
   private checkDivision(left: string, right: string, type: TypeOf<"int">, span: Span): void {
@@ -720,7 +770,7 @@ export class FnEmitter {
     return this.temp(`call ${b} @${name}(${a} ${value})`);
   }
 
-  private limit(value: string, type: Type, limit: Limit, span: Span): string {
+  private limit(value: string, type: Type, limit: PlainLimit, span: Span): string {
     const ll = this.scalar(type) ?? "";
     const min = limit.min === undefined ? undefined : constant(asNumber(limit.min, type), type);
     const max = limit.max === undefined ? undefined : constant(asNumber(limit.max, type), type);
@@ -741,7 +791,7 @@ export class FnEmitter {
     const [first, second] = tests;
     if (first === undefined) return value;
     const isInside = second === undefined ? first : this.temp(`and i1 ${first}, ${second}`);
-    this.trapIf(this.temp(`xor i1 ${isInside}, true`), `value out of ${showLimit(limit)}`, span);
+    this.trapIf(this.temp(`xor i1 ${isInside}, true`), outOf(limit), span);
     return value;
   }
 
@@ -1114,6 +1164,14 @@ export class FnEmitter {
     });
     this.line(`ret ${type} ${whole}`);
   }
+}
+
+// The least and the greatest number whose product with this one still has 64 bits. Dividing cuts towards zero, so both are
+// inside; only -1 would turn the least number into one that there is not.
+function factorsOf(times: bigint): [bigint, bigint] {
+  const [min, max] = [-(1n << 63n), (1n << 63n) - 1n];
+  if (times === -1n) return [-max, max];
+  return times > 0n ? [min / times, max / times] : [max / times, min / times];
 }
 
 function cutKey(callee: Callee): string | undefined {

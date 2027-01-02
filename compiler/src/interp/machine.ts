@@ -5,11 +5,11 @@ import type { Fn, Trait } from "../sema/defs.ts";
 import {
   intRange,
   partType,
-  showLimit,
+  outOf,
   showType,
   substitute,
   substOf,
-  type Limit,
+  type PlainLimit,
   type Type,
   type TypeOf,
 } from "../sema/types.ts";
@@ -627,7 +627,7 @@ export class FnCompiler {
     };
   }
 
-  private limit(value: Get, limit: Limit, span: Span): Get {
+  private limit(value: Get, limit: PlainLimit, span: Span): Get {
     const { min, max, mode } = limit;
     return (fp) => {
       const got = value(fp);
@@ -640,7 +640,7 @@ export class FnCompiler {
         const size = max - min + 1n;
         return ((((got - min) % size) + size) % size) + min;
       }
-      return this.halt(`value out of ${showLimit(limit)}`, span);
+      return this.halt(outOf(limit), span);
     };
   }
 

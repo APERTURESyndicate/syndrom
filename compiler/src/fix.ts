@@ -233,37 +233,88 @@ function useFix({ span, message }: Diag, lines: string[], signs: string[]): Fix 
   return { line: at + 1, col: 1, len: 0, text: `use ${module}\n${gap}`, note: `added \`use ${module}\`` };
 }
 
-// Whether the variable is given away for good: no loop around the line, and nothing below that names it again.
-function isLastUse(lines: string[], line: number, name: string): boolean {
-  const deep = (text: string): number => /^\t*/.exec(text)?.[0].length ?? 0;
-  let level = deep(lines[line - 1] ?? "");
-  for (let at = line - 2; at >= 0 && level > 0; at--) {
-    const text = lines[at] ?? "";
-    if (text.trim() === "" || deep(text) >= level) continue;
-    level = deep(text);
-    if (/^\t*(?:for|while|loop)\b/.test(text)) return false;
-  }
-  for (let at = line; at < lines.length; at++) {
-    const text = lines[at] ?? "";
-    if (text !== "" && deep(text) === 0) break;
-    const signs = [...text];
-    if (signs.some((_, from) => placeOf(signs, name, from, from + [...name].length) === from)) return false;
-  }
-  return true;
-}
-
 // The marker that the message asks for, after the argument.
-function markFix({ span, message }: Diag, lines: string[], signs: string[]): Fix | undefined {
-  const isMut = /is changed by the function: (?:the call|it) needs the `:mut` marker$/.test(message);
-  if (!isMut && !/takes the value: write the `:own` marker(?: or pass a copy|$)/.test(message)) return undefined;
+function markFix({ span, message }: Diag, signs: string[]): Fix | undefined {
+  if (!/is changed by the function: (?:the call|it) needs the `:mut` marker$/.test(message)) return undefined;
   const from = span.col - 1;
   if (signs[from - 1] === ".") return undefined;
   const path = /^[\p{XID_Start}_]\p{XID_Continue}*(?:\.[\p{XID_Start}_]\p{XID_Continue}*)*/u.exec(signs.slice(from).join(""))?.[0];
   if (path === undefined) return undefined;
   const end = from + [...path].length;
-  if (/[.(:<]/.test(signs[end] ?? "") || (!isMut && !isLastUse(lines, span.line, path))) return undefined;
-  const marker = isMut ? ":mut" : ":own";
-  return { line: span.line, col: end + 1, len: 0, text: marker, note: `added \`${marker}\`` };
+  if (/[.(:<]/.test(signs[end] ?? "")) return undefined;
+  return { line: span.line, col: end + 1, len: 0, text: ":mut", note: "added `:mut`" };
+}
+
+// `xs.(i) or 0` asks whether the element is there, which is `xs get i or 0`.
+function elementFix({ span, message }: Diag, signs: string[]): Fix | undefined {
+  const from = span.col - 1;
+  if (message.startsWith("an element has no `!` after it")) return signs[from] === "!" ? { line: span.line, col: span.col, len: 1, text: "", note: "removed `!`" } : undefined;
+  if (!message.includes("` is the element itself, and `")) return undefined;
+  // The place of `(f x).0` begins at `f`.
+  let start = from;
+  let all = signs.slice(from, from + span.len);
+  let deep = depths(all);
+  while (!deep && start > 0 && signs[start - 1] === "(") {
+    all = ["(", ...all];
+    deep = depths(all);
+    start--;
+  }
+  const step = deep && stepIn(all, deep);
+  if (!deep || !step || all.some((sign, at) => at < step && deep[at] === 0 && /[ \t]/.test(sign))) return undefined;
+  const key = all.slice(step + 1);
+  const isInside = key[0] === "(";
+  const words: string[] = [""];
+  for (const [at, sign] of (isInside ? key.slice(1, -1) : key).entries()) {
+    if (isInside && sign === "," && deep[step + 2 + at] === 1) words.push("");
+    else words[words.length - 1] += sign;
+  }
+  const isWhole = (word: string): boolean => /^(?:[\p{XID_Continue}.]+|"[^"]*")$/u.test(word);
+  const args = words.map((word) => word.trim()).map((word) => (isWhole(word) ? word : `(${word})`));
+  const base = all.slice(0, step).join("");
+  const isMethod = message.includes("` is the element itself, and `(");
+  return replaced(span.line, start + 1, all.join(""), `${isMethod ? `(${base})` : base} get ${args.join(" ")}`);
+}
+
+// How many parentheses are open at every sign, its own one too; a string counts as one more. Nothing for a text with
+// values inside of its strings: where they end is not seen here.
+function depths(signs: string[]): number[] | undefined {
+  const deep: number[] = [];
+  let open = 0;
+  let isText = false;
+  for (const sign of signs) {
+    if (isText && /[{\\]/.test(sign)) return undefined;
+    if (sign === "(" && !isText) open++;
+    deep.push(isText || sign === "\"" ? open + 1 : open);
+    if (sign === "\"") isText = !isText;
+    if (sign === ")" && !isText) open--;
+  }
+  return open === 0 && !isText ? deep : undefined;
+}
+
+// Where the dot of the last step stands in `a.b.(i)`; nothing when it is not a step to an element.
+function stepIn(signs: string[], deep: number[]): number | undefined {
+  const last = signs[signs.length - 1] ?? "";
+  let at = signs.length - 1;
+  if (last === ")" || last === "\"") while (at > 0 && (deep[at - 1] ?? 0) > 0) at--;
+  else while (at > 0 && /[0-9]/.test(signs[at - 1] ?? "")) at--;
+  return at > 1 && signs[at - 1] === "." && /[0-9)"]/.test(last) ? at - 1 : undefined;
+}
+
+// `struct:open` is `struct:pub`, whose fields need no `:pub`.
+function openFix({ span, message }: Diag, signs: string[]): Fix | undefined {
+  const [, was, now] = /^there is no `:(open)`: `struct:(pub) /.exec(message) ?? [];
+  const rest = signs.slice(span.col - 1).join("");
+  if (was !== undefined && now !== undefined) return rest.startsWith(`:${was}`) ? replaced(span.line, span.col, `:${was}`, `:${now}`) : undefined;
+  if (!message.startsWith("a field has no `:pub`: ") || !rest.startsWith(":pub")) return undefined;
+  return { line: span.line, col: span.col, len: 4, text: "", note: "removed `:pub`" };
+}
+
+// `byte.to_int or 0` of a number that always fits: the fallback goes when it is one word.
+function sureFix({ span, message }: Diag, signs: string[]): Fix | undefined {
+  if (!message.endsWith(", so this is the number already")) return undefined;
+  const from = span.col - 1 + span.len;
+  const was = /^[ \t]+or[ \t]+-?[\p{XID_Continue}.]+(?=[ \t]*(?:$|[),]|\/\/|#))/u.exec(signs.slice(from).join(""))?.[0];
+  return was === undefined ? undefined : { line: span.line, col: from + 1, len: [...was].length, text: "", note: "removed `or`" };
 }
 
 // The lines of a text as a message counts them: without the ends of lines and the BOM.
@@ -284,7 +335,7 @@ export function fixesOf(diags: Diag[], textOf: (file: string) => string | undefi
     }
     const signs = [...(page.lines[line - 1] ?? "")];
     const fix =
-      nearFix(diag, signs) ?? wordFix(diag, signs) ?? signFix(diag, signs) ?? colonFix(diag, signs) ?? equalsFix(diag, page.lines, signs) ?? useFix(diag, page.lines, signs) ?? markFix(diag, page.lines, signs);
+      nearFix(diag, signs) ?? wordFix(diag, signs) ?? signFix(diag, signs) ?? colonFix(diag, signs) ?? equalsFix(diag, page.lines, signs) ?? useFix(diag, page.lines, signs) ?? markFix(diag, signs) ?? elementFix(diag, signs) ?? openFix(diag, signs) ?? sureFix(diag, signs);
     return fix ? [fix] : [];
   });
 }

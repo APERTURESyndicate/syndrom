@@ -1,6 +1,7 @@
 // What the command line asks of the other parts of the compiler. It knows nothing else of them, so a part is joined by one
 // line of `real`; one that is not written yet says so.
 use check/analyze
+use check/needs
 use check/whole
 use diag
 use doc/html
@@ -9,6 +10,7 @@ use doc/show
 use driver/inspect
 use driver/library as lib
 use driver/listing
+use driver/media
 use driver/tests
 use driver/trouble
 use driver/written
@@ -22,62 +24,100 @@ use llvm/program as code
 use parse/parser
 use sema/loaded
 use sema/program as p
+use sir/export
 use sir/sir as mid
 use table
 use system as sys
+use wasm/program as wasm
 
 // A program without mistakes. Its warnings stand in `state` in the order in which people read the files.
 struct:pub Checked
-	state(p.Program):pub
-	start(option<shared<mid.SirFn>>):pub
-	tests(list<tests.Case>):pub
+	state(p.Program)
+	start(option<shared<mid.SirFn>>)
+	tests(list<tests.Case>)
 	// The bodies of `tests`.
-	testSirs(list<shared<mid.SirFn>>):pub
+	testSirs(list<shared<mid.SirFn>>)
+
+// A program for a page, made without LLVM.
+struct:pub Quick
+	bytes(list<u8>)
+	// The rules of a game need nothing beside them.
+	host(option<made.Host>)
+	imports(list<made.Import>)
 
 struct:pub Suspect
-	files(diag.Files):pub
-	file(int):pub
-	source(str):pub
+	files(diag.Files)
+	file(int)
+	source(str)
 	// The number of the module when the file belongs to the program that has been checked.
-	module(option<int>):pub
+	module(option<int>)
 
 struct:pub Parts
-	check(func<loaded.Loaded, ref sys.System, analyze.Purpose, result<Checked, trouble.Trouble>>):pub
+	check(func<loaded.Loaded, ref sys.System, analyze.Purpose, result<Checked, trouble.Trouble>>)
 	// These take the runtime of the system from `System.runtime`.
-	emit(func<mut Checked, ref sys.System, result<made.Output, trouble.Trouble>>):pub
-	emit_tests(func<mut Checked, ref sys.System, result<made.Output, trouble.Trouble>>):pub
-	emit_hot(func<mut Checked, ref sys.System, ref lib.Library, result<made.HotBuild, trouble.Trouble>>):pub
-	inspect(func<mut Checked, ref inspect.Question, result<list<inspect.Answer>, trouble.Trouble>>):pub
+	emit(func<mut Checked, ref sys.System, result<made.Output, trouble.Trouble>>)
+	emit_tests(func<mut Checked, ref sys.System, result<made.Output, trouble.Trouble>>)
+	emit_hot(func<mut Checked, ref sys.System, ref lib.Library, result<made.HotBuild, trouble.Trouble>>)
+	make_quick(func<mut Checked, ref sys.System, result<Quick, trouble.Trouble>>)
+	inspect(func<mut Checked, ref inspect.Question, result<list<inspect.Answer>, trouble.Trouble>>)
 	// The canonical text of a `.synd` or a `.synx` file: its name and what is in it.
-	format(func<ref str, ref str, result<str, trouble.Trouble>>):pub
+	format(func<ref str, ref str, result<str, trouble.Trouble>>)
 	// `none` instead of a program when only separate files are looked through.
-	lint(func<ref option<Checked>, ref Suspect, result<list<diag.Diag>, trouble.Trouble>>):pub
+	lint(func<ref option<Checked>, ref Suspect, result<list<diag.Diag>, trouble.Trouble>>)
 	// The page of a program and that of the library, each under its title.
-	program_page(func<ref Checked, ref str, result<str, trouble.Trouble>>):pub
-	library_page(func<ref lib.Library, ref str, result<str, trouble.Trouble>>):pub
+	program_page(func<ref Checked, ref str, result<str, trouble.Trouble>>)
+	library_page(func<ref lib.Library, ref str, result<str, trouble.Trouble>>)
 	// For a terminal: the modules of the library, one of them or a type by its name, a file.
-	show_library(func<ref lib.Library, result<str, trouble.Trouble>>):pub
-	show_named(func<ref lib.Library, ref str, result<option<str>, trouble.Trouble>>):pub
-	show_file(func<ref str, result<str, trouble.Trouble>>):pub
+	show_library(func<ref lib.Library, result<str, trouble.Trouble>>)
+	show_named(func<ref lib.Library, ref str, result<option<str>, trouble.Trouble>>)
+	show_file(func<ref str, result<str, trouble.Trouble>>)
+
+// Only a program without mistakes shows all that its packages do.
+fn:pub judge state(p.Program):mut tests(list<analyze.Test>)
+	if !state.diags.is_empty
+		ret
+	for one:own in needs.judge state:mut tests
+		if one.code starts "W"
+			state.warnings add one
+		else
+			state.diags add one
+	state.diags = analyze.in_order state.defs (state.diags clone)
 
 fn check all(loaded.Loaded):own _system(sys.System) why(analyze.Purpose) -> result<Checked, trouble.Trouble>
-	match (whole.check all:own why):own
+	it judged all why
+	if !it.state.diags.is_empty
+		ret err (trouble.Trouble.Mistakes (it.state.diags clone) (it.state.files clone))
+	ret ok it
+
+// The same with the mistakes left in `state`; nothing else is whole then.
+fn:pub judged all(loaded.Loaded):own why(analyze.Purpose) -> Checked
+	match (whole.check all why):own
 		whole.Checked state _ start found testSirs
-			if !state.diags.is_empty
-				ret err (trouble.Trouble.Mistakes (state.diags clone) (state.files clone))
+			judge state:mut (found if why.isTest else [])
 			cases(list<tests.Case>) []
 			for at, one:ref in found
 				cases add (tests.Case (one.title clone) one.isIsolated one.isTried one.isBench ((table.at state.files.names one.span.file) clone) one.span.line at)
-			ret ok (Checked state:own start:own cases testSirs:own)
+			ret Checked state start cases testSirs
 
 fn output_of got(result<code.Output, code.Failure>):own it(Checked) -> result<made.Output, trouble.Trouble>
 	match got:own
-		ok output -> ret ok (written.output_of it.state.defs output:own made.Role.Whole)
-		err why -> ret err (written.trouble_of why:own it.state.files)
+		ok output -> ret ok (written.output_of it.state.defs output made.Role.Whole)
+		err why -> ret err (written.trouble_of why it.state)
+
+fn own_files it(Checked) -> list<str>
+	files(list<str>) []
+	for module:ref in it.state.defs.modules
+		if !module.isStd
+			files add ((table.at it.state.files.names module.file) clone)
+	ret files
 
 fn emit it(Checked):mut system(sys.System) -> result<made.Output, trouble.Trouble>
 	got(result<code.Output, code.Failure>) code.emit_program it.state:mut it.start system
-	ret output_of got:own it
+	output output_of:pass got it
+	match output.host:mut
+		some host -> host.media = media.media_of (own_files it)
+		none -> pass
+	ret ok output
 
 fn emit_tests it(Checked):mut system(sys.System) -> result<made.Output, trouble.Trouble>
 	tried(list<bool>) []
@@ -86,18 +126,43 @@ fn emit_tests it(Checked):mut system(sys.System) -> result<made.Output, trouble.
 		tried add one.isTried
 		benched add one.isBench
 	got(result<code.Output, code.Failure>) code.emit_tests it.state:mut it.testSirs tried benched system
-	ret output_of got:own it
+	ret output_of got it
 
 fn emit_hot it(Checked):mut system(sys.System) library(lib.Library) -> result<made.HotBuild, trouble.Trouble>
 	common trouble.kept:pass (lib.shared_text:safe library system (code.hot_runtime system))
 	match (code.emit_hot it.state:mut it.start system (hash.hash64 common)):own
-		ok build -> ret ok (written.hot_of it.state.defs build:own)
-		err why -> ret err (written.trouble_of why:own it.state.files)
+		ok build -> ret ok (written.hot_of it.state.defs build)
+		err why -> ret err (written.trouble_of why it.state)
+
+fn make_rules it(Checked):mut -> result<list<u8>, code.Failure>
+	code.expect_rules:pass it.state.defs
+	ret wasm.make_rules it.state:mut
+
+fn make_quick it(Checked):mut system(sys.System) -> result<Quick, trouble.Trouble>
+	if system.files == "rules"
+		match (make_rules it:mut):own
+			ok bytes -> ret ok (Quick bytes none [])
+			err why -> ret err (written.trouble_of why it.state)
+	functions(list<export.Exported>) []
+	match (code.expect_start it.state.defs it.start.is_some system):own
+		ok exported
+			for id in exported
+				functions add (export.describe_export it.state:mut id)
+		err why -> ret err (written.trouble_of why it.state)
+	host written.host_of it.state.defs functions it.start.is_some
+	host.media = media.media_of (own_files it)
+	match (wasm.make_file it.state:mut it.start):own
+		ok file
+			imports(list<made.Import>) []
+			for one:ref in file.taken
+				imports add (made.Import (one.module clone) (one.names clone))
+			ret ok (Quick (file.bytes clone) (some host) imports)
+		err why -> ret err (written.late_mistake why it.state)
 
 fn inspect_it it(Checked):mut asked(inspect.Question) -> result<list<inspect.Answer>, trouble.Trouble>
 	match (inspect.inspect it.state:mut it.start it.testSirs asked):own
-		ok answers -> ret ok answers:own
-		err why -> ret err (trouble.Trouble.Mistakes [(diag.taken why:own)] (it.state.files clone))
+		ok answers -> ret ok answers
+		err why -> ret err (written.late_mistake why it.state)
 
 fn format_it file(str) source(str) -> result<str, trouble.Trouble>
 	if (listing.ending_of file) == ".synx"
@@ -145,6 +210,7 @@ fn:pub real -> Parts
 		emit emit
 		emit_tests emit_tests
 		emit_hot emit_hot
+		make_quick make_quick
 		inspect inspect_it
 		format format_it
 		lint lint_it

@@ -129,7 +129,7 @@ test(
     // A folder where the .exe has to go is something the linker cannot write to.
     const run = synd(["build", file, "--out", "."]);
     expect(run.exit).toBe(1);
-    expect(run.stderr).toMatch(/\n  (lld-link|ld\.lld|ld64\.lld): error: (cannot open output file|failed to open) /);
+    expect(run.stderr).toMatch(/\n  (lld-link|ld\.lld|ld64\.lld|lld): error: (cannot open output file|failed to open) /);
     expect(run.stderr).not.toMatch(stackFrame);
   },
   caseTimeoutMs,
@@ -219,6 +219,17 @@ test(
   () => {
     const file = source("fast.synd", "!script\nprint 2\n");
     expect(synd(["run", file, "--release"])).toEqual({ exit: 0, stdout: "2\n", stderr: "" });
+  },
+  caseTimeoutMs,
+);
+
+test(
+  "test: a test that reads its input finds the end at once",
+  () => {
+    const file = source("reads.synd", 'use std/io\n\ntest "input"\n\tassert (io.read_line:pass).is_none\n');
+    const run = synd(["test", file]);
+    expect(run.stderr + run.stdout).toContain("passed: 1, failed: 0");
+    expect(run.exit).toBe(0);
   },
   caseTimeoutMs,
 );

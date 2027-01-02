@@ -2,7 +2,7 @@ import type { Span } from "../diag.ts";
 import type * as ast from "../parse/ast.ts";
 import { fail } from "../parse/cursor.ts";
 import { closestName, nearHint } from "../sema/closest-name.ts";
-import { type Adt, seesInside } from "../sema/defs.ts";
+import { type Adt, adtBehind, seesInside } from "../sema/defs.ts";
 import { boundIn, takesParts, type Arm, type Hir, type Local, type Pattern } from "../sema/hir.ts";
 import {
   hasPart,
@@ -98,7 +98,9 @@ export abstract class Matches extends Shaders {
     const [yes, no] = sides;
     if (!test || !yes || !no) failQuietly();
     if (yes.type.kind === "never" && no.type.kind === "never") return { kind: "if", cond: test, then: yes, else: no, type: neverType, span };
-    const whole = type ?? neverType;
+    // `n if isWhole else 2.5` is a fractional number, whichever stands first.
+    const wider = !want && type?.kind === "int" ? [yes, no].map((side) => derefType(side.type)).find(({ kind }) => kind === "float") : undefined;
+    const whole = wider ?? type ?? neverType;
     const choose = (as: Type): Hir => ({ kind: "if", cond: test, then: this.fit(yes, as, what), else: this.fit(no, as, what), type: as, span });
     // Whoever only looks at the value gets a reference to the chosen one, and both stay where they are; see `take`.
     const isNamed = [yes, no].some((side) => side.type.kind === "ref" || (isPlace(side) && side.kind !== "temp"));
@@ -118,7 +120,7 @@ export abstract class Matches extends Shaders {
   // `if :hero team.0` and `while :job jobs.pop`: `body` runs with the value under its name, `other` when there is none.
   protected namedMatch(name: ast.Ident, value: ast.Expr, word: "if" | "while", hasElse: boolean, body: () => Hir, other: () => Hir): Hir | undefined {
     const { span } = value;
-    const subject = this.program.attempt(() => this.expectWrapped(name, this.subjectOf(value), word, hasElse, span));
+    const subject = this.program.attempt(() => this.expectWrapped(name, this.subjectOf(value), word, hasElse, value));
     const then = this.scoped((): Arm | undefined => {
       if (!subject) {
         this.scopes.at(-1)?.set(name.name, "broken");
@@ -139,7 +141,8 @@ export abstract class Matches extends Shaders {
     return { kind: "match", subject: subject.whole, isOwn: subject.isOwn, arms, type: isEndless ? neverType : unitType, span };
   }
 
-  private expectWrapped(name: ast.Ident, subject: Subject, word: "if" | "while", hasElse: boolean, span: Span): Subject {
+  private expectWrapped(name: ast.Ident, subject: Subject, word: "if" | "while", hasElse: boolean, value: ast.Expr): Subject {
+    const { span } = value;
     const { type } = subject.place;
     if (type.kind === "error") failQuietly();
     if (isResult(type) && word === "while") {
@@ -147,7 +150,7 @@ export abstract class Matches extends Shaders {
     }
     if (isResult(type) && !hasElse) fail("E2301", span, "the error would be lost: add an `else` branch, or handle it with `on_fail`, `or` or `:pass`");
     if (!isResult(type) && !isOption(type)) {
-      const advice = type === boolType ? `: a condition has no name, \`${word} …\`` : "";
+      const advice = type === boolType ? `: a condition has no name, \`${word} …\`` : this.askAdvice(value);
       fail("E2101", span, `\`:${name.name}\` takes the value out of an \`option\` or a \`result\`, but this is \`${showType(type)}\`${advice}`);
     }
     return subject;
@@ -158,18 +161,19 @@ export abstract class Matches extends Shaders {
     const subject = expr.kind === "marked" ? expr.base : expr;
     const [mark, extra] = expr.kind === "marked" ? expr.markers : [];
     const isMarked = mark && !extra && ["own", "mut", "ref"].includes(mark.name);
-    const hir = this.asResult(this.expr(isMarked ? subject : expr));
+    const hir = this.expr(isMarked ? subject : expr);
     // Like a field or a method, a pattern looks at what lies in a `box` or a `shared`; the library takes them apart itself.
-    const place = this.module.isStd ? this.strip(hir) : this.bare(hir);
+    const seen = this.module.isStd ? this.strip(hir) : this.bare(hir);
+    const isMut = isMarked === true && mark.name === "mut";
+    const place = isMut ? this.placed(seen) : seen;
     const { type } = place;
     const isOwn = (isMarked && mark.name === "own") || !isPlace(place);
-    const isMut = isMarked === true && mark.name === "mut";
     if (type.kind === "error") return { place, whole: place, isOwn, isMut };
     if (type === unitType) fail("E2101", place.span, "`match` needs a value, but this is `unit`");
     if (isMut) this.expectMutable(place, span);
-    // `xs.0` that may be missing is an option made on the way: what is written into it is lost.
-    if (isMut && !isPlace(place) && (subject.kind === "index" || subject.kind === "at")) {
-      fail("E3002", span, "indexing gives an element for reading only; to change it, get it with `get_mut`: `match (xs get_mut 0)`");
+    // `xs get 0` is an option made on the way: what is written into it is lost.
+    if (isMut && place.kind === "call" && place.fn.name === "get" && place.fn.module.isStd) {
+      fail("E3002", span, "`get` gives an element for reading only; to change it, take it with `get_mut`: `match (xs get_mut 0)`");
     }
     return { place, whole: isOwn ? this.take(place) : place, isOwn, isMut };
   }
@@ -180,6 +184,10 @@ export abstract class Matches extends Shaders {
     const { place, whole, isOwn, isMut } = this.subjectOf(match.subject);
     const { type } = place;
     if (type.kind === "error") return { kind: "block", body: [], type, span };
+    const advice = isOption(type) ? "" : this.askAdvice(match.subject);
+    if (advice && match.arms.some(({ pattern }) => asksWhether(pattern))) {
+      fail("E2101", match.subject.span, `\`some\` and \`none\` are for a value that may be absent, but this is \`${showType(type)}\`${advice}`);
+    }
     const made: (Arm | undefined)[] = match.arms.map(() => undefined);
     for (const at of order) {
       const arm = match.arms[at];
@@ -281,8 +289,9 @@ export abstract class Matches extends Shaders {
         if (from.kind !== "int" || to.kind !== "int") fail("E1101", span, "the ends of a range in a pattern are numbers: 1..5");
         this.int(from.value, type, from.span);
         this.int(to.value, type, to.span);
-        if (from.value > to.value) fail("E2401", span, "empty range: the lower end is greater than the upper one");
-        return { kind: "range", min: from.value, max: to.value, type, span };
+        const max = expr.isOpen ? to.value - 1n : to.value;
+        if (from.value > max) fail("E2401", span, "empty range: the lower end is greater than the upper one");
+        return { kind: "range", min: from.value, max, type, span };
       }
       case "tuple": {
         if (type.kind !== "tuple") return mismatch("a tuple");
@@ -367,19 +376,17 @@ export abstract class Matches extends Shaders {
   private typeOfPath(expr: ast.Expr): Adt | undefined {
     const { names } = this.program;
     if (expr.kind === "name") {
-      const def = names.find(this.module, expr.name);
-      return def?.kind === "adt" ? def.adt : undefined;
+      return adtBehind(names.find(this.module, expr.name));
     }
     if (expr.kind !== "field" || expr.base.kind !== "name") return undefined;
     const outer = names.find(this.module, expr.base.name);
-    const def = outer?.kind === "module" ? names.member(outer.module, expr.name, this.module) : undefined;
-    return def?.kind === "adt" ? def.adt : undefined;
+    return adtBehind(outer?.kind === "module" ? names.member(outer.module, expr.name, this.module) : undefined);
   }
 
   // `Exr.Num n`: the name before the dot is no type, though it was to be one.
   private failPatternType(path: ast.Expr): never {
     if (path.kind !== "name" || this.lookup(path.name)) fail("E1101", path.span, "a pattern is a variant, a value, a range, a tuple or `_`");
-    const types = [...this.module.scope].flatMap(([name, def]) => (def.kind === "adt" ? [name] : []));
+    const types = [...this.module.scope].flatMap(([name, def]) => (def.kind === "adt" || def.kind === "alias" ? [name] : []));
     fail("E2001", path.span, `unknown type \`${path.name}\`${nearHint(path.name, types)}`);
   }
 
@@ -555,4 +562,12 @@ function defaults(rows: Shape[][]): Shape[][] {
 function isBoolWhole(type: Type, rows: Shape[][]): boolean {
   if (derefType(type) !== boolType) return false;
   return ["true", "false"].every((key) => rows.some(([one]) => one?.kind === "value" && one.key === key));
+}
+
+// `some x` and `none`.
+function asksWhether(pattern: ast.Pattern): boolean {
+  if (pattern.kind === "either") return pattern.patterns.some(asksWhether);
+  if (pattern.kind === "wild") return false;
+  const head = pattern.expr.kind === "seq" ? pattern.expr.head : pattern.expr;
+  return head.kind === "name" && (head.name === "some" || head.name === "none");
 }

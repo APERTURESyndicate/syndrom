@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { readManifest } from "../compiler/src/driver/project.ts";
+import { packageRights } from "../compiler/src/packages/allow.ts";
 import { collect } from "../compiler/src/packages/publish.ts";
 import { showNeed } from "../compiler/src/packages/spec.ts";
 import { integrityOf } from "../compiler/src/packages/store.ts";
@@ -93,7 +94,7 @@ async function testOne(folder: string, room: Room): Promise<Tested> {
   mkdirSync(other);
   writeFileSync(join(other, "project.synx"), 'project\n  name "user"\n  entry "main.synd"\n');
   writeFileSync(join(other, "main.synd"), "main\n\tprint 1\n");
-  await step(other, "add", name);
+  await step(other, "add", name, "--allow", packageRights.join(","));
   const examples = examplesOf(await Bun.file(join(place, "README.md")).text());
   mustPass("README.md has no example with its output", examples.length > 0);
   for (const { code, printed } of examples) {

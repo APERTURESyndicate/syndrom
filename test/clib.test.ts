@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { importLibrary } from "../compiler/src/driver/import-lib.ts";
 import { findToolchain } from "../compiler/src/driver/toolchain.ts";
 import { exe } from "../tools/self-check.ts";
-import { isWindows } from "./host.ts";
+import { isMac, isWindows } from "./host.ts";
 import { readMachO } from "./mach-o.ts";
 import { removeFolder } from "./remove.ts";
 import { hasLinux, linuxPath, runScript } from "./wsl.ts";
@@ -97,6 +97,7 @@ describe.each(compilers)("%s", (_, command) => {
       const trap = (why: string): Said => ({ exit: 101, stdout: "before\n", stderr: `trap: ${why} at conformance/clib/shapes.synd\n` });
       const placeless = (said: Said): Said => ({ ...said, stderr: said.stderr.replace(/:\d+:\d+$/m, "") });
       expect(placeless(call("bound"))).toEqual(trap("`x` is out of <1..10>"));
+      expect(placeless(call("length"))).toEqual(trap("the length of `name` is out of <1..5>"));
       expect(placeless(call("text"))).toEqual(trap("`text` is not UTF-8"));
       expect(placeless(call("null"))).toEqual(trap("`text` is NULL"));
     },
@@ -136,6 +137,22 @@ describe.each(compilers)("%s", (_, command) => {
       ].join("\n");
       writeFileSync(join(folder, "all.sh"), script);
       await runScript(join(folder, "all.sh"));
+    },
+    timeoutMs,
+  );
+
+  test.skipIf(!isMac || python === undefined)(
+    "C and Python call a library on a Mac",
+    () => {
+      const made = buildSamples(command, "macos-arm64");
+      const folder = fresh();
+      for (const name of readdirSync(made)) copyFileSync(join(made, name), join(folder, name));
+      // The compiler of Apple: it knows where the library of the system is.
+      const flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-dynamiclib", "-Wl,-rpath,@loader_path"];
+      expect(run(["/usr/bin/cc", ...flags, join(root, "test", "clib-use.c"), `-I${folder}`, `-L${folder}`, ...samples.map((name) => `-l${name}`), "-o", join(folder, "libuse.dylib")])).toEqual(quiet);
+      const call = (...args: string[]): Said => run([python ?? "", join(root, "test", "clib-use.py"), folder, ...args], folder, { PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1" });
+      expect(call()).toEqual({ ...quiet, stdout: "from C\nfrom Python: 日本\n" });
+      expect(call("bound")).toMatchObject({ exit: 101, stdout: "before\n", stderr: expect.stringContaining("trap: `x` is out of <1..10> at conformance/clib/shapes.synd:") });
     },
     timeoutMs,
   );
@@ -220,7 +237,7 @@ test.each(refused)(
 
 test("structures of one name from two files", () => {
   const folder = fresh();
-  writeFileSync(join(folder, "other.synd"), "struct:pub:repr_c Point\n\tx(int):pub\n");
+  writeFileSync(join(folder, "other.synd"), "struct:pub:repr_c Point\n\tx(int)\n");
   writeFileSync(join(folder, "main.synd"), "use other\n\nstruct:repr_c Point\n\ty(int)\n\nfn:export go one(Point) two(other.Point)\n\tpass\n");
   expect(askAll(folder, ["build", "main.synd", "--lib"]).stderr).toContain("main.synd:6:11: error[E2001]: two structures would be called `Point` in C: main.synd:3 and other.synd:1");
   writeFileSync(join(folder, "main.synd"), "use other\n\nfn:export Point one(other.Point)\n\tpass\n");

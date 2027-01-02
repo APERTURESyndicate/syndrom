@@ -1,0 +1,658 @@
+// How a value becomes bytes: the code of `_Pack` for the types of a program, which std/core/_pack.synd has for its own, and
+// what stands between the rules of a game and the game. docs/rules.md describes the layout.
+// compiler/src/sema/pack.ts writes the same.
+use std/math
+use std/text as strings
+use diag
+use table
+use sema/defs as d
+use sema/derive
+use sema/sizes
+use sema/types as t
+
+// Written in front of everything that is kept or sent: _PACK_LAYOUT of std/core/_pack.synd.
+LAYOUT:const:pub 1
+
+// The number of a variant takes one byte.
+MOST_VARIANTS:const 256
+
+CAN_GO:const "Numbers, bool, str, Fx, decimal, option, list, map, set, and structs and enums of them can"
+
+fn is_packed lang(t.Lang) -> bool
+	match lang
+		t.Lang.Str -> ret true
+		t.Lang.Fx -> ret true
+		t.Lang.Decimal -> ret true
+		t.Lang.Option -> ret true
+		t.Lang.List -> ret true
+		t.Lang.Map -> ret true
+		t.Lang.Set -> ret true
+		t.Lang.Buf -> ret true
+		t.Lang.Box -> ret true
+		_ -> ret false
+
+// The part of a type that no bytes can hold, or nothing.
+fn:pub unpackable defs(d.Defs) type(t.Type) isRules(bool) -> option<t.Type>
+	seen(list<t.Type>) []
+	ret odd_part defs type isRules seen:mut
+
+fn odd_part defs(d.Defs) type(t.Type) isRules(bool) seen(list<t.Type>):mut -> option<t.Type>
+	if seen has type
+		ret none
+	seen add (type clone)
+	match type
+		t.Type.Int _ _ -> ret none
+		t.Type.Bool -> ret none
+		t.Type.Param _ -> ret none
+		t.Type.Count _ -> ret none
+		// Reported already.
+		t.Type.Error -> ret none
+		t.Type.Float _
+			if isRules
+				ret some (type clone)
+			ret none
+		t.Type.Array item _ -> ret odd_part defs item isRules seen:mut
+		t.Type.Adt id lang args
+			adt d.adt_at defs id
+			if adt.isStd
+				if !(is_packed lang)
+					ret some (type clone)
+				for arg:ref in args
+					found odd_part defs arg isRules seen:mut
+					if found.is_some
+						ret found
+				ret none
+			if adt.variants.len > MOST_VARIANTS
+				ret some (type clone)
+			subst t.subst_of adt.params args
+			for variant:ref in adt.variants
+				for field:ref in variant.fields
+					found odd_part defs (t.substitute field.type subst) isRules seen:mut
+					if found.is_some
+						ret found
+			ret none
+		_ -> ret some (type clone)
+
+fn odd_note defs(d.Defs) type(t.Type) part(t.Type) -> str
+	if part == type
+		ret ""
+	ret ": it has `{d.show defs part}` in it"
+
+// For `to_bytes` and `from_bytes`.
+fn:pub why_no_bytes defs(d.Defs) type(t.Type) -> option<str>
+	match (unpackable defs type false)
+		some part -> ret some "`{d.show defs type}` cannot become bytes{odd_note defs type part}. {CAN_GO}"
+		none -> ret none
+
+// For what goes between rules and their game; `what` is a parameter or the result.
+fn:pub why_not_passed defs(d.Defs) type(t.Type) what(str) -> option<str>
+	match (unpackable defs type true)
+		some part -> ret some "{what} of type `{d.show defs type}` cannot go between rules and a game{odd_note defs type part}. {CAN_GO}"
+		none -> ret none
+
+// Shapes: the same numbers come out of `_shape` in std/core/_pack.synd and of hosts/rust.
+
+fn:pub name_shape name(str) -> u64
+	made(u64) 0xCBF29CE484222325
+	for at in 0..(name.bytes - 1)
+		byte(u8) name byte at or 0
+		made = (made bit_xor byte) wrapping_mul 0x100000001B3
+	ret made
+
+fn:pub with_shape shape(u64) part(u64) -> u64
+	ret ((shape rotate_left 5) bit_xor part) wrapping_mul 0x9E3779B97F4A7C15
+
+fn hex value(u64) -> str
+	ret "0x{value:x}"
+
+// Whether a value of the type can have a value of `adt` in it. Such a field is known by the name of its type alone: there
+// would be no end to it otherwise.
+fn:pub leads_to defs(d.Defs) adt(int) type(t.Type) -> bool
+	seen(list<t.Type>) []
+	ret is_on_way defs adt type seen:mut
+
+fn is_on_way defs(d.Defs) adt(int) type(t.Type) seen(list<t.Type>):mut -> bool
+	if seen has type
+		ret false
+	seen add (type clone)
+	match type
+		t.Type.Array item _ -> ret is_on_way defs adt item seen:mut
+		t.Type.Adt id _ args
+			if id == adt
+				ret true
+			for arg:ref in args
+				if (is_on_way defs adt arg seen:mut)
+					ret true
+			one d.adt_at defs id
+			if one.isStd
+				ret false
+			subst t.subst_of one.params args
+			for variant:ref in one.variants
+				for field:ref in variant.fields
+					if (is_on_way defs adt (t.substitute field.type subst) seen:mut)
+						ret true
+			ret false
+		_ -> ret false
+
+fn title_of adt(d.Adt) -> str
+	if adt.isEnum
+		ret "enum {adt.name}"
+	ret "struct {adt.name}"
+
+fn outer_shape defs(d.Defs) name(str) parts(list<t.Type>) -> u64
+	made name_shape name
+	for part:ref in parts
+		made = with_shape made (shape_of defs part)
+	ret made
+
+fn:pub shape_of defs(d.Defs) type(t.Type) -> u64
+	match type
+		t.Type.Array item size
+			count(u64) 0
+			match size
+				t.Type.Count value -> count = value.to_u64:safe or 0
+				_ -> pass
+			ret with_shape (outer_shape defs "array" [(t.copy item)]) count
+		t.Type.Adt id lang args
+			adt d.adt_at defs id
+			if lang == t.Lang.Box
+				ret shape_of defs (t.arg_at type 0)
+			if lang == t.Lang.Buf
+				ret outer_shape defs "list" args
+			if lang == t.Lang.Fx
+				ret name_shape "Fx"
+			if adt.isStd
+				ret outer_shape defs adt.lang args
+			subst t.subst_of adt.params args
+			shape name_shape (title_of adt)
+			for variant:ref in adt.variants
+				if adt.isEnum
+					shape = with_shape shape (name_shape variant.name)
+				for field:ref in variant.fields
+					own(u64) 0
+					if leads_to defs id field.type
+						own = name_shape (d.show defs field.type)
+					else
+						own = shape_of defs (t.substitute field.type subst)
+					shape = with_shape (with_shape shape (name_shape field.name)) own
+			ret shape
+		_ -> ret name_shape (d.show defs type)
+
+// As a person writes it: `fn growth country(int) rate(Fx) -> Fx`. hosts/rust says it in the same words.
+fn:pub head_of defs(d.Defs) one(d.Fn) -> str
+	out "fn:safe " if one.isSafe else "fn "
+	out add one.name
+	for param:ref in one.params
+		out add " {param.name}({d.show defs param.type})"
+		match param.limit
+			some limit -> out add (t.show_limit limit)
+			none -> pass
+	if !(t.is_unit one.okType)
+		out add " -> {d.show defs one.okType}"
+	ret out
+
+// Whether one function may take the place of the other. The names of parameters mean nothing to whoever calls.
+fn:pub is_alike defs(d.Defs) a(d.Fn) b(d.Fn) -> bool
+	if a.isSafe != b.isSafe or a.params.len != b.params.len
+		ret false
+	for at, param:ref in a.params
+		if (shape_of defs param.type) != (shape_of defs (table.at b.params at).type)
+			ret false
+	ret (shape_of defs a.okType) == (shape_of defs b.okType)
+
+// ---- Code ----
+
+// A value of these goes as it is, with so many bytes among others.
+enum Flat
+	// Any number that the machine has.
+	Number name(str) size(int)
+	Bool
+	Fx
+	Decimal
+
+fn flat_of defs(d.Defs) type(t.Type) -> option<Flat>
+	match type
+		t.Type.Int bits _ -> ret some (Flat.Number (d.show defs type) (bits / 8))
+		t.Type.Float bits -> ret some (Flat.Number (d.show defs type) (bits / 8))
+		t.Type.Bool -> ret some Flat.Bool
+		t.Type.Adt _ lang _
+			if lang == t.Lang.Fx
+				ret some Flat.Fx
+			if lang == t.Lang.Decimal
+				ret some Flat.Decimal
+			ret none
+		_ -> ret none
+
+fn size_of flat(Flat) -> int
+	match flat
+		Flat.Number _ size -> ret size
+		Flat.Bool -> ret 1
+		Flat.Fx -> ret 8
+		Flat.Decimal -> ret 9
+
+fn putting flat(Flat) to(str) value(str) -> str
+	match flat
+		Flat.Number name _ -> ret "_packed<{name}> {to} {value}"
+		Flat.Bool -> ret "_packed_bool {to} {value}"
+		Flat.Fx -> ret "_packed<int> {to} {value}.to_bits"
+		Flat.Decimal -> ret "_packed_decimal {to} {value}"
+
+fn getting flat(Flat) from(str) -> str
+	match flat
+		Flat.Number name _ -> ret "_unpacked<{name}> {from}"
+		Flat.Bool -> ret "_unpacked_bool:pass {from}"
+		Flat.Fx -> ret "Fx.from_bits (_unpacked<int> {from})"
+		Flat.Decimal -> ret "_unpacked_decimal:pass {from}"
+
+struct Lines
+	lines(list<str>)
+	depth(int)
+
+fn line out(Lines):mut text(str)
+	out.lines add "{"\t" repeat out.depth}{text}"
+
+fn open out(Lines):mut head(str)
+	line out:mut head
+	out.depth += 1
+
+fn close out(Lines):mut
+	out.depth -= 1
+
+fn text_of out(Lines) -> str
+	ret "{out.lines join "\n"}\n"
+
+struct Writer
+	out(Lines)
+	names(list<derive.Named>)
+	adt(int)
+	key(int)
+	it(str)
+	// The parameters of the type as `<A, B>`, or nothing.
+	args(str)
+
+// `impl _Pack` for the types of a module.
+fn:pub pack_types defs(d.Defs) known(sizes.Sizes) adts(list<int>) -> derive.Derived
+	w Writer (Lines [] 0) [] 0 0 "" ""
+	for at, id in adts
+		adt d.adt_at defs id
+		params(list<str>) []
+		bounds(list<str>) []
+		for param in adt.params
+			name (d.param_at defs param).name clone
+			if (sizes.is_number known param)
+				bounds add (name clone)
+			else
+				bounds add "{name}:_Pack"
+			params add name
+		w.names add (derive.Named "_It{at}" (d.Def (d.DefKind.Adt id) adt.span false))
+		w.adt = id
+		w.key = at
+		w.args = ""
+		bound ""
+		if !params.is_empty
+			w.args = "<{params join ", "}>"
+			bound = "<{bounds join ", "}>"
+		w.it = "_It{at}{w.args}"
+		write w:mut defs adt bound
+	ret derive.Derived (text_of w.out) (w.names clone)
+
+fn write w(Writer):mut defs(d.Defs) adt(d.Adt) bound(str)
+	open w.out:mut "impl{bound} _Pack for {w.it}"
+	open w.out:mut "fn _pack self:ref out(_Out):mut"
+	write_pack w:mut defs adt
+	close w.out:mut
+	open w.out:mut "fn:safe _unpack from(_Bytes):mut -> {w.it}"
+	write_unpack w:mut defs adt
+	close w.out:mut
+	open w.out:mut "fn _shape -> u64"
+	write_shape w:mut defs adt
+	close w.out:mut
+	close w.out:mut
+
+fn part_type w(Writer):mut adt(d.Adt) variant(int) index(int) field(d.FieldDef) -> str
+	name "_T{w.key}_{variant}_{index}"
+	w.names add (derive.Named (name clone) (d.Def (d.DefKind.Alias (field.type clone) (adt.params clone)) field.span false))
+	ret "{name}{w.args}"
+
+// Fields that go one after another with a known size are looked at once: whether all of them are there. A run without
+// fields that go so has one other field or, in front of the others, none at all.
+struct Run
+	places(list<int>)
+	flats(list<Flat>)
+
+fn runs_of defs(d.Defs) fields(list<d.FieldDef>) -> list<Run>
+	runs(list<Run>) []
+	for at, field:ref in fields
+		match (flat_of defs field.type)
+			some flat
+				last runs.len - 1
+				if last >= 0 and !(table.at runs last).flats.is_empty
+					run table.edit runs:mut last
+					run.places add at
+					run.flats add flat
+				else
+					runs add (Run [at] [flat])
+			none -> runs add (Run [at] [])
+	ret runs
+
+fn run_size run(Run) -> int
+	size 0
+	for flat:ref in run.flats
+		size += size_of flat
+	ret size
+
+fn place_of name(str) at(int) -> str
+	if at == 0
+		ret name clone
+	ret "(_at {name} {at})"
+
+fn write_pack w(Writer):mut defs(d.Defs) adt(d.Adt)
+	if !adt.isEnum
+		for variant:ref in adt.variants
+			places(list<str>) []
+			for field:ref in variant.fields
+				places add "self.{field.name}"
+			pack_fields w:mut defs variant places -1
+		ret
+	open w.out:mut "match self"
+	for at, variant:ref in adt.variants
+		names(list<str>) []
+		for index in 0..(variant.fields.len - 1)
+			names add "part{index}"
+		head ["_It{w.key}.{variant.name}"]
+		head add (names clone)
+		open w.out:mut (head join " ")
+		pack_fields w:mut defs variant names at
+		close w.out:mut
+	close w.out:mut
+
+// `number` is that of the variant, negative for a structure. It goes together with the first numbers after it.
+fn pack_fields w(Writer):mut defs(d.Defs) variant(d.Variant) places(list<str>) number(int)
+	runs runs_of defs variant.fields
+	isHeaded number >= 0
+	if isHeaded
+		isFirst true
+		match runs get 0
+			some first -> isFirst = first.flats.is_empty
+			none -> pass
+		if isFirst
+			runs insert:safe 0 (Run [] []) or unit
+	for index, run:ref in runs
+		head 0
+		if isHeaded and index == 0
+			head = 1
+		if run.flats.is_empty and !run.places.is_empty
+			line w.out:mut "{table.at places (table.at run.places 0)}._pack out:mut"
+			next
+		line w.out:mut "to{index} _pack_room out:mut {(run_size run) + head}"
+		if head > 0
+			line w.out:mut "_store to{index} (_cast<u8, int> {number})"
+		at head
+		for one, flat:ref in run.flats
+			line w.out:mut (putting flat (place_of "to{index}" at) (table.at places (table.at run.places one)))
+			at += size_of flat
+
+fn write_unpack w(Writer):mut defs(d.Defs) adt(d.Adt)
+	it w.it clone
+	if !adt.isEnum
+		for variant:ref in adt.variants
+			unpack_fields w:mut defs adt variant 0 it
+		ret
+	line w.out:mut "number _cast<int, u8> (_load (from._take:pass 1))"
+	open w.out:mut "match number"
+	for at, variant:ref in adt.variants
+		open w.out:mut "{at}"
+		unpack_fields w:mut defs adt variant at "{it}.{variant.name}"
+		close w.out:mut
+	line w.out:mut "_ -> fail _pack_variant {derive.quote adt.name} number"
+	close w.out:mut
+
+fn unpack_fields w(Writer):mut defs(d.Defs) adt(d.Adt) variant(d.Variant) number(int) make(str)
+	made "ret {make}"
+	for index, run:ref in runs_of defs variant.fields
+		if !run.flats.is_empty
+			line w.out:mut "at{index} from._take:pass {run_size run}"
+		at 0
+		for one, index_ in run.places
+			field table.at variant.fields index_
+			type part_type w:mut adt number index_ field
+			got "_unpack_part<{type}>:pass from:mut"
+			match run.flats get one
+				some flat
+					got = getting flat (place_of "at{index}" at)
+					at += size_of flat
+				none -> pass
+			line w.out:mut "found{index_}({type}) {got}"
+			made add " found{index_}"
+			match field.limit
+				some limit
+					match (derive.outside limit field.type "found{index_}")
+						some check
+							open w.out:mut "if {check}"
+							line w.out:mut "fail _pack_limit {derive.quote field.name} {derive.quote (t.show_limit limit)}"
+							close w.out:mut
+						none -> pass
+				none -> pass
+	line w.out:mut made
+
+fn write_shape w(Writer):mut defs(d.Defs) adt(d.Adt)
+	line w.out:mut "made(u64) {hex (name_shape (title_of adt))}"
+	for number, variant:ref in adt.variants
+		if adt.isEnum
+			line w.out:mut "made = _shape_with made {hex (name_shape variant.name)}"
+		for index, field:ref in variant.fields
+			own ""
+			if leads_to defs adt.id field.type
+				own = hex (name_shape (d.show defs field.type))
+			else
+				type part_type w:mut adt number index field
+				own = "_shape_part<{type}>"
+			line w.out:mut "made = _shape_with (_shape_with made {hex (name_shape field.name)}) {own}"
+	line w.out:mut "ret made"
+
+// How a parameter or a result crosses the border: as a number of WebAssembly, or as an address and a count of bytes.
+enum:pub Way
+	Number name(str) isNarrow(bool)
+	Bool
+	Fx
+
+fn:pub way_of defs(d.Defs) type(t.Type) -> option<Way>
+	match type
+		t.Type.Int bits _ -> ret some (Way.Number (d.show defs type) (bits < 32))
+		t.Type.Bool -> ret some Way.Bool
+		t.Type.Adt _ lang _
+			if lang == t.Lang.Fx
+				ret some Way.Fx
+			ret none
+		_ -> ret none
+
+fn raw_of way(Way) -> str
+	match way
+		Way.Number name isNarrow
+			if isNarrow
+				ret "i32"
+			ret name clone
+		Way.Bool -> ret "i32"
+		Way.Fx -> ret "int"
+
+fn given way(Way) value(str) -> str
+	match way
+		Way.Number name isNarrow
+			if isNarrow
+				ret "(_cast<i32, {name}> {value})"
+			ret value clone
+		Way.Bool -> ret "(_game_flag {value})"
+		Way.Fx -> ret "{value}.to_bits"
+
+fn taken way(Way) value(str) -> str
+	match way
+		Way.Number name isNarrow
+			if isNarrow
+				ret "(_cast<{name}, i32> {value})"
+			ret value clone
+		Way.Bool -> ret "({value} != 0)"
+		Way.Fx -> ret "(Fx.from_bits {value})"
+
+struct:pub Calls
+	text(str)
+	names(list<derive.Named>)
+	// The functions that the lines stand for, from the first line on.
+	places(list<diag.Span>)
+
+struct Caller
+	out(Lines)
+	names(list<derive.Named>)
+	places(list<diag.Span>)
+
+// Of the lines that have been written since the last one that had a place.
+fn place w(Caller):mut span(diag.Span)
+	while w.places.len < w.out.lines.len
+		w.places add span
+
+fn alias w(Caller):mut name(str):own type(t.Type) span(diag.Span) -> str
+	w.names add (derive.Named (name clone) (d.Def (d.DefKind.Alias (type clone) []) span false))
+	ret name
+
+fn is_void one(d.Fn) -> bool
+	ret (t.is_unit one.okType) and !one.isSafe
+
+fn way_back defs(d.Defs) one(d.Fn) -> option<Way>
+	if one.isSafe
+		ret none
+	ret way_of defs one.okType
+
+// The parameters of the function at the border and what it gives there.
+fn raw_head defs(d.Defs) name(str) one(d.Fn) -> str
+	parts [(name clone)]
+	for index, param:ref in one.params
+		match (way_of defs param.type)
+			some way -> parts add "p{index}({raw_of way})"
+			none -> parts add "p{index}(ptr<u8>) n{index}(u32)"
+	if !(is_void one)
+		match (way_back defs one)
+			some way -> parts add "-> {raw_of way}"
+			none -> parts add "-> u64"
+	ret parts join " "
+
+// The bodies of the functions that a game gives, `_H0` and on, and of those that it calls, `_X0` and on. `isInside`: the
+// module runs in the game; otherwise a test has put other functions in their places. `used` are numbers in
+// `Defs.gameFns`, `log` is a number in `used`.
+fn:pub pack_calls defs(d.Defs) used(list<int>) exported(list<int>) log(option<int>) isInside(bool) -> Calls
+	w Caller (Lines [] 0) [] []
+	for at, id in used
+		game table.at defs.gameFns id
+		one d.fn_at defs game.fn_id
+		if isInside
+			host_call w:mut defs at game.game one
+		else
+			stand_in w:mut defs at id game.game one
+		place w:mut one.span
+	for at, id in exported
+		one d.fn_at defs id
+		export_call w:mut defs at one
+		place w:mut one.span
+	match log
+		some at
+			if isInside
+				open w.out:mut "fn _log_out data(ptr<u8>) size(int)"
+				line w.out:mut "_H{at} (_game_line data size)"
+				close w.out:mut
+		none -> pass
+	ret Calls (text_of w.out) (w.names clone) (w.places clone)
+
+// The head of `_H0` as the rest of the program sees the function.
+fn host_head w(Caller):mut at(int) one(d.Fn) -> str
+	safe ""
+	if one.isSafe
+		safe = ":safe"
+	parts ["fn{safe} _H{at}"]
+	for index, param:ref in one.params
+		type alias w:mut "_P{at}_{index}" param.type param.span
+		mark ""
+		if param.passing == d.Passing.Ref
+			mark = ":ref"
+		parts add "{param.name}({type}){mark}"
+	gives alias w:mut "_R{at}" one.okType one.span
+	if !(t.is_unit one.okType)
+		parts add "-> {gives}"
+	ret parts join " "
+
+fn host_call w(Caller):mut defs(d.Defs) at(int) game(str) one(d.Fn)
+	open w.out:mut "extern \"c\" {derive.quote game}"
+	line w.out:mut "fn {raw_head defs one.name one}"
+	close w.out:mut
+	open w.out:mut (host_head w:mut at one)
+	parts [(one.name clone)]
+	for index, param:ref in one.params
+		match (way_of defs param.type)
+			some way -> parts add (given way param.name)
+			none
+				line w.out:mut "_b{index} _pack_whole<_P{at}_{index}> {param.name}"
+				parts add "_b{index}.items.data (_cast<u32, int> _b{index}.items.len)"
+	call parts join " "
+	text shown_name game one.name
+	if is_void one
+		line w.out:mut call
+	elif one.isSafe
+		line w.out:mut "ret _game_in_safe<_R{at}>:pass ({call}) {text}"
+	else
+		match (way_of defs one.okType)
+			some way -> line w.out:mut "ret {taken way "({call})"}"
+			none -> line w.out:mut "ret _game_back<_R{at}> ({call}) {text}"
+	close w.out:mut
+
+// Messages name it so.
+fn shown_name game(str) name(str) -> str
+	if game == d.GAME_BEFORE
+		ret derive.quote "{game}.{name}"
+	ret derive.quote name
+
+fn stand_in w(Caller):mut defs(d.Defs) at(int) id(int) game(str) one(d.Fn)
+	head host_head w:mut at one
+	types(list<str>) []
+	for index, param:ref in one.params
+		types add (alias w:mut "_Q{at}_{index}" param.passed param.span)
+	types add (alias w:mut "_S{at}" one.gives one.span)
+	open w.out:mut head
+	line w.out:mut "_standing _ref (_fake_of<func<{types join ", "}>> {id} {shown_name game one.name})"
+	parts ["_standing"]
+	for param:ref in one.params
+		parts add (param.name clone)
+	call "({parts join " "})"
+	if is_void one
+		line w.out:mut call
+	elif one.isSafe
+		line w.out:mut "ret {call}:pass"
+	else
+		line w.out:mut "ret {call}"
+	close w.out:mut
+
+fn export_call w(Caller):mut defs(d.Defs) at(int) one(d.Fn)
+	own (d.module_at defs one.module).scope get one.name or 0
+	w.names add (derive.Named "_F{at}" (d.Def ((d.def_at defs own).kind clone) one.span false))
+	open w.out:mut "fn {raw_head defs "_X{at}" one}"
+	safe ""
+	if one.isSafe
+		safe = ":safe"
+	parts ["_F{at}{safe}"]
+	for index, param:ref in one.params
+		type alias w:mut "_A{at}_{index}" param.type param.span
+		match (way_of defs param.type)
+			some way -> line w.out:mut "v{index} {taken way "p{index}"}"
+			none
+				text derive.quote "{one.name}: a wrong `{param.name}`"
+				line w.out:mut "v{index} _game_in<{type}> p{index} n{index} {text}"
+		mark ""
+		if param.isMarked
+			mark = ":own"
+		parts add "v{index}{mark}"
+	call parts join " "
+	if is_void one
+		line w.out:mut call
+	elif one.isSafe
+		line w.out:mut "ret _game_out_safe ({call})"
+	else
+		match (way_of defs one.okType)
+			some way -> line w.out:mut "ret {given way "({call})"}"
+			none -> line w.out:mut "ret _game_out ({call})"
+	close w.out:mut

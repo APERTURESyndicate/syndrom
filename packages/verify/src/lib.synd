@@ -1,0 +1,518 @@
+// Model checking. A model is a state at the start, the steps that can be taken from a state, and rules. Every state that
+// can be reached is looked at, the nearest first, so the path to a broken rule is the shortest one there is.
+//
+// The states are any type that can be compared, hashed, copied and printed: a struct of numbers, texts and lists is all
+// of that without a line of code.
+
+// The steps that can be taken from one state. A function of the model fills it.
+struct:pub Moves<S>
+	names(list<str>):private
+	states(list<S>):private
+
+impl<S:Clone> Moves<S>
+	// A step: its name and the state after it.
+	fn:pub add self:mut name(str):ref state(S):own
+		self.names add (name clone)
+		self.states add state
+
+struct Rule<S>
+	name(str)
+	holds(func<ref S, bool>)
+
+struct:pub Model<S>
+	starts(list<S>):private
+	moves(func<ref S, mut Moves<S>, unit>):private
+	always_rules(list<Rule<S>>):private []
+	eventually_rules(list<Rule<S>>):private []
+	// How many different states are looked at before the search gives up.
+	limit(int) 1_000_000
+	// A state without a step is a mistake, unless this says that a model may come to an end.
+	deadlock_ok(bool) false
+
+// One step of a path. The first one of a path is the start and has an empty name.
+struct:pub Step<S>
+	name(str)
+	state(S)
+
+enum:pub Verdict
+	Passed
+	// An `always` rule does not hold in the last state of the path.
+	Broken
+	// The last state of the path has no step.
+	Deadlock
+	// There is a way on which an `eventually` rule never holds.
+	Never
+	// Nothing wrong was found, but the limit stopped the search before the end.
+	Incomplete
+
+struct:pub Report<S>
+	verdict(Verdict)
+	// The name of the rule that does not hold.
+	rule(str)
+	path(list<Step<S>>)
+	// For `Never`: the steps of the path from this one on repeat forever. -1 when the path just ends.
+	loop_from(int)
+	// Different states that were found.
+	states(int)
+	// The longest of the shortest paths that was looked at, in steps.
+	depth(int)
+
+// A model that begins in `start`; `moves` adds to its second parameter every step that can be taken from the first.
+fn:pub model<S:Clone> start(S):own moves(func<ref S, mut Moves<S>, unit>):own -> Model<S>
+	starts(list<S>) []
+	starts add start:own
+	ret Model<S> starts:own moves:own
+
+impl<S:Eq+Hash+Clone+Display> Model<S>
+	// One more state that the model may begin in.
+	fn:pub also_start self:mut state(S):own
+		self.starts add state
+
+	// `holds` is true in every state that can be reached.
+	fn:pub always self:mut name(str):ref holds(func<ref S, bool>):own
+		self.always_rules add (Rule<S> (name clone) holds)
+
+	// On every way from a start `holds` is true sooner or later. A way that ends or goes in a circle without it is a
+	// mistake, so this is for models with a finite number of states.
+	fn:pub eventually self:mut name(str):ref holds(func<ref S, bool>):own
+		self.eventually_rules add (Rule<S> (name clone) holds)
+
+// What the search remembers. A state is kept once as a key; on the way back a path is walked again from its start.
+struct Graph<S>
+	ids(map<S, int>)
+	// The state this one was first reached from, -1 for a start.
+	parents(list<int>) []
+	depths(list<int>) []
+	// Only for `eventually`: a bit for each rule that holds here, and the steps that leave the state, those of state `i`
+	// being `edges` from `firsts.(i)` up to `firsts.(i + 1)`.
+	marks(list<int>) []
+	firsts(list<int>) []
+	edges(list<int>) []
+	// Only for `eventually`: the states that have no step.
+	ends(set<int>)
+
+// Where a search found something wrong.
+struct Found
+	verdict(Verdict)
+	rule(str)
+	at(int)
+	// The states of the circle after `at`, the last one leading back to `at`.
+	circle(option<list<int>>) none
+
+impl<S:Eq+Hash+Clone+Display> Model<S>
+	// Looks at every state that can be reached and says what it found. `check` does the same and fails a test.
+	fn:pub run self:ref -> Report<S>
+		graph Graph<S> (map<S, int>) ends: (set<int>)
+		frontier(list<S>) []
+		for start:ref in self.starts
+			if !(graph.ids has start)
+				graph.ids.(start) = graph.parents.len
+				graph.parents add -1
+				graph.depths add 0
+				frontier add start.clone
+		isTracked !self.eventually_rules.is_empty
+		isCut false
+		head 0
+		moves Moves<S> [] []
+		// `frontier` holds one layer of the search and `later` the next one.
+		later(list<S>) []
+		while !frontier.is_empty
+			for state:ref in frontier
+				at head
+				head += 1
+				for rule:ref in self.always_rules
+					if !(rule.holds state)
+						found Found Verdict.Broken (rule.name clone) at
+						ret self.report graph found
+				if isTracked
+					marks 0
+					bit 1
+					for rule:ref in self.eventually_rules
+						if rule.holds state
+							marks += bit
+						bit *= 2
+					graph.marks add marks
+					graph.firsts add graph.edges.len
+				moves.names clear
+				moves.states clear
+				self.moves state moves:mut
+				if moves.states.is_empty
+					if isTracked
+						graph.ends add at
+					if !self.deadlock_ok
+						ret self.report graph (Found Verdict.Deadlock "" at)
+				depth (graph.depths.(at) + 1)
+				for next_state:ref in moves.states
+					id graph.parents.len
+					match graph.ids get next_state
+						some known -> id = known
+						none
+							if id >= self.limit
+								isCut = true
+								next
+							graph.ids.(next_state) = id
+							graph.parents add at
+							graph.depths add depth
+							later add next_state.clone
+					if isTracked
+						graph.edges add id
+			frontier = later
+			later = []
+		if isTracked
+			// A state that the limit left out was never expanded: close the list of the last one.
+			graph.firsts add graph.edges.len
+			for i, rule in self.eventually_rules
+				match self.find_never graph i rule.name
+					some found -> ret self.report graph found
+					none -> pass
+		verdict Verdict.Incomplete if isCut else Verdict.Passed
+		deepest graph.depths get (graph.depths.len - 1) or 0
+		ret Report<S> verdict "" [] -1 graph.parents.len deepest
+
+	// The nearest state from which the rule number `number` can stay false forever: a deadlock, or a circle, reached
+	// from a start through states where it does not hold.
+	fn find_never self:ref graph(Graph<S>):ref number(int) name(str):ref -> option<Found>
+		count graph.marks.len
+		bit 1
+		for _ in 0..<number
+			bit *= 2
+		isFree [false]
+		isFree clear
+		for i in 0..<count
+			isFree add (graph.marks.(i) / bit % 2 == 0)
+		// The states reached from the starts without passing through a state where the rule holds, nearest first.
+		order(list<int>) []
+		from(list<int>) []
+		for _ in 0..<count
+			from add -2
+		for i in 0..<count
+			if graph.parents.(i) == -1 and isFree.(i)
+				from.(i) = -1
+				order add i
+		head 0
+		while head < order.len
+			at order.(head)
+			head += 1
+			for edge in graph.firsts.(at)..<graph.firsts.(at + 1)
+				to graph.edges.(edge)
+				if to < count and isFree.(to) and from.(to) == -2
+					from.(to) = at
+					order add to
+		// What is left after states that lead nowhere further are taken away again and again can go on forever.
+		ways [0]
+		ways clear
+		for _ in 0..<count
+			ways add 0
+		into(list<list<int>>) []
+		for _ in 0..<count
+			into add []
+		for at in order
+			for edge in graph.firsts.(at)..<graph.firsts.(at + 1)
+				to graph.edges.(edge)
+				if to < count and from.(to) != -2
+					ways.(at) += 1
+					into.(to) add at
+		// A state with a step that the limit left out, or to one that was not expanded, is not proven to stop.
+		done(list<int>) []
+		for at in order
+			if ways.(at) == 0
+				done add at
+		gone 0
+		while gone < done.len
+			at done.(gone)
+			gone += 1
+			for before in into.(at)
+				ways.(before) -= 1
+				if ways.(before) == 0
+					done add before
+		for at in order
+			if graph.ends has at
+				ret some (Found Verdict.Never (name clone) at)
+			if ways.(at) > 0
+				circle circle_from graph at isFree
+				if circle.is_some
+					ret some (Found Verdict.Never (name clone) at circle)
+		ret none
+
+	fn report self:ref graph(Graph<S>):ref found(Found):own -> Report<S>
+		chain(list<int>) []
+		at found.at
+		while at >= 0
+			chain add at
+			at = graph.parents.(at)
+		chain reverse
+		loop_from -1
+		if :circle found.circle
+			loop_from = chain.len - 1
+			for one in circle
+				chain add one
+			chain add found.at
+		path self.replay graph chain
+		deepest graph.depths get (graph.depths.len - 1) or 0
+		ret Report<S> found.verdict (found.rule clone) path loop_from graph.parents.len deepest
+
+	// The states and the names of the steps along a chain of numbers, by taking the steps again.
+	fn replay self:ref graph(Graph<S>):ref chain(list<int>):ref -> list<Step<S>>
+		path(list<Step<S>>) []
+		for start:ref in self.starts
+			if (graph.ids get start or -1) == chain.(0)
+				path add (Step<S> "" start.clone)
+				break
+		moves Moves<S> [] []
+		for i in 1..<chain.len
+			moves.names clear
+			moves.states clear
+			self.moves path.(path.len - 1).state moves:mut
+			for j, state in moves.states
+				if (graph.ids get state or -1) == chain.(i)
+					path add (Step<S> moves.names.(j).clone state.clone)
+					break
+		ret path
+
+// The shortest circle from `start` back to it through states where `isFree` is set, without `start` itself at either
+// end; `none` when there is no circle.
+fn circle_from<S> graph(Graph<S>):ref start(int) isFree(list<bool>):ref -> option<list<int>>
+	from(map<int, int>) []
+	queue [start]
+	head 0
+	while head < queue.len
+		at queue.(head)
+		head += 1
+		for edge in graph.firsts.(at)..<graph.firsts.(at + 1)
+			to graph.edges.(edge)
+			if to == start
+				circle(list<int>) []
+				back at
+				while back != start
+					circle add back
+					back = from get back or start
+				circle reverse
+				ret some circle
+			if to < isFree.len and isFree.(to) and !(from has to)
+				from.(to) = at
+				queue add to
+	ret none
+
+impl<S:Display> Report<S>
+	fn:pub is_ok self:ref -> bool
+		match self.verdict
+			Verdict.Passed -> ret true
+			_ -> ret false
+
+	// "passed", "broken", "deadlock", "never" or "incomplete".
+	fn:pub verdict_is self:ref name(str):ref -> bool
+		match self.verdict
+			Verdict.Passed -> ret name == "passed"
+			Verdict.Broken -> ret name == "broken"
+			Verdict.Deadlock -> ret name == "deadlock"
+			Verdict.Never -> ret name == "never"
+			Verdict.Incomplete -> ret name == "incomplete"
+
+	// The finding in words and the path, step by step, with what each step has changed.
+	fn:pub text self:ref -> str
+		out ""
+		match self.verdict
+			Verdict.Passed -> ret "every state keeps the rules ({self.states:,} states, depth {self.depth})"
+			Verdict.Incomplete -> ret "not everything was looked at: the search stopped at {self.states:,} states (depth {self.depth}); raise `limit` or make the model smaller"
+			Verdict.Broken -> out = "`{self.rule}` is broken after {self.path.len - 1} steps"
+			Verdict.Deadlock -> out = "deadlock after {self.path.len - 1} steps: no step can be taken (set `deadlock_ok` if the model may end)"
+			Verdict.Never -> out = "`{self.rule}` may never happen"
+		before ""
+		for i, step in self.path
+			if i == self.loop_from + 1 and self.loop_from >= 0
+				out add "\n  -- from here on it repeats forever --"
+			now "{step.state}"
+			if i == 0
+				out add "\n  start: {now}"
+			else
+				out add "\n  {i}. {step.name}: {_changes before now}"
+			before = now
+		if self.verdict == Verdict.Never and self.loop_from < 0
+			out add "\n  -- no step can be taken here --"
+		ret out
+
+impl<S:Eq+Hash+Clone+Display> Model<S>
+	// For a `test`: stops it with the path when a rule does not hold, and also when the limit was reached first, since
+	// then nothing is proven.
+	fn:pub check self:ref
+		report self.run
+		assert report.is_ok, report.text
+
+// The fields of a printed struct: `State(a: 1, b: [2, 3])` gives `a: 1` and `b: [2, 3]`. Anything printed another way
+// is one piece.
+fn _pieces shown(str):ref -> list<str>
+	open shown.index_of "("
+	if open.is_none or !(shown.ends ")")
+		ret [shown.clone]
+	out(list<str>) []
+	depth 0
+	isQuoted false
+	isEscaped false
+	from (open or 0) + 1
+	piece ""
+	for i, letter in shown.chars
+		if i < from
+			next
+		if isEscaped
+			isEscaped = false
+		elif isQuoted
+			isEscaped = letter == "\\"
+			isQuoted = letter != "\""
+		elif letter == "\""
+			isQuoted = true
+		elif letter in "([{{"
+			depth += 1
+		elif letter in ")]}}"
+			depth -= 1
+		if !isQuoted and (depth < 0 or (depth == 0 and letter == ","))
+			out add piece.trim.clone
+			piece = ""
+			next
+		piece add letter
+	ret out
+
+// `b: 2 -> 3, d: false -> true`
+fn _changes before(str):ref after(str):ref -> str
+	old _pieces before
+	new _pieces after
+	if old.len != new.len or old.len < 1
+		ret after clone
+	out ""
+	for i, piece in new
+		was old.(i)
+		if piece == was
+			next
+		colon piece.index_of ": "
+		if colon.is_none
+			ret after clone
+		start (colon or 0) + 2
+		if !out.is_empty
+			out add ", "
+		name piece.slice 0 start or ""
+		old_value was.slice start (was.len - start) or ""
+		new_value piece.slice start (piece.len - start) or ""
+		out add "{name}{old_value} -> {new_value}"
+	if out.is_empty
+		ret "nothing changes"
+	ret out
+
+// Two doors of an airlock. Each is opened by its own button, which first looks whether the other one is shut.
+struct _Gate
+	inner_seen(bool)
+	outer_seen(bool)
+	inner_open(bool)
+	outer_open(bool)
+
+fn _gate_moves gate(_Gate):ref out(Moves<_Gate>):mut
+	if !gate.inner_seen and !gate.outer_open
+		out add "check inner" (gate with inner_seen: true)
+	if !gate.outer_seen and !gate.inner_open
+		out add "check outer" (gate with outer_seen: true)
+	if gate.inner_seen and !gate.inner_open
+		out add "open inner" (gate with inner_open: true)
+	if gate.outer_seen and !gate.outer_open
+		out add "open outer" (gate with outer_open: true)
+	if gate.inner_open
+		out add "close inner" (gate with inner_open: false inner_seen: false)
+	if gate.outer_open
+		out add "close outer" (gate with outer_open: false outer_seen: false)
+
+struct _Count
+	n(int)
+
+fn _count_moves count(_Count):ref out(Moves<_Count>):mut
+	if count.n < 100
+		out add "up" (_Count (count.n + 1))
+
+// 0 is red, 1 green, 2 yellow.
+fn _light_moves light(_Count):ref out(Moves<_Count>):mut
+	out add "next" (_Count ((light.n + 1) % 3))
+
+fn _stuck_moves light(_Count):ref out(Moves<_Count>):mut
+	out add "wait" (_Count light.n)
+	if light.n == 0
+		out add "go" (_Count 1)
+
+fn _names report(Report<_Gate>):ref -> str
+	names(list<str>) []
+	for step in report.path
+		names add step.name.clone
+	ret names join ", "
+
+test "the shortest way to two open doors"
+	gate model (_Gate false false false false) _gate_moves
+	gate:mut.always "one door at a time" (fn g(_Gate):ref => !(g.inner_open and g.outer_open))
+	report gate.run
+	assert report.verdict_is "broken"
+	assert report.rule == "one door at a time"
+	assert (_names report) == ", check inner, check outer, open inner, open outer"
+	assert "1. check inner: inner_seen: false -> true" in report.text
+	assert report.path.len == 5
+
+test "a model without a mistake"
+	count model (_Count 0) _count_moves
+	count.deadlock_ok = true
+	count:mut.always "not too far" (fn c(_Count):ref => c.n <= 100)
+	count:mut.eventually "the end" (fn c(_Count):ref => c.n == 100)
+	report count.run
+	assert report.is_ok, report.text
+	assert report.states == 101 and report.depth == 100
+	count.check
+
+test "a deadlock is a mistake unless a model may end"
+	count model (_Count 98) _count_moves
+	report count.run
+	assert report.verdict_is "deadlock"
+	assert report.path.len == 3
+	assert "deadlock after 2 steps" in report.text
+
+test "the limit is told honestly"
+	count model (_Count 0) _count_moves
+	count.limit = 10
+	report count.run
+	assert report.verdict_is "incomplete"
+	assert report.states == 10
+	assert !report.is_ok
+	assert "not everything was looked at" in report.text
+
+test "a mistake inside the limit is still found"
+	count model (_Count 0) _count_moves
+	count.limit = 10
+	count:mut.always "small" (fn c(_Count):ref => c.n < 5)
+	report count.run
+	assert report.verdict_is "broken"
+
+test "a light that goes round comes to green"
+	light model (_Count 0) _light_moves
+	light:mut.eventually "green" (fn l(_Count):ref => l.n == 1)
+	light.check
+
+test "a circle that never gets there"
+	light model (_Count 0) _stuck_moves
+	light:mut.eventually "gone" (fn l(_Count):ref => l.n == 1)
+	report light.run
+	assert report.verdict_is "never"
+	assert report.loop_from == 0
+	assert "from here on it repeats forever" in report.text
+	assert report.path.len == 2, report.text
+
+test "a way that ends before the rule holds"
+	count model (_Count 95) _count_moves
+	count.deadlock_ok = true
+	count:mut.eventually "two hundred" (fn c(_Count):ref => c.n == 200)
+	report count.run
+	assert report.verdict_is "never"
+	assert report.loop_from == -1 and report.path.len == 6
+
+test "several starts"
+	count model (_Count 0) _count_moves
+	count:mut.also_start (_Count 99)
+	count.deadlock_ok = true
+	count:mut.always "not a hundred" (fn c(_Count):ref => c.n != 100)
+	report count.run
+	assert report.path.len == 2, report.text
+
+test "texts with commas stay whole"
+	old_shown "S(a: \"x, y\", b: [1, 2], c: T(d: 1))"
+	assert (_pieces old_shown).len == 3
+	assert (_changes old_shown "S(a: \"x, y\", b: [1, 3], c: T(d: 1))") == "b: [1, 2] -> [1, 3]"

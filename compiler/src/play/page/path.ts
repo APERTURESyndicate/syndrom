@@ -13,6 +13,7 @@ function tidy(path: string): string {
   return `${isFull ? "/" : ""}${parts.join("/")}` || (isFull ? "/" : ".");
 }
 
+export const sep = "/";
 export const isAbsolute = (path: string): boolean => path.startsWith("/");
 export const join = (...parts: string[]): string => tidy(parts.filter((part) => part !== "").join("/"));
 export const resolve = (...parts: string[]): string => tidy(`/${parts.reduce((all, part) => (isAbsolute(part) ? part : `${all}/${part}`), "")}`);

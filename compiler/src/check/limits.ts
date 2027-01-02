@@ -1,6 +1,8 @@
+import type { Span } from "../diag.ts";
 import { fail } from "../parse/cursor.ts";
+import { exactOf, type Exact } from "../sema/exact.ts";
 import type { Hir } from "../sema/hir.ts";
-import { intRange, showLimit, type Limit } from "../sema/types.ts";
+import { derefType, intRange, intType, isAdt, isBelow, isDecimal, isExact, isWithin, showBorder, showLimit, unitsOf, type Limit, type Type } from "../sema/types.ts";
 
 export type Interval = { min: bigint; max: bigint };
 
@@ -55,6 +57,52 @@ function ofLimit(limit: Limit | undefined, type: Hir["type"]): Interval | undefi
   };
 }
 
+// What is known about the length of a string or of a list.
+function lengthOf(hir: Hir): Interval | undefined {
+  switch (hir.kind) {
+    case "str":
+      return exactly([...hir.text].length);
+    case "copy":
+    case "move":
+    case "ref":
+      return lengthOf(hir.place);
+    case "deref":
+      return lengthOf(hir.base);
+    case "temp":
+      return lengthOf(hir.value);
+    case "local":
+      return hir.local.known ? lengthOf(hir.local.known) : ofCount(hir.local.limit);
+    case "field":
+      return ofCount(limitOf(hir));
+    case "limit":
+      return ofCount(hir.limit);
+    case "call":
+      return isNamed(hir, "_list_new") && hir.args[0]?.kind === "int" && hir.args[0].value === 0n ? exactly(0) : ofCount(hir.fn.retLimit);
+    case "block": {
+      // `[a, b]`: a new list and one call for each item.
+      const [first, ...rest] = hir.body;
+      const isSpelled = first?.kind === "let" && first.init && isNamed(first.init, "_list_new") && rest.every((one) => isNamed(one, "_list_put"));
+      return isSpelled ? exactly(rest.length) : undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
+const exactly = (count: number): Interval => ({ min: BigInt(count), max: BigInt(count) });
+
+const isNamed = (hir: Hir, name: string): boolean => hir.kind === "call" && hir.fn.module.isStd && hir.fn.name === name;
+
+const ofCount = (limit: Limit | undefined): Interval | undefined =>
+  limit?.isLength && { min: unitsOf(limit.min ?? 0), max: limit.max === undefined ? widest : unitsOf(limit.max) };
+
+// The number before this one: the last of a range whose end is not a part of it.
+export function beforeOf(hir: Hir): Hir {
+  const { type, span } = hir;
+  if (hir.kind === "int") return { ...hir, value: hir.value - 1n };
+  return { kind: "math", op: "-", left: hir, right: { kind: "int", value: 1n, type, span }, type, span };
+}
+
 const least = (values: bigint[]): bigint => values.reduce((a, b) => (b < a ? b : a));
 const most = (values: bigint[]): bigint => values.reduce((a, b) => (b > a ? b : a));
 
@@ -86,11 +134,43 @@ export function floatValueOf(hir: Hir): number | undefined {
   return undefined;
 }
 
+// A number of `Fx` or `decimal` as the literal of it: a structure of the library.
+export function exactAt({ kind, units, places }: Exact, type: Type, span: Span): Hir {
+  const fields = (kind === "fx" ? [units] : [units, BigInt(places)]).map((value): Hir => ({ kind: "int", value, type: intType, span }));
+  return { kind: "make", variant: 0, fields, type, span };
+}
+
+export function exactValueOf(hir: Hir): Exact | undefined {
+  if (hir.kind === "copy" && hir.place.kind === "local" && hir.place.local.known) return exactValueOf(hir.place.local.known);
+  if (hir.kind === "call" && isNamed(hir, "_fx_of") && hir.args[0]) {
+    const { min, max } = intervalOf(hir.args[0]) ?? { min: 0n, max: 1n };
+    return min === max ? exactOf("fx", String(min)) : undefined;
+  }
+  if (hir.kind !== "make" || !isExact(hir.type)) return undefined;
+  const [units, places = units] = hir.fields;
+  if (units?.kind !== "int" || places?.kind !== "int") return undefined;
+  return isDecimal(hir.type) ? { kind: "decimal", units: units.value, places: Number(places.value) } : { kind: "fx", units: units.value, places: 0 };
+}
+
+// The limit that a value is known to keep, because of the place or the function that it comes from.
+function keptBy(hir: Hir): Limit | undefined {
+  if (hir.kind === "copy" || hir.kind === "move" || hir.kind === "ref") return keptBy(hir.place);
+  if (hir.kind === "temp") return keptBy(hir.value);
+  if (hir.kind === "limit") return hir.limit;
+  return hir.kind === "call" ? hir.fn.retLimit : limitOf(hir);
+}
+
 export function textOf(hir: Hir): string | undefined {
   if (hir.kind === "str") return hir.text;
   if (hir.kind === "temp") return textOf(hir.value);
   if (hir.kind === "ref" || hir.kind === "copy" || hir.kind === "move") return textOf(hir.place);
   return undefined;
+}
+
+// The same with constants of functions and scripts.
+export function knownTextOf(hir: Hir): string | undefined {
+  if (hir.kind === "ref" || hir.kind === "copy" || hir.kind === "move") return knownTextOf(hir.place);
+  return hir.kind === "local" ? hir.local.known && textOf(hir.local.known) : textOf(hir);
 }
 
 // Puts a value into a place with a limit: proved — nothing to do, disproved — an error, otherwise a check.
@@ -99,7 +179,7 @@ export function limited(hir: Hir, limit: Limit | undefined, what: string): Hir {
   const { type, span } = hir;
   const check: Hir = { kind: "limit", arg: hir, limit, type, span };
   const refuse = (value: unknown): never =>
-    fail("E2201", span, `${what}: value \`${String(value)}\` is outside the bound \`${showLimit(limit)}\``);
+    fail("E2201", span, `${what}: ${limit.isLength ? "length" : "value"} \`${String(value)}\` is outside the bound \`${showLimit(limit)}\``);
   if (limit.values) {
     const text = textOf(hir);
     if (text === undefined) return check;
@@ -112,13 +192,21 @@ export function limited(hir: Hir, limit: Limit | undefined, what: string): Hir {
     if (!isLow && !isHigh) return hir;
     return limit.mode === "strict" ? refuse(float) : check;
   }
-  const known = intervalOf(hir);
+  const exact = exactValueOf(hir);
+  if (exact) {
+    const isLow = limit.min !== undefined && isBelow(exact, limit.min);
+    const isHigh = limit.max !== undefined && isBelow(limit.max, exact);
+    if (!isLow && !isHigh) return hir;
+    return limit.mode === "strict" ? refuse(showBorder(exact)) : check;
+  }
+  if (isExact(derefType(type))) return isWithin(keptBy(hir), limit) ? hir : check;
+  const known = limit.isLength ? lengthOf(hir) : intervalOf(hir);
   if (!known) return check;
   const { min, max } = limit;
-  const isLow = min !== undefined && known.min < min;
-  const isHigh = max !== undefined && known.max > max;
+  const isLow = min !== undefined && isBelow(known.min, min);
+  const isHigh = max !== undefined && isBelow(max, known.max);
   if (!isLow && !isHigh) return hir;
-  const isOutside = (min !== undefined && known.max < min) || (max !== undefined && known.min > max);
+  const isOutside = (min !== undefined && isBelow(known.max, min)) || (max !== undefined && isBelow(max, known.min));
   if (isOutside && limit.mode === "strict") refuse(known.min === known.max ? known.min : `${known.min}..${known.max}`);
   return check;
 }

@@ -5,9 +5,12 @@ import { childrenOf, takesParts, type Body, type Capture, type Hir, type HirOf, 
 import {
   boolType,
   derefType,
+  intType,
+  isAdt,
+  isExact,
+  outOf,
   partType,
   refOf,
-  showLimit,
   tupleOf,
   unitType,
   type Limit,
@@ -15,7 +18,8 @@ import {
   type TypeParam,
 } from "../sema/types.ts";
 import { movesNothing } from "./clean.ts";
-import { localPlace, pruneBlocks, tagType, type Block, type Operand, type Place, type Proj, type Rvalue, type SirFn, type SirStmt, type Term } from "./sir.ts";
+import { keepExact, plainOf } from "./exact.ts";
+import { localPlace, pruneBlocks, tagType, type Block, type Hold, type Operand, type Place, type Proj, type Rvalue, type SirFn, type SirStmt, type Term } from "./sir.ts";
 
 export type Source = {
   name: string;
@@ -97,6 +101,8 @@ class Lowerer {
   private canTrap: boolean;
   // A statement of this block may trap, and what is to be released then has not changed since.
   private isRisky = false;
+  // A `defer` runs on the ordinary way out: a cancellation that is still pending does not cut it short.
+  private isDeferred = false;
 
   constructor(
     private readonly program: Program,
@@ -225,12 +231,20 @@ class Lowerer {
           // The cleanup sees what was there when it was registered.
           this.splitHere(span);
           this.scopes = [...scopes.slice(0, at), { ...scope, entries: entries.slice(0, last) }];
+          const { isDeferred } = this;
+          this.isDeferred = this.program.hasTasks && this.cancel === "leave";
           this.scoped(true, span, () => this.effect(entry.body));
+          this.isDeferred = isDeferred;
           this.splitHere(span);
         }
       }
     }
     this.scopes = scopes;
+  }
+
+  private get hold(): { hold?: Hold } {
+    if (this.cancel === "finish") return { hold: "whole" };
+    return this.isDeferred ? { hold: "deferred" } : {};
   }
 
   // After a call: when the task has been cancelled during it, the function releases all it has and leaves too.
@@ -287,12 +301,12 @@ class Lowerer {
       return this.sideBlock([...stmts, { kind: "dead", local: entry.id, span }], to, span);
     }
     // The call that is being cut short has not given back yet what it was lent.
-    const { current, scopes, cancel, canTrap, isRisky, lent } = this;
+    const { current, scopes, cancel, canTrap, isRisky, isDeferred, lent } = this;
     const start = this.newBlock();
-    Object.assign(this, { current: start, scopes: below, cancel: "never", canTrap: false, isRisky: false, lent: [] });
+    Object.assign(this, { current: start, scopes: below, cancel: "never", canTrap: false, isRisky: false, isDeferred: false, lent: [] });
     this.scoped(true, span, () => this.effect(entry.body));
     this.goto(to, span);
-    Object.assign(this, { current, scopes, cancel, canTrap, isRisky, lent });
+    Object.assign(this, { current, scopes, cancel, canTrap, isRisky, isDeferred, lent });
     return start;
   }
 
@@ -311,6 +325,7 @@ class Lowerer {
     const id = this.newLocal(local.type, local.span, local.isHidden ? undefined : local.name);
     const made = this.sir.locals[id];
     if (made && local.limit) made.limit = local.limit;
+    if (made && local.isWalk) made.isWalk = true;
     const place = localPlace(id, local.type);
     this.places.set(local, place);
     this.scopes.findLast((scope) => !scope.isStatement)?.entries.push({ kind: "local", id });
@@ -354,7 +369,7 @@ class Lowerer {
         return;
       case "invoke": {
         const [callee, ...args] = this.operands([hir.callee, ...hir.args]);
-        if (callee) this.push({ kind: "invoke", dest, callee, args, span, ...(this.cancel === "finish" && { isWhole: true }) });
+        if (callee) this.push({ kind: "invoke", dest, callee, args, span, ...this.hold });
         this.mayUnwind(dest, span);
         this.takeBack();
         if (hir.type.kind === "never") this.end({ kind: "unreachable", span });
@@ -364,7 +379,7 @@ class Lowerer {
         this.assign(dest, { kind: "fnValue", fn: hir.fn, typeArgs: hir.typeArgs }, span);
         return;
       case "make":
-        this.assign(dest, { kind: "make", variant: hir.variant, fields: this.operands(hir.fields) }, span);
+        this.assign(dest, { kind: "make", variant: hir.variant, fields: this.fieldsOf(hir.fields, hir.order, span) }, span);
         return;
       case "negate":
       case "not":
@@ -476,7 +491,7 @@ class Lowerer {
     const args = this.operands(hir.args);
     if (fn.makes) this.assign(dest, { kind: "make", variant: fn.makes.variant, fields: args }, span);
     else {
-      this.push({ kind: "call", dest, fn, typeArgs, args, span, ...(this.cancel === "finish" && { isWhole: true }) });
+      this.push({ kind: "call", dest, fn, typeArgs, args, span, ...this.hold });
       if ((fn.intrinsic === "_raise" || fn.intrinsic === "_quit") && this.cancel === "leave") this.goto(this.unwinding(undefined, span), span);
       else if (this.canTrap && (fn.intrinsic === "_trap" || fn.intrinsic === "_trap_at")) {
         const nowhere = this.newBlock();
@@ -517,27 +532,42 @@ class Lowerer {
 
   // The operands of one statement, from left to right. References are made last, right before the statement,
   // so that `xs add (xs len)` may still read what it is about to change.
-  private operands(list: Hir[]): Operand[] {
+  private operands(list: Hir[], order?: number[]): Operand[] {
     const isChanging = list.some((hir) => hir.kind === "ref" && hir.isMut);
-    const late = list.map((hir, at): (() => Operand) => {
+    const inOrder = order ? order.flatMap((at) => list[at] ?? []) : list;
+    const late = inOrder.map((hir, at): (() => Operand) => {
       const { type, span } = hir;
       const isLiteral = hir.kind === "ref" && hir.place.kind === "temp" && hir.place.value.kind === "str";
       if (hir.kind === "ref" && !isLiteral) {
         const made = this.refPlace(hir.place);
-        const place = list.slice(at + 1).some(hasEffects) ? this.settled(made, span) : made;
+        const place = inOrder.slice(at + 1).some(hasEffects) ? this.settled(made, span) : made;
         return () => {
           const temp = this.newTemp(type, span);
           this.assign(temp, { kind: "ref", place, isMut: hir.isMut }, span);
-          return { kind: "move", place: hir.limit ? this.lend(temp, place, hir.limit, span) : temp, type };
+          return { kind: "move", place: hir.limit ? this.lend(temp, place, hir.limit, hir.isGrowing === true, span) : temp, type };
         };
       }
       const arg = this.operand(hir);
-      if (arg.kind !== "copy" || !(isChanging || list.slice(at + 1).some(hasEffects))) return () => arg;
+      if (arg.kind !== "copy" || !(isChanging || inOrder.slice(at + 1).some(hasEffects))) return () => arg;
       const temp = this.newTemp(type, span);
       this.assign(temp, { kind: "use", arg }, span);
       return () => ({ kind: "move", place: temp, type });
     });
-    return late.map((make) => make());
+    const ready = late.map((make) => make());
+    return order ? list.flatMap((_, at) => ready[order.indexOf(at)] ?? []) : ready;
+  }
+
+  // The values of a constructor. `Game record: record skill: record.skill`: what is given away leaves last, so the other
+  // values may still look at it, wherever they stand.
+  private fieldsOf(list: Hir[], order: number[] | undefined, span: Span): Operand[] {
+    const given = new Set<number>();
+    return this.operands(list, order).map((arg) => {
+      if (arg.kind === "move" && arg.place.proj.length === 0) given.add(arg.place.local);
+      if (arg.kind !== "copy" || !given.has(arg.place.local)) return arg;
+      const temp = this.newTemp(arg.type, span);
+      this.assign(temp, { kind: "use", arg }, span);
+      return { kind: "move", place: temp, type: arg.type };
+    });
   }
 
   // The place with the indexes that it has now, whatever becomes of the variables that they were read from.
@@ -554,8 +584,13 @@ class Lowerer {
 
   // The function works on a copy: it may leave there what the limit does not allow, and may never come back from the
   // call. The reference to the place stays until then, so that nobody else touches it meanwhile.
-  private lend(owner: Place, from: Place, limit: Limit, span: Span): Place {
+  private lend(owner: Place, from: Place, limit: Limit, isGrowing: boolean, span: Span): Place {
     const { type } = from;
+    // One item more: whether there is room for it is known without a copy.
+    if (isGrowing) {
+      this.measure(derefPlace(owner, type), limit, 1n, span);
+      return owner;
+    }
     const kept = this.newTemp(type, span);
     const [made, source] = [this.sir.locals[kept.local], this.sir.locals[from.local]];
     if (made) made.isTrial = true;
@@ -578,10 +613,11 @@ class Lowerer {
     for (const { place, kept, limit, span } of this.lent.splice(0)) {
       const { type } = kept;
       if (this.program.solver.isCopy(type)) {
-        this.assign(place, { kind: "limit", arg: { kind: "copy", place: kept, type }, limit }, span);
+        this.assign(place, isExact(type) ? { kind: "use", arg: this.exactly(kept, limit, span) } : { kind: "limit", arg: { kind: "copy", place: kept, type }, limit: plainOf(limit) }, span);
         continue;
       }
-      this.oneOf(kept, limit, span);
+      if (limit.isLength) this.measure(kept, limit, 0n, span);
+      else this.oneOf(kept, limit, span);
       this.push({ kind: "drop", place, span });
       this.assign(place, { kind: "use", arg: { kind: "move", place: kept, type } }, span);
     }
@@ -652,6 +688,7 @@ class Lowerer {
   private builtWith(intrinsic: string | undefined): boolean | undefined {
     if (intrinsic === "_has_tasks") return this.program.hasTasks;
     if (intrinsic === "_has_guard") return this.program.hasGuard;
+    if (intrinsic === "_has_instant") return this.program.hasInstant;
     if (intrinsic === "_is_traced") return this.program.isTraced;
     return intrinsic === "_is_profiled" ? this.program.isProfiled : undefined;
   }
@@ -683,23 +720,48 @@ class Lowerer {
 
   private limit(hir: HirOf<"limit">, dest: Place): void {
     const { arg, limit, type, span } = hir;
-    if (!limit.values && type.kind !== "ref") {
-      this.assign(dest, { kind: "limit", arg: this.operand(arg), limit }, span);
+    if (!limit.values && !limit.isLength && type.kind !== "ref" && !isExact(type)) {
+      this.assign(dest, { kind: "limit", arg: this.operand(arg), limit: plainOf(limit) }, span);
       return;
     }
     const value = this.newTemp(type, span);
     this.into(arg, value);
     const place = type.kind === "ref" ? derefPlace(value, type.to) : value;
+    if (isExact(place.type)) {
+      const kept = this.exactly(place, limit, span);
+      this.assign(dest, { kind: "use", arg: type.kind === "ref" ? { kind: "move", place: value, type } : kept }, span);
+      return;
+    }
     if (limit.values) this.oneOf(place, limit, span);
-    else this.assign(this.newTemp(place.type, span), { kind: "limit", arg: { kind: "copy", place, type: place.type }, limit }, span);
+    else if (limit.isLength) this.measure(place, limit, 0n, span);
+    else this.assign(this.newTemp(place.type, span), { kind: "limit", arg: { kind: "copy", place, type: place.type }, limit: plainOf(limit) }, span);
     this.assign(dest, { kind: "use", arg: { kind: "move", place: value, type } }, span);
+  }
+
+  // Goes on only when the string or the list at the place, with so many `more` in it, is as long as the limit says.
+  private measure(place: Place, limit: Limit, more: bigint, span: Span): void {
+    const count = this.newTemp(intType, span);
+    const [name, typeArgs] = isAdt(place.type, "str") ? ["_str_count", []] : ["_list_count", place.type.kind === "adt" ? place.type.args : []];
+    this.push({ kind: "call", dest: count, fn: this.program.langFn(name), typeArgs, args: [this.lookAt(place, span)], span });
+    const sum = this.newTemp(intType, span);
+    const read = (from: Place): Operand => ({ kind: "copy", place: from, type: intType });
+    this.assign(sum, { kind: "math", op: "+", left: read(count), right: { kind: "const", value: more, type: intType }, isProved: true }, span);
+    this.assign(this.newTemp(intType, span), { kind: "limit", arg: read(sum), limit: plainOf(limit) }, span);
+  }
+
+  private exactly(from: Place, limit: Limit, span: Span): Operand {
+    return keepExact(from, limit, {
+      place: (type) => this.newTemp(type, span),
+      set: (dest, value) => this.assign(dest, value, span),
+      call: (name, args, dest) => this.push({ kind: "call", dest, fn: this.program.langFn(name), typeArgs: [], args, span }),
+    });
   }
 
   // Goes on only when the text at the place is one of those that the limit names.
   private oneOf(place: Place, limit: Limit, span: Span): void {
     const done = this.newBlock();
     for (const text of limit.values ?? []) this.testStr(place, text, done, span);
-    this.trap(`value out of ${showLimit(limit)}`, span, done);
+    this.trap(outOf(limit), span, done);
   }
 
   // Goes to `yes` when the string at the place has this text, otherwise goes on.
@@ -751,7 +813,8 @@ class Lowerer {
     }
     const env = this.newTemp(envType, span);
     this.assign(env, { kind: "make", variant: 0, fields: parts }, span);
-    if (!isLent) {
+    // One without captures has nothing to lend, and looks the same wherever it is: `clone` goes by that.
+    if (!isLent || parts.length === 0) {
       this.assign(dest, { kind: "closure", body: made, env: { kind: "move", place: env, type: envType } }, span);
       return;
     }
@@ -803,15 +866,19 @@ class Lowerer {
     // Only the indexes come first: a reference that a call returns as the place would be in the way of the value.
     const early = isPath(hir.place) && hasEffects(hir.value) ? this.settled(this.place(hir.place), span) : undefined;
     let value = this.operand(hir.value);
+    // `xs.(a) = xs.(b)`: the value is read before the call that finds the place.
+    if (!early && value.kind === "copy" && value.place.proj.some(({ kind }) => kind === "deref") && hasEffects(hir.place)) value = this.keptAside(value, span);
     const dest = early ?? this.place(hir.place);
     // `xs = xs`: the value leaves the place before the old one is released there.
-    if (value.kind === "move" && value.place.local === dest.local) {
-      const temp = this.newTemp(value.type, span);
-      this.assign(temp, { kind: "use", arg: value }, span);
-      value = { kind: "move", place: temp, type: value.type };
-    }
+    if (value.kind === "move" && value.place.local === dest.local) value = this.keptAside(value, span);
     if (this.program.solver.needsDrop(dest.type)) this.push({ kind: "drop", place: dest, span });
     this.assign(dest, { kind: "use", arg: value }, span);
+  }
+
+  private keptAside(value: Operand, span: Span): Operand {
+    const temp = this.newTemp(value.type, span);
+    this.assign(temp, { kind: "use", arg: value }, span);
+    return { kind: "move", place: temp, type: value.type };
   }
 
   private unpack(hir: HirOf<"unpack">): void {

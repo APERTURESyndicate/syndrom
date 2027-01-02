@@ -7,6 +7,7 @@ import type { Messages } from "../locales/embed.ts";
 import { ownSigns, parseProgram } from "../parse/parser.ts";
 import { nearHint } from "./closest-name.ts";
 import {
+  gameBefore,
   isImplied,
   type Adt,
   type Const,
@@ -18,10 +19,12 @@ import {
   type ParamDef,
   type Passing,
   type Trait,
+  adtBehind,
 } from "./defs.ts";
 import type { Shader } from "../shader/program.ts";
-import { derive } from "./derive.ts";
+import { derive, type Derived } from "./derive.ts";
 import type { Hir } from "./hir.ts";
+import { packCalls, packTypes, unpackable, whyNotPassed, type GameFn } from "./pack.ts";
 import { basicTypes, describeDef, Names, type TypeScope } from "./scope.ts";
 import { Solver } from "./solve.ts";
 import {
@@ -31,33 +34,41 @@ import {
   intType,
   neverType,
   isAdt,
+  isBelow,
+  isExact,
   isGeneric,
   isNumber,
   isWithin,
   paramOf,
   refOf,
+  showBorder,
   showLimit,
   showTrait,
   showType,
   substitute,
   substOf,
+  signOf,
   unitType,
+  type Border,
   type Limit,
   type TraitRef,
   type Type,
   type TypeParam,
 } from "./types.ts";
 
-const fnMarkers = new Set("pub safe async comptime hot profile export repr_c fastmath shader compute".split(" "));
-// `:cut` — cancelling a task may end the function in the middle of a call.
-const stdFnMarkers = new Set(["track", "inline", "cold", "cut", "slot", "lasting", "unsafe"]);
+const fnMarkers = new Set("pub safe async comptime hot inline profile export repr_c fastmath shader compute".split(" "));
+// `:cut` — cancelling a task may end the function in the middle of a call. `:late` — a method that came when programs
+// could have contracts of their own with this name: see `methodsNamed`.
+const stdFnMarkers = new Set(["track", "cold", "cut", "slot", "lasting", "unsafe", "late"]);
 const typeMarkers = new Set("pub synx json copy debug repr_c packed align allow_extra".split(" "));
 // `:racy`: others may change such a value while somebody looks at it.
 const stdTypeMarkers = new Set([...typeMarkers, "racy"]);
+const aliasMarkers = new Set(["pub"]);
 const derivedMarkers = ["json", "synx"];
-const sharedOfMath = ["vec2", "vec3", "vec4", "mat4", "color", "color_linear"];
+const colorNames = "color white black red green blue yellow orange purple pink gray cyan brown transparent".split(" ");
+const sharedOfMath = ["vec2", "vec3", "vec4", "mat4", "color_linear", ...colorNames];
 const namesOf = (all: (readonly [string, Def | undefined])[]): Map<string, Def> => new Map(all.flatMap(([name, def]) => (def ? [[name, def] as const] : [])));
-const fieldMarkers = new Set("pub const required secret strict clamp wrap".split(" "));
+const fieldMarkers = new Set("private const required secret strict clamp wrap".split(" "));
 const paramMarkers = new Set("ref mut own strict clamp wrap".split(" "));
 // `:take` is `:own` that a call does not repeat: the name of the function says it, as in `drop x`.
 const stdParamMarkers = new Set(["take"]);
@@ -66,14 +77,32 @@ const mostShown = 6;
 // So deep a type may stand inside itself with other parameters: `option<option<…>>`.
 const mostNested = 8;
 
+// The names of types in a type that belong to no module.
+function wordsOf(type: ast.TypeExpr): ast.Ident[] {
+  if (type.kind === "ref") return wordsOf(type.to);
+  if (type.kind === "tuple") return type.items.flatMap(wordsOf);
+  const [first, ...rest] = type.path;
+  return [...(first && rest.length === 0 ? [first] : []), ...type.args.flatMap((arg) => (arg.kind === "type" ? wordsOf(arg.type) : []))];
+}
+
+// What cannot be copied into the place of a call, and why.
+const notInline = [
+  ["comptime", "such a function runs while the program is being built"],
+  ["hot", "a copy of the function would not be replaced on the fly"],
+  ["shader", "the GPU copies every function in by itself"],
+] as const;
+
 const itemMarkers =
-  "pub safe async comptime hot profile export repr_c fastmath shader compute synx json copy debug packed align allow_extra const required secret strict clamp wrap ref mut own".split(" ");
+  "pub private safe async comptime hot inline profile export repr_c fastmath shader compute synx json copy debug packed align allow_extra const required secret strict clamp wrap ref mut own".split(" ");
 
 // Evaluates a constant expression of a limit or an array size.
-export type ConstReader = (expr: ast.Expr, type: Type, module: Module) => bigint | number;
+export type ConstReader = (expr: ast.Expr, type: Type, module: Module) => Border;
 
 // Types are shared between programs by the numbers in them, so a number is never given twice.
 let nextId = 1;
+
+// Whether a program for Windows has a terminal of its own; `auto`: unless it opens a window.
+export type Console = boolean | "auto";
 
 export type ProfilePlace = { name: string; isFn: boolean; span: Span };
 
@@ -84,14 +113,25 @@ export class Program {
   readonly diags: Diag[] = [];
   // How many times something was given up, also silently: its cause has been told before.
   failures = 0;
+  // Something was wrong with the declarations: a type that is not known may come from there.
+  hasWrongTypes = false;
   // The first statement that was given up without a message; there has to be another mistake that explains it.
   silent?: DiagError;
   readonly warnings: Diag[] = [];
   // Those in the standard library: they are for its authors only.
   readonly stdWarnings: Diag[] = [];
   readonly unit = unitType;
+  // Lines `count 0` that declare a variable although there is a function `count`: a line below them asks for a variable.
+  readonly variableLines = new Set<ast.Stmt>();
+  // Where the body of a task gives away a variable of the outside, which the task has to own then.
+  private readonly givenAway = new Set<string>();
+  private isAskedAgain = false;
+  // Where the mistakes of the body that is being checked begin.
+  private own = { diags: 0, warnings: 0, stdWarnings: 0 };
   // Default values that are being checked right now, and those with a mistake, which has been reported.
   readonly defaults = new Map<ast.Expr, "busy" | "failed">();
+  // What the defaults of fields and parameters have become, for those who look for calls in them.
+  readonly defaultValues: { module: Module; value: Hir }[] = [];
   readonly fns: Fn[] = [];
   readonly adts: Adt[] = [];
   private readonly langTypes = new Map<string, Adt>();
@@ -105,6 +145,18 @@ export class Program {
   readonly canQuit: boolean;
   // Whether a trap under `_guarded` ends only what runs there: in a program with a server.
   readonly hasGuard: boolean;
+  // Whether some test has a time of its own.
+  readonly hasInstant: boolean;
+  // The rules of a game: what the game gives them and what it calls, each with the code around it, and the function of the
+  // game that gets what they print.
+  readonly isRules: boolean;
+  // Places in files are told from this folder.
+  root = "";
+  readonly gameFns: GameFn[] = [];
+  readonly gameExports: { fn: Fn; around: Fn }[] = [];
+  gameLog: Fn | undefined;
+  // The functions that written code stands for, by its file: the first of them goes to the line 1. Messages name these.
+  readonly writtenLines = new Map<string, Span[]>();
   // Some implementation lacks a function, which is reported already: nothing of the program can be computed while building.
   hasGaps = false;
 
@@ -127,6 +179,14 @@ export class Program {
     throw new Error("Program: nothing to compute with");
   };
 
+  console: Console = true;
+
+  // `--debug --release`: the code of a release, where a profiler finds the functions and lines.
+  isNamed = false;
+
+  // The value of a constant as `fn:shader` sees it.
+  spell: (hir: Hir) => Hir = (hir) => hir;
+
   constructor(
     // The entry module comes last, after everything it uses.
     readonly modules: Module[],
@@ -139,10 +199,14 @@ export class Program {
     readonly isTraced = false,
     // `--debug`: the program tells a debugger where its lines and its variables are.
     readonly isDebug = false,
+    // The program is run by a game. Its rules may be built for this machine too, to be tested.
+    readonly isInGame = false,
   ) {
+    this.isRules = modules.some((module) => module.isRules);
     this.hasTasks = isHot || modules.some((module) => module.usesTasks);
     this.canQuit = !isHot && modules.some((module) => module.usesExit);
     this.hasGuard = !isHot && this.hasTasks && modules.some((module) => module.path === "std/net") && modules.some((module) => module.usesServer);
+    this.hasInstant = modules.some(({ ast }) => ast.items.some((item) => item.kind === "test" && item.isInstant));
     const each = (step: (module: Module) => void): void => modules.forEach(step);
     each((module) => this.declare(module));
     this.shareNames();
@@ -153,11 +217,13 @@ export class Program {
     this.checkOverlaps();
     each((module) => this.readFns(module));
     each((module) => this.attempt(() => this.derive(module)));
+    each((module) => this.attempt(() => this.derivePack(module)));
+    each((module) => this.attempt(() => this.deriveCalls(module)));
     this.checkMethods();
   }
 
   // `vec2`, `color`, `Texture` and `Buffer` belong to the picture as much as `gpu.clear`: `use std/gpu` brings them all.
-  // A picture in memory is painted with a color too, so `use std/image` brings `color`.
+  // A picture in memory is painted with a color too, so `use std/image` brings `color` and the names of colors.
   private shareNames(): void {
     const scopeOf = (path: string): Map<string, Def> | undefined => this.modules.find((module) => module.isStd && module.path === path)?.scope;
     const [gpu, math] = [scopeOf("std/gpu"), scopeOf("std/math")];
@@ -166,7 +232,7 @@ export class Program {
       const all = [...sharedOfMath.map((name) => [name, math.get(name)] as const), ...["Texture", "Buffer"].map((name) => [name, gpu.get(name)] as const)];
       this.share("std/gpu", namesOf(all), [gpu, scopeOf("std/_shader")]);
     }
-    this.share("std/image", namesOf([["color", math.get("color")]]), []);
+    this.share("std/image", namesOf(colorNames.map((name) => [name, math.get(name)])), []);
   }
 
   // Gives `names` to the modules in `own` and to every file that takes `path` and has not got more from another one.
@@ -181,26 +247,93 @@ export class Program {
   // Writes the code of `:json` and `:synx` and of what `print` shows, and reads it like one more file of the library.
   private derive(module: Module): void {
     // `conn query<PlayerRow>:safe …` reads rows into a structure that has no markers.
-    const isRow = (adt: Adt): boolean => adt.kind === "struct" && !adt.markers.has("json") && !adt.markers.has("synx") && this.modules.some(({ rows }) => rows?.has(adt.name));
+    const isRow = (adt: Adt): boolean => adt.kind === "struct" && !adt.markers.has("json") && !adt.markers.has("synx") && this.modules.some(({ rows }) => [...(rows ?? [])].some((name) => name === adt.name || this.isSecondName(name, adt)));
     const own = module.isStd ? [] : this.adts.filter((adt) => adt.module === module);
     if (own.length === 0) return;
     // Which parameters are numbers has to be known now.
     this.names.sizes.wrong();
     const hasZero = ({ type, limit }: FieldDef): boolean => {
-      const isIn = !limit || (!limit.values && !(Number(limit.min ?? 0) > 0) && !(Number(limit.max ?? 0) < 0));
+      const isIn = !limit || (!limit.values && signOf(limit.min ?? 0) <= 0 && signOf(limit.max ?? 0) >= 0);
       return isIn && this.solver.hasZero(type);
     };
     const hasDisplay = (adt: Adt): boolean => this.solver.has(adtOf(adt, adt.params.map(paramOf)), "display");
     const hasOwn = (adt: Adt, name: string): boolean => this.solver.methodsOf(adtOf(adt, adt.params.map(paramOf)), name).length > 0;
-    const { text, scope } = derive(own, { hasZero, hasDisplay, isRow, hasOwn, wayOf: (type) => this.wayOf(type) });
-    const file = `<${module.path}: marker code>`;
+    const { text, scope } = derive(own, { hasZero, hasDisplay, isRow, isTried: this.modules.some(({ path }) => path === "std/core/_tries"), hasOwn, wayOf: (type) => this.wayOf(type) });
+    this.readWritten(module, "marker code", { text, scope });
+    for (const adt of own) for (const name of derivedMarkers) if (adt.markers.has(name)) this.checkParts(adt, name);
+    for (const adt of own) if (isRow(adt)) this.checkRow(adt);
+  }
+
+  // Code that the compiler has written for a module, as one more file of the library. `change` looks at it before it is read.
+  private readWritten(module: Module, title: string, { text, scope }: Derived, change: (made: Module) => void = () => {}): Module {
+    const file = `<${module.path}: ${title}>`;
     const { tokens, inspects } = lexFile(file, text);
     const made: Module = { path: file, file, isStd: true, ast: parseProgram(file, tokens, inspects), scope, allowsUnsafe: true, usesTasks: false, usesExit: false, writtenFor: module };
+    change(made);
     this.declare(made);
     this.readImpls(made);
     this.readFns(made);
-    for (const adt of own) for (const name of derivedMarkers) if (adt.markers.has(name)) this.checkParts(adt, name);
-    for (const adt of own) if (isRow(adt)) this.checkRow(adt);
+    return made;
+  }
+
+  // How the types of a module become bytes, in a program that asks for it. A type with a part that cannot do that has no
+  // such code, and whoever needs it says why.
+  private derivePack(module: Module): void {
+    if (module.isStd || !this.langFns("_pack_whole")[0]) return;
+    const own = this.adts.filter((adt) => adt.module === module && !unpackable(adtOf(adt, adt.params.map(paramOf)), this.isRules));
+    if (own.length > 0) this.readWritten(module, "code of bytes", packTypes(own));
+  }
+
+  // What stands between the functions of a module and the game.
+  private deriveCalls(module: Module): void {
+    if (module.isStd || !this.isRules) return;
+    const isSound = (fn: Fn): boolean => this.attempt(() => (this.expectPacked(fn), true)) ?? false;
+    const exported = this.fns.filter((fn) => fn.module === module && fn.markers.has("export") && !fn.owner && fn.typeParams.length === 0 && isSound(fn));
+    // A function of `before` may be a copy of one in this file: what is wrong with it is said already.
+    const isCopy = (fn: Fn): boolean => this.fns.some((one) => one !== fn && one.span === fn.span);
+    const taken = this.gameFns.filter(({ fn }) => fn.module === module && (isCopy(fn) ? exported.some(({ span }) => span === fn.span) : isSound(fn)));
+    if (taken.length === 0 && exported.length === 0) return;
+    const log = taken.find(({ fn, game }) => game !== gameBefore && isLog(fn))?.fn;
+    const derived = packCalls(taken, this.isInGame ? exported : [], this.gameLog ? undefined : log, this.isInGame);
+    const made = this.readWritten(module, "code of calls", derived, (file) => {
+      const { ast: tree, scope } = file;
+      this.writtenLines.set(file.file, derived.places);
+      taken.forEach(({ fn }, at) => {
+        const decl = tree.items.find((item) => item.kind === "fn" && item.name.name === `_H${at}`);
+        if (decl?.kind !== "fn") throw new Error(`the code for \`${fn.name}\` is lost`);
+        giveBody(fn, decl);
+        fn.module = file;
+        fn.markers.add("track");
+        scope.set(`_H${at}`, { kind: "fn", fns: [fn], span: fn.span, isPub: false });
+      });
+      file.ast = { ...tree, items: tree.items.filter((item) => item.kind !== "fn" || !item.name.name.startsWith("_H")) };
+    });
+    const around = (name: string): Fn | undefined => {
+      const def = made.scope.get(name);
+      return def?.kind === "fn" ? def.fns[0] : undefined;
+    };
+    this.gameLog ??= around("_log_out");
+    exported.forEach((fn, at) => {
+      const own = around(`_X${at}`);
+      if (own) this.gameExports.push({ fn, around: own });
+    });
+  }
+
+  // Everything that goes over the border becomes bytes.
+  private expectPacked(fn: Fn): void {
+    const check = (type: Type, what: string, span: Span): void => {
+      const wrong = whyNotPassed(type, what);
+      if (wrong) fail("E2101", span, wrong);
+    };
+    const changed = fn.params.find(({ passing }) => passing === "mut");
+    if (changed) fail("E1101", changed.span, "a game and its rules give each other copies, so there is nothing to change: return the new value instead of `:mut`");
+    for (const { name, type, span } of fn.params) check(type, `the parameter \`${name}\``, span);
+    if (fn.ok.kind !== "unit") check(fn.ok, "the result", fn.span);
+  }
+
+  // `type Row PlayerRow` and `query<Row>`: the path before the name is not known here.
+  private isSecondName(name: string, adt: Adt): boolean {
+    return this.modules.some(({ isStd, scope }) => !isStd && adtBehind(scope.get(name)) === adt);
   }
 
   // How `print` shows a value that lies in another one. The types of the program get their code right now, so in the
@@ -264,6 +397,54 @@ export class Program {
     }
   }
 
+  // A line `count 0` calls the function `count` until a line below it writes `count += 1`, and a task only looks at what
+  // is outside until it gives that away. Then the whole body is checked once more, and what has been said of it is forgotten.
+  settled<T>(run: () => T): T {
+    const { own: outer, isAskedAgain: wasAsked, silent } = this;
+    const own = { diags: this.diags.length, warnings: this.warnings.length, stdWarnings: this.stdWarnings.length };
+    const places = this.profilePlaces.length;
+    this.own = own;
+    try {
+      for (;;) {
+        this.isAskedAgain = false;
+        const made = run();
+        if (!this.isAskedAgain) return made;
+        for (const kind of ["diags", "warnings", "stdWarnings"] as const) this[kind].length = own[kind];
+        this.profilePlaces.length = places;
+        if (silent) this.silent = silent;
+        else delete this.silent;
+        // What is wrong with them was said and forgotten too.
+        for (const [value, state] of this.defaults) if (state === "failed") this.defaults.delete(value);
+      }
+    } finally {
+      // Another body may be in the middle of its own check, and it must not forget these.
+      for (const kind of ["diags", "warnings", "stdWarnings"] as const) {
+        const said = this[kind].splice(own[kind]);
+        this[kind].splice(outer[kind], 0, ...said);
+        outer[kind] += said.length;
+      }
+      this.own = outer;
+      this.isAskedAgain = wasAsked;
+    }
+  }
+
+  givesAway({ file, line, col }: Span): void {
+    const place = `${file}:${line}:${col}`;
+    if (this.givenAway.has(place)) return;
+    this.givenAway.add(place);
+    this.isAskedAgain = true;
+  }
+
+  isGivenAway({ file, line, col }: Span): boolean {
+    return this.givenAway.has(`${file}:${line}:${col}`);
+  }
+
+  meansVariable(line: ast.Stmt): void {
+    if (this.variableLines.has(line)) return;
+    this.variableLines.add(line);
+    this.isAskedAgain = true;
+  }
+
   // `array<int, SIZE>`.
   private readSize({ name, module, span }: Const): bigint {
     const size = this.readConst({ kind: "name", name, span }, intType, module);
@@ -278,10 +459,14 @@ export class Program {
   }
 
   langFn(name: string): Fn {
-    const def = this.prelude.get(name);
-    const fn = def?.kind === "fn" ? def.fns[0] : undefined;
+    const [fn] = this.langFns(name);
     if (!fn) throw new Error(`Program: no function ${name} in the prelude`);
     return fn;
+  }
+
+  langFns(name: string): Fn[] {
+    const def = this.prelude.get(name);
+    return def?.kind === "fn" ? def.fns : [];
   }
 
   // A function hidden in a module that the loader has taken in because the program needs it.
@@ -307,7 +492,9 @@ export class Program {
     }
     if (known && !isImplied(known)) {
       const place = known.span.line > 0 ? ` (line ${known.span.line})` : "";
-      fail("E2001", name.span, `the name \`${name.name}\` is already taken: ${describeDef(known, name.name)}${place}`);
+      const isBefore = module.ast.items.some((item) => item.kind === "extern" && item.abi === "host" && item.library === gameBefore && item.fns.some((fn) => fn.name.name === name.name));
+      const advice = isBefore ? `; \`use before\` alone brings in the function that yours takes the place of, \`before.${name.name}\`` : "";
+      fail("E2001", name.span, `the name \`${name.name}\` is already taken: ${describeDef(known, name.name)}${place}${advice}`);
     }
     // `load_synx path` and `load_synx<T> path` stand in different files of the core and are still one name.
     const shared = this.isPrelude(module) && def.isPub && !name.name.startsWith("_") ? this.prelude.get(name.name) : undefined;
@@ -410,6 +597,10 @@ export class Program {
           trait.self.bounds.push({ trait, args: trait.params.map(paramOf) });
           this.solver.addTrait(trait);
           this.put(module, name, { kind: "trait", trait, span: name.span, isPub });
+        } else if (item.kind === "alias") {
+          this.attempt(() => this.checkMarkers(item.markers, aliasMarkers, "a second name of a type"));
+          const params = [...this.newParams(item.generics).values()];
+          this.put(module, item.name, { kind: "alias", type: errorType, params, span: item.name.span, isPub });
         }
       });
     }
@@ -463,19 +654,24 @@ export class Program {
       return { values: limit.values.map((value) => value.name), mode, span };
     }
     if (type.kind === "error") return undefined;
-    if (!isNumber(type)) fail("E2101", span, `only numbers have bounds, but the type is \`${showType(type)}\``);
-    const min = limit.min && this.readConst(limit.min, type, module);
-    const max = limit.max && this.readConst(limit.max, type, module);
-    if (min !== undefined && max !== undefined && min > max) {
-      fail("E2201", span, `the lower bound ${min} is greater than the upper one ${max}`);
+    const isLength = isAdt(type, "str") || isAdt(type, "list");
+    if (!isLength && !isNumber(type) && !isExact(type)) fail("E2101", span, `only numbers, \`str\` and \`list\` have bounds, but the type is \`${showType(type)}\``);
+    if (isLength && mode !== "strict") fail("E1101", span, `\`:${mode}\` works with numbers, and the bound of \`${showType(type)}\` is its length`);
+    const counted = isLength ? intType : type;
+    const min = limit.min && this.readConst(limit.min, counted, module);
+    const max = limit.max && this.readConst(limit.max, counted, module);
+    if (min !== undefined && max !== undefined && isBelow(max, min)) {
+      fail("E2201", span, `the lower bound ${showBorder(min)} is greater than the upper one ${showBorder(max)}`);
     }
+    if (isLength && (signOf(min ?? 0) < 0 || signOf(max ?? 0) < 0)) fail("E2201", span, "a length is never below zero");
     if (mode === "wrap" && (type.kind !== "int" || min === undefined || max === undefined)) {
       fail("E1101", span, "`:wrap` only works with an integer range with two bounds: <0..359>");
     }
-    return { ...(min !== undefined && { min }), ...(max !== undefined && { max }), mode, span };
+    return { ...(min !== undefined && { min }), ...(max !== undefined && { max }), mode, ...(isLength && { isLength }), span };
   }
 
-  private readFields(fields: (ast.Field | ast.Param)[], scope: TypeScope, isStruct: boolean): FieldDef[] {
+  private readFields(fields: (ast.Field | ast.Param)[], scope: TypeScope, owner: ast.StructDecl | ast.EnumDecl): FieldDef[] {
+    const isOpen = owner.kind === "enum" || owner.markers.some(({ name }) => name === "pub");
     const seen = new Set<string>();
     return fields.flatMap((field) => {
       const read = this.attempt((): FieldDef => {
@@ -483,6 +679,8 @@ export class Program {
         if (seen.has(name.name)) fail("E2001", name.span, `field \`${name.name}\` is repeated`);
         seen.add(name.name);
         const markers = this.checkMarkers(field.markers, fieldMarkers, "the field");
+        const closed = owner.kind === "enum" && field.markers.find((marker) => marker.name === "private");
+        if (closed) fail("E1101", closed.span, "a variant is seen with all of its fields: `:private` is for a field of a struct");
         const type = this.names.type(field.type, scope);
         if (type.kind === "ref" && !scope.module.isStd) {
           fail("E3002", field.type.span, "a reference is not stored in a field: a field owns its value, write the type without `ref`");
@@ -493,7 +691,7 @@ export class Program {
           type,
           ...(limit && { limit }),
           ...(field.default && { default: field.default }),
-          isPub: markers.has("pub") || !isStruct,
+          isPub: isOpen && !markers.has("private"),
           isConst: markers.has("const"),
           isSecret: markers.has("secret"),
           isRequired: markers.has("required"),
@@ -504,7 +702,37 @@ export class Program {
     });
   }
 
+  // What the second names stand for. One may need another that is written below it.
+  private readAliases(module: Module): void {
+    const all = new Map<string, { item: ast.AliasDecl; def: Def & { kind: "alias" } }>();
+    for (const item of module.ast.items) {
+      const def = item.kind === "alias" ? module.scope.get(item.name.name) : undefined;
+      if (item.kind === "alias" && def?.kind === "alias" && def.span === item.name.span) all.set(item.name.name, { item, def });
+    }
+    const begun = new Set<string>();
+    const busy = new Set<string>();
+    const read = (name: string): void => {
+      const known = all.get(name);
+      if (!known || begun.has(name)) return;
+      const { item, def } = known;
+      const params = new Map(def.params.map((param): [string, TypeParam] => [param.name, param]));
+      begun.add(name);
+      busy.add(name);
+      this.attempt(() => {
+        for (const part of wordsOf(item.type)) {
+          if (params.has(part.name)) continue;
+          if (busy.has(part.name)) fail("E2101", part.span, `\`${part.name}\` is a second name, and behind it stands the same name again: a type that holds itself is a \`struct\` with \`box<…>\``);
+          read(part.name);
+        }
+        def.type = this.names.type(item.type, { module, params });
+      });
+      busy.delete(name);
+    };
+    for (const name of all.keys()) read(name);
+  }
+
   private readTypes(module: Module): void {
+    this.readAliases(module);
     for (const item of module.ast.items) {
       if (item.kind !== "struct" && item.kind !== "enum") continue;
       const adt = this.adtOfItem(module, item.name.name);
@@ -514,7 +742,7 @@ export class Program {
         const scope: TypeScope = { module, params, self: adtOf(adt, adt.params.map(paramOf)) };
         this.readBounds(item.generics, scope);
         if (item.kind === "struct") {
-          adt.variants = [{ name: adt.name, fields: this.readFields(item.fields, scope, true), span: item.span }];
+          adt.variants = [{ name: adt.name, fields: this.readFields(item.fields, scope, item), span: item.span }];
           return;
         }
         const seen = new Set<string>();
@@ -524,7 +752,7 @@ export class Program {
             if (seen.has(name.name)) fail("E2001", name.span, `variant \`${name.name}\` is repeated`);
           });
           seen.add(name.name);
-          adt.variants.push({ name: name.name, fields: this.readFields(variant.params, scope, false), span: name.span });
+          adt.variants.push({ name: name.name, fields: this.readFields(variant.params, scope, item), span: name.span });
         }
       });
     }
@@ -640,6 +868,7 @@ export class Program {
     if (markers.has("comptime") && markers.has("async")) {
       fail("E1101", head.name.span, "the `:comptime` and `:async` markers conflict");
     }
+    if (markers.has("inline") && !module.isStd) this.expectInline(head, markers);
     if (markers.has("shader") || markers.has("compute")) this.expectShader(head, markers, outer);
     if (markers.has("hot")) this.expectHot(head, markers, ownerParams);
     if (markers.has("repr_c") && !markers.has("export")) {
@@ -688,6 +917,11 @@ export class Program {
       markers,
       span: head.name.span,
     };
+  }
+
+  private expectInline({ name }: ast.FnHead, markers: Set<string>): void {
+    const [odd, why] = notInline.find(([marker]) => markers.has(marker)) ?? [];
+    if (odd) fail("E1101", name.span, `the \`:inline\` and \`:${odd}\` markers conflict: ${why}`);
   }
 
   private expectHot({ name, generics }: ast.FnHead, markers: Set<string>, ownerParams: TypeParam[]): void {
@@ -954,6 +1188,16 @@ export class Program {
     if (head.ret) check(fn.ok, head.ret.type.span);
   }
 
+  // `extern host "game"`: an ordinary function for the rules, whose body is written later.
+  private readGameFn(head: ast.FnHead, scope: TypeScope, game: string, put: (fn: Fn) => void): void {
+    const odd = head.markers.find((marker) => !["pub", "safe"].includes(marker.name));
+    if (odd) fail("E1101", odd.span, `a function of a game has no \`:${odd.name}\` marker; there are \`:pub\` and \`:safe\``);
+    if (head.generics[0]) fail("E1101", head.generics[0].name.span, "a function of a game has no type parameters: its other side is not written in Syndrom");
+    const fn = this.readHead(head, scope, []);
+    this.gameFns.push({ fn, game, id: this.gameFns.length });
+    put(fn);
+  }
+
   private readFns(module: Module): void {
     const put = (fn: Fn): void => {
       const def = module.scope.get(fn.name);
@@ -962,7 +1206,9 @@ export class Program {
       if (!isRepeat) def.fns.push(fn);
       this.fns.push(fn);
     };
-    const scope: TypeScope = { module, params: new Map() };
+    // `before` without a file of its own: what is wrong with its functions is said of those that take their places.
+    const copied = module.isStd ? undefined : module.writtenFor;
+    const scope: TypeScope = { module: copied ?? module, params: new Map() };
     for (const item of module.ast.items) {
       if (item.kind === "fn") {
         this.attempt(() => {
@@ -974,7 +1220,9 @@ export class Program {
         });
       } else if (item.kind === "extern") {
         for (const head of item.fns) {
-          this.attempt(() => {
+          const attempt = (run: () => void): void => (copied ? quietly(run) : this.attempt(run));
+          attempt(() => {
+            if (item.abi === "host" && !module.isStd) return this.readGameFn(head, scope, item.library ?? "", put);
             const fn = this.readHead(head, scope, [], true);
             if (item.abi === "intrinsic" && module.isStd) fn.intrinsic = fn.name;
             else if (item.abi === "com" && module.isStd) fn.extern = { abi: item.abi, library: "", slot: slotOf(head) };
@@ -986,6 +1234,17 @@ export class Program {
         }
       }
     }
+  }
+}
+
+// `print` goes to the function `log` of the game.
+export const isLog = ({ name, params, ok, isSafe }: Fn): boolean => name === "log" && params.length === 1 && isAdt(params[0]?.type ?? errorType, "str") && ok === unitType && !isSafe;
+
+function quietly(run: () => void): void {
+  try {
+    run();
+  } catch (error) {
+    if (!(error instanceof DiagError)) throw error;
   }
 }
 

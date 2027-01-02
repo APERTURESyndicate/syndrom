@@ -1,0 +1,120 @@
+// `synd test --changed`: a test that has passed, reaches the same code as then and takes nothing from outside is not run
+// again. compiler/src/driver/changed.ts does the same. When nothing at all has changed on the disk, the program is not
+// even checked: what it has for tests is remembered too.
+use std/crypto
+use std/fs
+use std/mem
+use diag
+use check/analyze
+use driver/load
+use driver/pages
+use driver/tests
+use llvm/reach
+use seen
+use table
+
+ENDING:const "tests"
+
+struct Known
+	case(tests.Case)
+	// Of the test and of all that it reaches; empty when it has to run each time.
+	sum(str)
+	hasPassed(bool)
+
+struct Page
+	// What the compiler has asked of the disk; not to be relied on when something was changing meanwhile.
+	sights(list<seen.Sight>)
+	isConfused(bool)
+	asked(list<str>)
+	// The warnings, and the files that they speak of.
+	warnings(list<diag.Diag>)
+	files(list<str>)
+	cases(list<Known>)
+
+struct:pub Passed
+	store(option<pages.Store>):private
+	page(Page):private
+
+fn no_page -> Page
+	ret Page [] true [] [] [] []
+
+// `file` is the entry of one of the programs that `synd test` makes. Without a home for it nothing is remembered.
+fn:pub open library(str) file(str) site(load.Site) why(analyze.Purpose) seed(option<int>) -> Passed
+	wanted "no seed"
+	match seed
+		some it -> wanted = "seed {it}"
+		none -> pass
+	more [wanted, env "SYNDROM_SEED" or "", env "SYNDROM_LLVM" or ""]
+	match pages.open:safe library file site why more
+		ok store
+			data pages.read_page:safe store ENDING or ret Passed (some store) no_page
+			ret Passed (some store) (Page:from_bytes:safe data or no_page)
+		err _ -> ret Passed none no_page
+
+// Whether the disk still says all that it has said the last time, so that the program is the same.
+fn:pub is_same s(Passed) -> bool
+	if s.page.isConfused or s.store.is_none
+		ret false
+	eyes seen.closed
+	for one:ref in s.page.sights
+		if !(seen.is_same eyes:mut one)
+			ret false
+	ret true
+
+fn:pub cases_of s(Passed) -> list<tests.Case>
+	ret s.page.cases map (fn one => one.case clone)
+
+fn:pub warnings_of s(Passed) -> list<diag.Diag>, diag.Files
+	ret s.page.warnings clone, diag.Files (s.page.files clone)
+
+fn:pub asked_of s(Passed) -> list<str>
+	ret s.page.asked clone
+
+// Whether the test has passed and nothing has changed for it.
+fn:pub has s(Passed) case(tests.Case) -> bool
+	for one:ref in s.page.cases
+		if one.case.at == case.at
+			ret one.hasPassed
+	ret false
+
+// What the program is now: `text` is that for LLVM with all its tests in it. Until they run, they are as they were.
+fn:pub learn s(Passed):mut text(str) cases(list<tests.Case>) calm(set<str>)
+	before(set<str>)
+	for one:ref in s.page.cases
+		if one.hasPassed
+			before add (one.sum clone)
+	tried cases map (fn one => one.isTried)
+	known(list<Known>) []
+	for at, one:ref in reach.reach_tests text tried calm
+		case table.at cases at
+		sum ""
+		if one.isCalm
+			sum = crypto.sha256 "{case.file}\n{case.title}\n{one.sum}"
+		hasPassed !sum.is_empty and before has sum
+		known add (Known (case clone) sum hasPassed)
+	s.page.cases = known
+
+fn:pub hear s(Passed):mut case(tests.Case) isOk(bool)
+	for one:mut in s.page.cases:mut
+		if one.case.at == case.at
+			one.hasPassed = isOk and !one.sum.is_empty
+
+// `eyes` are those of the loader and of the check.
+fn:pub note s(Passed):mut eyes(list<ref seen.Eyes>) asked(list<str>) warnings(list<diag.Diag>) files(diag.Files)
+	s.page.sights = []
+	s.page.isConfused = false
+	for one in eyes
+		s.page.sights add (one.sights clone)
+		s.page.isConfused = s.page.isConfused or one.isConfused or !one.isOpen
+	s.page.asked = asked clone
+	s.page.warnings = warnings clone
+	s.page.files = files.names clone
+
+fn:pub save s(Passed)
+	match s.store
+		some store
+			isNew !(fs.exists:safe (pages.path_of store ENDING) or false)
+			pages.write_page:safe store ENDING s.page.to_bytes or unit
+			if isNew
+				pages.tidy store
+		none -> pass

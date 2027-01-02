@@ -52,7 +52,7 @@ export type Expr = { span: Span } & (
   | { kind: "index"; base: Expr; at: bigint }
   // `scores."Ann"`, `items.(i)`.
   | { kind: "at"; base: Expr; key: Expr }
-  | { kind: "slice"; base: Expr; from: Expr; to: Expr }
+  | { kind: "slice"; base: Expr; from: Expr; to: Expr; isOpen?: true }
   | { kind: "generic"; base: Expr; args: TypeArg[] }
   | { kind: "marked"; base: Expr; markers: Marker[] }
   // Values that stand side by side: a call, a constructor or a receiver with its method.
@@ -60,7 +60,8 @@ export type Expr = { span: Span } & (
   | { kind: "seq"; head: Expr; args: Arg[]; isGrouped?: boolean }
   | { kind: "unary"; op: "-" | "!"; arg: Expr }
   | { kind: "binary"; op: BinaryOp; left: Expr; right: Expr }
-  | { kind: "range"; from: Expr; to: Expr }
+  // `isOpen`: `0..<n`, where the end is not a part of it.
+  | { kind: "range"; from: Expr; to: Expr; isOpen?: true }
   // `isPairs`: `["Ann" -> 7, "Bob" -> 5]`, where every key is followed by its value.
   | { kind: "list"; items: Expr[]; isPairs?: true }
   | { kind: "tuple"; items: Expr[] }
@@ -120,7 +121,7 @@ export type SelectArm = { event: Expr; name?: Ident; body: Stmt[]; span: Span };
 // The lines under a declaration that are neither `| stage` nor `on_fail`: entries of a list, a map
 // or a structure, or the body of a DSL block. Their meaning depends on the line above.
 // How a value is written in a string: `>8`, `<8`, `03`, `,` and `.2`. `text` is all of it as it stands there.
-export type Shape = { text: string; side?: "left" | "right" | "zeros"; width?: number; isGrouped: boolean; digits?: number };
+export type Shape = { text: string; side?: "left" | "right" | "zeros"; width?: number; isGrouped: boolean; digits?: number; base?: "x" | "X" | "b" };
 
 export type Tail = { block: Line[]; onFail?: OnFail };
 
@@ -270,19 +271,24 @@ export type ImplDecl = {
   span: Span;
 };
 
+// `type Act func<Pair, unit>`: one more name of the same type.
+export type AliasDecl = { kind: "alias"; name: Ident; markers: Marker[]; generics: GenericParam[]; type: TypeExpr; span: Span };
+
 export type ExternDecl = { kind: "extern"; abi: string; library?: string; fns: FnHead[]; span: Span };
 
 export type UseDecl = { kind: "use"; path: string; alias?: Ident; span: Span };
 
-// An isolated test starts in an empty folder of its own.
+// An isolated test starts in an empty folder of its own; in an instant one waiting takes no time.
 // `bench "name"` is read like a test and is told apart by `isBench`.
-export type TestDecl = { kind: "test"; title: string; isIsolated: boolean; isBench: boolean; params: Param[]; body: Stmt[]; span: Span };
+export type TestDecl = { kind: "test"; title: string; isIsolated: boolean; isInstant: boolean; isBench: boolean; params: Param[]; body: Stmt[]; span: Span };
 
-export type Item = FnDecl | StructDecl | EnumDecl | TraitDecl | ImplDecl | ExternDecl | UseDecl | TestDecl;
+export type Item = FnDecl | StructDecl | EnumDecl | TraitDecl | ImplDecl | ExternDecl | UseDecl | TestDecl | AliasDecl;
 
 export type Program = {
   file: string;
   directives: Set<string>;
+  // The line `!unsafe`.
+  unsafeSpan?: Span;
   isScript: boolean;
   items: Item[];
   // The body of `main`, or the statements of a script.

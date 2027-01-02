@@ -1,0 +1,299 @@
+// `x.to_u8:safe or 0` throws the error away: it need not be made, with its text and all that. Such a function is written
+// a second time for those who do not want to know what was wrong. There the error is empty, and once the function has been
+// copied into the place of the call, nothing is left of it at all.
+use table
+use sema/defs as d
+use sema/program as p
+use sema/types as t
+use sir/flow
+use sir/resolve
+use sir/sir as mid
+
+struct:pub Quiet
+	// Calls whose error nobody looks at, by their places as `spot_of` tells them.
+	calls(set<int>)
+	// Calls that only make such an error.
+	errors(set<int>)
+	// Variables with an error or with a result, none of which anybody looks at, by the statements that they get it from.
+	sources(map<int, list<int>>)
+
+struct Asked
+	callee(int)
+	typeArgs(list<t.Type>)
+
+// What has been found out about the functions so far, by their numbers.
+struct:pub Known
+	// With `--debug` every line is in the program once.
+	isOff(bool)
+	quiet(map<int, shared<Quiet>>):private
+	loud(map<int, shared<Quiet>>):private
+	hollow(map<Asked, bool>):private
+
+// So many statements at most has a function that is written once more for those who do not look at its error.
+_MOST:const 40
+
+fn:pub known_none isOff(bool) -> Known
+	quiet(map<int, shared<Quiet>>)
+	loud(map<int, shared<Quiet>>)
+	hollow(map<Asked, bool>)
+	ret Known isOff quiet loud hollow
+
+fn no_quiet -> Quiet
+	calls(set<int>)
+	errors(set<int>)
+	sources(map<int, list<int>>)
+	ret Quiet calls errors sources
+
+// The place of a statement in its function.
+fn:pub spot_of block(int) index(int) -> int
+	ret block * 4294967296 + index
+
+// The calls in the function whose error nobody looks at. `isQuiet`: nobody looks at the one that the function itself gives.
+fn:pub quiet_of known(Known):mut defs(d.Defs) sir(mid.SirFn) isQuiet(bool) -> shared<Quiet>
+	if known.isOff
+		ret shared (no_quiet)
+	if isQuiet
+		match known.quiet get sir.id
+			some one -> ret one clone
+			none -> pass
+	else
+		match known.loud get sir.id
+			some one -> ret one clone
+			none -> pass
+	made shared (find_quiet defs sir isQuiet)
+	if isQuiet
+		known.quiet set sir.id (made clone)
+	else
+		known.loud set sir.id (made clone)
+	ret made
+
+// The same for a function that is called, `isQuiet` when nobody looks at the error of this call.
+fn:pub quiet_in known(Known):mut defs(d.Defs) sir(mid.SirFn) isQuiet(bool) -> shared<Quiet>
+	ret quiet_of known:mut defs sir (isQuiet and (can_be_quiet known:mut defs sir))
+
+// A longer function is not copied into its callers, and a second version of it would gain nothing.
+fn:pub can_be_quiet known(Known):mut defs(d.Defs) sir(mid.SirFn) -> bool
+	count 0
+	for block:ref in sir.blocks
+		count += block.stmts.len
+	if count > _MOST
+		ret false
+	quiet quiet_of known:mut defs sir true
+	loud quiet_of known:mut defs sir false
+	ret quiet.calls.len + quiet.errors.len > loud.calls.len + loud.errors.len
+
+// The variables that never hold a real error: only an empty one, which has nothing to release. The functions in `slots` are
+// called through a table, and there is only one version of them.
+fn:pub hollow_in known(Known):mut s(p.Program):mut sir(mid.SirFn) quiet(Quiet) slots(map<int, int>) subst(t.Subst) -> flow.Bits
+	hollow flow.bits sir.locals.len
+	left quiet.sources.len
+	for local, _ in quiet.sources
+		flow.put hollow:mut local
+	before -1
+	while before != left
+		before = left
+		for local, spots:ref in quiet.sources
+			if !(flow.has hollow local)
+				next
+			for spot in spots
+				if !(is_empty known:mut s:mut sir quiet spot hollow slots subst)
+					flow.del hollow:mut local
+					left -= 1
+					break
+	ret hollow
+
+// Whether the statement leaves no more than an empty error.
+fn is_empty known(Known):mut s(p.Program):mut sir(mid.SirFn) quiet(Quiet) spot(int) hollow(flow.Bits) slots(map<int, int>) subst(t.Subst) -> bool
+	if quiet.errors has spot
+		ret true
+	block table.at sir.blocks (spot / 4294967296)
+	match (table.at block.stmts (spot % 4294967296)).kind
+		mid.StmtKind.Call _ callee typeArgs _ _ _
+			if !(quiet.calls has spot)
+				ret false
+			args(list<t.Type>) []
+			for type:ref in typeArgs
+				args add (t.substitute type subst)
+			match (resolve.resolve_call s:mut callee args)
+				resolve.Resolved.Fn id own -> ret is_hollow known:mut s:mut id own slots
+				_ -> ret false
+		mid.StmtKind.Assign dest value
+			match value
+				mid.Rvalue.Make variant _
+					if variant == 0 and (is_failable dest.type)
+						ret true
+				_ -> pass
+			match (carried dest value)
+				some arg
+					match (mid.place_of arg)
+						some place -> ret flow.has hollow place.local
+						none -> ret false
+				none -> ret false
+		_ -> ret false
+
+// Whether the function gives nothing but empty errors to those who do not look at them.
+fn is_hollow known(Known):mut s(p.Program):mut callee(int) typeArgs(list<t.Type>) slots(map<int, int>) -> bool
+	asked Asked callee (typeArgs clone)
+	match known.hollow get asked
+		some answer -> ret answer
+		none -> pass
+	// Until it turns out otherwise, for a function that calls itself.
+	known.hollow set (asked clone) false
+	answer false
+	if !(slots has callee)
+		match (p.sir_of s:mut callee):own
+			ok sir
+				if (can_be_quiet known:mut s.defs sir)
+					quiet quiet_of known:mut s.defs sir true
+					hollow hollow_in known:mut s:mut sir quiet slots (t.subst_of sir.typeParams typeArgs)
+					answer = flow.has hollow 0
+			err _ -> pass
+	known.hollow set asked answer
+	ret answer
+
+fn is_failable type(t.Type) -> bool
+	ret (t.is_result type) and (t.is_adt (t.arg_at type 1) t.Lang.Error)
+
+fn find_quiet defs(d.Defs) sir(mid.SirFn) isQuiet(bool) -> Quiet
+	found no_quiet
+	if !isQuiet and !(gives_errors sir)
+		ret found
+	// Variables with an error that somebody looks at, or may look at.
+	seen flow.bits sir.locals.len
+	if !isQuiet
+		flow.put seen:mut 0
+	// Where the errors of the results go, from one variable to another.
+	goes(list<tuple<int, int>>) []
+	for block:ref in sir.blocks
+		for stmt:ref in block.stmts
+			match (flow.dest_of stmt)
+				some dest
+					if !dest.proj.is_empty
+						look sir seen:mut dest
+				none -> pass
+			match stmt.kind
+				mid.StmtKind.Assign dest value
+					match (handed_on sir dest value)
+						some from
+							goes add (from, dest.local)
+							next
+						none -> pass
+					match value
+						mid.Rvalue.Ref place _ -> look sir seen:mut place
+						mid.Rvalue.Tag place
+							if !place.proj.is_empty
+								look sir seen:mut place
+						_ -> look_all sir seen:mut (mid.operands_in value)
+				_ -> look_all sir seen:mut (mid.operands_of stmt)
+	// Whoever hands an error on to where it is seen shows it as well.
+	isChanged true
+	while isChanged
+		isChanged = false
+		for one in goes
+			if !(flow.has seen one.0) and (flow.has seen one.1)
+				flow.put seen:mut one.0
+				isChanged = true
+	for at, block:ref in sir.blocks
+		for index, stmt:ref in block.stmts
+			match (flow.dest_of stmt)
+				some dest
+					if dest.proj.is_empty and !(flow.has seen dest.local)
+						add_source defs found:mut dest stmt (spot_of at index)
+				none -> pass
+	if found.calls.is_empty and found.errors.is_empty
+		ret no_quiet
+	ret found
+
+fn add_source defs(d.Defs) found(Quiet):mut dest(mid.Place) stmt(mid.SirStmt) spot(int)
+	isResult is_failable dest.type
+	if !isResult and !(t.is_adt dest.type t.Lang.Error)
+		ret unit
+	(found.sources get_or_add dest.local []) add spot
+	match stmt.kind
+		mid.StmtKind.Call _ callee _ args _ _
+			if isResult
+				found.calls add spot
+			elif (makes_error (d.fn_of defs callee) args)
+				found.errors add spot
+		_ -> pass
+
+// Whether the call does nothing but make an error.
+fn makes_error it(d.Fn) args(list<mid.Operand>) -> bool
+	if !it.isStd or !(d.has_marker it "cold")
+		ret false
+	for arg:ref in args
+		// What takes nothing over may as well not be called.
+		if !(t.is_ref arg.type) and !(t.is_number arg.type) and !(t.is_bool arg.type)
+			ret false
+	ret true
+
+fn gives_errors sir(mid.SirFn) -> bool
+	for block:ref in sir.blocks
+		for stmt:ref in block.stmts
+			match stmt.kind
+				mid.StmtKind.Call dest _ _ _ _ _
+					if (is_failable dest.type)
+						ret true
+				_ -> pass
+	ret false
+
+fn look sir(mid.SirFn) seen(flow.Bits):mut place(mid.Place)
+	if !(is_value sir place)
+		flow.put seen:mut place.local
+
+fn look_all sir(mid.SirFn) seen(flow.Bits):mut args(list<ref mid.Operand>)
+	for arg in args
+		match (mid.place_of arg)
+			some place -> look sir seen:mut place
+			none -> pass
+
+// Whether it is the value of a result, or a part of that.
+fn is_value sir(mid.SirFn) place(mid.Place) -> bool
+	match place.proj get 0
+		some first
+			match first
+				mid.Proj.Field variant _ _ -> ret variant == 0 and (is_failable (table.at sir.locals place.local).type)
+				_ -> pass
+		none -> pass
+	ret false
+
+// The error of a result, or an error by itself.
+fn is_error sir(mid.SirFn) place(mid.Place) -> bool
+	if place.proj.is_empty
+		ret t.is_adt (table.at sir.locals place.local).type t.Lang.Error
+	if place.proj.len > 1
+		ret false
+	match place.proj get 0
+		some first
+			match first
+				mid.Proj.Field variant _ _ -> ret variant == 1 and (is_failable (table.at sir.locals place.local).type)
+				_ -> pass
+		none -> pass
+	ret false
+
+// The variable whose error the statement hands on as it is.
+fn handed_on sir(mid.SirFn) dest(mid.Place) value(mid.Rvalue) -> option<int>
+	if !dest.proj.is_empty
+		ret none
+	match (carried dest value)
+		some arg
+			match arg.kind
+				mid.OperandKind.Move place
+					if (is_error sir place)
+						ret some place.local
+				mid.OperandKind.Peek place
+					if (is_error sir place)
+						ret some place.local
+				_ -> pass
+		none -> pass
+	ret none
+
+// What becomes the whole variable, or the error of the result in it.
+fn carried dest(mid.Place) value(mid.Rvalue) -> option<ref mid.Operand>:ref<value>
+	match value
+		mid.Rvalue.Use arg -> ret some arg
+		mid.Rvalue.Make variant fields
+			if variant == 1 and (is_failable dest.type)
+				ret fields get 0
+		_ -> pass
+	ret none

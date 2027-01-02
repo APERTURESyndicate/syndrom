@@ -4,7 +4,8 @@ import type { CompareOp } from "../parse/ast.ts";
 import { fail } from "../parse/cursor.ts";
 import type { Program } from "../sema/collect.ts";
 import type { Adt, Fn } from "../sema/defs.ts";
-import { boolType, ptrOf, refOf, showLimit, showType, u64Type, u8Type, unitType, type Type } from "../sema/types.ts";
+import { boolType, intType, ptrOf, refOf, showLimit, showType, u64Type, u8Type, unitType, type Limit, type Type } from "../sema/types.ts";
+import { plainOf } from "./exact.ts";
 import { Border, checkExported, exportedFns, partOf } from "./export.ts";
 import { derefPlace } from "./lower.ts";
 import { localPlace, type Operand, type Place, type SirFn } from "./sir.ts";
@@ -186,17 +187,33 @@ class LibMaker extends Border {
     }
     for (const { path, type, limit } of bounds) {
       if (!data || limit.mode !== "strict") continue;
-      const why = `\`${path.join(".")}\` is out of ${showLimit(limit)}`;
+      const why = `${limit.isLength ? "the length of " : ""}\`${path.join(".")}\` is out of ${showLimit(limit)}`;
       if (limit.values && count) this.expectOneOf(data, count, limit.values, why);
-      const place = kind === "struct" ? path.slice(1).reduce(fieldOf, derefPlace(data, pointedBy(data.type))) : data;
-      for (const [op, border] of [[">=", limit.min], ["<=", limit.max]] as [CompareOp, bigint | number | undefined][]) {
-        if (border === undefined) continue;
-        const isInside = this.local(boolType);
-        const right = { kind: "const" as const, value: type.kind === "float" ? Number(border) : border, type };
-        this.set(isInside, { kind: "compare", op, left: { kind: "copy", place, type }, right });
-        this.expect(read(isInside), why);
+      if (limit.isLength && count) {
+        this.expectLength(data, count, kind, limit, why);
+        continue;
       }
+      const place = kind === "struct" ? path.slice(1).reduce(fieldOf, derefPlace(data, pointedBy(data.type))) : data;
+      this.within(place, type, limit, why);
     }
+  }
+
+  private within(place: Place, type: Type, limit: Limit, why: string): void {
+    const { min, max } = plainOf(limit);
+    for (const [op, border] of [[">=", min], ["<=", max]] as [CompareOp, bigint | number | undefined][]) {
+      if (border === undefined) continue;
+      const isInside = this.local(boolType);
+      const right = { kind: "const" as const, value: type.kind === "float" ? Number(border) : border, type };
+      this.set(isInside, { kind: "compare", op, left: { kind: "copy", place, type }, right });
+      this.expect(read(isInside), why);
+    }
+  }
+
+  private expectLength(data: Place, count: Place, kind: LibKind, limit: Limit, why: string): void {
+    const size = this.local(intType);
+    if (kind === "str") this.hook("_lib_letters", [], [read(data), read(count)], size);
+    else this.set(size, { kind: "convert", arg: read(count) });
+    this.within(size, intType, limit, why);
   }
 
   private expectOneOf(data: Place, count: Place, values: string[], why: string): void {
@@ -226,7 +243,7 @@ class LibMaker extends Border {
     for (const { path, type: bounded, limit } of bounds) {
       if (limit.mode === "strict") continue;
       const place = path.slice(1).reduce(fieldOf, value);
-      this.set(place, { kind: "limit", arg: { kind: "copy", place, type: bounded }, limit });
+      this.set(place, { kind: "limit", arg: { kind: "copy", place, type: bounded }, limit: plainOf(limit) });
     }
     return value;
   }

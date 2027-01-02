@@ -1,0 +1,182 @@
+// What the rules of a game may not do. The same call has to give the same answer on every machine, so nothing is counted in
+// `float`, and nothing is asked of anybody but the game. compiler/src/check/rules.ts finds the same.
+use diag
+use table
+use sema/defs as d
+use sema/program as p
+use sema/solve
+use sema/types as t
+use sir/sir as mid
+
+enum:copy Reason
+	None
+	Time
+	Chance
+	Print
+	Inspect
+	End
+	Outside
+
+// The functions of the library behind which something else begins.
+fn named_reason name(str) -> Reason
+	match name
+		"_pause" -> ret Reason.Time
+		"_os_now" -> ret Reason.Time
+		"_os_clock" -> ret Reason.Time
+		"_os_time_offset" -> ret Reason.Time
+		"_rand_next" -> ret Reason.Chance
+		"_rand_step" -> ret Reason.Chance
+		"_os_entropy" -> ret Reason.Chance
+		"_os_crypto_random" -> ret Reason.Chance
+		"_stdout_put" -> ret Reason.Print
+		"_stdout_flush" -> ret Reason.Print
+		"_stderr_put" -> ret Reason.Inspect
+		"exit" -> ret Reason.End
+		"_quit" -> ret Reason.End
+		"_exit" -> ret Reason.End
+		"_abort" -> ret Reason.End
+		"_os_args" -> ret Reason.Outside
+		"_os_env" -> ret Reason.Outside
+		"_read_line" -> ret Reason.Outside
+		"_os_read_file" -> ret Reason.Outside
+		"_os_write_file" -> ret Reason.Outside
+		"_os_append_file" -> ret Reason.Outside
+		_ -> ret Reason.None
+
+struct Search
+	// By the numbers of functions; `None` for one that is being looked at.
+	known(map<int, Reason>)
+	isHeard(bool)
+	seen(set<str>)
+	diags(list<diag.Diag>)
+
+fn:pub find_uneven s(p.Program):mut -> result<list<diag.Diag>, diag.Wrong>
+	if !s.defs.isRules
+		ret ok []
+	defs s.defs clone
+	search Search
+	for game:ref in defs.gameFns
+		if game.game != d.GAME_BEFORE and (d.is_log (d.fn_at defs game.fn_id))
+			search.isHeard = true
+	for target:ref in defs.fns
+		if target.isStd or (table.at s.bodies target.id) == none
+			next
+		sir p.sir_of:pass s:mut target.id
+		search.seen clear
+		find_in:pass s:mut search:mut sir
+	ret ok (search.diags clone)
+
+fn callee_of stmt(mid.SirStmt) -> int
+	match stmt.kind
+		mid.StmtKind.Call _ target _ _ _ _ -> ret target
+		mid.StmtKind.Assign _ value
+			match value
+				mid.Rvalue.FnValue target _ -> ret target
+				_ -> pass
+		_ -> pass
+	ret -1
+
+fn reason_of s(p.Program):mut search(Search):mut fn_id(int) -> result<Reason, diag.Wrong>
+	target d.fn_of s.defs fn_id
+	// What is wrong in a function of the program is said there; what the compiler has written for it is in order.
+	if !target.isStd or (d.module_at s.defs target.module).writtenFor.is_some
+		ret ok Reason.None
+	match search.known get fn_id
+		some reason -> ret ok reason
+		none -> pass
+	own named_reason target.name
+	search.known set fn_id own
+	isContract false
+	match target.owner
+		d.Owner.Trait _ -> isContract = true
+		_ -> pass
+	if own != Reason.None or !target.intrinsic.is_empty or target.foreign.is_some or isContract or !target.hasBody
+		ret ok own
+	found reason_in:pass s:mut search:mut (p.sir_of:pass s:mut fn_id)
+	search.known set fn_id found
+	ret ok found
+
+fn reason_in s(p.Program):mut search(Search):mut sir(mid.SirFn) -> result<Reason, diag.Wrong>
+	for block:ref in sir.blocks
+		for stmt:ref in block.stmts
+			match stmt.kind
+				mid.StmtKind.Assign _ value
+					match value
+						mid.Rvalue.Closure body _
+							inner reason_in:pass s:mut search:mut body
+							if inner != Reason.None
+								ret ok inner
+						_ -> pass
+				_ -> pass
+			callee callee_of stmt
+			if callee >= 0
+				found reason_of:pass s:mut search:mut callee
+				if found != Reason.None
+					ret ok found
+	ret ok Reason.None
+
+fn note search(Search):mut place(str):own code(str) span(diag.Span) message(str):own
+	if search.seen has place
+		ret
+	search.seen add place
+	search.diags add (diag.Diag (code clone) span message)
+
+fn find_in s(p.Program):mut search(Search):mut sir(mid.SirFn) -> result<unit, diag.Wrong>
+	for block:ref in sir.blocks
+		for stmt:ref in block.stmts
+			type(option<t.Type>) none
+			match stmt.kind
+				mid.StmtKind.Assign dest value
+					type = some (dest.type clone)
+					match value
+						mid.Rvalue.Closure body _ -> find_in:pass s:mut search:mut body
+						_ -> pass
+				mid.StmtKind.Call dest _ _ _ _ _ -> type = some (dest.type clone)
+				mid.StmtKind.Invoke dest _ _ _ -> type = some (dest.type clone)
+				_ -> pass
+			callee callee_of stmt
+			span stmt.span
+			if callee >= 0
+				reason reason_of:pass s:mut search:mut callee
+				if reason != Reason.None and !(reason == Reason.Print and search.isHeard)
+					message explain s (d.fn_at s.defs callee).name reason
+					note search:mut "{span.line}:{span.col}" "E6001" span message
+			match type
+				some made
+					// One `float` leads to the next, so a line is named once.
+					if (t.has_part made (fn part(ref t.Type) => t.is_float part))
+						message explain_float s:mut made callee
+						note search:mut "float {span.line}" "E2101" span message
+				none -> pass
+	ret ok unit
+
+fn explain_float s(p.Program):mut type(t.Type) callee(int) -> str
+	name ""
+	if callee >= 0
+		name = (d.fn_at s.defs callee).name clone
+	what "this is"
+	if name != "" and !(name starts "_")
+		what = "`{name}` gives"
+	advice "rules count in `Fx`, which `x.to_fx` makes, and in `decimal`"
+	fx d.lang_type s.defs "fx" []
+	if callee >= 0 and name != "to_float" and !(solve.methods_of s.facts:mut s.defs fx name).is_empty
+		advice = "turn the number into an exact one first: `x.to_fx.{name}`"
+	ret "{what} `{d.show s.defs type}`, which may come out differently on another machine: {advice}"
+
+fn explain s(p.Program) name(str) reason(Reason) -> str
+	game "game"
+	for one:ref in s.defs.gameFns
+		if one.game != d.GAME_BEFORE
+			game = one.game clone
+			break
+	what "this"
+	if !(name starts "_")
+		what = "`{name}`"
+	match reason
+		Reason.Time -> ret "{what} asks for the time, and rules get it from their game: take the hour or the day as a parameter"
+		Reason.Chance -> ret "{what} draws numbers that nobody can draw again: take a seed from the game and draw them from `math.Rng seed`"
+		Reason.Print -> ret "{what} has nowhere to write, for rules have no screen: declare `fn log text(str)` under `extern host \"{game}\"`, and the game gets every line"
+		Reason.Inspect -> ret "{what} writes to a terminal, and rules have none: `print` gives a line to the function `log` of the game"
+		Reason.End -> ret "{what} would end the game: return a value, or `fail` in a function `:safe`"
+		Reason.Outside -> ret "{what} asks for something outside, and rules have only what their game gives them: declare a function of the game under `extern host \"{game}\"`"
+		Reason.None -> ret ""

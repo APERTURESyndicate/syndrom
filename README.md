@@ -1,6 +1,6 @@
 <img src="editors/vscode/icon.svg" width="96" height="96" alt="The Syndrom mark">
 
-# Syndrom 3.0
+# Syndrom 3.2
 
 **Rust protects memory. Syndrom protects data too.** A language for programs that take in other people's data and other people's code: games with mods, servers, applications with plugins.
 
@@ -31,7 +31,7 @@ print "saves: {names.len}"
 
 ## Installing
 
-On Windows take the installer from the [versions page](https://syndrom.aperturesyndicate.com/versions/). LLVM is inside, and no administrator rights are needed. Syndrom is not in winget yet: the page will show the command on the day it starts to work. For Linux x64 the same page has an archive; it needs clang 18 or newer. The [guide](https://syndrom.aperturesyndicate.com/guide/) starts from there.
+On Windows take the installer from the [versions page](https://syndrom.aperturesyndicate.com/versions/). LLVM is inside, and no administrator rights are needed. Syndrom is not in winget yet: the page will show the command on the day it starts to work. For Linux x64 the same page has an archive; it needs clang 18 or newer. There is no archive for a Mac yet: programs for it are built on Windows or Linux. The [guide](https://syndrom.aperturesyndicate.com/guide/) starts from there.
 
 ```sh
 synd new hello
@@ -61,18 +61,19 @@ Start with the [half-hour introduction](docs/start.md) ([in Russian](docs/start.
 | `windows-x64` | an `.exe` that needs only the libraries of Windows | — |
 | `linux-x64` | a program for systems with glibc, checked on Ubuntu 24.04 | — |
 | `macos-arm64` | a program for a Mac on Apple Silicon, checked on macOS 15 | `std/gpu`, `std/ui`, `std/audio`, `--hot` |
-| `wasm` | `.wasm`, `.js` and `.d.ts` for a web page; its files are those that the page gives | tasks, network, `std/fs`, processes, databases, windows, sound |
+| `wasm` | `.wasm`, `.js` and `.d.ts` for a web page; its files are those that the page gives. A program with a window becomes a whole page, `.html` | tasks, network, `std/fs`, processes, databases |
+| `wasm-rules` | the rules of a game, a small `.wasm` that the game loads and calls | the same as `wasm`; `float`, files, time, windows, sound |
 | `wasm-plugin` | a `.syndp` package for [`std/plugin`](docs/std-plugin.md) | the same as `wasm`; files go by permissions |
 
 ## Building the compiler
 
 You need [Bun](https://bun.sh) and LLVM 22 in `C:\Program Files\LLVM\bin` (`SYNDROM_LLVM` names another folder).
 
-`synd` works on Linux too: it looks for LLVM in `/usr/lib/llvm-22/bin`, `/usr/local/bin` and `/usr/bin`. clang 18 is enough there, and without `ld.lld` it takes the ordinary `ld`: the program is the same, only a little bigger.
+`synd` works on Linux too: it looks for LLVM in `/usr/lib/llvm-22/bin`, `/usr/local/bin` and `/usr/bin`. clang 18 is enough there, and without `ld.lld` it takes the ordinary `ld`: the program is the same, only a little bigger. On a Mac `bash tools/macos-llvm.sh <folder>` brings the two programs of LLVM that are needed, and `SYNDROM_LLVM=<folder>/bin` names them.
 
 ```
 bun install
-bun run build --llvm   # a ready compiler in out/release: synd.exe, the library and LLVM side by side, about 380 MB
+bun run build --llvm   # a ready compiler in out/release: synd.exe, the library and LLVM side by side, about 185 MB
 bun run test           # all the tests, in parallel; bun run test fmt runs only those with "fmt" in the name
 bun run typecheck
 ```
@@ -89,10 +90,10 @@ The folder in `out/release` can be moved anywhere: it needs neither Bun nor the 
 | `synd` | try lines of code one by one |
 | `synd run`, `synd build [--release] [--target …]` | run, build |
 | `synd build --lib [--python]` | a [library](docs/clib.md) for C, C++, C#, Unity, Godot and Python |
-| `synd build --debug` | build for a [debugger](docs/debugger.md); in VS Code, F5 |
+| `synd build --debug` | build for a [debugger](docs/debugger.md); in VS Code, F5. With `--release`, for a profiler |
 | `synd run --hot` | change `:hot` functions in a [running program](docs/hot.md) |
-| `synd check [--watch] [--var name]` | check; tell about a variable before running |
-| `synd test [--filter …] [--coverage]` | every test of the project: next to the code and in the `tests` folder; which lines they have run |
+| `synd check [--watch] [--var name]` | check the program and the files next to it that nothing uses yet; tell about a variable before running |
+| `synd test [--filter …] [--output] [--coverage]` | every test of the project: next to the code and in the `tests` folder; what they have printed, which lines they have run |
 | `synd fix` | put right what the errors say how to put right |
 | `synd lint`, `synd fmt [--check]` | suspicious places; one look for all code |
 | `synd doc`, `synd doc std/fs`, `synd doc list` | a page about the project; help on a module or a type in the terminal |

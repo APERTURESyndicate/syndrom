@@ -13,7 +13,7 @@ const refuse = (why) => {
   throw new Refused(why);
 };
 
-const files = { "Linux X64": "linux-x64.tar.gz", "Windows X64": "windows-x64-setup.exe" };
+const files = { "Linux X64": "linux-x64.tar.gz", "macOS ARM64": "macos-arm64.tar.gz", "Windows X64": "windows-x64-setup.exe" };
 
 async function load(url, headers = {}) {
   for (let left = 3; ; left--) {
@@ -68,10 +68,10 @@ async function setUp() {
   const system = `${env.RUNNER_OS} ${env.RUNNER_ARCH}`;
   const file = files[system] ?? refuse(`there is no release for ${system}, only for Linux X64 and Windows X64`);
   const isWindows = env.RUNNER_OS === "Windows";
-  if (!isWindows && !hasClang()) refuse("on Linux synd needs clang 18 or newer: sudo apt-get install -y clang");
+  if (env.RUNNER_OS === "Linux" && !hasClang()) refuse("on Linux synd needs clang 18 or newer: sudo apt-get install -y clang");
 
   const { version, url, digest } = await findRelease(want, file);
-  const folder = isWindows ? join(env.LOCALAPPDATA, "Programs", "Syndrom") : join(env.RUNNER_TOOL_CACHE ?? env.RUNNER_TEMP, "syndrom", version, "x64");
+  const folder = isWindows ? join(env.LOCALAPPDATA, "Programs", "Syndrom") : join(env.RUNNER_TOOL_CACHE ?? env.RUNNER_TEMP, "syndrom", version, env.RUNNER_ARCH.toLowerCase());
   if (isWindows || !existsSync(join(folder, "synd"))) {
     if (!/^sha256:[0-9a-f]{64}$/.test(digest ?? "")) refuse(`GitHub does not say the SHA-256 of ${url}`);
     const bytes = await load(url);

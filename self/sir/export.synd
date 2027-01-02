@@ -5,28 +5,30 @@ use table
 use check/library
 use parse/ast
 use sema/defs as d
+use sema/pack
 use sema/program as p
 use sema/solve
 use sema/types as t
+use sir/exact as exactly
 use sir/glue as g
 use sir/sir as mid
 
 struct:pub ExportedParam
-	name(str):pub
-	kind(str):pub
-	type(t.Type):pub
+	name(str)
+	kind(str)
+	type(t.Type)
 	// Of a strict limit: the other modes change the value instead of refusing it.
-	min(option<t.Scalar>):pub
-	max(option<t.Scalar>):pub
+	min(option<t.Scalar>)
+	max(option<t.Scalar>)
 
 // A kind is a number by the name of its type, `bool`, `unit`, or something that goes as bytes: `str`, `buf`, `list:i32`,
 // `json`.
 struct:pub Exported
-	name(str):pub
-	params(list<ExportedParam>):pub
-	kind(str):pub
-	type(t.Type):pub
-	isSafe(bool):pub
+	name(str)
+	params(list<ExportedParam>)
+	kind(str)
+	type(t.Type)
+	isSafe(bool)
 
 fn:pub exported_fns defs(d.Defs) -> list<int>
 	found(list<int>) []
@@ -82,7 +84,7 @@ fn is_plain_adt defs(d.Defs) type(t.Type) -> bool
 
 // What does not depend on who is going to call the function.
 fn:pub check_exported s(p.Program) it(d.Fn) known(map<str, int>):mut -> result<unit, diag.Wrong>
-	match known.(it.name)
+	match known get it.name
 		some id
 			place (d.fn_at s.defs id).span
 			ret err (diag.wrong "E2001" it.span "another function is already exported as `{it.name}`: {place_name s place}")
@@ -97,6 +99,25 @@ fn:pub check_exported s(p.Program) it(d.Fn) known(map<str, int>):mut -> result<u
 fn:pub place_name s(p.Program) place(diag.Span) -> str
 	ret "{s.files.names get_clone place.file or ""}:{place.line}"
 
+// The types are looked at where the code around these functions is written: sema/collect.synd.
+fn:pub check_game_exports s(p.Program):mut
+	defs s.defs clone
+	known(map<str, int>)
+	for id in (exported_fns defs)
+		match (check_game_export s (d.fn_at defs id) known:mut):own
+			ok _ -> pass
+			err why -> p.report s:mut why
+
+fn check_game_export s(p.Program) it(d.Fn) known(map<str, int>):mut -> result<unit, diag.Wrong>
+	check_exported:pass s it known:mut
+	if it.name == "memory"
+		ret err (diag.wrong "E1101" it.span "the name `memory` is taken by the memory of the rules: name the function differently")
+	for game:ref in s.defs.gameFns
+		before d.fn_at s.defs game.fn_id
+		if game.game == d.GAME_BEFORE and before.name == it.name and !(pack.is_alike s.defs it before)
+			ret err (diag.wrong "E2101" it.span "`{it.name}` takes the place of `{game.game}.{it.name}`, so it has the same types: `{pack.head_of s.defs before}`")
+	ret ok unit
+
 // A program that is not built for WebAssembly may be meant for it, or for a library: its functions have to suit one of them.
 fn:pub check_exports s(p.Program):mut
 	defs s.defs clone
@@ -104,7 +125,7 @@ fn:pub check_exports s(p.Program):mut
 	for id in (exported_fns defs)
 		match (check_one s:mut (d.fn_at defs id) known:mut):own
 			ok _ -> pass
-			err why -> p.report s:mut why:own
+			err why -> p.report s:mut why
 
 fn check_one s(p.Program):mut it(d.Fn) known(map<str, int>):mut -> result<unit, diag.Wrong>
 	check_exported:pass s it known:mut
@@ -135,11 +156,11 @@ fn:pub describe_export s(p.Program):mut callee(int) -> Exported
 		made ExportedParam (param.name clone) kind (param.type clone) none none
 		match param.limit
 			some limit
-				if limit.mode == t.LimitMode.Strict
+				if limit.mode == t.LimitMode.Strict and !limit.isLength and !(t.is_exact param.type)
 					made.min = limit.min
 					made.max = limit.max
 			none -> pass
-		params add made:own
+		params add made
 	ret Exported (it.name clone) params (kind_of s:mut it.okType or "json") (it.okType clone) it.isSafe
 
 // The operation of the library for this kind, with the types it takes.
@@ -158,13 +179,13 @@ fn helper way(str) kind(str) type(t.Type) -> Helper
 
 fn hook b(g.Builder):mut s(p.Program) what(Helper):own args(list<mid.Operand>):own to(mid.Place)
 	callee d.lang_fn s.defs what.name
-	g.call b:mut (to clone) callee (what.typeArgs clone) args:own
+	g.call b:mut (to clone) callee (what.typeArgs clone) args
 
 // The next of the raw arguments.
 fn next_raw b(g.Builder) at(int):mut -> mid.Operand
 	type t.copy (table.at b.sir.locals at).type
 	at += 1
-	ret mid.copy_of (mid.local_place (at - 1) type:own)
+	ret mid.copy_of (mid.local_place (at - 1) type)
 
 fn:pub make_export s(p.Program):mut callee(int) -> mid.SirFn
 	it d.fn_of s.defs callee
@@ -182,30 +203,30 @@ fn:pub make_export s(p.Program):mut callee(int) -> mid.SirFn
 	gives shape.type clone
 	if shape.isSafe or (is_block shape.kind)
 		gives = bytes clone
-	b g.begin s:mut shape.name takes:own gives:own it.span
+	b g.begin s:mut shape.name takes gives it.span
 	at 1
 	given(list<mid.Place>) []
 	for param:ref in shape.params
 		type t.copy param.type
 		if param.kind == "json"
-			type = d.lang_type s.defs "option" [type:own]
+			type = d.lang_type s.defs "option" [type]
 		value g.add_local b:mut type
 		if (is_block param.kind)
 			data next_raw b at:mut
 			size next_raw b at:mut
-			hook b:mut s (helper "in" param.kind param.type) [data:own, size:own] value
+			hook b:mut s (helper "in" param.kind param.type) [data, size] value
 		elif param.kind == "bool"
 			hook b:mut s (Helper "_export_bool" []) [(next_raw b at:mut)] value
 		else
 			g.set b:mut value (mid.Rvalue.Use (next_raw b at:mut))
-		given add value:own
+		given add value
 	// By now all arguments are values, so a call that is refused can release every one of them.
 	refused g.add_block b:mut
 	for index, param:ref in shape.params
 		if param.kind == "json"
 			isGiven is_variant b:mut s (table.at given index) "Some"
 			next_ g.add_block b:mut
-			g.end b:mut (mid.TermKind.If isGiven:own next_ refused) next_
+			g.end b:mut (mid.TermKind.If isGiven next_ refused) next_
 	kept(list<mid.Place>) []
 	args(list<mid.Operand>) []
 	for index, param:ref in shape.params
@@ -217,16 +238,21 @@ fn:pub make_export s(p.Program):mut callee(int) -> mid.SirFn
 			some limit
 				if limit.values.is_some
 					expect_text b:mut s value limit
+				elif limit.isLength
+					expect_length b:mut s value limit
+				elif (t.is_exact value.type)
+					inside exactly.keep b:mut s:mut value limit b.span
+					g.set b:mut value (mid.Rvalue.Use inside)
 				else
 					g.set b:mut value (mid.Rvalue.Limit (mid.copy_of (value clone)) (limit clone))
 			none -> pass
 		if declared.passing == d.Passing.Own
-			args add (mid.move_of value:own)
+			args add (mid.move_of value)
 		else
 			args add (g.ref_to b:mut value false)
-			kept add value:own
+			kept add value
 	result g.add_local b:mut it.gives
-	g.call b:mut (result clone) callee [] args:own
+	g.call b:mut (result clone) callee [] args
 	release b:mut s:mut kept
 	answer mid.local_place 0 (t.copy (table.at b.sir.locals 0).type)
 	if shape.isSafe
@@ -240,7 +266,7 @@ fn:pub make_export s(p.Program):mut callee(int) -> mid.SirFn
 	// The host does not look at the answer then.
 	release b:mut s:mut given
 	g.end b:mut (mid.TermKind.Goto last) last
-	ret g.done b:own
+	ret g.done b
 
 fn:pub release b(g.Builder):mut s(p.Program):mut places(list<mid.Place>)
 	for place:ref in places
@@ -265,8 +291,24 @@ fn:pub is_variant b(g.Builder):mut s(p.Program) place(mid.Place) name(str) -> mi
 	answer g.add_local b:mut t.Type.Bool
 	g.set b:mut tag (mid.Rvalue.Tag (place clone))
 	wanted mid.const_int (variant_of s place name) mid.tag_type
-	g.set b:mut answer (mid.Rvalue.Compare ast.BinaryOp.Eq (mid.copy_of tag:own) wanted:own)
-	ret mid.copy_of answer:own
+	g.set b:mut answer (mid.Rvalue.Compare ast.BinaryOp.Eq (mid.copy_of tag) wanted)
+	ret mid.copy_of answer
+
+impl exactly.Hands for g.Builder
+	fn hold self:mut _(p.Program):mut type(t.Type) _(diag.Span) -> mid.Place
+		ret g.add_local self:mut type
+
+	fn assign self:mut _(p.Program):mut dest(mid.Place) value(mid.Rvalue):own _(diag.Span)
+		g.set self:mut dest value
+
+	fn ask self:mut s(p.Program):mut name(str) args(list<mid.Operand>):own dest(mid.Place) _(diag.Span)
+		g.call self:mut (dest clone) (d.lang_fn s.defs name) [] args
+
+fn expect_length b(g.Builder):mut s(p.Program) value(mid.Place) limit(shared<t.Limit>)
+	count g.add_local b:mut t.int_type
+	name "_str_count" if t.is_str value.type else "_list_count"
+	g.call b:mut (count clone) (d.lang_fn s.defs name) (t.args_of value.type) [(g.ref_to b:mut value false)]
+	g.set b:mut (g.add_local b:mut t.int_type) (mid.Rvalue.Limit (mid.copy_of count) (limit clone))
 
 // Traps unless the text is one of those that the parameter allows.
 fn expect_text b(g.Builder):mut s(p.Program) text(mid.Place) limit(t.Limit)
@@ -278,11 +320,11 @@ fn expect_text b(g.Builder):mut s(p.Program) text(mid.Place) limit(t.Limit)
 		none -> pass
 	for one:own in all:own
 		answer g.add_local b:mut t.Type.Bool
-		wanted mid.Operand (t.ref_of (text.type clone) false) (mid.OperandKind.StrRef one:own)
-		g.call b:mut (answer clone) eq [(text.type clone)] [(g.ref_to b:mut text false), wanted:own]
+		wanted mid.Operand (t.ref_of (text.type clone) false) (mid.OperandKind.StrRef one)
+		g.call b:mut (answer clone) eq [(text.type clone)] [(g.ref_to b:mut text false), wanted]
 		next_ g.add_block b:mut
-		g.end b:mut (mid.TermKind.If (mid.copy_of answer:own) done next_) next_
-	g.end b:mut (mid.TermKind.Trap "value out of {t.show_limit limit}" none) done
+		g.end b:mut (mid.TermKind.If (mid.copy_of answer) done next_) next_
+	g.end b:mut (mid.TermKind.Trap (t.out_of limit) none) done
 
 // The value of a `result`, or its error.
 fn split b(g.Builder):mut s(p.Program) it(d.Fn) shape(Exported) result(mid.Place) answer(mid.Place)
@@ -290,11 +332,11 @@ fn split b(g.Builder):mut s(p.Program) it(d.Fn) shape(Exported) result(mid.Place
 	yes g.add_block b:mut
 	no g.add_block b:mut
 	last g.add_block b:mut
-	g.end b:mut (mid.TermKind.If isGood:own yes no) yes
+	g.end b:mut (mid.TermKind.If isGood yes no) yes
 	value part_of s result "Ok" it.okType
 	hook b:mut s (helper "out" shape.kind value.type) [(mid.move_of (value clone))] answer
 	g.end b:mut (mid.TermKind.Goto last) no
 	wrong part_of s result "Err" (d.lang_type s.defs "error" [])
 	hook b:mut s (Helper "_export_wrong" []) [(g.ref_to b:mut wrong false)] answer
-	g.push b:mut (mid.StmtKind.Drop wrong:own none)
+	g.push b:mut (mid.StmtKind.Drop wrong none)
 	g.end b:mut (mid.TermKind.Goto last) last

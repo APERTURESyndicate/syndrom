@@ -7,6 +7,7 @@ use std/time
 use driver/bytes
 use driver/coverage
 use driver/package
+use driver/smaller
 use driver/library as lib
 use driver/link
 use driver/temp
@@ -19,32 +20,32 @@ use table
 HANG_MS:const 60000
 
 struct:pub:json Case
-	title(str):pub
-	isIsolated(bool):pub
+	title(str)
+	isIsolated(bool)
 	// It has values that the library makes.
-	isTried(bool):pub
-	isBench(bool):pub
-	file(str):pub
-	line(int):pub
+	isTried(bool)
+	isBench(bool)
+	file(str)
+	line(int)
 	// Its number in the program.
-	at(int):pub
+	at(int)
 
 struct:pub Result
-	title(str):pub
-	file(str):pub
-	line(int):pub
-	isOk(bool):pub
-	ms(float):pub
-	output(str):pub
+	title(str)
+	file(str)
+	line(int)
+	isOk(bool)
+	ms(float)
+	output(str)
 
 struct:pub Settings
-	system(sys.System):pub
-	isRelease(bool):pub
+	system(sys.System)
+	isRelease(bool)
 	// Where the tests start that have no folder of their own; empty for the current one.
-	folder(str):pub
-	seed(option<int>):pub
+	folder(str)
+	seed(option<int>)
 	// Run the `bench` blocks instead of the tests; the output of one that has passed is what it has measured.
-	isBench(bool):pub
+	isBench(bool)
 
 fn:pub is_wanted title(str) filter(option<str>) -> bool
 	part (filter clone) or ""
@@ -57,7 +58,7 @@ fn:pub choose cases(list<Case>) filter(option<str>) isBench(bool) known(set<str>
 		place "{one.file}:{one.line}"
 		if one.isBench != isBench or (known has place) or !(is_wanted one.title filter)
 			next
-		known add place:own
+		known add place
 		chosen add (one clone)
 	ret chosen
 
@@ -65,65 +66,148 @@ struct Running
 	order(int)
 	child(proc.Child)
 	watch(time.Stopwatch)
+	// How long this process may run.
+	most(float)
+	// How many folders of its own the test has had.
+	folders(int)
+	// The search for a smaller example, and the result to show when it finds none.
+	search(option<smaller.Search>)
+	first(option<Result>)
+	about(str)
+	// Whether this is the run with the smallest example that has been found.
+	isLast(bool)
 
-fn start exe(str) dir(str) one(Case) order(int) settings(Settings) marks(str) -> result<Running, trouble.Trouble>
+// Where and with what the tests run.
+struct Stage
+	exe(str)
+	dir(str)
+	marks(str)
+	settings(Settings)
+
+// One more process of the test. `way` leads to a smaller example; it is empty for an ordinary run.
+fn launch stage(Stage) one(Case) way(str) number(int) -> result<proc.Child, trouble.Trouble>
 	how proc.options
 	how.timeout = 0_ms
 	how.env set "SYNDROM_TEST" "{one.at}"
-	match settings.seed
+	match stage.settings.seed
 		some seed -> how.env set "SYNDROM_SEED" "{seed}"
 		none -> pass
-	if !marks.is_empty
-		how.env set "SYNDROM_PROFILE" (marks clone)
-	how.cwd = settings.folder clone
+	if !way.is_empty
+		how.env set "SYNDROM_SMALLER" (way clone)
+	elif !stage.marks.is_empty
+		how.env set "SYNDROM_PROFILE" (stage.marks clone)
+	how.cwd = stage.settings.folder clone
 	if one.isIsolated
-		how.cwd = fs.join [dir clone, "test-{one.at}"]
+		how.cwd = fs.join [stage.dir clone, "test-{one.at}-{number}"]
 		trouble.kept:pass (fs.mkdir:safe how.cwd)
-	child trouble.kept:pass (proc.start:safe exe [] how)
-	ret ok (Running order child:own time.start)
+	child trouble.kept:pass (proc.start:safe stage.exe [] how)
+	// A test that reads finds the end at once.
+	child.close_input
+	ret ok child
 
-TRY_SIGN:const "\u{1e}"
+fn start stage(Stage) one(Case) order(int) -> result<Running, trouble.Trouble>
+	child launch:pass stage one "" 0
+	ret ok (Running order child time.start HANG_MS.to_float 1 none none "" false)
 
-fn after_sign text(str) -> str
-	parts text split TRY_SIGN
-	ret (table.at parts (parts.len - 1)) clone
-
-// A test that makes its own values says each time which ones: only the last matter, with what has been printed since.
-fn last_try text(str) -> str, str
-	if text !has TRY_SIGN
-		ret "", text clone
-	own after_sign text
+// A test that makes its own values says each time which ones and in which try: only the last matter, with what has been
+// printed since.
+fn last_try text(str) -> str, str, str
+	if text !has smaller.TRY_SIGN
+		ret "", "", text clone
+	own smaller.after_sign text
 	end own index_of "\n" or own.len
-	values own slice 0 end or ""
-	ret "with {values}", (own slice (end + 1) (own.len - end - 1)) or ""
+	space own index_of " " or end
+	values own slice (space + 1) (end - space - 1) or ""
+	ret (own slice 0 space or ""), values, (own slice (end + 1) (own.len - end - 1)) or ""
 
 // The result, once the test is over.
-fn look it(Running):mut one(Case) -> result<option<Result>, trouble.Trouble>
+fn look stage(Stage) it(Running):mut one(Case) -> result<option<Result>, trouble.Trouble>
 	ms it.watch.elapsed_ms
-	isHung ms >= HANG_MS.to_float
+	isHung ms >= it.most
 	if isHung
 		trouble.kept:pass (it.child.kill:safe)
 	match trouble.kept:pass (it.child.poll:safe)
 		some code
 			output trouble.kept:pass (it.child.result:safe)
+			ended smaller.Ended code isHung (output.err clone)
+			if it.first.is_some
+				ret ok (go_on:pass stage it:mut one ended output.out)
 			if one.isBench and code == 0 and !isHung
-				measured (after_sign output.err).trim
-				ret ok (some (Result (one.title clone) (one.file clone) one.line true ms measured:own))
-			values, errors last_try output.err
-			parts(list<str>) []
-			for part:own in [values:own, (after_sign output.out).trim_end, errors.trim_end]
-				if !part.is_empty
-					parts add part:own
-			if isHung
-				parts add "stopped: ran longer than {HANG_MS / 1000} s"
-			ret ok (some (Result (one.title clone) (one.file clone) one.line (code == 0 and !isHung) ms (parts join "\n")))
+				measured (smaller.after_sign output.err).trim
+				ret ok (some (Result (one.title clone) (one.file clone) one.line true ms measured))
+			turn, values, _ last_try output.err
+			about ""
+			if values.is_empty and (code != 0 or isHung) and (turn.to_int:safe or 0) > 0
+				about = smaller.about_order turn (stage.settings.seed or 0)
+			result said one ended output.out about ms
+			if result.isOk or isHung or values.is_empty
+				ret ok (some result)
+			it.search = some (smaller.search turn (smaller.place_of ended))
+			it.about = smaller.about_first values turn (stage.settings.seed or 0)
+			it.first = some result
+			ret ok (next_step:pass stage it:mut one)
 		none -> ret ok none
 
-// `show` hears of every result in the order of `cases`, whichever test ends first. The answer is how many have failed.
+fn said one(Case) ended(smaller.Ended) out(str) about(str) ms(float) -> Result
+	_, values, errors last_try ended.errors
+	isOk ended.code == 0 and !ended.isHung
+	parts(list<str>) []
+	for part:own in [about clone, (smaller.after_sign out).trim_end, errors.trim_end]
+		if !part.is_empty
+			parts add part
+	if ended.isHung
+		parts add "stopped: ran longer than {HANG_MS / 1000} s"
+	// The values of a test that has passed and printed nothing interest nobody.
+	if !values.is_empty and (!isOk or !parts.is_empty)
+		drop (parts insert:safe 0 "with {values}")
+	ret Result (one.title clone) (one.file clone) one.line isOk ms (parts join "\n")
+
+// A process of the search is over.
+fn go_on stage(Stage) it(Running):mut one(Case) ended(smaller.Ended) out(str) -> result<option<Result>, trouble.Trouble>
+	first it.first.take
+	isSame false
+	match it.search:mut
+		some search
+			isSame = search.is_same ended
+			if !it.isLast
+				search:mut.hear ended
+		none -> pass
+	if it.isLast and !isSame
+		ret ok first
+	match first:own
+		some known
+			if it.isLast
+				ret ok (some (said one ended out it.about known.ms))
+			it.first = some known
+		none -> pass
+	ret next_step stage it:mut one
+
+// Starts the next process of the search. The result of the test, when there is nothing more to look for.
+fn next_step stage(Stage) it(Running):mut one(Case) -> result<option<Result>, trouble.Trouble>
+	way ""
+	match it.search:mut
+		some search
+			it.most = search.left_ms.to_float
+			match search:mut.step
+				some further -> way = further
+				none
+					way = search.found or ""
+					it.isLast = true
+					it.most = HANG_MS.to_float
+		none -> pass
+	if way.is_empty
+		ret ok it.first.take
+	it.child = launch:pass stage one way it.folders
+	it.folders += 1
+	it.watch = time.start
+	ret ok none
+
+// `show` hears of every result in the order of `cases`, whichever test ends first. The answer is the numbers of those that
+// have failed.
 // With `--coverage` the lines of `places`, whose files are `names`, are added to `seen`.
-fn:pub run library(lib.Library) output(made.Output) cases(list<Case>) settings(Settings) show(func<ref Result, unit>) places(list<p.CoverPlace>) names(list<str>) seen(coverage.Coverage):mut -> result<int, trouble.Trouble>
+fn:pub run library(lib.Library) output(made.Output) cases(list<Case>) settings(Settings) show(func<ref Result, unit>) places(list<p.CoverPlace>) names(list<str>) seen(coverage.Coverage):mut -> result<list<int>, trouble.Trouble>
 	if cases.is_empty
-		ret ok 0
+		ret ok []
 	folder trouble.kept:pass (temp.new_folder:safe "syndrom-test-")
 	exe fs.join [folder.path clone, "tests{settings.system.exe}"]
 	link.link_in:pass library output exe (link.plain_options settings.system settings.isRelease) folder.path
@@ -135,23 +219,24 @@ fn:pub run library(lib.Library) output(made.Output) cases(list<Case>) settings(S
 	most ((proc.processors / 2) min 8) max 1
 	if settings.isBench
 		most = 1
+	stage Stage exe (folder.path clone) (marks clone) (settings clone)
 	running(list<Running>) []
 	finished(map<int, Result>)
 	next_ 0
 	shown 0
-	failed 0
+	failed(list<int>) []
 	while shown < cases.len
 		while running.len < most and next_ < cases.len
-			running add (start:pass exe folder.path (table.at cases next_) next_ settings marks)
+			running add (start:pass stage (table.at cases next_) next_)
 			next_ += 1
 		isMoved false
 		at 0
 		while at < running.len
 			one table.edit running:mut at
 			order one.order
-			match look:pass one:mut (table.at cases order)
+			match look:pass stage one:mut (table.at cases order)
 				some result
-					finished set order result:own
+					finished set order result
 					drop (running remove_at:safe at)
 					isMoved = true
 				none -> at += 1
@@ -161,7 +246,7 @@ fn:pub run library(lib.Library) output(made.Output) cases(list<Case>) settings(S
 			match finished remove shown
 				some result
 					if !result.isOk
-						failed += 1
+						failed add (table.at cases shown).at
 					show result
 				none -> break
 			shown += 1

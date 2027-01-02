@@ -1,0 +1,140 @@
+// What a test can make by itself, `test "…" heroes(list<Hero>)`: std/core/_tries.synd does it.
+use sema/defs as d
+use sema/solve
+use sema/types as t
+use table
+
+MOST_ITEMS:const 6
+IN_HAND:const "make it in the test out of them"
+
+// Why a test cannot make such a value, or nothing when it can.
+fn:pub why_not_made facts(solve.Facts):mut defs(d.Defs) type(t.Type) module(int) -> option<str>
+	look Look module (simplest_of defs) []
+	match reason_of look:mut facts:mut defs type "this"
+		some wrong -> ret some "a test makes numbers, `bool`, `str`, lists, maps, sets, `option`, and structures and enumerations of them, but {wrong}"
+		none -> ret none
+
+struct Look
+	module(int)
+	simplest(map<int, int>)
+	seen(set<t.Type>)
+
+fn reason_of look(Look):mut facts(solve.Facts):mut defs(d.Defs) type(t.Type) place(str) -> option<str>
+	if look.seen has type
+		ret none
+	look.seen add (t.copy type)
+	other "{place} is `{d.show defs type}`: {IN_HAND}"
+	match type
+		t.Type.Int _ _ -> ret none
+		t.Type.Float _ -> ret none
+		t.Type.Bool -> ret none
+		t.Type.Error -> ret none
+		t.Type.Tuple items
+			if items.len > MOST_ITEMS
+				ret some other
+			ret reason_in look:mut facts:mut defs items place
+		t.Type.Array item _ -> ret reason_of look:mut facts:mut defs item place
+		t.Type.Adt id lang args
+			adt(d.Adt) (d.adt_at defs id) clone
+			if !adt.isStd
+				ret reason_inside look:mut facts:mut defs adt args
+			if (t.is_exact type)
+				ret none
+			if !(may_be_empty lang) and lang != t.Lang.Box and lang != t.Lang.Shared
+				ret some other
+			if lang == t.Lang.Map or lang == t.Lang.Set
+				key t.arg_at type 0
+				if !(solve.has_lang facts:mut defs key "hash") or !(solve.has_lang facts:mut defs key "eq")
+					ret some "`{d.show defs key}` cannot be in a `{adt.name}`: it needs `impl Hash` and `impl Eq`"
+			ret reason_in look:mut facts:mut defs args place
+		_ -> ret some other
+
+fn reason_in look(Look):mut facts(solve.Facts):mut defs(d.Defs) parts(list<t.Type>) place(str) -> option<str>
+	for part:ref in parts
+		match reason_of look:mut facts:mut defs part place
+			some wrong -> ret some wrong
+			none -> pass
+	ret none
+
+// The same for what the fields of a type of the program hold.
+fn reason_inside look(Look):mut facts(solve.Facts):mut defs(d.Defs) adt(d.Adt) args(list<t.Type>) -> option<str>
+	subst t.subst_of adt.params args
+	for variant:ref in adt.variants
+		title adt.name clone
+		if adt.isEnum
+			title = "{adt.name}.{variant.name}"
+		for field:ref in variant.fields
+			if !field.isPub and !adt.isEnum and !(d.sees_inside defs look.module adt.module)
+				ret some "field `{field.name}` of `{title}` is private to its module: {IN_HAND}"
+			match reason_of look:mut facts:mut defs (t.substitute field.type subst) "field `{field.name}` of `{title}`"
+				some wrong -> ret some wrong
+				none -> pass
+	if look.simplest has adt.id
+		ret none
+	ret some "a `{adt.name}` always has another one inside, without an end"
+
+// These may be empty, whatever they are made for.
+fn may_be_empty lang(t.Lang) -> bool
+	match lang
+		t.Lang.List -> ret true
+		t.Lang.Set -> ret true
+		t.Lang.Map -> ret true
+		t.Lang.Option -> ret true
+		t.Lang.Str -> ret true
+		_ -> ret false
+
+// For every type of the program the variant that is made of the fewest values inside of one another, so that a tree can
+// end; of a structure it is zero. A type that never ends is not there.
+fn:pub simplest_of defs(d.Defs) -> map<int, int>
+	made(map<int, int>)
+	size -1
+	// Each round finds the types that can be made out of those of the rounds before.
+	while size < made.len
+		size = made.len
+		found(list<tuple<int, int>>) []
+		for adt:ref in defs.adts
+			if adt.isStd or (made has adt.id)
+				next
+			for at, variant:ref in adt.variants
+				if can_make_all defs made variant
+					found add (adt.id, at)
+					break
+		for one in found
+			made set one.0 one.1
+	ret made
+
+fn can_make_all defs(d.Defs) made(map<int, int>) variant(d.Variant) -> bool
+	for field:ref in variant.fields
+		if !(can_make defs made field.type)
+			ret false
+		match field.type
+			t.Type.Adt _ lang args
+				// A list that is never empty needs what is in it.
+				if lang == t.Lang.List and (is_never_empty field) and !(can_make_each defs made args)
+					ret false
+			_ -> pass
+	ret true
+
+fn is_never_empty field(d.FieldDef) -> bool
+	match field.limit
+		some limit
+			match limit.min
+				some least -> ret (t.show_scalar least) != "0"
+				none -> ret false
+		none -> ret false
+
+fn can_make defs(d.Defs) made(map<int, int>) type(t.Type) -> bool
+	match type
+		t.Type.Tuple items -> ret can_make_each defs made items
+		t.Type.Array item _ -> ret can_make defs made item
+		t.Type.Adt id lang args
+			if may_be_empty lang
+				ret true
+			ret ((d.adt_at defs id).isStd or (made has id)) and (can_make_each defs made args)
+		_ -> ret true
+
+fn can_make_each defs(d.Defs) made(map<int, int>) types(list<t.Type>) -> bool
+	for type:ref in types
+		if !(can_make defs made type)
+			ret false
+	ret true

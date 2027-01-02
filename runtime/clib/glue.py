@@ -126,6 +126,14 @@ class _Limit:
         raise _ValueError(f"`{name}` is out of {self.shown}: {value}")
 
 
+class _Length(_Limit):
+    def __call__(self, name, value):
+        count = _len(value)
+        if (self.low is None or count >= self.low) and (self.high is None or count <= self.high):
+            return
+        raise _ValueError(f"the length of `{name}` is out of {self.shown}: {count}")
+
+
 class _Among:
     def __init__(self, texts, shown):
         self.texts = texts

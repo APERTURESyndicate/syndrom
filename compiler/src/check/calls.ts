@@ -1,4 +1,4 @@
-import type { Span } from "../diag.ts";
+import { DiagError, type Span } from "../diag.ts";
 import type * as ast from "../parse/ast.ts";
 import { isOfMath, methodAdvice, ownMethod } from "../habits.ts";
 import { fail } from "../parse/cursor.ts";
@@ -13,9 +13,12 @@ import {
   hasPart,
   intType,
   isAdt,
+  isExact,
+  isFx,
   isNumber,
   isWithin,
   refOf,
+  showLimit,
   showTrait,
   intRange,
   showType,
@@ -25,14 +28,16 @@ import {
   type Type,
   type TypeParam,
 } from "../sema/types.ts";
-import { isDecimal } from "./decimals.ts";
-import { keepsLength } from "./bounds.ts";
+import { whyNoBytes } from "../sema/pack.ts";
 import { pathOf } from "./paths.ts";
-import { Cx, failQuietly, isPlace, placeText, readLocal } from "./cx.ts";
+import { Cx, failQuietly, isPlace, placeText, readLocal, uncalled } from "./cx.ts";
 import { limited, limitOf } from "./limits.ts";
 
 // The operators of the types of the library are methods with names that nobody else can see.
 const operatorSigns: Record<string, string> = { _add: "+", _sub: "-", _mul: "*", _div: "/", _rem: "%" };
+
+// The methods that change a string or a list and leave its length as it is.
+const steady = new Set(["reserve", "set_at", "swap", "reverse", "shuffle", "sort", "sort_desc", "sort_by", "sort_by_desc", "get_mut"]);
 
 const passMarks = ["ref", "mut", "own"];
 
@@ -64,7 +69,10 @@ export type CallSite = {
 export type Bound = { param: ParamDef; arg?: CallArg };
 
 // What a type parameter lacks is written where it is declared.
-export const boundAdvice = (type: Type, trait: string): string => (type.kind === "param" ? `: it needs the bound <${showType(type)}:${trait}>` : "");
+export function boundAdvice(type: Type, trait: string): string {
+  if (trait === "Display" && type.kind === "fn" && type.params.length > 0) return `: ${uncalled(type)}`;
+  return type.kind === "param" ? `: it needs the bound <${showType(type)}:${trait}>` : "";
+}
 
 export function splitMark(arg: ast.Arg): CallArg {
   const { value, tag } = arg;
@@ -118,7 +126,7 @@ function argOf(bound: Bound[], name: string): ast.Expr | undefined {
 }
 
 // The type of the program that keeps `list<User>` out of a format: the mark is missing on `User`.
-function unmarked(type: Type, marker: string): Adt | undefined {
+export function unmarked(type: Type, marker: string): Adt | undefined {
   if (type.kind !== "adt") return undefined;
   const { def, args } = type;
   if (!def.module.isStd) return def.markers.has(marker) ? undefined : def;
@@ -135,15 +143,31 @@ export function memberText(expr: ast.Expr): string {
   return pathOf(path);
 }
 
+// What these give is of the type of the number that they are asked of.
+export const sameNumber = new Set(["min", "max", "clamp", "abs", "floor", "ceil", "round", "sqrt", "pow"]);
+
+const distances = new Set(["distance", "distance_to", "dist"]);
+
 export abstract class Calls extends Cx {
   abstract expr(expr: ast.Expr, want?: Type): Hir;
   // A value of one's own out of a place, which stays as it is.
   protected cloneOf(place: Hir, span: Span): Hir {
     if (this.solver.isCopy(place.type)) return this.take(place);
+    if (place.type.kind === "fn") return this.cloneOfFn(place, span);
     return this.callMethod({ name: "clone", isSafe: false, receiver: { hir: place }, args: [], span }, span);
   }
 
-  // `hurt heroes.(i):mut 5`: for a change an element is a place when its index is proved, as on the left of `=`.
+  // `f clone`: nothing but the code is copied, so there must be nothing else.
+  protected cloneOfFn(place: Hir, span: Span): Hir {
+    const held = place.kind === "local" && this.captured.get(place.local);
+    if (held) {
+      const name = placeText(place);
+      fail("E3001", span, `\`${name}\` has captured ${held}, and such a function has no copy: pass it on as \`${name}:ref\`, or let it take that as a parameter`);
+    }
+    return { kind: "call", fn: this.program.langFn("_clone_fn"), typeArgs: [place.type], args: [this.borrow(place, false)], type: place.type, span };
+  }
+
+  // `hurt heroes.(i):mut 5`: for a change an element is a place as on the left of `=`.
   protected lent(expr: ast.Expr, mark: string | undefined, want?: Type): Hir {
     if (mark !== "mut" || !isInElement(expr)) return this.expr(expr, want);
     const before = this.written;
@@ -168,27 +192,42 @@ export abstract class Calls extends Cx {
   // `len` in `print len xs`: a name that is no value, so it can only begin a call.
   abstract beginsCall(expr: ast.Expr): string | undefined;
   abstract checkSqlText(expr: ast.Expr | undefined): void;
+  protected abstract spelledItems(place: Hir): Hir[] | undefined;
   // A key or a button named in the source is looked up while building.
-  abstract checkInputName(fn: Fn, bound: Bound[]): void;
+  abstract checkInputNames(fn: Fn, bound: Bound[]): void;
   // Items of a buffer have to look the same to the processor and to the card.
   abstract checkItems(fn: Fn, typeArgs: Type[], span: Span): void;
   // Whatever waits inside `frame` holds the picture.
-  abstract checkSlow(fn: Fn, span: Span): void;
+  abstract checkSlow(fn: Fn, name: string, span: Span): void;
   // The value of a parameter or a field that the source leaves out.
   abstract defaultOf(value: ast.Expr, type: Type, limit: Limit | undefined, owner: Fn["module"], what: string): Hir;
   // The zero value of a type.
   abstract zero(type: Type, limit: Limit | undefined, what: string, span: Span): Hir;
 
   callFns(fns: Fn[], site: CallSite): Hir {
-    return this.callChosen(this.choose(fns, site), site);
+    const asked = this.askedOfAnswer(fns, site);
+    if (asked === undefined) return this.callChosen(this.choose(fns, site), site);
+    const { want, ...alone } = { ...site, args: [] };
+    const hir = this.callChosen(this.choose(fns, alone), alone);
+    const [word, ...rest] = site.args;
+    return this.callMethod({ name: asked, isSafe: false, receiver: { hir }, args: rest, ...(want && { want }), span: site.span }, word?.value.span ?? site.span);
+  }
+
+  // `args get 0`: a function that takes nothing is called, and the rest is asked of its answer.
+  private askedOfAnswer(fns: Fn[], { args, receiver, isSafe }: CallSite): string | undefined {
+    const [first] = args;
+    if (receiver || isSafe || !first || first.tag || first.mark || first.hir || first.value.kind !== "name") return undefined;
+    const { name } = first.value;
+    if (this.lookup(name) || !fns.every((fn) => fn.params.length === 0 && !fn.isSafe)) return undefined;
+    return fns.some((fn) => this.methodsNamed(derefType(fn.ok), name)) ? name : undefined;
   }
 
   // `receive` makes the receiver of a method once the types of the function are known.
   private callChosen(fn: Fn, site: CallSite, receive?: (subst: Map<TypeParam, Type>, rechecks: Hir[]) => Hir): Hir {
     const { subst, bound } = this.infer(fn, site);
     if (fn.module.path === "std/db" && fn.name === "sql") this.checkSqlText(argOf(bound, "text"));
-    if (fn.module.path === "std/gpu" && fn.params.some(({ name }) => name === "key" || name === "button")) this.checkInputName(fn, bound);
-    this.checkSlow(fn, site.span);
+    if (fn.module.path === "std/gpu") this.checkInputNames(fn, bound);
+    this.checkSlow(fn, site.name, site.span);
     if (fn.markers.has("shader") && !this.isShader) fail("E2101", site.span, `\`${fn.name}\` only works inside \`fn:shader\`: it is something the GPU does`);
     if (site.explicit) namedParams(fn, site.explicit)?.forEach((param, at) => this.program.names.sizes.link(param, site.explicit?.[at], site.name, site.span));
     const typeArgs = fn.typeParams.map((param) => subst.get(param) ?? this.failUninferred(fn, param, site));
@@ -267,6 +306,14 @@ export abstract class Calls extends Cx {
     return bound.every(({ param, arg }) => arg || param.default || param.hasZero) ? bound : undefined;
   }
 
+  // The values of a constructor are worked out as they are written; what is left out comes last.
+  protected writtenOrder(fn: Fn, site: CallSite): number[] | undefined {
+    const args = (this.bind(fn, site) ?? []).map(({ arg }) => (arg ? site.args.indexOf(arg) : site.args.length));
+    const order = [...args.keys()].sort((a, b) => (args[a] ?? 0) - (args[b] ?? 0) || a - b);
+    const given = order.slice(0, site.args.length);
+    return given.every((at, turn) => turn === 0 || at > (given[turn - 1] ?? 0)) ? undefined : order;
+  }
+
   // `compress data level 3`: in the library an argument with a default may be named right before its value.
   private readTags(all: Fn[], site: CallSite): void {
     const names = new Set(all.flatMap((fn) => fn.params.filter((param) => param.default || param.hasZero).map((param) => param.name)));
@@ -336,7 +383,8 @@ export abstract class Calls extends Cx {
       else arg.hir = this.lent(arg.value, arg.mark?.name, this.wantedFn(byCount, arg, site));
     }
     const lacks: { type: Type; trait: string }[] = [];
-    const found = byCount.find((fn) => this.isApplicable(fn, site, lacks));
+    // What takes the numbers as they are goes before what takes them in another type.
+    const found = byCount.find((fn) => this.isApplicable(fn, site, lacks)) ?? byCount.find((fn) => this.isApplicable(fn, site, [], true));
     if (found) return found;
     // With `<T>` there is often only one that can be meant, and it knows best what is wrong.
     const [meant, another] = site.explicit ? byCount.filter((fn) => fn.ownParams === site.explicit?.length) : [];
@@ -386,7 +434,17 @@ export abstract class Calls extends Cx {
     if (missing && (tags.length > 0 || site.args.length >= min)) {
       fail("E2101", site.span, `\`${site.name}\`: \`${missing.name}\` is missing${shape}`);
     }
-    fail("E2101", site.span, `wrong number of arguments for \`${site.name}\`: expected ${wanted}, found ${site.args.length}${shape}${this.bareName(fn, site, params) || this.onAnswer(fn, site, max) || this.methodInside(site) || this.nested(site, max) || (this.isChain(site) ? "; `|` chains calls one after another: xs | map … | join …" : "")}`);
+    fail("E2101", site.span, `wrong number of arguments for \`${site.name}\`: expected ${wanted}, found ${site.args.length}${shape}${site.args.map((_, at) => this.noColon(site, at, params)).find((said) => said !== "") || this.bareName(fn, site, params) || this.hiding(fn, site) || this.onAnswer(fn, site, max) || this.inTurn(site, max) || this.methodInside(site) || this.nested(site, max) || (this.isChain(site) ? "; `|` chains calls one after another: xs | map … | join …" : "")}`);
+  }
+
+  // `draw 1 scale 3.0` or `draw 1 2 scale scale` where `scale` is a parameter of `draw` and a variable here as well.
+  private noColon({ args }: CallSite, at: number, params: ParamDef[]): string {
+    const [arg, next] = [args[at], args[at + 1]];
+    if (!arg || arg.tag || arg.value.kind !== "name" || !next || next.tag) return "";
+    const { name } = arg.value;
+    const isTwice = next.value.kind === "name" && next.value.name === name;
+    if ((params[at]?.name === name && !isTwice) || !params.some((param) => param.name === name)) return "";
+    return `; \`${name}\` is the variable here, and the name of an argument has a colon: \`${name}: …\``;
   }
 
   // `print hero.hit 4`: the number went to `print`. `name input "Name: "` in a program that has a function `name`.
@@ -394,15 +452,37 @@ export abstract class Calls extends Cx {
     if (args.length > 0 || params.length === 0) return "";
     if (isDotted) return `; inside of a line the call goes in parentheses with its arguments: \`(… ${name} ${params.map((param) => param.name).join(" ")})\``;
     const line = fn.module === this.module && !fn.makes ? fn.decl?.name.span.line : undefined;
-    return receiver || line === undefined ? "" : `; if a variable is meant, it needs another name: \`${name}\` is the function from line ${line}`;
+    return receiver || line === undefined ? "" : `; there is no variable \`${name}\` here, it is the function from line ${line}`;
   }
 
-  // `Color.values map .name`: the method is meant for what the function returns.
+  // `fn save tasks(list<Task>)` with `save "tasks.json" tasks` in it.
+  private hiding(fn: Fn, { name, receiver }: CallSite): string {
+    const line = fn.module === this.module && !fn.makes ? fn.decl?.name.span.line : undefined;
+    if (receiver || line === undefined || fn.name !== name || this.program.names.prelude.get(name)?.kind !== "fn") return "";
+    return `; \`${name}\` is the function from line ${line}, and it hides the one of the library with the same name: give yours another one`;
+  }
+
+  // `load map .name` with `fn:safe load`: the method is meant for what the function returns.
   private onAnswer(fn: Fn, { name, args, receiver }: CallSite, max: number): string {
     const [first] = args;
     if (max > 0 || receiver || first?.tag || first?.value.kind !== "name") return "";
     const method = first.value.name;
     return this.methodsNamed(derefType(fn.ok), method) ? `; for what it returns the call goes in parentheses: \`(${name}) ${method} …\`` : "";
+  }
+
+  // `x max 0 min 10`: both are asked of the number, one after the other.
+  private inTurn({ name, args, receiver, isDotted }: CallSite, max: number): string {
+    const next = args[max]?.value;
+    if (!receiver || max === 0 || next?.kind !== "name" || this.lookup(next.name) || args.some(({ tag }) => tag)) return "";
+    const type = derefType(receiver.hir.type);
+    if (!isNumber(type) || !sameNumber.has(name) || !this.methodsNamed(type, next.name)) return "";
+    const own = placeText(this.strip(receiver.hir));
+    const said = args.map(({ value }) => (value.kind === "int" ? String(value.value) : value.kind === "float" ? value.text : pathOf(value)));
+    const chain = `; one after the other, they are written with parentheses: \`(${own}${isDotted ? "." : " "}${name} ${said.slice(0, max).join(" ")}) ${said.slice(max).join(" ")}\``;
+    const [first, , second] = said;
+    if (args.length !== 3 || !["max min", "min max"].includes(`${name} ${next.name}`)) return chain;
+    const bounds = name === "max" ? `${first} ${second}` : `${second} ${first}`;
+    return `${chain}, or at once: \`${own}${own === "…" ? " " : "."}clamp ${bounds}\``;
   }
 
   // `points add a with x: 5`: the copy is an argument, and `with` got into the ones of `add`.
@@ -447,7 +527,7 @@ export abstract class Calls extends Cx {
   }
 
   // `lacks` gets the contracts of the program or the library that the types do not implement.
-  private isApplicable(fn: Fn, site: CallSite, lacks: { type: Type; trait: string }[]): boolean {
+  private isApplicable(fn: Fn, site: CallSite, lacks: { type: Type; trait: string }[], isLoose = false): boolean {
     const bound = this.bind(fn, site);
     if (!bound) return false;
     const own = fn.typeParams.slice(fn.typeParams.length - fn.ownParams);
@@ -463,7 +543,8 @@ export abstract class Calls extends Cx {
       const { hir, mark } = site.receiver;
       const type = derefType(hir.type);
       if (!unify(self.type, type, open, subst)) return false;
-      const isKept = isPlace(hir) && hir.kind !== "temp" && !this.solver.isCopy(type);
+      // What a function has given by reference belongs to somebody else as well.
+      const isKept = (isPlace(hir) || hir.type.kind === "ref") && hir.kind !== "temp" && !this.solver.isCopy(type);
       if (self.passing === "own" && self.isMarked && isKept && mark !== "own") return false;
     }
     for (const { param, arg } of bound) {
@@ -476,7 +557,7 @@ export abstract class Calls extends Cx {
         // `refs add x:ref`: the reference itself is the value.
         const known = arg.mark ? substitute(param.type, subst) : param.type;
         const pattern = derefType(known);
-        if (!unify(pattern, actual, open, subst) && !this.converts(actual, substitute(pattern, subst))) return false;
+        if (!unify(pattern, actual, open, subst) && !this.converts(actual, substitute(pattern, subst), isLoose)) return false;
       } else if (!isFnParam && !this.fitsLiteral(arg.value, substitute(param.type, subst))) return false;
     }
     return fn.typeParams.every((param) => {
@@ -488,8 +569,10 @@ export abstract class Calls extends Cx {
   }
 
   // Whether `fit` makes the one out of the other.
-  private converts(from: Type, to: Type): boolean {
+  private converts(from: Type, to: Type, isLoose = false): boolean {
     if (to.kind === "dyn") return from.kind !== "dyn" && this.solver.has(from, to.trait, to.args);
+    if (isLoose && isFx(to) && from.kind === "int") return true;
+    if (isLoose && to.kind === "float" && (from.kind === "int" || from.kind === "float")) return true;
     if (from.kind !== to.kind) return false;
     if (from.kind === "float" && to.kind === "float") return from.bits <= to.bits;
     if (from.kind !== "int" || to.kind !== "int") return false;
@@ -498,17 +581,17 @@ export abstract class Calls extends Cx {
 
   private fitsLiteral(value: ast.Expr, type: Type): boolean {
     const inner = value.kind === "unary" ? value.arg : value;
-    // A number alone becomes `int` or `float`.
-    const own = { int: intType, float: floatType }[inner.kind as "int" | "float"];
+    // A number alone becomes `int` or `float`, in the rules of a game `Fx`.
+    const own = { int: intType, float: this.fraction }[inner.kind as "int" | "float"];
     if (type.kind === "dyn") return own !== undefined && this.converts(own, type);
     if (type.kind === "param") {
       return !own || type.param.bounds.every(({ trait }) => this.solver.has(own, trait));
     }
     switch (inner.kind) {
       case "int":
-        return type.kind === "int" || type.kind === "float" || isDecimal(type);
+        return type.kind === "int" || type.kind === "float" || isExact(type);
       case "float":
-        return type.kind === "float" || isDecimal(type);
+        return type.kind === "float" || isExact(type);
       case "none":
         return isAdt(type, "option");
       case "list":
@@ -516,7 +599,7 @@ export abstract class Calls extends Cx {
       case "tuple":
         return type.kind === "tuple";
       default:
-        return type.kind === "int" || type.kind === "float" || isDecimal(type);
+        return type.kind === "int" || type.kind === "float" || isExact(type);
     }
   }
 
@@ -600,7 +683,7 @@ export abstract class Calls extends Cx {
   // `first names` where `names` is a `shared<list<str>>`: a function that only looks gets the list inside, as in `fit`.
   private learnInside(pattern: Type, actual: Type, open: ReadonlySet<TypeParam>, subst: Map<TypeParam, Type>): void {
     const trial = new Map(subst);
-    const [inner] = !isAdt(actual, "atomic") && isBoxed(actual) ? actual.args : [];
+    const inner = !isAdt(actual, "atomic") && isBoxed(actual) ? this.insideOf(actual) : undefined;
     if (unify(pattern, actual, open, trial)) for (const [param, type] of trial) subst.set(param, type);
     else if (inner) this.learnInside(pattern, derefType(inner), open, subst);
   }
@@ -626,7 +709,12 @@ export abstract class Calls extends Cx {
     }
     const what = `\`${site.name}\`: argument ${at + 1} (\`${param.name}\`)`;
     const mark = arg.mark?.name;
-    const hir = arg.hir ?? this.lent(arg.value, mark, type);
+    const given = arg.hir ?? this.lent(arg.value, mark, type);
+    const soft = fn.module.isStd && param.passing !== "mut" ? this.soften(given, type) : given;
+    // `xs remove xs.0`: a method that changes its list cannot look at an element of it, and a number is copied anyway.
+    const place = this.strip(soft);
+    const isBeside = param.passing === "ref" && site.receiver !== undefined && fn.params[0]?.passing === "mut";
+    const hir = isBeside && isPlace(place) && place.kind !== "local" && place.kind !== "temp" && this.solver.isCopy(place.type) ? this.take(place) : soft;
     if (type.kind === "ref" && param.passing === "own" && mark === (type.isMut ? "mut" : "ref")) {
       return this.fit(this.borrow(hir, type.isMut), type, what);
     }
@@ -638,12 +726,19 @@ export abstract class Calls extends Cx {
       fail("E2101", hir.span, `\`remove\` takes out the item equal to its argument, and the items here are \`${showType(derefType(type))}\`: by position it is \`remove_at:safe …\``);
     }
     const give = (): Hir => this.handOver(hir, { type, passed, passing: param.passing, isMarked: param.isMarked, mark, limit: param.limit }, what, rechecks);
-    return param.name === "self" && fn.module.isStd && keepsLength(type, fn.name) ? this.bounds.calm(give) : give();
+    const hint = this.noColon(site, site.args.indexOf(arg), site.receiver ? fn.params.slice(1) : fn.params);
+    if (hint === "") return give();
+    try {
+      return give();
+    } catch (error) {
+      if (!(error instanceof DiagError)) throw error;
+      throw new DiagError(error.diags.map((diag) => (diag.code === "E2101" ? { ...diag, message: diag.message + hint } : diag)));
+    }
   }
 
   private handOver(
     hir: Hir,
-    param: { type: Type; passed: Type; passing: ParamDef["passing"]; isMarked: boolean; mark?: string | undefined; limit?: Limit | undefined },
+    param: { type: Type; passed: Type; passing: ParamDef["passing"]; isMarked: boolean; mark?: string | undefined; limit?: Limit | undefined; change?: "none" | "one" | undefined },
     what: string,
     rechecks: Hir[],
   ): Hir {
@@ -654,12 +749,14 @@ export abstract class Calls extends Cx {
       const place = this.strip(hir);
       const isMove = isNamed && place.type === type && !this.solver.isCopy(type);
       if (isMove && param.isMarked && mark !== "own") {
-        if (place.kind === "deref" && place.base.kind === "if") fail("E3001", span, `${what} takes the value: write the \`:own\` marker inside the choice, \`a:own if ready else b:own\``);
         // Only a variable of one's own can be given away: not what is borrowed, nor a part of a value.
-        // A generator has no copy.
-        if (isAdt(type, "gen")) fail("E3001", span, `${what} takes the value: write the \`:own\` marker`);
-        const how = place.kind === "local" && !place.local.isTemp ? "write the `:own` marker or pass a copy" : "pass a copy";
-        fail("E3001", span, `${what} takes the value: ${how} (\`${placeText(place)} clone\`)`);
+        // The last use of a variable gives it away without a word; a later one is reported where it stands, see `settleMoves`.
+        // A choice of two gives the chosen one.
+        const isChoice = place.kind === "deref" && place.base.kind === "if";
+        if (!isChoice && (place.kind !== "local" || place.local.isTemp)) {
+          this.giveToTask(place);
+          fail("E3001", span, `${what} takes the value: ${isAdt(type, "gen") ? "a `gen` has no copy, so keep it in a variable" : `pass a copy (\`${placeText(place)} clone\`)`}`);
+        }
       }
       return limited(this.fit(hir, type, what), limit, what);
     }
@@ -678,15 +775,19 @@ export abstract class Calls extends Cx {
     if (limit && !isWithin(own, limit)) {
       fail("E2201", span, `${what}: the bound of this place is wider than the one of the parameter; check the value and pass a copy`);
     }
-    if (own && !isWithin(limit, own)) return this.lend(place, own, rechecks);
+    if (own && !isWithin(limit, own) && param.change !== "none") return this.lend(place, own, rechecks, param.change === "one");
     return this.borrow(place, true, span, true);
   }
 
   // Lends a place with a limit to somebody who does not know it.
-  protected lend(place: Hir, limit: Limit, rechecks: Hir[]): Hir {
+  protected lend(place: Hir, limit: Limit, rechecks: Hir[], isGrowing = false): Hir {
     const { span } = place;
+    if (!isGrowing && !this.solver.isCopy(place.type) && !this.solver.has(place.type, "clone")) {
+      const name = placeText(place);
+      fail("E3002", span, `\`${name}\` has the bound ${showLimit(limit)}, so a function changes a copy of it first, and \`${showType(place.type)}\` cannot be copied: \`${name} add …\` and \`${name} = …\` need no copy`);
+    }
     const lent = this.borrow(place, true, span, true);
-    if (!this.isShader && lent.kind === "ref") return { ...lent, limit };
+    if (!this.isShader && lent.kind === "ref") return { ...lent, limit, isGrowing };
     const value: Hir = { kind: "limit", arg: this.take(place), limit, type: place.type, span };
     rechecks.push({ kind: "assign", place, value, type: this.program.unit, span });
     return lent;
@@ -698,6 +799,8 @@ export abstract class Calls extends Cx {
     const place = this.strip(site.receiver.hir);
     const { type } = place;
     if (type.kind === "error") failQuietly();
+    const spelled = name === "len" && site.args.length === 0 ? this.spelledItems(place) : undefined;
+    if (spelled) return { kind: "int", value: BigInt(spelled.length), type: intType, span: site.span };
     const found = site.contract ? this.methodOf(site.contract, type, name) : this.methodsNamed(type, name);
     // `x to_int` cannot fail there, there is nobody to hear about it.
     const inShader = found && !found.some((fn) => fn.isSafe) ? undefined : this.shaderName(name);
@@ -715,6 +818,9 @@ export abstract class Calls extends Cx {
     const [self] = fn.params;
     if (!self) throw new Error("callMethod: no self");
     const { hir, mark } = site.receiver;
+    // Whoever knows what the method does to the length needs no copy of the list to check it.
+    const isAlien = !fn.module.isStd || !limitOf(place)?.isLength;
+    const change = isAlien ? undefined : steady.has(fn.name) ? "none" : isAdt(type, "list") && fn.name === "add" && fn.params[1]?.type.kind === "param" ? "one" : undefined;
     const made = this.callChosen(fn, { ...site, receiver: { ...site.receiver, hir: place } }, (subst, rechecks) =>
       this.handOver(
         self.passing === "own" ? place : hir,
@@ -725,6 +831,7 @@ export abstract class Calls extends Cx {
           isMarked: self.isMarked,
           // The place in front of a method is visible, so `:mut` is not repeated there.
           mark: self.passing === "mut" ? "mut" : mark,
+          change,
         },
         `\`${name}\``,
         rechecks,
@@ -763,11 +870,10 @@ export abstract class Calls extends Cx {
     return { kind: "call", fn: this.program.langFn("_cast"), typeArgs: [to, from], args: [value], type: to, span: made.span };
   }
 
-  // Such a number under `or`, `:pass`, `on_fail` or `match` is a result again: older programs ask for it.
-  protected asResult(hir: Hir): Hir {
-    if (hir.kind !== "call" || hir.fn !== this.program.langFn("_cast")) return hir;
-    const type = this.program.langType("result", hir.type, this.program.langType("error"));
-    return { kind: "make", variant: 0, fields: [hir], type, span: hir.span };
+  // `: \`u8\` always fits in \`int\`, …`, for such a number where a value that may be absent is expected.
+  protected sureAdvice(hir: Hir): string {
+    const [to, from] = hir.kind === "call" && hir.fn === this.program.langFn("_cast") ? hir.typeArgs : [];
+    return to && from ? `: \`${showType(from)}\` always fits in \`${showType(to)}\`, so this is the number already` : "";
   }
 
   // A module adds its methods for the whole program: a file without its `use` works only thanks to another file.
@@ -803,9 +909,16 @@ export abstract class Calls extends Cx {
   }
 
   methodsNamed(type: Type, name: string): Fn[] | undefined {
+    // The bytes of a text are `to_buf`: whoever writes `text.to_bytes` means these, and not a text with its length in front.
+    if (name === "to_bytes" && isAdt(type, "str") && !this.module.isStd) return undefined;
     const own = this.solver.methodsOf(type, name).flatMap(({ fn }) => (fn.hasSelf ? [fn] : []));
-    if (own.length > 0) return own;
+    const isLate = !this.module.isStd && own.every((fn) => fn.markers.has("late"));
+    if (own.length > 0 && !isLate) return own;
     const traits = this.solver.traitMethods(type, name);
+    if (own.length > 0) {
+      const theirs = traits.filter((fn) => !fn.module.isStd);
+      return theirs.length > 0 ? theirs : own;
+    }
     return traits.length > 0 ? traits : undefined;
   }
 
@@ -824,6 +937,8 @@ export abstract class Calls extends Cx {
     const kind = type.kind === "adt" ? (type.def.lang ?? "") : type.kind;
     const added = ownMethod(name, addedMethods[kind]?.names ?? []);
     if (added) return `here it is \`${added}\` from ${addedMethods[kind]?.module}`;
+    // Vectors.
+    if (distances.has(name) && names.includes("normalize")) return "the distance is how long the difference is: `(b - a).length`";
     return methodAdvice(name, kind);
   }
 
@@ -865,6 +980,9 @@ export abstract class Calls extends Cx {
     }
     const value = receiver.kind === "local" ? receiver.local.name : "x";
     if (name === "to_json" || name === "to_synx") fail("E2001", span, `type \`${showType(type)}\` has no \`${name}\`: this function goes first, \`${name} ${value}\``);
+    const noBytes = name === "to_bytes" ? whyNoBytes(type) : undefined;
+    if (noBytes) fail("E2101", span, noBytes);
+    if (name === "save") fail("E2001", span, `type \`${showType(type)}\` has no \`save\`: this function goes first, \`save "…" ${value}\``);
     const plain = this.module.scope.get(name);
     if (type.kind === "adt" && plain?.kind === "fn" && plain.fns.some(({ params: [first] }) => first && derefType(first.type) === type)) {
       fail("E2001", span, `type \`${showType(type)}\` has no \`${name}\`: it is an ordinary function, \`${name} ${value}\`; what goes after the value stands in \`impl\``);

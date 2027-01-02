@@ -41,14 +41,22 @@ A program with one test runs it when the environment variable `SYNDROM_TEST` is 
 
 - **Windows:** Visual Studio and WinDbg read the `.pdb`. It also tells them how to show `str`, `list`, `map`, `option` and enums.
 - **Linux:** LLDB and GDB. The information is in the program.
-- **macOS:** LLDB. `dsymutil` puts the information into `game.dSYM` beside the program, so build on a Mac.
+- **macOS:** LLDB. `dsymutil` puts the information into `game.dSYM` beside the program. It comes with the command line tools of Apple, `xcode-select --install`, so build on a Mac.
 
 LLDB shows lists and enums by their contents after `command script import editors/vscode/debugger/synd_lldb.py`. GDB shows the fields as they lie in memory.
+
+## A release for a profiler
+
+```
+synd build --release --debug game.synd
+```
+
+This is the code of the release, as fast as without `--debug`, and it knows the functions and lines it came from, those of the library too. Open it in a profiler that reads `.pdb` or DWARF: the one in Visual Studio, Windows Performance Analyzer, `samply`, `perf` on Linux, Instruments on macOS. There are no variables in it. `synd profile` needs no other program, but measures only the blocks and functions you have marked.
 
 ## Good to know
 
 - Only `synd build --debug` writes this information. `synd run`, `synd test` and other builds are as fast and as small as before, and leave no `.pdb`.
-- `--debug` and `--release` do not go together: a release build moves and removes code.
+- With `--release` beside it there is nothing to stop at, only names for a profiler: see below.
 - Steps go over the standard library, not into it.
 - After a step into a function, Visual Studio's debugger stands where it begins, and the parameters have no values yet. One more step shows them. LLDB shows them at once.
 - There is nothing for WebAssembly, `--hot` and `--plugin`.

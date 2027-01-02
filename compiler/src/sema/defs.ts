@@ -10,6 +10,8 @@ export type Module = {
   path: string;
   file: string;
   isStd: boolean;
+  // A file of the rules of a game: a fraction in it is an exact `Fx`.
+  isRules?: boolean;
   ast: ast.Program;
   scope: Map<string, Def>;
   // How `use` names the files that lie in the same folder.
@@ -25,7 +27,8 @@ export type Module = {
   home?: { root: string; onFile: (file: string) => void };
   // What `embed_…` of this file has taken, files and folders.
   embedded?: Set<string>;
-  // The file for whose types this one was written by the compiler: it sees their closed fields.
+  // The file for whose types this one was written by the compiler: it sees their closed fields. One that is not of the
+  // library is `before`, and its functions are read as if they stood in that file.
   writtenFor?: Module;
   // A `.synx` file or a record in it: the text of the file, the keys on the way to the record and whether the names are
   // known by now; a file with a mistake has none.
@@ -35,6 +38,9 @@ export type Module = {
   // Names of `std/gpu` that a file with `use std/gpu` says without `gpu.`; `use` is that line.
   shared?: { names: ReadonlyMap<string, Def>; use?: Extract<Def, { kind: "module" }> };
 };
+
+// `extern host "before"`: not the game gives these functions but the rules over which the others are laid.
+export const gameBefore = "before";
 
 // The module belongs to a package of the registry: its path begins with the name of that package, `@ann/colors/src/lib`.
 // What is odd or tested in there is the business of its author.
@@ -48,10 +54,16 @@ export function seesInside(from: Module, owner: Module): boolean {
   return from === owner || from.writtenFor === owner || (from.isStd && owner.isStd);
 }
 
+// The struct or the enum that a name of a type means, also by a second name.
+export function adtBehind(def: Def | undefined): Adt | undefined {
+  if (def?.kind === "adt") return def.adt;
+  return def?.kind === "alias" && def.type.kind === "adt" ? def.type.def : undefined;
+}
+
 export type Def =
   | { kind: "fn"; fns: Fn[]; span: Span; isPub: boolean }
   | { kind: "adt"; adt: Adt; span: Span; isPub: boolean }
-  // The type of a field in derived code; `params` are those of the type that has the field.
+  // `type Act func<int, unit>`, and the type of a field in derived code; `params` are its own.
   | { kind: "alias"; type: Type; params: TypeParam[]; span: Span; isPub: boolean }
   // The default of a field in derived code.
   | { kind: "default"; field: FieldDef; module: Module; span: Span; isPub: boolean }

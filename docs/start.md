@@ -50,9 +50,9 @@ SYNDROM 7
 
 - `name value` creates a variable, and `name = value` changes it. A type goes in parentheses right after the name. Usually you do not need one.
 - You call a function without parentheses or commas: `rand (1..6)`. A method goes after the value: `text.trim`, `xs add 5`. When a call is inside another expression, put it in parentheses: `print (hp max 85)`. Beside `and`, `or` and `!` it needs none: `if hp > 0 and is_ready hero`.
-- Integer division drops the remainder. Overflow and division by zero stop the program and report where it happened, instead of giving a wrong number.
-- `float` becomes `int` only when it is whole: `x.to_int:safe` refuses 2.5, so choose the rounding first: `x.floor.to_int:safe`, `ceil` or `round`.
-- `"{price:.2}"` writes a fractional number with two digits after the point, `"{n:>8}"` puts it into a column, `"{n:,}"` parts the thousands.
+- Integer division drops the remainder. Overflow and division by zero stop the program and report where it happened, instead of giving a wrong number. Where a number has to go round, as in a hash or a checksum, ask for it: `n.wrap_u8` keeps the low 8 bits of any whole number (there is one for every type up to `wrap_u64`), and `math.wrap_add a b`, `wrap_sub` and `wrap_mul` from `std/math` never overflow.
+- A `float` becomes an `int` by the rounding you choose: `x.floor_int`, `x.round_int` or `x.ceil_int`. `x.to_int:safe` takes only a whole number and refuses 2.5.
+- `"{price:.2}"` writes a fractional number with two digits after the point, `"{n:>8}"` puts it into a column, `"{n:,}"` parts the thousands, `"{n:x}"` and `"{n:02x}"` write a whole number in hexadecimal and `"{n:b}"` in binary.
 - `print a b` writes several values with a space between them. `a, b = b, a` swaps two variables: all the values on the right are worked out first.
 
 ```synd
@@ -70,6 +70,25 @@ main
 2 1 3
 1234.6 3.0
 [    1,234.57] [002]
+```
+
+A whole number goes wherever a fractional one is wanted, and the two may stand side by side. The other way round you say how to round: `round_int`, `floor_int` or `ceil_int`.
+
+```synd
+fn half x(float) -> float
+	ret x / 2
+
+main
+	count 3
+	price 2.5
+	total count * price
+	print total (half count) (total > count)
+	print total.round_int total.floor_int total.ceil_int
+```
+
+```text
+7.5 1.5 true
+8 7 8
 ```
 
 ### Money
@@ -144,9 +163,9 @@ FizzBuzz
 2
 ```
 
-A range includes both ends: `1..3` is 1, 2, 3. Use `next` to skip to the next step of a loop.
+A range includes both ends: `1..3` is 1, 2, 3. With `<` it stops before the second one, so `0..<xs.len` goes over every place in a list. Use `next` to skip to the next step of a loop.
 
-`step` takes every tenth number, and `in` asks whether a value is in a range or a list; `!in` is the opposite. To count down, write `(0..20).reverse`.
+`step` takes every tenth number, and `in` asks whether a value is in a range or a list; `!in` is the opposite. To count down, write `(0..20).reverse`. A range also has the methods of a list of numbers: `(1..5) map fn n => n * n` gives `[1, 4, 9, 16, 25]`, and there are `filter`, `find`, `any`, `all`, `fold`, `sum`, `join`.
 
 ```synd
 main
@@ -197,9 +216,9 @@ main
 		:line "{name} joins"
 		print line
 
-	if :first team.0
+	if :first team get 0
 		print "first: {first}"
-	if :third team.2
+	if :third team get 2
 		print "third: {third}"
 	else
 		print "nobody else"
@@ -246,6 +265,8 @@ main
 
 An argument can be given by name, in any order after the ones without names: `damage 10 crit: true`.
 
+A variable or a parameter may have the name of a function: `count 0` is a variable in its block even if the file has `fn count`, and out of the block the function is there again. Only `name value` can be read both ways. When the function takes such a value, the line calls it. Only if the function gives an answer, which nobody takes here, or comes from the library, the lines below may still use the name as a variable and make the line a declaration; with a type, `count(int) 0`, it is always a variable.
+
 ## Lists, maps, and sets
 
 ```synd
@@ -261,8 +282,8 @@ main
 
 	ages ["Ada" -> 30]
 	ages."Ben" = 25
-	print (ages."Ada" or 0)
-	print (ages."Eve" or 0)
+	print ages."Ada"
+	print (ages get "Eve" or 0)
 	for name, age in ages
 		print "{name}: {age}"
 
@@ -282,14 +303,14 @@ Ben: 25
 true
 ```
 
-There may be no element at a given index or key, so `xs.0` and `ages."Ada"` give you an `option`. You unwrap it with `or fallback`, with `if :age ages."Ada"` or with `match`.
+`xs.0`, `xs.(i)` and `ages."Ada"` are the element itself. If there is no such element, the program stops and says which one is missing. When it may well be missing, ask with `get`, which gives you an `option`: `xs get i or 0`, `if :age ages get "Ada"`, `match xs get 0`.
 
-A place in a list is written where the compiler can see that it is there, and a key is added when it is new:
+Writing looks the same, and a new key is added to a map by itself:
 
 ```synd
 main
 	xs [5, 3, 8]
-	for i in 0..(xs.len - 1)
+	for i in 0..<xs.len
 		xs.(i) *= 10
 	print xs xs.sorted (xs.average or 0.0)
 	counts(map<str, int>)
@@ -301,6 +322,24 @@ main
 ```text
 [50, 30, 80] [30, 50, 80] 53.333333333333336
 {to -> 2, be -> 2, or -> 1, not -> 1}
+```
+
+The fields and methods of the element are at hand too: `heroes.(i).hp -= 5`, `heroes.(i).tags add "boss"`, `heroes.(i).name`.
+
+A list cannot grow or shrink inside the loop that goes over it. Change the items themselves, `for item:mut in xs`, or go by number, `for i in 0..<xs.len`.
+
+```synd
+main
+	xs [5, 3, 8]
+	last xs.len - 1
+	print (xs.0 + xs.(last))
+	xs.(last) = 10
+	print xs
+```
+
+```text
+13
+[5, 3, 10]
 ```
 
 When there is nothing to fall back on, leave right after `or`: `break` and `next` leave the loop or its step, `ret` leaves the function.
@@ -325,6 +364,42 @@ sweep
 Lyra
 nobody
 ```
+
+### A field of cells
+
+`Grid` is a field of cells: a map of tiles, a board, a maze. `Grid 5 3 "."` is five cells across and three down, each of them `"."`. `Grid<int> 5 3` begins with zeros.
+
+```synd
+main
+	field Grid 5 3 "."
+	field.(1, 1) = "#"
+	field.(3, 2) = "#"
+	print field
+	print field.(1, 1) (field get 9 9 or "outside")
+	for x, y, cell in field
+		if cell == "#"
+			print "a wall at {x}, {y}"
+	open 0
+	for (_, _, cell) in (field near 1 2)
+		open += 1 if cell == "." else 0
+	print "open cells beside 1, 2: {open}"
+```
+
+```text
+. . . . .
+. # . . .
+. . . # .
+# outside
+a wall at 1, 1
+a wall at 3, 2
+open cells beside 1, 2: 2
+```
+
+The first number goes across and the second one down, both from zero. `field.(x, y)` reads and writes, and past the edge it stops the program and says so: `no cell 9, 9: the grid is 5 by 3`. `field get x y` asks first and gives an `option`, as with a list.
+
+`field near x y` gives the cells that share a side with this one, each as `(x, y, cell)`, and `corners: true` adds the four at the corners. They are copies, so the loop over them may change the field. `field.has x y` asks whether there is such a cell; in a condition it is also written `field has (x, y)`.
+
+`for x, y, cell:mut in field` changes the cells in place, and `for cell in field` goes over them without their places. `field.width` and `field.height` are the sides, `field fill "."` writes the same into every cell, and `field map fn cell => cell == "#"` makes a grid of the same size. `field.row 0` is one row as a list (an `option`: there may be no such row), `field.rows` a list of all the rows, and `field.cells` all the cells in one list.
 
 ## Your own types
 
@@ -358,7 +433,30 @@ step by 1, -2
 waiting
 ```
 
-`match` must cover every variant: a missing one is a build error. `<0..100>` is a bound that the field never crosses. The compiler proves what it can, and the rest is checked while the program runs. A function that takes `:mut` may not know about the bound, so the value is checked after the call and only then stored in the field. You also cannot take a reference to such a field if the reference would stay alive.
+`match` must cover every variant: a missing one is a build error. A branch that does several things has them on the lines below, one Tab deeper; the arrow before such a block may stay or go, and `synd fmt` takes it away. `<0..100>` is a bound that the field never crosses; every kind of number has them: `speed(float)<0..1.5>`, `price(decimal)<0..99.99>`, and that of a `decimal` is exact to the last digit. The compiler proves what it can, and the rest is checked while the program runs. A function that takes `:mut` may not know about the bound, so the value is checked after the call and only then stored in the field. You also cannot take a reference to such a field if the reference would stay alive.
+
+Of a text and of a list it is the length that has bounds: `name(str)<1..20>` is from 1 to 20 characters, `team(list<Hero>)<1..5>` from 1 to 5 items, `<max:5>` no more than 5. They hold in variables and parameters too, in an answer to `input`, and in what is read from JSON and SYNX. A list that has at least one item has a first one, so `team.(0).hp = 5` needs no question.
+
+```synd
+struct Guild
+	title(str)<1..20>
+	team(list<str>)<1..3>
+
+fn rename guild(Guild):mut title(str)<1..20>
+	guild.title = title clone
+
+main
+	guild Guild "North" ["Lyra"]
+	guild.team add "Bo"
+	rename guild:mut "South"
+	print guild
+```
+
+```text
+Guild(title: "South", team: ["Lyra", "Bo"])
+```
+
+`Guild "East" []` does not build: the list is empty, and the compiler sees it. A list that grows past its bound while the program runs stops it with a `trap`.
 
 A branch can have a condition: `some name if name.len > 3 -> …`. Until the branch is chosen, the condition can only look at the value.
 
@@ -443,7 +541,7 @@ impl Dog
 		self.food += amount
 
 	fn puppy name(str):own -> Dog
-		ret Dog name:own
+		ret Dog name
 
 main
 	rex Dog.puppy "Rex"
@@ -457,7 +555,7 @@ Rex: woof 3
 
 An ordinary function, `bark rex`, does the same work and is just as good. In a file of its own, a function of a type is open to others with `fn:pub`.
 
-The same place gives a type its own `+`, `-`, `*`, `/` and `%`; `+=` works by itself then. `get` and `set` are what `grid.(x, y)` reads and writes:
+The same place gives a type its own `+`, `-`, `*`, `/` and `%`; `+=` works by itself then. `get` and `set` are what `board.(x, y)` reads and writes:
 
 ```synd
 struct Vec
@@ -471,27 +569,25 @@ impl Vec
 	fn * self by(int) -> Vec
 		ret Vec (self.x * by) (self.y * by)
 
-struct Grid
+struct Board
 	width(int)
 	cells(list<int>)
 
-impl Grid
+impl Board
 	fn get self:ref x(int) y(int) -> int
-		ret self.cells.(y * self.width + x) or 0
+		ret self.cells get (y * self.width + x) or 0
 
 	fn set self:mut x(int) y(int) value(int)
-		self.cells set_at:safe (y * self.width + x) value
-			on_fail _
-				pass
+		self.cells.(y * self.width + x) = value
 
 main
 	at Vec 1 2
 	at += (Vec 10 0) * 3
 	print at
-	grid Grid 3 ([0] repeat 9)
-	grid.(1, 2) = 7
-	grid.(1, 2) += 1
-	print grid.(1, 2)
+	board Board 3 ([0] repeat 9)
+	board.(1, 2) = 7
+	board.(1, 2) += 1
+	print board.(1, 2)
 ```
 
 ```text
@@ -595,7 +691,7 @@ main
 	pack bag:mut "shield"
 	print (count bag)
 	spare bag clone
-	print (burn bag:own)
+	print (burn bag)
 	print spare.items
 ```
 
@@ -606,11 +702,11 @@ main
 ```
 
 - With no marker, a function only reads the value. With `:mut` it can change it. With `:own` it takes the value for good.
-- You write the marker both on the parameter and in the call, so the change is visible where it happens.
+- You write `:mut` both on the parameter and in the call, so the change is visible where it happens. In the call `:own` may be left out: the last use of a variable gives it away.
 - `clone` makes a copy. The compiler does not let you use a value you have given away.
 - A function can return a reference to a part of its parameter instead of a copy. The marker names the parameter: `fn items_of bag(Bag):ref -> list<str>:ref<bag>`, and inside it `ret bag.items`.
 
-To make something happen however the function exits, write it up front: `defer print "done"` runs after `ret`, after an error, and on `exit`.
+To make something happen however the function exits, write it up front: `defer print "done"` runs after `ret`, after an error, and on `exit`. It runs when the task is cancelled too, and in a server when a `trap` ends the request; a cancellation never breaks it off halfway. Outside a server a `trap` ends the program at once, and nothing that was put off runs.
 
 ## Generic functions and contracts
 
@@ -685,6 +781,8 @@ main
 ```text
 I am Tom beep
 ```
+
+`array<int, 320>` is a list of a fixed length that stands right in the function or the struct and asks for no memory. Inside a function that is called all the time it is quicker than a new list: `line(array<int, 320>)`, then `line:mut fill -1`. A list has `fill` too.
 
 A parameter of a type may be a number, and then it is the size of an `array` inside. The number is known while the program is built, so `Board<3, 2>` and `Board<8, 8>` are different types, and inside `W` and `H` are plain numbers:
 
@@ -801,6 +899,61 @@ main
 0: there is nothing to share between
 ```
 
+The type of a function is `func<…>`: first its parameters and, last, its result; `unit` stands for no result. When such a type repeats, give it a second name with `type`, outside of functions:
+
+```synd
+struct Hero
+	name(str)
+	hp(int)
+
+type Act func<mut Hero, int, unit>
+
+struct Spell
+	name(str)
+	act(Act)
+
+fn heal hero(mut Hero) power(int)
+	hero.hp += power
+
+main
+	hero Hero "Lyra" 10
+	spell Spell "light" heal
+	spell.act hero:mut 5
+	print "{spell.name}: {hero.hp}"
+```
+
+```text
+light: 15
+```
+
+`Act` is no new type: everywhere it means the same as what stands after it. With `type:pub Act …` the other files see it too, and a parameter goes after the name: `type Pairs<T> list<(T, T)>` is a list of tuples, and `Pairs<int>` one with two numbers in each.
+
+A function that lies in a field or a variable is a value like any other. With its arguments behind it, the name calls the function; without them it is the function itself, and `clone` copies it, also one that takes no arguments. Here the call changes the very world in which the function lies, so the function is copied out of there first:
+
+```synd
+struct World
+	hp(int)
+	act(func<mut World, int, unit>)
+
+fn hurt world(mut World) by(int)
+	world.hp -= by
+
+fn turn world(mut World)
+	act (world.act clone)
+	act world:mut 3
+
+main
+	world World 10 hurt
+	turn world:mut
+	print world.hp
+```
+
+```text
+7
+```
+
+What a lambda has captured belongs to it alone, so such a function has no copy: pass a reference to it, `act:ref`. Where the source shows the capture, `clone` is a mistake at once, otherwise the program stops there.
+
 ### One value at a time
 
 A function with `yield` gives its values out one by one, and its result is a `gen`. Nothing of it runs until somebody asks for the first value, and it goes on only as far as it is asked, so it may well have no end:
@@ -829,7 +982,7 @@ main
 [4, 16, 36]
 ```
 
-`filter`, `map`, `take` and `skip` make one generator out of another and take the first one for good, so a variable goes there with `:own`: `turns:own.take 3`. `to_list`, `count`, `fold` and `pull`, which gives the next value or `none`, only ask. `ret` ends the function before its time.
+`filter`, `map`, `take` and `skip` make one generator out of another and take the first one for good, so a variable that went there cannot be used again. `to_list`, `count`, `fold` and `pull`, which gives the next value or `none`, only ask. `ret` ends the function before its time.
 
 A generator can walk through your own data without making a list of it. Then the result names what it looks at, `:ref<self>`:
 
@@ -872,6 +1025,34 @@ fn up limit(int) -> gen<int>
 A loop over a variable takes what it needs, and the rest can be asked for later. A function with `yield` cannot be `:safe`, since it works after the call is over: give the errors out as well, `-> gen<result<int, Error>>`.
 
 ## Files and JSON
+
+`save` writes a value into a file, and `Best:load` reads it back. The end of the name says the format, `.synx` or `.json`, and the struct has the mark of the same name. While there is no file yet, `or` gives what to begin with:
+
+```synd
+use std/fs
+
+struct:synx Best
+	score(int)
+	name(str) "nobody"
+
+main
+	best Best:load "best.synx" or (Best 0)
+	print "{best.name}: {best.score}"
+	save "best.synx" (Best 120 "Ann")
+		on_fail err
+			print err
+	print (Best:load "best.synx" or (Best 0))
+	fs.remove:safe "best.synx" or unit
+```
+
+```text
+nobody: 0
+Best(score: 120, name: "Ann")
+```
+
+Whatever goes wrong while the file is written, the old one stays whole. A list goes to `.json`: `save "notes.json" notes`, `list<Note>:load "notes.json"`. A file of SYNX begins with names, so there a list is a field of a struct.
+
+When the data does not come from a file or does not go to one, there are texts:
 
 ```synd
 use std/fs
@@ -1042,7 +1223,7 @@ struct:json Note
 main
 	server 8080
 		route get "/hello/{{name}}" req
-			name req.params.("name") or "friend"
+			name req.params get "name" or "friend"
 			ret text_response "Hello, {name}!" 200
 		route post "/notes" req
 			note Note:from_json:pass req.body
@@ -1050,6 +1231,24 @@ main
 ```
 
 JSON that cannot be parsed is an error inside the route, and `:pass` turns it into a 400 response. Any other error becomes a 500. Each request is served by its own task.
+
+What a form of a page has sent, with files or without, is taken apart by `req.form:pass`:
+
+```synd check
+use std/io
+use std/net
+
+main
+	server 8080
+		route post "/photo" req
+			form req.form:pass
+			photo form.file "photo" or ret 400 "choose a photo"
+			out io.create:pass "photos/{photo.name}"
+			out.write:pass photo.data
+			ret "Thank you, {form.text "who" or "friend"}!"
+```
+
+`form.text` gives a field and `form.file` a file, both `none` when there is nothing; `form.texts` and `form.files` give all of one name. A file has a `name`, a `kind` (`image/png`, as the sender calls it) and `data`. The name never leads out of the folder, but it may be the name of a file that is there already. A form that is broken gets a 400, and one larger than `max_body` (8 MiB, `server 8080 max_body: 50000000` changes it) a 413.
 
 Overflow, division by zero, and other traps end the request in which they happened: the client gets a 500, the log gets the message with its place, and everything the request held is released. The other requests go on. A 500 says that the fault is yours, so still put bounds on numbers that come from strangers (`count(int)<1..100>`): a wrong one then gets a 400. A server that has run out of memory or of stack does stop, so run it under a service manager that restarts it.
 
@@ -1065,6 +1264,46 @@ server 8080
 ```
 
 The routes of the program come first. The answers carry `Content-Type`, an `ETag` (from the disk also `Last-Modified`) and give 304 to a browser that has the file; `HEAD` and `Range` work, so video can be rewound. A folder answers with its `index.html`. Hidden files (a name beginning with a dot), ways out of the folder and names that Windows keeps for devices are answered with 404.
+
+A text from a stranger goes into a page through `text.escape_html` of `std/text`: `"<p>{text.escape_html name}</p>"`. `text.format_bytes 1536` writes a size for people: `1.5 KB`.
+
+One file is answered with `file_response`: `ret (file_response "music/song.mp3")` reads it from the disk while it goes out, and `ret (file_response data "song.mp3")` sends a `buf<u8>` that the program has made. The kind comes from the end of the name, and rewinding and going on with a broken download work by themselves. With `download: true` a browser keeps the file instead of showing it.
+
+```synd check
+use std/net
+
+main
+	table "name,score\nAnn,7\n" to_buf
+	server 8080
+		route get "/song"
+			ret (file_response "music/song.mp3")
+		route get "/report"
+			ret (file_response table "report.csv" download: true)
+```
+
+A file that is not there is answered with 404. Do not put a path together from what a request has brought: `..` in it leads out of the folder. For a folder there is `static`.
+
+### A connection of your own
+
+`net.connect` and `net.listen` give plain connections. One task both reads and writes a `Conn`; when one task has to listen while another one speaks, `split` makes two halves of it, also after `conn.secure` has encrypted it:
+
+```synd check
+use std/io
+use std/net
+
+main
+	reader, writer (net.connect:pass "127.0.0.1" 4000) split
+	task
+		loop
+			line reader.read_line:pass or break
+			print line
+	loop
+		typed io.read_line:pass or break
+		writer.write:pass "{typed}\n"
+	writer.close
+```
+
+`writer.close` says that nothing more will come, and the other half goes on reading. The connection closes when both halves are gone.
 
 ## A program for the command line
 
@@ -1087,13 +1326,15 @@ cli "greet" version "1.0"
 
 `greet hello Ada -t 2` prints the greeting twice. `--help` and `--version` are there by themselves, and a mistake is answered with what was expected: ``--times: expected an integer from 1 to 10, not `20` ``.
 
-- `arg` is a word in its place and `flag` is a word with dashes. A type, a bound and a default value are written as in a struct, then goes the text for the help. `arg files(list<str>)` takes all the words that are left.
+- `arg` is a word in its place and `flag` is a word with dashes. A type, a bound and a default value are written as in a struct, `flag price(decimal)<0..99.99> 9.90 "Price of one"`, and then goes the text for the help. `arg files(list<str>)` takes all the words that are left; a bound after a list is that of each of its values.
 - After the text of a flag there can be `short "-t"` and `aliases ["--count"]`. `exclusive json xml` lets in only one of the two.
 - A program that does one thing needs no `command`: write `arg`, `flag` and `run` right under `cli`.
 
 `synd` completes its commands, flags and `.synd` files on Tab. Plug it in once: in the PowerShell profile `synd completions powershell | Out-String | Invoke-Expression`, in `.bashrc` `eval "$(synd completions bash)"`, in `.zshrc` `eval "$(synd completions zsh)"`.
 
 `synd` with nothing after it, in a console, tries lines of code one by one: an expression prints its value, variables, `fn`, `struct`, `enum` and `use` are remembered, a block goes on at the `. ` prompt until an empty line. `:help`, `:clear`, `:quit` and Ctrl+D do what they say. The session is one program that is built again for each line, so a line takes about a second. Earlier lines run again in silence, except those that read or write outside of the program: each of those is done once, and of its values only numbers, bools, texts and lists of them are kept.
+
+`synd check` remembers what it has found, so the second check of a project is short: after an edit inside a function only that function is checked ([how long it takes](speed.md#the-second-check-of-a-project)).
 
 ## Tests and projects
 
@@ -1124,7 +1365,18 @@ trap: division by zero at game.synd:4:12
 
 What stands after a comma is the message of a failed `assert`, and it is only made then: `assert left <= hp, "{left} of {hp}"`.
 
-A test with parameters is run 200 times with different values. The ends of the bounds go first, then random numbers, the same ones every time. When it fails, the message has the values.
+A test with parameters is run 200 times with different values. The ends of the bounds go first, then random numbers, the same ones every time. When it fails, the message has the values. A parameter may also be a `decimal`, `price(decimal)<0..99.99>`, a `str`, a `list`, a `map`, a `set`, an `option`, and a structure or an enumeration out of them: `test "a fight" heroes(list<Hero>)`. The bounds are kept, those of the fields too; of a `str` and a `list` they are the length: `nick(str)<1..20>`, `team(list<Hero>)<1..5>`. Every variant gets its turn.
+
+When a test has failed with some values, `synd` looks for simpler ones that fail at the same place, and shows those:
+
+```text
+FAIL no word comes twice
+     shop.synd:12
+     with words: ["", ""]
+     the first that failed: words: ["pear", "0c", "x/", "0c"] (try 9, --seed 0)
+```
+
+Numbers come closer to zero and lists get shorter. The answer is the same every time; only when the search takes longer than ten seconds, it stops with the best that it has.
 
 ```synd test
 fn hit hp(int) damage(int) -> int
@@ -1135,6 +1387,41 @@ test "damage never heals" hp(int)<0..100> damage(int)<0..50>
 	assert left in 0..100
 	assert left <= hp
 ```
+
+Code that waits is slow to test, and a mistake in the order of tasks may show up once in a hundred runs. In a `test:instant` waiting takes no time. `sleep`, `timeout`, `every` and `std/time` go by a clock of its own: it begins on 2000-01-01 and jumps to the next moment that somebody waits for.
+
+```synd test
+fn price -> int
+	sleep 5000
+	ret 42
+
+test:instant "a late price is not waited for"
+	assert (await (task price) timeout 2_s) is_err
+	assert (await (task price) timeout 6_s or 0) == 42
+```
+
+Such a test runs 200 times too, and its tasks take turns in another order each time. When it fails in one of them, the message says so, and the same `--seed` brings that order back:
+
+```text
+FAIL whoever comes first is served first
+     shop.synd:20
+     the tasks took turns in another order (try 3, --seed 0)
+```
+
+Only waiting moves that clock, so a loop that does nothing but look at it never ends. Files work as usual. The network, other programs and `fs.watch` need real time and stop the test with a message: use an ordinary `test` for them.
+
+`synd test --output` also shows what the tests that pass have printed: put a `print` or a `dbg` into a test to look at a state. Of a test that makes its own values it is the last try that is shown.
+
+`synd test --changed` runs only the tests that your edits since the last run reach: through the functions that a test calls and the files that the program embeds. The rest are counted in one line:
+
+```text
+ok   a full basket (4 ms)
+
+passed: 1, failed: 0
+212 tests have not changed
+```
+
+A test that has failed runs again until it passes. So does, every time, a test that reads files, the clock, the environment or random numbers, goes to the network or starts tasks or programs, because nobody knows what these will say. `synd test` still runs everything.
 
 `synd test --coverage` shows for every file of the program which share of its lines the tests have run and which lines they have not; the library, packages and the lines of the tests themselves are not counted. `--coverage=lcov` also writes `out/coverage.lcov`, which editors and services read. A file that neither the program nor a test uses is not in the list.
 
@@ -1150,7 +1437,7 @@ bench "fib 20"
 	fib 20
 ```
 
-When you have more than one file, put a `project.synx` next to them and bring in another file with a `use` line. `use game/hero` opens `game/hero.synd`, and you call a function marked `:pub` in it as `hero.name`. Paths start at the folder of `project.synx`, in every file of the project. Two modules cannot `use` each other: move what both need into a third one.
+When you have more than one file, put a `project.synx` next to them and bring in another file with a `use` line. `use game/hero` opens `game/hero.synd`, and you call a function marked `:pub` in it as `hero.name`. `struct:pub Hero` opens a struct with all its fields, and `secret_plan(str):private` closes one of them. Paths start at the folder of `project.synx`, in every file of the project. Two modules cannot `use` each other: move what both need into a third one.
 
 `synd build` gives a program for Windows the version from `project.synx`, and with these keys an icon and the names that Windows shows in the properties of the file; all of them may be left out. The icon is an `.ico`, or a `.png` of at most 256 by 256 pixels. Programs for Linux and macOS take no notice.
 
@@ -1165,7 +1452,9 @@ build
   copyright "(c) 2026 Kettle Studio"
 ```
 
-`--target linux-x64` builds the program for Linux, on Windows as well: `synd build --release --target linux-x64`. Windows, games and sound (`std/gpu`, `std/ui`, `std/audio`) work there from the same source. What they need on the computer of the person is in [std/gpu](std-gpu.md#on-linux).
+A program that opens a window is built for Windows without a black terminal beside it. What it prints is not lost: started from a terminal, it writes there, and a file or a pipe gets its output as ever. `console true` in the `build` section brings the terminal back, and `console false` takes it away from a program without a window too. `synd run` and `synd test` always show what is printed.
+
+`--target linux-x64` builds the program for Linux, on Windows as well: `synd build --release --target linux-x64`. Windows, games and sound (`std/gpu`, `std/ui`, `std/audio`) work there from the same source. What they need on the computer of the person is in [std/gpu](std-gpu.md#on-linux). `--target macos-arm64` builds it for a Mac with Apple silicon, from any system and without windows, games and sound; a page that a browser opens, `--target wasm`, has them on a Mac too. What to know about macOS is in the [limits](limits.md#systems).
 
 ## For games and fast loops
 
@@ -1242,9 +1531,34 @@ main
 0.95
 ```
 
+`xs.(10..20)` is a copy of a part of a list. `xs.view 10 20` gives the same part without a copy: a `view<int>` is used like a list that cannot change, also in a function that takes a `list<int>` and only looks at it. While somebody uses the view, the compiler does not let you change the list. `reserve` asks for the memory of so many more items at once, and `truncate` keeps the first ones.
+
+```synd
+fn total xs(list<int>) -> int
+	sum 0
+	for x in xs
+		sum += x
+	ret sum
+
+main
+	xs [10, 20, 30, 40, 50]
+	xs reserve 100
+	if :part xs.view 1 3
+		print part (total part)
+	xs truncate 2
+	print xs
+```
+
+```text
+[20, 30, 40] 90
+[10, 20]
+```
+
+A small function that a loop calls all the time can be marked `fn:inline`: it is then copied into every place that calls it. The compiler does so by itself with most small functions, so measure before and after. A function that calls itself cannot be copied in, and the build says so.
+
 ## C functions
 
-`extern "c"` connects a foreign library: you give the file name (on Linux, `"libc"` or the name of an `.so`) and the functions with their C types. The compiler cannot see what is inside, so you write the call in an `unsafe` block, and the module needs an `!unsafe` line.
+`extern "c"` connects a foreign library: you give the file name (on Linux and macOS, `"libc"`, or the name of an `.so` or a `.dylib`) and the functions with their C types. The compiler cannot see what is inside, so you write the call in an `unsafe` block, and the module needs an `!unsafe` line.
 
 ```synd
 !unsafe

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { findToolchain } from "../compiler/src/driver/toolchain.ts";
 import { exe } from "../tools/self-check.ts";
-import { isWindows } from "./host.ts";
+import { isMac, isWindows } from "./host.ts";
 import { removeFolder } from "./remove.ts";
 
 const root = join(import.meta.dir, "..");
@@ -64,7 +64,27 @@ demo "one" {two} 18446744073709551615 -5 1.5 259
 
 const exported = "open get close open_into sum point_at length fill wide holder_fill apply packed_value any_read".split(" ");
 
-describe.skipIf(!isWindows).each(compilers)("%s", (_, command) => {
+// Builds demo.dll in the folder. A Mac finds a library by any name, and its own compiler knows where the one of the system is.
+function buildDemo(folder: string): void {
+  const source = join(samples, "demo.c");
+  if (isMac) {
+    expect(run(["/usr/bin/cc", "-dynamiclib", "-w", "-O1", source, "-o", "demo.dll"], folder)).toEqual(quiet);
+    return;
+  }
+  const { clang, linker } = findToolchain("windows");
+  const flags = ["--target=x86_64-pc-windows-msvc", "-ffreestanding", "-fno-builtin", "-w", "-O1"];
+  expect(run([clang, ...flags, "-c", source, "-o", "demo.obj"], folder)).toEqual(quiet);
+  const names = exported.map((name) => `/export:demo_${name}`);
+  expect(run([linker, "/dll", "/noentry", "/nodefaultlib", "/out:demo.dll", "demo.obj", ...names], folder).exit).toBe(0);
+}
+
+// `long` has 32 bits on Windows and 64 elsewhere.
+const wanted = (): string => {
+  const text = plain(readFileSync(join(samples, "demo.synd")));
+  return isMac ? text.replace("size(i32)\n", "size(i64)\n").replace("demo_wide a(i32)", "demo_wide a(i64)") : text;
+};
+
+describe.skipIf(!isWindows && !isMac).each(compilers)("%s", (_, command) => {
   const bind = (folder: string, ...args: string[]): Said => run([...command, "bind", ...args], folder);
 
   test(
@@ -72,15 +92,11 @@ describe.skipIf(!isWindows).each(compilers)("%s", (_, command) => {
     () => {
       const folder = fresh();
       expect(bind(folder, join(samples, "demo.h"), "--lib", "demo.dll")).toEqual({ ...quiet, stdout: leftOut });
-      expect(plain(readFileSync(join(folder, "demo.synd")))).toBe(plain(readFileSync(join(samples, "demo.synd"))));
+      expect(plain(readFileSync(join(folder, "demo.synd")))).toBe(wanted());
       expect(run([...command, "check", "demo.synd"], folder)).toEqual(quiet);
       expect(run([...command, "fmt", "--check", "demo.synd"], folder)).toEqual(quiet);
 
-      const { clang, linker } = findToolchain("windows");
-      const flags = ["--target=x86_64-pc-windows-msvc", "-ffreestanding", "-fno-builtin", "-w", "-O1"];
-      expect(run([clang, ...flags, "-c", join(samples, "demo.c"), "-o", "demo.obj"], folder)).toEqual(quiet);
-      const names = exported.map((name) => `/export:demo_${name}`);
-      expect(run([linker, "/dll", "/noentry", "/nodefaultlib", "/out:demo.dll", "demo.obj", ...names], folder).exit).toBe(0);
+      buildDemo(folder);
       copyFileSync(join(samples, "main.synd"), join(folder, "main.synd"));
       expect(run([...command, "run", "main.synd"], folder)).toEqual({ ...quiet, stdout: called });
     },

@@ -5,30 +5,32 @@ use lex/token as tok
 use parse/ast
 
 struct:pub Cursor
-	code(shared<tok.Code>):pub
+	code(shared<tok.Code>)
 	// The range of tokens to read, and the next one.
-	from(int):pub
-	to(int):pub
-	pos(int):pub
+	from(int)
+	to(int)
+	pos(int)
 	// Where the value begins, after the name that it is given to.
-	valueAt(int):pub
+	valueAt(int)
 	// Where to point when the tokens have run out before the first one was read.
-	after(diag.Span):pub
+	after(diag.Span)
 	// Inside `filter <…>` a glued `>` closes the filter.
-	angles(int):pub
-	isAwaiting(bool):pub
+	angles(int)
+	isAwaiting(bool)
 	// A lambda whose body is the block under the line: the number of its word `fn`.
-	openLambda(option<int>):pub
+	openLambda(option<int>)
 	// A `match` that gives a value has its branches there: the number of the word `match`.
-	openMatch(option<int>):pub
+	openMatch(option<int>)
 	// How deep in the line the lambda stands.
-	openDeep(int):pub
+	openDeep(int)
 	// How deep the place being read lies, and how many levels there are in what has been read around it.
-	deep(int):pub
-	tall(int):pub
+	deep(int)
+	tall(int)
+	// The code stands in `{…}` of a string.
+	isInText(bool)
 
 fn:pub begin code(shared<tok.Code>) from(int) to(int) after(diag.Span) -> Cursor
-	ret Cursor (code clone) from to from from after 0 false none none 0 0 0
+	ret Cursor (code clone) from to from from after 0 false none none 0 0 0 false
 
 // Goes one level deeper; what it gives goes to `leave` on the way back.
 fn:pub enter p(Cursor):mut -> result<int, diag.Wrong>
@@ -225,9 +227,13 @@ fn:pub expect_nothing p(Cursor) message(str) -> result<unit, diag.Wrong>
 		ret err (diag.wrong "E1101" before.span "no letter is needed before a string: `{{x}}` values go into any string")
 	ret err (diag.wrong "E1101" extra.span (message clone))
 
+// `..` and `..<`.
+fn:pub is_range_sign one(tok.Sign) -> bool
+	ret one == tok.Sign.Range or one == tok.Sign.OpenRange
+
 fn has_range p(Cursor) -> bool
 	for at in p.from..(p.to - 1)
-		if (table.at p.code.tokens at).sign == tok.Sign.Range
+		if (is_range_sign (table.at p.code.tokens at).sign)
 			ret true
 	ret false
 
@@ -249,21 +255,26 @@ fn:pub reject_equals p(Cursor) name(str) -> result<unit, diag.Wrong>
 fn:pub is_typed_name p(Cursor) offset(int) -> bool
 	ret (peek p offset).kind == tok.TokenKind.Id and (sign p (offset + 1)) == tok.Sign.Open and (is_glued p (offset + 1))
 
+// `{n:x}` ends with how the number is written, not with a marker.
+fn:pub is_based p(Cursor) -> bool
+	word peek p 1
+	ret p.isInText and p.pos + 2 == p.to and word.kind == tok.TokenKind.Id and tok.is_based (text p word)
+
 fn:pub is_marker p(Cursor) -> bool
-	if (sign p 0) != tok.Sign.Colon or !(is_glued p 0) or !(is_glued p 1)
+	if (is_based p) or (sign p 0) != tok.Sign.Colon or !(is_glued p 0) or !(is_glued p 1)
 		ret false
 	kind (peek p 1).kind
 	ret kind == tok.TokenKind.Id or kind == tok.TokenKind.Kw
 
-// The variables of a loop: `item`, `i, item`, `(name, age)` or `i, (name, age)`.
+// The variables of a loop: `item`, `i, item`, `(name, age)`, `i, (name, age)` and, over a grid, `x, y, cell`.
 fn:pub read_bindings p(Cursor):mut shape(str) -> result<list<ast.Binding>, diag.Wrong>
-	first read_binding:pass p:mut shape
-	if !(take p:mut tok.Sign.Comma)
-		ret ok [first:own]
-	if !first.parts.is_empty
-		ret err (diag.wrong "E1101" first.name.span "only the item is taken apart, and it goes last: `for at, (name, age) in people`")
-	second read_binding:pass p:mut shape
-	ret ok [first:own, second:own]
+	all(list<ast.Binding>) [(read_binding:pass p:mut shape)]
+	while all.len < 3 and (take p:mut tok.Sign.Comma)
+		before(ref ast.Binding) table.at all (all.len - 1)
+		if !before.parts.is_empty
+			ret err (diag.wrong "E1101" before.name.span "only the item is taken apart, and it goes last: `for at, (name, age) in people`")
+		all add (read_binding:pass p:mut shape)
+	ret ok all
 
 fn read_binding p(Cursor):mut shape(str) -> result<ast.Binding, diag.Wrong>
 	open peek p 0
@@ -272,7 +283,7 @@ fn read_binding p(Cursor):mut shape(str) -> result<ast.Binding, diag.Wrong>
 		markers read_markers:pass p:mut
 		if markers.len > 1
 			ret err (diag.wrong "E1101" (table.at markers 1).span "a loop variable has one marker")
-		ret ok (ast.Binding name:own (markers pop) [])
+		ret ok (ast.Binding name (markers pop) [])
 	from p.pos
 	parts(list<ast.Ident>) []
 	loop
@@ -287,7 +298,7 @@ fn read_binding p(Cursor):mut shape(str) -> result<ast.Binding, diag.Wrong>
 	if marker.sign == tok.Sign.Colon
 		ret err (diag.wrong "E1101" marker.span "a marker goes with what the loop walks: `for (name, age) in people:mut`")
 	whole ast.Ident (source p.code (from - 1) p.pos) (join open.span close.span)
-	ret ok (ast.Binding whole:own none parts:own)
+	ret ok (ast.Binding whole none parts)
 
 fn:pub read_markers p(Cursor):mut -> result<list<ast.Marker>, diag.Wrong>
 	markers(list<ast.Marker>) []
@@ -304,13 +315,14 @@ fn:pub read_markers p(Cursor):mut -> result<list<ast.Marker>, diag.Wrong>
 		for known:ref in markers
 			if known.name == name
 				ret err (diag.wrong "E1101" span "marker `:{name}` is repeated")
-		markers add (ast.Marker name:own args:own span)
+		markers add (ast.Marker name args span)
 	ret ok markers
 
 // What stands in place of a type in other languages.
 fn type_advice given(tok.Sign) -> str
 	match given
-		tok.Sign.Open -> ret ": a tuple is `tuple<int, str>`"
+		tok.Sign.Open -> ret ": a tuple is `(int, str)`"
+		tok.Sign.Fn -> ret ": a function is `func<int, bool>`, with its result last"
 		tok.Sign.OpenList -> ret ": a list is `list<int>`"
 		tok.Sign.Times -> ret ": an address is `ptr<int>`"
 		_ -> ret ""
@@ -330,7 +342,9 @@ fn read_type_inside p(Cursor):mut -> result<ast.TypeExpr, diag.Wrong>
 			p.pos += 1
 			to read_type:pass p:mut
 			span join token.span to.span
-			ret ok (ast.TypeExpr span (ast.TypeKind.Ref (shared to:own) isMut))
+			ret ok (ast.TypeExpr span (ast.TypeKind.Ref (shared to) isMut))
+	if token.sign == tok.Sign.Open and (sign p 1) != tok.Sign.Close
+		ret read_tuple_type p:mut token.span
 	if token.kind != tok.TokenKind.Id and token.sign != tok.Sign.Unit and token.sign != tok.Sign.Task
 		ret err (diag.wrong "E1101" (here p) "a type name is expected{type_advice token.sign}")
 	p.pos += 1
@@ -345,7 +359,17 @@ fn read_type_inside p(Cursor):mut -> result<ast.TypeExpr, diag.Wrong>
 	if (sign p 0) == tok.Sign.Less and (is_glued p 0) and !(is_constraint p)
 		args = read_type_args:pass p:mut ""
 	span join token.span (last_span p)
-	ret ok (ast.TypeExpr span (ast.TypeKind.Name path:own args:own))
+	ret ok (ast.TypeExpr span (ast.TypeKind.Name path args))
+
+// `(int, str)` is `tuple<int, str>`.
+fn read_tuple_type p(Cursor):mut open(diag.Span) -> result<ast.TypeExpr, diag.Wrong>
+	p.pos += 1
+	items(list<ast.TypeExpr>) [(read_type:pass p:mut)]
+	while take p:mut tok.Sign.Comma
+		items add (read_type:pass p:mut)
+	if !(take p:mut tok.Sign.Close) or items.len < 2
+		ret err (diag.wrong "E1101" open "parentheses in a type are a tuple of two types or more: `(int, str)`")
+	ret ok (ast.TypeExpr (join open (last_span p)) (ast.TypeKind.Tuple items))
 
 // `<…>` in front of the cursor holds a limit and not type arguments: `<0..100>`, `<min:1>`, `<enum: a>`.
 fn:pub is_constraint p(Cursor) -> bool
@@ -377,6 +401,9 @@ fn:pub is_constraint p(Cursor) -> bool
 					ret false
 				depth -= 1
 			tok.Sign.Range
+				if depth == 0
+					ret true
+			tok.Sign.OpenRange
 				if depth == 0
 					ret true
 			_

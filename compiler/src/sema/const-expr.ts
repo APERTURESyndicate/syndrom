@@ -2,13 +2,15 @@ import type { Span } from "../diag.ts";
 import type * as ast from "../parse/ast.ts";
 import { fail } from "../parse/cursor.ts";
 import type { Const, Module } from "./defs.ts";
-import { intRange, showType, type Type } from "./types.ts";
+import { calculateExact, exactOf, greatest, negated, type Exact } from "./exact.ts";
+import { intRange, isExact, isFx, showBorder, showType, type Border, type Type } from "./types.ts";
 
 // Computes a constant whose value is more than arithmetic; `undefined` when that is not possible yet.
-type Compute = (value: Const) => bigint | number | undefined;
+type Compute = (value: Const) => Border | undefined;
 
 // The bounds of a limit are read before any type is checked, so they are worked out on the tree itself.
-export function readConstExpr(expr: ast.Expr, type: Type, module: Module, compute: Compute): bigint | number {
+export function readConstExpr(expr: ast.Expr, type: Type, module: Module, compute: Compute): Border {
+  if (isExact(type)) return new Exactly(type, module, compute).read(expr, new Set());
   const value = evaluate(expr, module, compute, new Set());
   const { span } = expr;
   if (type.kind === "float") {
@@ -53,7 +55,7 @@ function evaluate(expr: ast.Expr, module: Module, compute: Compute, busy: Set<st
         return evaluate(init, module, compute, new Set([...busy, expr.name]));
       }
       const known = value && compute(value);
-      if (known === undefined) fail(def ? "E4001" : "E2001", span, `\`${expr.name}\` is not a constant known at build time`);
+      if (known === undefined || typeof known === "object") fail(def ? "E4001" : "E2001", span, `\`${expr.name}\` is not a constant known at build time`);
       return known;
     }
     case "binary":
@@ -79,5 +81,71 @@ function calculate(op: ast.BinaryOp, left: bigint | number, right: bigint | numb
       return (a as number) % (b as number);
     default:
       fail("E4001", span, `\`${op}\` is not used in a bound`);
+  }
+}
+
+const fractions = new Set(["Fx", "decimal", "float", "f64", "f32"]);
+
+// Whether a constant is a fraction although it may be written as `1 / 3`.
+const isFraction = (decl: ast.Stmt): boolean => decl.kind === "decl" && decl.type?.kind === "name" && fractions.has(decl.type.path.at(-1)?.name ?? "");
+
+// The bounds of an `Fx` and of a `decimal`. Every number in them is read as one of that type, from its digits, and counted
+// as the type counts: `<0..0.1>` ends at 0.1 and not near it, and `1 / 3` is a third.
+class Exactly {
+  private readonly kind: Exact["kind"];
+
+  constructor(
+    private readonly type: Type,
+    private readonly module: Module,
+    private readonly compute: Compute,
+  ) {
+    this.kind = isFx(type) ? "fx" : "decimal";
+  }
+
+  read(expr: ast.Expr, busy: Set<string>): Exact {
+    const { span } = expr;
+    switch (expr.kind) {
+      case "int":
+        return this.number(String(expr.value), span);
+      case "float":
+        return this.number(expr.text, span);
+      case "unary":
+        if (expr.op === "-") return negated(this.read(expr.arg, busy));
+        break;
+      case "name":
+        return this.named(expr.name, span, busy);
+      case "binary":
+        return this.calculate(expr.op, this.read(expr.left, busy), this.read(expr.right, busy), span);
+    }
+    fail("E4001", span, "a bound is a number known at build time");
+  }
+
+  private number(text: string, span: Span): Exact {
+    return exactOf(this.kind, text) ?? fail("E2101", span, `number \`${text}\` does not fit in \`${showType(this.type)}\`: ${greatest[this.kind]}`);
+  }
+
+  private named(name: string, span: Span, busy: Set<string>): Exact {
+    const { module, compute } = this;
+    const def = module.scope.get(name);
+    const value = def?.kind === "const" ? def.const : undefined;
+    const init = value && initOf(value.decl);
+    if (init && isArithmetic(init)) {
+      if (busy.has(name)) fail("E2001", span, `constant \`${name}\` depends on itself`);
+      // `7 / 2` of whole numbers is 3 wherever the constant stands.
+      const whole = isFraction(value.decl) ? undefined : evaluate(init, module, compute, new Set([name]));
+      return typeof whole === "bigint" ? this.number(String(whole), span) : this.read(init, new Set([...busy, name]));
+    }
+    const known = value && compute(value);
+    if (known === undefined) fail(def ? "E4001" : "E2001", span, `\`${name}\` is not a constant known at build time`);
+    if (typeof known === "bigint") return this.number(String(known), span);
+    if (typeof known === "object" && known.kind === this.kind) return known;
+    const own = typeof known === "number" ? "a `float`" : known.kind === "fx" ? "an `Fx`" : "a `decimal`";
+    fail("E2101", span, `the bound \`${showBorder(known)}\` is ${own}, but the type is \`${showType(this.type)}\``);
+  }
+
+  private calculate(op: ast.BinaryOp, left: Exact, right: Exact, span: Span): Exact {
+    if (op !== "+" && op !== "-" && op !== "*" && op !== "/" && op !== "%") fail("E4001", span, `\`${op}\` is not used in a bound`);
+    if ((op === "/" || op === "%") && right.units === 0n) fail("E2201", span, "division by zero");
+    return calculateExact(op, left, right) ?? fail("E2101", span, `the bound does not fit in \`${showType(this.type)}\`: ${greatest[this.kind]}`);
   }
 }

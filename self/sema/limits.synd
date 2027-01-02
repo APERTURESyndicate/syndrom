@@ -1,6 +1,5 @@
 // The allowed values of a place as they are written: `hp(int)<0..100>:clamp`.
 use diag
-use wide
 use parse/ast
 use sema/const_expr as consts
 use sema/defs as d
@@ -8,19 +7,12 @@ use sema/reader
 use sema/types as t
 
 fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
-	ret diag.wrong code span message:own
+	ret diag.wrong code span message
 
-fn is_above a(t.Scalar) b(t.Scalar) -> bool
-	match a
-		t.Scalar.Int low
-			match b
-				t.Scalar.Int high -> ret (wide.cmp low high) > 0
-				_ -> ret false
-		t.Scalar.Float low
-			match b
-				t.Scalar.Float high -> ret low > high
-				_ -> ret false
-		_ -> ret false
+fn is_negative border(option<t.Scalar>) -> bool
+	match border
+		some value -> ret t.is_below_zero value
+		none -> ret false
 
 // `markers` are those of the place; `place` is where it stands.
 fn:pub read_limit<R:reader.Reader> r(R):mut defs(d.Defs) limit(option<ast.Constraint>) markers(list<str>) type(t.Type) module(int) place(diag.Span) -> result<option<shared<t.Limit>>, diag.Wrong>
@@ -48,28 +40,34 @@ fn:pub read_limit<R:reader.Reader> r(R):mut defs(d.Defs) limit(option<ast.Constr
 					names(list<str>) []
 					for value:ref in values
 						names add (value.name clone)
-					ret ok (some (shared (t.Limit none none (some names:own) mode span)))
+					ret ok (some (shared (t.Limit none none (some names) mode false span)))
 				ast.ConstraintKind.Range from to
 					if (t.is_error type)
 						ret ok none
-					if !(t.is_number type)
-						ret err (wrong "E2101" span "only numbers have bounds, but the type is `{d.show defs type}`")
+					isLength (t.is_str type) or (t.is_adt type t.Lang.List)
+					if !isLength and !(t.is_number type) and !(t.is_exact type)
+						ret err (wrong "E2101" span "only numbers, `str` and `list` have bounds, but the type is `{d.show defs type}`")
+					if isLength and mode != t.LimitMode.Strict
+						ret err (wrong "E1101" span "`:{word}` works with numbers, and the bound of `{d.show defs type}` is its length")
+					counted t.int_type if isLength else (type clone)
 					min(option<t.Scalar>) none
 					max(option<t.Scalar>) none
 					match from
-						some it -> min = some (consts.read_const:pass r:mut defs it type module)
+						some it -> min = some (consts.read_const:pass r:mut defs it counted module)
 						none -> pass
 					match to
-						some it -> max = some (consts.read_const:pass r:mut defs it type module)
+						some it -> max = some (consts.read_const:pass r:mut defs it counted module)
 						none -> pass
 					match min
 						some low
 							match max
 								some high
-									if (is_above low high)
+									if (t.is_less high low)
 										ret err (wrong "E2201" span "the lower bound {t.show_scalar low} is greater than the upper one {t.show_scalar high}")
 								none -> pass
 						none -> pass
+					if isLength and ((is_negative min) or (is_negative max))
+						ret err (wrong "E2201" span "a length is never below zero")
 					if mode == t.LimitMode.Wrap and (!(t.is_int type) or min.is_none or max.is_none)
 						ret err (wrong "E1101" span "`:wrap` only works with an integer range with two bounds: <0..359>")
-					ret ok (some (shared (t.Limit min max none mode span)))
+					ret ok (some (shared (t.Limit min max none mode isLength span)))

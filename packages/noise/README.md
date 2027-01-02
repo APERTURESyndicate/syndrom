@@ -16,7 +16,7 @@ main
 	for row in 0..7
 		line ""
 		for column in 0..47
-			height map.(row * 48 + column) or 0.0
+			height map.(row * 48 + column)
 			line add (" .:-=+*#" slice ((height * 7.99).floor.to_int:safe or 0) 1 or " ")
 		print line
 ```

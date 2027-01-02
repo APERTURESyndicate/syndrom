@@ -11,7 +11,7 @@ use shader/builtins
 use shader/types
 
 fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
-	ret diag.wrong code span message:own
+	ret diag.wrong code span message
 
 fn what_is kind(hir.HirKind) -> str
 	match kind
@@ -21,16 +21,20 @@ fn what_is kind(hir.HirKind) -> str
 		hir.HirKind.FnValue _ _ -> ret "function values"
 		hir.HirKind.Closure _ _ _ -> ret "lambdas and tasks"
 		hir.HirKind.Dyn _ -> ret "dyn"
-		hir.HirKind.Match _ _ _ -> ret "`match` (write `if`)"
 		hir.HirKind.Defer _ -> ret "defer"
 		hir.HirKind.Unpack _ _ -> ret "tuples"
-		hir.HirKind.Item _ _ -> ret "arrays"
 		hir.HirKind.Trap _ -> ret "`assert` or stops"
 		hir.HirKind.Limit _ _ -> ret "stops, and the value may go outside the bound: mark it `:clamp`, as in `count(i32)<0..16>:clamp`"
 		_ -> ret "such an operation"
 
 fn refuse it(hir.Hir) -> diag.Wrong
+	match it.kind
+		hir.HirKind.Item _ _ -> ret wrong "E6001" it.span (types.LIST_ADVICE clone)
+		_ -> pass
 	ret wrong "E6001" it.span "a shader has no {what_is it.kind}"
+
+// The end of the function among the labels.
+THE_END:const -1
 
 // A place that `break` of a shader leaves. `gone` are the labels further out that somebody inside jumps to.
 struct Nest
@@ -38,8 +42,8 @@ struct Nest
 	gone(list<int>)
 
 struct:pub:copy Called
-	fn_id(int):pub
-	span(diag.Span):pub
+	fn_id(int)
+	span(diag.Span)
 
 struct Writer
 	defs(shared<d.Defs>)
@@ -53,11 +57,15 @@ struct Writer
 	// The variables that have a name.
 	met(list<int>)
 	calls(list<Called>)
+	// The function is not left with `return` from inside of a loop.
+	isLeftBelow(bool)
+	// It has no value.
+	isEmpty(bool)
 
 // `calls` are other shaders that this one calls.
 struct:pub Written
-	text(str):pub
-	calls(list<Called>):pub
+	text(str)
+	calls(list<Called>)
 
 // Letters of other alphabets do not go into a shader, so a name is a number.
 fn name_of w(Writer):mut local(int) -> str
@@ -69,7 +77,8 @@ fn name_of w(Writer):mut local(int) -> str
 
 fn:pub write defs(shared<d.Defs>) names(types.Names):mut it(d.Fn) body(shared<hir.Body>) -> result<Written, diag.Wrong>
 	flags(map<int, str>)
-	w Writer (defs clone) (mem.replace names:mut (types.no_names names.isGlsl)) (body clone) [] [] flags 0 [] []
+	// The compiler of HLSL goes on after a `return` out of `do {{ … }} while (false)` that stands in a loop.
+	w Writer (defs clone) (mem.replace names:mut (types.no_names names.isGlsl)) (body clone) [] [] flags 0 [] [] (has_block body.value) (t.is_unit it.gives)
 	params(list<str>) []
 	for at, local in body.params
 		params add (param_text:pass w:mut (table.at body.locals local) local ((table.at it.params at).passing == d.Passing.Mut))
@@ -77,14 +86,22 @@ fn:pub write defs(shared<d.Defs>) names(types.Names):mut it(d.Fn) body(shared<hi
 	if !(t.is_unit it.gives)
 		gives = types.name_of:pass w.defs w.names:mut it.gives "the result" it.span
 	stmt:pass w:mut body.value
+	match (w.flags get_clone THE_END)
+		some isOver
+			before ["bool {isOver} = false;"]
+			if !w.isEmpty
+				before add "{gives} result = {types.zero:pass w.defs w.names:mut it.gives gives it.span};"
+			before add (mem.take w.lines:mut)
+			w.lines = before
+		none -> pass
 	// The compiler of the card does not see that a loop always returns.
 	if !(t.is_unit it.gives) and !(is_over w.lines)
 		w.lines add "return {types.zero:pass w.defs w.names:mut it.gives gives it.span};"
 	text "{gives} {types.fn_name w.names:mut it.id}({params join ", "})\n{{\n{all_lines w.lines}}}"
 	match w:own
-		Writer _ met _ _ _ _ _ _ calls
-			names = met:own
-			ret ok (Written text:own calls:own)
+		Writer _ met _ _ _ _ _ _ calls _ _
+			names = met
+			ret ok (Written text calls)
 
 fn is_over lines(list<str>) -> bool
 	ret (lines get (lines.len - 1) or "") starts "return "
@@ -118,7 +135,7 @@ fn:pub if_mut isMut(bool) word(str) -> str
 	ret ""
 
 fn put w(Writer):mut line(str):own
-	w.lines add line:own
+	w.lines add line
 
 fn stmt w(Writer):mut it(hir.Hir) -> result<unit, diag.Wrong>
 	match it.kind
@@ -136,6 +153,7 @@ fn stmt w(Writer):mut it(hir.Hir) -> result<unit, diag.Wrong>
 			put w:mut "{into} = {from};"
 			ret ok
 		hir.HirKind.If cond then otherwise -> ret if_stmt w:mut cond then otherwise
+		hir.HirKind.Match subject _ arms -> ret match_ w:mut subject arms "" it.span
 		hir.HirKind.Label id body
 			if !(t.is_unit it.type)
 				ret err (wrong "E6001" body.span "a shader has no `recover` or `on_fail`: nothing fails there")
@@ -148,12 +166,17 @@ fn stmt w(Writer):mut it(hir.Hir) -> result<unit, diag.Wrong>
 			leave w:mut label
 			ret ok
 		hir.HirKind.Ret given
+			text ""
 			if (t.is_unit given.type)
 				stmt:pass w:mut given
-				put w:mut "return;"
+			else
+				text = " {value:pass w:mut given}"
+			if !w.isLeftBelow or w.nests.is_empty
+				put w:mut "return{text};"
 				ret ok
-			text value:pass w:mut given
-			put w:mut "return {text};"
+			if text != ""
+				put w:mut "result ={text};"
+			leave w:mut THE_END
 			ret ok
 		hir.HirKind.Call _ _ _
 			text value:pass w:mut it
@@ -171,22 +194,22 @@ fn if_stmt w(Writer):mut cond(hir.Hir) then(hir.Hir) otherwise(option<shared<hir
 		some one -> other = block_of:pass w:mut one
 		none -> pass
 	put w:mut "if ({text})"
-	put_block w:mut inside:own "}}"
+	put_block w:mut inside "}}"
 	if !other.is_empty
 		put w:mut "else"
-		put_block w:mut other:own "}}"
+		put_block w:mut other "}}"
 	ret ok
 
 fn put_block w(Writer):mut inside(list<str>):own last(str)
 	put w:mut "{{"
-	w.lines add inside:own
+	w.lines add inside
 	put w:mut (last clone)
 
 // The lines of a statement, which go somewhere else than those before it.
 fn block_of w(Writer):mut it(hir.Hir) -> result<list<str>, diag.Wrong>
 	outer mem.take w.lines:mut
 	stmt:pass w:mut it
-	ret ok (mem.replace w.lines:mut outer:own)
+	ret ok (mem.replace w.lines:mut outer)
 
 struct Inner
 	text(str)
@@ -195,7 +218,7 @@ struct Inner
 fn inner w(Writer):mut it(hir.Hir) -> result<Inner, diag.Wrong>
 	outer mem.take w.lines:mut
 	text value:pass w:mut it
-	ret ok (Inner text:own (mem.replace w.lines:mut outer:own))
+	ret ok (Inner text (mem.replace w.lines:mut outer))
 
 fn let_stmt w(Writer):mut id(int) init(option<shared<hir.Hir>>) span(diag.Span) -> result<unit, diag.Wrong>
 	body w.locals clone
@@ -246,14 +269,17 @@ fn nest w(Writer):mut body(hir.Hir) label(option<int>) -> result<unit, diag.Wron
 		none -> pass
 	if isLoop
 		put w:mut "while (true)"
-		put_block w:mut inside:own "}}"
+		put_block w:mut inside "}}"
 	elif (is_left inside)
 		put w:mut "do"
-		put_block w:mut inside:own "}} while (false);"
+		put_block w:mut inside "}} while (false);"
 	else
-		put_block w:mut inside:own "}}"
+		put_block w:mut inside "}}"
+	way "break"
+	if w.nests.is_empty
+		way = "return" if w.isEmpty else "return result"
 	for id in gone
-		put w:mut "if ({w.flags get_clone id or ""}) break;"
+		put w:mut "if ({w.flags get_clone id or ""}) {way};"
 		pass_on w:mut id
 	ret ok
 
@@ -273,7 +299,7 @@ fn leave w(Writer):mut label(int)
 	if !isNear
 		if !(w.flags has label)
 			name fresh w:mut "gone"
-			w.flags set label name:own
+			w.flags set label name
 		pass_on w:mut label
 		put w:mut "{w.flags get_clone label or ""} = true;"
 	put w:mut "break;"
@@ -296,6 +322,8 @@ fn value w(Writer):mut it(hir.Hir) -> result<str, diag.Wrong>
 			if (types.vector_of w.defs it.type).is_some
 				ret ok "{name}({texts join ", "})"
 			ret ok "new_{name}({texts join ", "})"
+		// The fields of a shader have no effects, so their order does not matter.
+		hir.HirKind.MakeInOrder variant fields _ -> ret value w:mut (hir.make (hir.HirKind.Make variant (fields clone)) (it.type clone) it.span)
 		hir.HirKind.Negate arg -> ret ok "(-{value:pass w:mut arg})"
 		hir.HirKind.Not arg -> ret ok "(!{value:pass w:mut arg})"
 		hir.HirKind.Math op left right _ -> ret pair w:mut op left right it.span
@@ -303,6 +331,17 @@ fn value w(Writer):mut it(hir.Hir) -> result<str, diag.Wrong>
 		hir.HirKind.Both left right -> ret logic w:mut left right true
 		hir.HirKind.Either left right -> ret logic w:mut left right false
 		hir.HirKind.If cond then (some other) if !(t.is_unit it.type) -> ret choice w:mut it cond then other
+		hir.HirKind.Match subject _ arms if !(t.is_unit it.type) and !(t.is_never it.type)
+			name fresh w:mut "chosen"
+			put w:mut "{types.name_of:pass w.defs w.names:mut it.type "the value" it.span} {name};"
+			match_:pass w:mut subject arms name it.span
+			ret ok name
+		hir.HirKind.Item base index
+			match base.kind
+				hir.HirKind.Make _ fields
+					name table_of:pass w:mut fields base.span
+					ret ok "{name}({value:pass w:mut index})"
+				_ -> ret err (refuse it)
 		hir.HirKind.Convert arg -> ret convert w:mut arg it.type it.span
 		hir.HirKind.Limit arg limit -> ret limited w:mut it arg limit
 		hir.HirKind.Call callee _ args -> ret call w:mut callee args it.span
@@ -317,11 +356,14 @@ fn value w(Writer):mut it(hir.Hir) -> result<str, diag.Wrong>
 
 fn field w(Writer):mut base(hir.Hir) index(int) span(diag.Span) -> result<str, diag.Wrong>
 	type t.deref_type base.type
+	if (types.vector_of w.defs type).is_none
+		drop (types.name_of:pass w.defs w.names:mut type "the value" span)
+	ret ok (part_of w (value:pass w:mut base) type index)
+
+fn part_of w(Writer) place(str) type(t.Type) index(int) -> str
 	match (types.vector_of w.defs type)
-		some vector -> ret ok "{value:pass w:mut base}.{vector.parts get index or ""}"
-		none -> pass
-	drop (types.name_of:pass w.defs w.names:mut type "the value" span)
-	ret ok "{value:pass w:mut base}.m{index}"
+		some vector -> ret "{place}.{vector.parts get index or ""}"
+		none -> ret "{place}.m{index}"
 
 fn pair w(Writer):mut op(ast.BinaryOp) left(hir.Hir) right(hir.Hir) span(diag.Span) -> result<str, diag.Wrong>
 	if (types.scalar_of (t.deref_type left.type)).is_none
@@ -329,8 +371,8 @@ fn pair w(Writer):mut op(ast.BinaryOp) left(hir.Hir) right(hir.Hir) span(diag.Sp
 	texts all_values:pass w:mut [(left clone), (right clone)]
 	// There `%` knows no floats and promises nothing about numbers below zero.
 	if w.names.isGlsl and op == ast.BinaryOp.Rem and !(is_unsigned (t.deref_type left.type))
-		ret ok "syn_mod({texts.0 or ""}, {texts.1 or ""})"
-	ret ok "({texts.0 or ""} {ast.op_text op} {texts.1 or ""})"
+		ret ok "syn_mod({texts get 0 or ""}, {texts get 1 or ""})"
+	ret ok "({texts get 0 or ""} {ast.op_text op} {texts get 1 or ""})"
 
 // The right side runs only when the left one has not decided yet; where it does something, that has to be written out.
 fn logic w(Writer):mut left(hir.Hir) right(hir.Hir) isBoth(bool) -> result<str, diag.Wrong>
@@ -348,8 +390,8 @@ fn logic w(Writer):mut left(hir.Hir) right(hir.Hir) isBoth(bool) -> result<str, 
 			put w:mut "bool {name} = {first};"
 			put w:mut "if ({not_}{name})"
 			lines add "{name} = {second};"
-			put_block w:mut lines:own "}}"
-			ret ok name:own
+			put_block w:mut lines "}}"
+			ret ok name
 
 // `?:` of HLSL works out both values when they are vectors, and one of them may do something.
 fn choice w(Writer):mut it(hir.Hir) cond(hir.Hir) then(hir.Hir) other(hir.Hir) -> result<str, diag.Wrong>
@@ -359,17 +401,148 @@ fn choice w(Writer):mut it(hir.Hir) cond(hir.Hir) then(hir.Hir) other(hir.Hir) -
 	put w:mut "{type} {name};"
 	put w:mut "if ({question})"
 	yes chosen:pass w:mut name then
-	put_block w:mut yes:own "}}"
+	put_block w:mut yes "}}"
 	put w:mut "else"
 	no chosen:pass w:mut name other
-	put_block w:mut no:own "}}"
-	ret ok name:own
+	put_block w:mut no "}}"
+	ret ok name
 
 fn chosen w(Writer):mut name(str) it(hir.Hir) -> result<list<str>, diag.Wrong>
 	match (inner:pass w:mut it):own
 		Inner text lines
 			lines add "{name} = {text};"
-			ret ok lines:own
+			ret ok lines
+
+// The branches are asked one after another. `into` is the variable that gets the value.
+fn match_ w(Writer):mut subject(hir.Hir) arms(list<hir.Arm>) into(str) span(diag.Span) -> result<unit, diag.Wrong>
+	type t.deref_type subject.type
+	match type
+		t.Type.Tuple _ -> ret err (wrong "E6001" span "a shader has no tuples: match one of the values and ask about the other one in the branch, `1 if side == 2 -> …`")
+		_ -> pass
+	place keep:pass w:mut type (value:pass w:mut subject) span
+	ret arms_from w:mut arms 0 place into
+
+fn arms_from w(Writer):mut arms(list<hir.Arm>) at(int) place(str) into(str) -> result<unit, diag.Wrong>
+	arm(ref hir.Arm) arms get at or ret ok
+	// Every value has its branch, so the last one has nothing to ask.
+	ask ""
+	if at < arms.len - 1
+		ask = test_of:pass w arm.pattern place
+	match arm.guard
+		some guard
+			bind:pass w:mut arm.pattern place
+			second guard_of:pass w:mut ask guard
+			put w:mut "if ({second})"
+			outer mem.take w.lines:mut
+			run_arm:pass w:mut arm into
+			put_block w:mut (mem.replace w.lines:mut outer) "}}"
+		none
+			if ask == ""
+				bind:pass w:mut arm.pattern place
+				ret run_arm w:mut arm into
+			put w:mut "if ({ask})"
+			outer mem.take w.lines:mut
+			bind:pass w:mut arm.pattern place
+			run_arm:pass w:mut arm into
+			put_block w:mut (mem.replace w.lines:mut outer) "}}"
+	outer mem.take w.lines:mut
+	arms_from:pass w:mut arms (at + 1) place into
+	other mem.replace w.lines:mut outer
+	if !other.is_empty
+		put w:mut "else"
+		put_block w:mut other "}}"
+	ret ok
+
+fn run_arm w(Writer):mut arm(hir.Arm) into(str) -> result<unit, diag.Wrong>
+	if into == "" or (t.is_never arm.body.type)
+		ret stmt w:mut arm.body
+	text value:pass w:mut arm.body
+	put w:mut "{into} = {text};"
+	ret ok
+
+// The condition of a branch is asked only when its pattern fits.
+fn guard_of w(Writer):mut ask(str) guard(hir.Hir) -> result<str, diag.Wrong>
+	if ask == ""
+		ret value w:mut guard
+	match (inner:pass w:mut guard):own
+		Inner second lines
+			if lines.is_empty
+				ret ok "{ask} && {second}"
+			name fresh w:mut "is"
+			put w:mut "bool {name} = {ask};"
+			put w:mut "if ({name})"
+			lines add "{name} = {second};"
+			put_block w:mut lines "}}"
+			ret ok name
+
+// What has to hold for the pattern to fit; nothing when any value does.
+fn test_of w(Writer) pattern(hir.Pattern) place(str) -> result<str, diag.Wrong>
+	type(ref t.Type) pattern.type
+	match pattern.kind
+		hir.PatternKind.Value given
+			match given
+				t.Scalar.Int whole -> ret ok "({place} == {int_text:pass whole type pattern.span})"
+				t.Scalar.Bool isSet
+					if isSet
+						ret ok (place clone)
+					ret ok "(!{place})"
+				_ -> ret ok ""
+		hir.PatternKind.Range min max
+			ret ok "({place} >= {int_text:pass min type pattern.span} && {place} <= {int_text:pass max type pattern.span})"
+		hir.PatternKind.Variant _ fields
+			tests(list<str>) []
+			for at, part:ref in fields
+				one test_of:pass w part (part_of w place type at)
+				if one != ""
+					tests add one
+			if tests.is_empty
+				ret ok ""
+			ret ok "({tests join " && "})"
+		hir.PatternKind.Either patterns
+			tests(list<str>) []
+			for one:ref in patterns
+				tests add (test_of:pass w one place)
+			if tests has ""
+				ret ok ""
+			ret ok "({tests join " || "})"
+		_ -> ret ok ""
+
+fn bind w(Writer):mut pattern(hir.Pattern) place(str) -> result<unit, diag.Wrong>
+	match pattern.kind
+		hir.PatternKind.Variant _ fields
+			for at, part:ref in fields
+				bind:pass w:mut part (part_of w place pattern.type at)
+		hir.PatternKind.Bind id _
+			body w.locals clone
+			local table.at body.locals id
+			if (t.is_mut_ref local.type)
+				ret err (wrong "E6001" pattern.span "`{local.name}`: a shader has no references, change the value itself")
+			type types.name_of:pass w.defs w.names:mut local.type "`{local.name}`" pattern.span
+			put w:mut "{type} {name_of w:mut id} = {place};"
+		_ -> pass
+	ret ok
+
+// The function that gives an item of a constant list by its number.
+fn table_of w(Writer):mut fields(list<hir.Hir>) span(diag.Span) -> result<str, diag.Wrong>
+	type(ref t.Type) (table.at fields 0).type
+	name types.name_of:pass w.defs w.names:mut type "an item of the list" span
+	items(list<str>) []
+	for part:ref in fields
+		items add (literal:pass w:mut part)
+	ret types.table_name w.defs w.names:mut type name items span
+
+// A value of a constant, as the card reads it outside of functions.
+fn literal w(Writer):mut it(hir.Hir) -> result<str, diag.Wrong>
+	match it.kind
+		hir.HirKind.Make _ fields
+			parts(list<str>) []
+			for part:ref in fields
+				parts add (literal:pass w:mut part)
+			if (types.vector_of w.defs it.type).is_none and !w.names.isGlsl
+				ret ok "{{ {parts join ", "} }}"
+			ret ok "{types.name_of:pass w.defs w.names:mut it.type "the value" it.span}({parts join ", "})"
+		hir.HirKind.MakeInOrder variant fields _ -> ret literal w:mut (hir.make (hir.HirKind.Make variant (fields clone)) (it.type clone) it.span)
+		_ -> ret value w:mut it
 
 fn limited w(Writer):mut it(hir.Hir) arg(hir.Hir) limit(t.Limit) -> result<str, diag.Wrong>
 	if limit.mode != t.LimitMode.Clamp or limit.values.is_some
@@ -381,7 +554,7 @@ fn limited w(Writer):mut it(hir.Hir) arg(hir.Hir) limit(t.Limit) -> result<str, 
 	match limit.max
 		some max -> text = "min({text}, {bound:pass max it})"
 		none -> pass
-	ret ok text:own
+	ret ok text
 
 fn bound edge(t.Scalar) it(hir.Hir) -> result<str, diag.Wrong>
 	match edge
@@ -390,7 +563,7 @@ fn bound edge(t.Scalar) it(hir.Hir) -> result<str, diag.Wrong>
 				ret int_text whole it.type it.span
 			ret ok (float_text (wide.to_float whole))
 		t.Scalar.Float number -> ret ok (float_text number)
-		t.Scalar.Bool _ -> ret err (refuse it)
+		_ -> ret err (refuse it)
 
 fn convert w(Writer):mut arg(hir.Hir) type(t.Type) span(diag.Span) -> result<str, diag.Wrong>
 	text value:pass w:mut arg
@@ -398,7 +571,7 @@ fn convert w(Writer):mut arg(hir.Hir) type(t.Type) span(diag.Span) -> result<str
 	match type
 		t.Type.Float _
 			if (t.is_float arg.type)
-				ret ok text:own
+				ret ok text
 			word = "float"
 		t.Type.Int bits isSigned
 			if bits >= 32 and isSigned
@@ -437,7 +610,7 @@ fn call w(Writer):mut callee(int) args(list<hir.Hir>) span(diag.Span) -> result<
 		if param.passing == d.Passing.Mut
 			changes = true
 	if (t.is_unit it.gives) or !changes
-		ret ok text:own
+		ret ok text
 	// It changes something, so what stands after it has to see that.
 	ret keep w:mut it.gives text span
 
@@ -450,14 +623,14 @@ fn remember w(Writer):mut callee(int) span(diag.Span)
 // What textures and buffers do inside a shader: std/gpu.synd.
 fn of_resource w(Writer):mut it(d.Fn) args(list<hir.Hir>) span(diag.Span) -> result<str, diag.Wrong>
 	texts all_values:pass w:mut args
-	resource(ref str) texts.0 or ""
-	first(ref str) texts.1 or ""
+	resource(ref str) texts get 0 or ""
+	first(ref str) texts get 1 or ""
 	if w.names.isGlsl
 		ret in_glsl w:mut it args texts span
 	match it.name
 		"sample" -> ret ok "syn_sample({resource}, {resource}_smooth, {first})"
 		"get" -> ret ok "{resource}[{first}]"
-		"set" -> ret ok "{resource}[{first}] = {texts.2 or ""}"
+		"set" -> ret ok "{resource}[{first}] = {texts get 2 or ""}"
 		_ -> pass
 	if it.name != "len" and it.name != "size"
 		ret err (wrong "E6001" span (builtins.why_not_called w.defs it))
@@ -470,9 +643,9 @@ fn of_resource w(Writer):mut it(d.Fn) args(list<hir.Hir>) span(diag.Span) -> res
 	ret ok "float2({across}, {down})"
 
 fn in_glsl w(Writer):mut it(d.Fn) args(list<hir.Hir>) texts(list<str>) span(diag.Span) -> result<str, diag.Wrong>
-	resource(ref str) texts.0 or ""
+	resource(ref str) texts get 0 or ""
 	if it.name == "sample"
-		ret ok "syn_sample({resource}, {texts.1 or ""})"
+		ret ok "syn_sample({resource}, {texts get 1 or ""})"
 	if it.name == "size"
 		ret ok "vec2(textureSize({resource}, 0))"
 	if it.name != "get" and it.name != "set" and it.name != "len"
@@ -496,30 +669,42 @@ fn all_values w(Writer):mut all(list<hir.Hir>) -> result<list<str>, diag.Wrong>
 		one inner:pass w:mut it
 		if !one.lines.is_empty
 			last = at
-		made add one:own
+		made add one
 	texts(list<str>) []
 	at 0
 	for one:own in made:own
 		it table.at all at
 		match one:own
 			Inner text lines
-				w.lines add lines:own
+				w.lines add lines
 				if at < last and !(types.is_resource w.defs it.type) and !(is_changed it)
 					texts add (keep:pass w:mut it.type text it.span)
 				else
-					texts add text:own
+					texts add text
 		at += 1
-	ret ok texts:own
+	ret ok texts
 
 fn keep w(Writer):mut type(t.Type) text(str) span(diag.Span) -> result<str, diag.Wrong>
 	name fresh w:mut "kept"
 	put w:mut "{types.name_of:pass w.defs w.names:mut type "the value" span} {name} = {text};"
-	ret ok name:own
+	ret ok name
 
 fn fresh w(Writer):mut name(str) -> str
 	made "{name}{w.count}"
 	w.count += 1
 	ret made
+
+// Whether there is a block that is left before its end, as by `next`.
+fn has_block it(hir.Hir) -> bool
+	match it.kind
+		hir.HirKind.Label _ body
+			if !(is_loop body)
+				ret true
+		_ -> pass
+	for child:ref in (hir.children_of it)
+		if (has_block child)
+			ret true
+	ret false
 
 fn is_unsigned type(t.Type) -> bool
 	match type

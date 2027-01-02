@@ -1,28 +1,31 @@
 import type { Adt, Def, FieldDef, Variant } from "./defs.ts";
-import { hasPart, isAdt, showLimit, showType, type Limit, type Type } from "./types.ts";
+import { simplestOf } from "./tried.ts";
+import { hasPart, isAdt, isExact, isFx, showBorder, showLimit, showType, type Border, type Limit, type Type } from "./types.ts";
 
-// The code of `:json` and `:synx` and what `print` shows of a type without a `Display`: text of Syndrom, which goes the usual way from there on. The names
+// The code of `:json` and `:synx`, what `print` shows of a type without a `Display`, and how a test makes values of a type: text of Syndrom, which goes the usual way from there on. The names
 // `_It0` (the type), `_T0_1_2` (the type of a field) and `_D0_1_2` (its default) are put into the scope of the text.
 export type Derived = { text: string; scope: Map<string, Def> };
 
-const quote = (text: string): string =>
+export const quote = (text: string): string =>
   `"${text.replace(/[\\"]/g, "\\$&").replace(/[{}]/g, "$&$&").replace(/\n/g, "\\n")}"`;
 
 type Asked = {
   hasZero: (field: FieldDef) => boolean;
   hasDisplay: (adt: Adt) => boolean;
   isRow: (adt: Adt) => boolean;
+  // Whether some test of the program makes its own values.
+  isTried: boolean;
   // Whether the program has a function of this name for the type itself.
   hasOwn: (adt: Adt, name: string) => boolean;
   // How a value inside of another one is shown: a function has nothing to show.
   wayOf: (type: Type) => "_show" | "fmt" | undefined;
 };
 
-export function derive(adts: Adt[], { hasZero, hasDisplay, isRow, hasOwn, wayOf }: Asked): Derived {
+export function derive(adts: Adt[], { hasZero, hasDisplay, isRow, isTried, hasOwn, wayOf }: Asked): Derived {
   const scope = new Map<string, Def>();
   const parts = adts.map((adt, at) => {
     const own = enumFns.filter((name) => hasOwn(adt, name));
-    return new Writer(adt, String(at), scope, hasZero, wayOf).write(hasDisplay(adt), isRow(adt), own);
+    return new Writer(adt, String(at), scope, hasZero, wayOf).write(hasDisplay(adt), isRow(adt), isTried, own);
   });
   for (const [at, adt] of adts.entries()) scope.set(`_It${at}`, { kind: "adt", adt, span: adt.span, isPub: false });
   return { text: parts.join("\n"), scope };
@@ -48,7 +51,7 @@ class Writer {
     this.args = adt.params.length > 0 ? `<${adt.params.map((param) => param.name).join(", ")}>` : "";
   }
 
-  write(hasDisplay: boolean, isRow: boolean, own: string[]): string {
+  write(hasDisplay: boolean, isRow: boolean, isTried: boolean, own: string[]): string {
     const { markers } = this.adt;
     if (isRow || markers.has("json") || markers.has("synx")) this.data();
     for (const [marker, trait] of [["json", "_Json"], ["synx", "_Synx"]] as const) {
@@ -56,6 +59,7 @@ class Writer {
     }
     // Its own Display is what the author wants to see.
     this.show(hasDisplay);
+    if (isTried) this.tried();
     this.names(own);
     return this.lines.join("\n");
   }
@@ -126,6 +130,10 @@ class Writer {
     return `_T${this.key}_${variant}_${index}${this.args}`;
   }
 
+  private nameType(field: FieldDef, at: number, index: number): void {
+    this.scope.set(`_T${this.key}_${at}_${index}`, { kind: "alias", type: field.type, params: this.adt.params, span: field.span, isPub: false });
+  }
+
   // Reads the fields of the structure or of one variant.
   private maker(variant: Variant, at: number): void {
     const { adt, it, args } = this;
@@ -133,7 +141,7 @@ class Writer {
     this.block(`fn:safe _make${this.key}_${at}${this.bounded("_Data")} value(SynxValue):take -> ${it}${args}`, () => {
       this.line("left _open_record:pass value");
       const values = variant.fields.map((field, index) => {
-        this.scope.set(`_T${this.key}_${at}_${index}`, { kind: "alias", type: field.type, params: adt.params, span: field.span, isPub: false });
+        this.nameType(field, at, index);
         this.line(`got${index}(option<${this.typeOf(at, index)}>) none`);
         return this.valueOf(field, at, index);
       });
@@ -161,9 +169,9 @@ class Writer {
       this.block(`${index === 0 ? "if" : "elif"} key == ${quote(field.name)}`, () => {
         const type = this.typeOf(at, index);
         this.line(`found(${type}) ${field.isSecret ? `_in_secret<${type}>:pass key place part ${quote(showType(field.type))}` : `_in_field<${type}>:pass key place part`}`);
-        const test = field.limit && outside(field.limit, field.type.kind === "float");
+        const test = field.limit && outside(field.limit, field.type);
         if (field.limit && test) {
-          this.block(`if ${test}`, () => this.line(`fail _wrong_limit key place ${quote(showLimit(field.limit as Limit))}`));
+          this.block(`if ${test}`, () => this.line(`fail ${field.limit?.isLength ? "_wrong_length" : "_wrong_limit"} key place ${quote(showLimit(field.limit as Limit))}`));
         }
         this.line(`got${index} = some found`);
       });
@@ -220,6 +228,47 @@ class Writer {
       });
       this.line(`_ -> fail _wrong_kind "a ${name} variant" kind`);
     });
+  }
+
+  // `test "…" hero(Hero)`. The number zero is the variant that a tree can end with.
+  private tried(): void {
+    const { adt, it, args } = this;
+    const first = simplestOf(adt);
+    if (first === undefined) return;
+    const order = [first, ...adt.variants.keys().filter((at) => at !== first)];
+    const make = (at: number): void => {
+      const variant = adt.variants[at] as Variant;
+      const values = variant.fields.map((field, index) => {
+        this.nameType(field, at, index);
+        return this.triedField(field, this.typeOf(at, index));
+      });
+      const name = adt.kind === "enum" ? `${it}${args}.${variant.name}` : `${it}${args}`;
+      this.line(["made", name, ...values].join(" "));
+      this.line("_try_close");
+      this.line("ret made");
+    };
+    this.impl("_Tried", () =>
+      this.block(`fn _tried -> ${it}${args}`, () => {
+        this.line("_try_open false");
+        if (adt.kind === "struct") return make(0);
+        this.line(`pick _try_pick ${order.length}`);
+        order.forEach((at, place) => (place === order.length - 1 ? make(at) : this.block(`if pick == ${place}`, () => make(at))));
+      }),
+    );
+  }
+
+  private triedField({ type, limit }: FieldDef, name: string): string {
+    if (!limit) return `(_try_one<${name}>)`;
+    if (limit.values) return `(_try_word_of ${quote(limit.values.join(" "))})`;
+    if (limit.isLength) return `(_try_in<${name}> ${limit.min ?? 0} ${limit.max ?? "(-1)"})`;
+    if (isExact(type)) {
+      const kind = isFx(type) ? "fx" : "decimal";
+      const [low, high] = [limit.min, limit.max].map((end, at) => (end === undefined ? `_try_${kind}_${at === 0 ? "low" : "high"}` : numberIn(end, false)));
+      return `(_try_within_${kind} ${low} ${high})`;
+    }
+    const isFloat = type.kind === "float";
+    const ends = [limit.min, limit.max].map((end, at) => (end === undefined ? `(_try_${isFloat ? "real" : "int"}_${at === 0 ? "low" : "high"}<${name}>)` : numberIn(end, isFloat)));
+    return `(${isFloat ? "_try_between" : "_try_within"}<${name}> ${ends.join(" ")})`;
   }
 
   // Every variant with the way to its fields: names of the arm for an enumeration, fields of `self` for a structure.
@@ -291,16 +340,19 @@ class Writer {
 
 // The test for a value that the limit does not let in; `:clamp` and `:wrap` are left to the constructor. NaN is neither
 // above nor below anything, so what is asked is whether the value lies inside.
-function outside(limit: Limit, isFloat: boolean): string | undefined {
-  if (limit.values) return `!(${limit.values.map((value) => `found == ${quote(value)}`).join(" or ")})`;
+export function outside(limit: Limit, type: Type, place = "found"): string | undefined {
+  if (limit.values) return `!(${limit.values.map((value) => `${place} == ${quote(value)}`).join(" or ")})`;
   if (limit.mode !== "strict") return undefined;
-  const number = (value: bigint | number): string => {
-    const text = isFloat && Number.isInteger(Number(value)) ? Number(value).toFixed(1) : String(value);
-    return text.startsWith("-") ? `(${text})` : text;
-  };
+  const found = !limit.isLength ? place : isAdt(type, "str") ? `(_str_count ${place})` : `(_list_count ${place})`;
+  const isFloat = type.kind === "float";
   const tests = [
-    ...(limit.min === undefined ? [] : [`!(found >= ${number(limit.min)})`]),
-    ...(limit.max === undefined ? [] : [`!(found <= ${number(limit.max)})`]),
+    ...(limit.min === undefined ? [] : [`!(${found} >= ${numberIn(limit.min, isFloat)})`]),
+    ...(limit.max === undefined ? [] : [`!(${found} <= ${numberIn(limit.max, isFloat)})`]),
   ];
   return tests.length > 0 ? tests.join(" or ") : undefined;
+}
+
+function numberIn(value: Border, isFloat: boolean): string {
+  const text = isFloat && Number.isInteger(Number(value)) ? Number(value).toFixed(1) : showBorder(value);
+  return text.startsWith("-") ? `(${text})` : text;
 }

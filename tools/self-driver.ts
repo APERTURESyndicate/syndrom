@@ -16,8 +16,9 @@ import type { Type } from "../compiler/src/sema/types.ts";
 import type { Token } from "../compiler/src/lex/token.ts";
 import { lexFile } from "../compiler/src/lex/lexer.ts";
 import type { SirFn } from "../compiler/src/sir/sir.ts";
+import { showRights, type PackageRight } from "../compiler/src/packages/allow.ts";
 import { findSystem } from "../compiler/src/system.ts";
-import { stdFiles } from "../std/index.ts";
+import { rulesFiles, stdFiles } from "../std/index.ts";
 import { exe, randomFrom } from "./self-check.ts";
 import { toJson, World } from "./self-world.ts";
 
@@ -29,7 +30,8 @@ const yes = (is: boolean): string => (is ? "+" : "-");
 const counts = new Map<string, number>();
 // How many tokens the text of a module has, so that a tree cannot be of another file.
 function countTokens(module: Module, system: string): number {
-  const text = module.isStd ? (stdFiles[findSystem(system).files][module.path] ?? "") : readFileSync(module.file, "utf8");
+  const isOfRules = module.file.startsWith("std/rules/");
+  const text = module.isStd ? ((isOfRules ? rulesFiles : stdFiles[findSystem(system).files])[module.path] ?? "") : readFileSync(module.file, "utf8");
   const key = `${module.file}\0${text}`;
   const known = counts.get(key);
   if (known !== undefined) return known;
@@ -88,10 +90,11 @@ export function modulesOf(line: string): string {
 
 export type Job = { system: string; isRelease: boolean; out: string; dir: string; output: Output; plugin?: PluginInfo; borrowed?: { from: string; names: string[] }; partBytes?: number };
 
-function hostOf({ functions, hasMain }: Host): object {
+function hostOf({ functions, hasMain, media = [] }: Host): object {
   const shape = (kind: string, type: Type): string => (kind === "json" ? shapeOf(type) : "");
   return {
     hasMain,
+    media,
     functions: functions.map(({ name, params, ret, retType, isSafe }) => ({
       name,
       params: params.map(({ name, kind, type, min, max }) => ({ name, kind, shape: shape(kind, type), min: min ?? null, max: max ?? null })),
@@ -108,7 +111,7 @@ const roles = { program: "Program", module: "Module" };
 export function shapeOfOutput(output: Output): object {
   const imports = [...output.imports].map(([library, names]) => ({ library, names: [...names] }));
   const host = output.host ? hostOf(output.host) : null;
-  return { text: output.ll, imports, host, role: output.hot ? roles[output.hot.role] : "Whole", rest: output.hot?.rest ?? "", blobs: [...output.blobs].map(([name, bytes]) => ({ name, bytes: [...bytes] })), lib: output.lib ?? null, natvis: output.debug?.natvis ?? null };
+  return { text: output.ll, imports, host, role: output.hot ? roles[output.hot.role] : "Whole", rest: output.hot?.rest ?? "", blobs: [...output.blobs].map(([name, bytes]) => ({ name, bytes: [...bytes] })), lib: output.lib ?? null, natvis: output.debug?.natvis ?? null, isWindowed: output.isWindowed ?? false };
 }
 
 // A bound beyond 2^63 without a point would be a whole number that does not fit.
@@ -138,6 +141,8 @@ export async function linkByTs(job: Job): Promise<string> {
 
 const said = (text: string | undefined): string => (text === undefined ? "~" : JSON.stringify(text));
 
+const saidRights = (rights: PackageRight[] | undefined): string => (rights === undefined ? "~" : showRights(rights));
+
 function showWork(command: Command): string {
   switch (command.kind) {
     case "new":
@@ -146,14 +151,16 @@ function showWork(command: Command): string {
       return `check ${said(command.file)} name ${said(command.name)} watch${yes(command.isWatch)}`;
     case "ir":
       return `ir ${said(command.file)} system ${command.system?.name ?? "~"}`;
+    case "rust":
+      return `rust ${said(command.file)} out ${said(command.out)}`;
     case "bind":
       return `bind ${said(command.header)} lib ${said(command.library)} out ${said(command.out)} system ${command.system?.name ?? "~"} include ${JSON.stringify(command.includes)} define ${JSON.stringify(command.defines)} prefix ${said(command.prefix)} force${yes(command.force)}`;
     case "build":
-      return `build ${said(command.file)} release${yes(command.release)} debug${yes(command.isDebug)} test ${said(command.test)} out ${said(command.out)} system ${command.system?.name ?? "~"} hot ${command.hot ?? "~"} lib${yes(command.isLib)} python${yes(command.isForPython)}`;
+      return `build ${said(command.file)} release${yes(command.release)} debug${yes(command.isDebug)} quick${yes(command.isQuick)} test ${said(command.test)} out ${said(command.out)} system ${command.system?.name ?? "~"} hot ${command.hot ?? "~"} lib${yes(command.isLib)} python${yes(command.isForPython)}`;
     case "run":
       return `run ${said(command.file)} release${yes(command.release)} hot${yes(command.isHot)} args ${JSON.stringify(command.args)}`;
     case "test":
-      return `test ${said(command.file)} release${yes(command.release)} filter ${said(command.filter)} seed ${command.seed ?? "~"} coverage ${said(command.coverage)}`;
+      return `test ${said(command.file)} release${yes(command.release)} output${yes(command.showsOutput)} filter ${said(command.filter)} seed ${command.seed ?? "~"} coverage ${said(command.coverage)}`;
     case "bench":
       return `bench ${said(command.file)} filter ${said(command.filter)}`;
     case "profile":
@@ -167,7 +174,9 @@ function showWork(command: Command): string {
     case "doc":
       return `doc ${said(command.subject)} out ${said(command.out)}`;
     case "add":
-      return `add ${command.name} ${said(command.range)} as ${said(command.alias)}`;
+      return `add ${command.name} ${said(command.range)} as ${said(command.alias)} allow ${saidRights(command.allow)}`;
+    case "allow":
+      return `allow ${said(command.name)} ${saidRights(command.rights)}`;
     case "remove":
       return `remove ${command.name}`;
     case "publish":
@@ -203,10 +212,10 @@ const pieces = [
   ...commands,
   "open",
   "clean",
-  ..."--release --debug --test --hot --plugin --lib --python --out --include --define --prefix --force --emit --target --watch --var --filter --seed --json --check --as --dry-run --deny-warnings --diagnostic-format -- - -x --odd".split(" "),
+  ..."--release --debug --test --hot --plugin --lib --python --out --include --define --prefix --force --emit --target --watch --var --output --filter --seed --json --check --as --dry-run --deny-warnings --diagnostic-format -- - -x --odd".split(" "),
   ..."--template console game server window library . Gmae".split(" "),
   ..."@ann/colors @ann/colors@1.0.0 @ann/colors@^1.2.3-beta.1 @ann/colors@ @ann/colors@latest @Ann/x @ann @/x colors@1.0.0 @ann/colors@1.0.0@2".split(" "),
-  ..."ir json text native windows-x64 linux-x64 macos-arm64 wasm wasm-plugin amiga main.synd a.synd std std/fs 12 007 123456789012345 1234567890123456 x1".split(" "),
+  ..."ir rust json text native windows-x64 linux-x64 macos-arm64 wasm wasm-plugin wasm-rules amiga main.synd a.synd std std/fs 12 007 123456789012345 1234567890123456 x1".split(" "),
   "",
   "two words",
   '"',

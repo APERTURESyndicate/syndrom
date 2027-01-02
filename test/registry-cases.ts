@@ -1,7 +1,7 @@
 // What the commands of packages do, told once for both compilers: test/registry.test.ts runs it with the one that
 // `test/synd.ts` names, test/self-registry.test.ts with both and compares every file that they leave.
 import { expect } from "bun:test";
-import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -9,17 +9,21 @@ import { showSize } from "../compiler/src/packages/shelf.ts";
 import { packTar } from "../compiler/src/packages/tar.ts";
 import { archiveOf, asFiles, FakeRegistry, goodToken, manifestOf, type Release } from "./fake-registry.ts";
 import { ownVersion } from "../compiler/src/packages/version.ts";
+import { rightsCases } from "./rights-cases.ts";
 
 export type Run = { args: string; exit: number; stdout: string; stderr: string };
 
 // A project, a home folder and a registry of its own for every case.
 export class Bench {
-  readonly root = mkdtempSync(join(tmpdir(), "synd-registry-"));
+  // The folder for temporary files is behind a link on a Mac, and synd says where a file really is.
+  readonly root = realpathSync(mkdtempSync(join(tmpdir(), "synd-registry-")));
   readonly registry = new FakeRegistry();
   readonly runs: Run[] = [];
   home = "home";
   // Without `SYND_HOME`: the folders that the system would name are those of the bench.
   isUsualHome = false;
+  // Whether synd may ask, as in a terminal.
+  canAnswer = false;
   address = this.registry.address;
 
   constructor(private readonly command: string[]) {}
@@ -65,7 +69,7 @@ export class Bench {
     // Windows takes no notice of the case of a name, so the old value must not stay beside the new one.
     const replaced = new Set(["SYND_HOME", ...Object.keys(own)]);
     const kept = Object.entries(process.env).filter(([name]) => !replaced.has(name.toUpperCase()));
-    return { ...Object.fromEntries(kept), ...own, SYND_REGISTRY: this.address };
+    return { ...Object.fromEntries(kept), ...own, SYND_REGISTRY: this.address, SYNDROM_ASK: this.canAnswer ? "1" : "" };
   }
 
   // The same words for every run: ports, folders and what gzip makes are different each time.
@@ -79,13 +83,14 @@ export class Bench {
       .replaceAll("\r\n", "\n");
   }
 
-  // Every file under the folder, with its text, but for what a build has kept of the compiled parts.
+  // Every file under the folder, with its text, but for the compiled parts that a build has kept and what a check remembers:
+  // only the compiler in `self/` does.
   tree(folder = "."): Record<string, string> {
     const all: Record<string, string> = {};
     const visit = (dir: string): void => {
       for (const name of readdirSync(join(this.root, dir)).sort()) {
         const path = `${dir}/${name}`;
-        if (path === "./home/objects" || path === "./other/objects" || path === "./user/.synd/objects") continue;
+        if (/^\.\/(home|other|user\/\.synd)\/(objects|checks)$/.test(path)) continue;
         if (statSync(join(this.root, path)).isDirectory()) visit(path);
         else {
           const text = this.plain(readFileSync(join(this.root, path), "latin1"));
@@ -135,6 +140,8 @@ function forge(files: Record<string, string>, change: (head: Buffer) => void): B
 const named = (text: string) => (head: Buffer) => void head.fill(0, 0, 100).write(text, 0, "utf8");
 
 export const cases: Record<string, (bench: Bench) => Promise<void>> = {
+  ...rightsCases,
+
   "add: a package with one of its own, and a build without the network": async (bench) => {
     const { registry } = bench;
     registry.add("@syndrom/text-width");
@@ -148,7 +155,7 @@ export const cases: Record<string, (bench: Bench) => Promise<void>> = {
       stdout: "+ @ann/colors 1.2.0\n+ @syndrom/text-width 1.0.2\nadded @ann/colors ^1.2.0: use pkg/colors\n",
       stderr: "downloading @ann/colors 1.2.0\ndownloading @syndrom/text-width 1.0.2\n",
     });
-    expect(bench.read("app/project.synx")).toBe('# mine\nproject\n  name "app"  # the program\n  entry "main.synd"\ndeps\n  colors "@ann/colors ^1.2.0"\n');
+    expect(bench.read("app/project.synx")).toBe('# mine\nproject\n  name "app"  # the program\n  entry "main.synd"\ndeps\n  colors "@ann/colors ^1.2.0"\nallow\n  colors "none"\n');
     const lock = bench.read("app/synd.lock.synx");
     const [colors, width] = [registry.packages.get("@ann/colors")?.[1], registry.packages.get("@syndrom/text-width")?.[1]];
     expect(lock).toContain(`  @ann/colors\n    name "@ann/colors"\n    version "1.2.0"\n    integrity "${colors?.integrity}"\n    sha256 "`);
@@ -193,7 +200,7 @@ export const cases: Record<string, (bench: Bench) => Promise<void>> = {
     await refused(bench, "add @bob/nothing", "there is no package @bob/nothing in the registry");
     await refused(bench, "add @ann/text-width@3.0.0", "no version of @ann/text-width suits everybody:\n  project.synx asks for 3.0.0\n  the registry has 2.0.0, 1.1.0, 1.0.0");
     expect((await bench.synd("add @bob/raw --as crude")).stdout).toContain("added @bob/raw ^0.1.0-alpha: use pkg/crude\n");
-    expect(bench.read("app/project.synx")).toBe('# mine\nproject\n  name "app"  # the program\n  entry "main.synd"\nbuild\n  optimize debug\n# the end\ndeps\n  text_width "@ann/text-width ^2.0.0"\n  crude "@bob/raw ^0.1.0-alpha"\n');
+    expect(bench.read("app/project.synx")).toBe('# mine\nproject\n  name "app"  # the program\n  entry "main.synd"\nbuild\n  optimize debug\n# the end\ndeps\n  text_width "@ann/text-width ^2.0.0"\n  crude "@bob/raw ^0.1.0-alpha"\nallow\n  text_width "none"\n  crude "none"\n');
     for (const wrong of ["add", "add colors", "add @ann/colors@latest", "add @Ann/colors", "add @ann/colors@01.0.0", "add @a/b @c/d", "remove", "install all", "login secret-token"]) {
       const run = await bench.synd(wrong);
       expect(run.exit).toBe(2);
@@ -451,7 +458,8 @@ export const cases: Record<string, (bench: Bench) => Promise<void>> = {
     registry.packages.clear();
     registry.put("@evil/x", {}, gzipSync(packTar(asFiles({ ...project(""), "src/lib.synd": `// One${inCode}.\nfn:pub name -> str\n\tret ${inCode}\n` }))));
     bench.project("", ["pkg/x"]);
-    expect((await bench.synd("add @evil/x")).exit).toBe(0);
+    expect((await bench.synd("add @evil/x")).exit).toBe(1);
+    expect((await bench.synd("add @evil/x --allow none")).exit).toBe(0);
     for (const command of ["check", "check --diagnostic-format json"]) expect((await bench.synd(command)).exit).toBe(1);
     bench.put("lib/a.synd", `// One${inCode}.\nfn:pub name -> str\n\tret "x"\n`);
     // A manifest that somebody has sent, and a message that quotes a text of the program.

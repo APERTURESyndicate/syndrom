@@ -1,0 +1,113 @@
+// `type Act func<int, unit>` gives a type a second name. `type` is a good name for a variable as well, and a line is
+// about one when a value follows: `type 5`, `type Hero "Ann"`, and `type Hero Sword`, where `Hero` is a type of the file.
+use lex/token as tok
+use parse/ast
+use parse/cursor as cur
+
+enum:copy Kind
+	// `func<int, unit>` and `u32` are types whatever stands around them.
+	Type
+	// `Hero` and `(Hero, Item)` may be values too.
+	Either
+	Value
+
+fn is_plain word(str) -> bool
+	ret ("int float bool str unit f32 f64 i8 i16 i32 i64 u8 u16 u32 u64" split " ") has word
+
+fn is_upper word(str) -> bool
+	ret (word.get 0 or "") is_upper
+
+fn is_word token(tok.Token) -> bool
+	ret token.kind == tok.TokenKind.Id or token.sign == tok.Sign.Unit
+
+// The index after the bracket that closes the one at `from`, or -1 when it is never closed.
+fn after_pair code(tok.Code) from(int) to(int) open(tok.Sign) close(tok.Sign) -> int
+	depth 0
+	for at in from..(to - 1)
+		sign (cur.token_at code at).sign
+		if sign == open
+			depth += 1
+		elif sign == close
+			depth -= 1
+			if depth == 0
+				ret at + 1
+	ret -1
+
+fn kind_of code(tok.Code) start(int) to(int) own(set<str>) isAnyOwn(bool) -> Kind
+	from start
+	word tok.text_of code (cur.token_at code from)
+	if (word == "ref" or word == "mut") and from + 1 < to and (cur.token_at code (from + 1)).hasSpace
+		from += 1
+	first cur.token_at code from
+	if first.sign == tok.Sign.Fn
+		ret Kind.Type
+	if first.sign == tok.Sign.Open
+		ret kind_in_parens code from to
+	if !(is_word first)
+		ret Kind.Value
+	end from + 1
+	while end + 1 < to and (cur.token_at code end).sign == tok.Sign.Dot and !(cur.token_at code end).hasSpace and (cur.token_at code (end + 1)).kind == tok.TokenKind.Id
+		end += 2
+	last tok.text_of code (cur.token_at code (end - 1))
+	if end == to
+		if is_plain last
+			ret Kind.Type
+		if (is_upper last) and (isAnyOwn or (own has last) or last.upper != last)
+			ret Kind.Either
+		ret Kind.Value
+	after cur.token_at code end
+	if after.sign == tok.Sign.Less and !after.hasSpace and (after_pair code end to tok.Sign.Less tok.Sign.More) == to
+		ret Kind.Type
+	ret Kind.Value
+
+fn kind_in_parens code(tok.Code) from(int) to(int) -> Kind
+	if (after_pair code from to tok.Sign.Open tok.Sign.Close) != to
+		ret Kind.Value
+	hasComma false
+	isSure false
+	for at in from..(to - 1)
+		token cur.token_at code at
+		match token.sign
+			tok.Sign.Comma -> hasComma = true
+			tok.Sign.Less -> isSure = true
+			tok.Sign.Open, tok.Sign.Close, tok.Sign.Dot, tok.Sign.More -> pass
+			_
+				if !(is_word token)
+					ret Kind.Value
+				if is_plain (tok.text_of code token)
+					isSure = true
+	if !hasComma
+		ret Kind.Value
+	if isSure
+		ret Kind.Type
+	ret Kind.Either
+
+// `own` are the structs and the enums of the file. In a function, where any name may be one, only what cannot be a value
+// is taken for a type.
+fn:pub is_second_name code(tok.Code) line(ast.Line) own(set<str>) isAnyOwn(bool) -> bool
+	from line.from
+	to line.to
+	if to - from < 3 or !(cur.is_word code (cur.token_at code from) "type")
+		ret false
+	at from + 1
+	while at + 1 < to and (cur.token_at code at).sign == tok.Sign.Colon and !(cur.token_at code at).hasSpace
+		at += 2
+	if at >= to
+		ret false
+	name cur.token_at code at
+	if name.kind != tok.TokenKind.Id or !name.hasSpace
+		ret false
+	at += 1
+	if at < to and (cur.token_at code at).sign == tok.Sign.Less and !(cur.token_at code at).hasSpace
+		at = after_pair code at to tok.Sign.Less tok.Sign.More
+		if at < 0
+			ret false
+	if at < to and (cur.token_at code at).sign == tok.Sign.Assign
+		at += 1
+	if at >= to or !(cur.token_at code at).hasSpace
+		ret false
+	word tok.text_of code name
+	match (kind_of code at to own isAnyOwn)
+		Kind.Type -> ret true
+		Kind.Either -> ret (is_upper word) and !isAnyOwn and !(own has word)
+		Kind.Value -> ret false

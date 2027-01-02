@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 // What a program for a Mac says about itself: https://github.com/apple-oss-distributions/xnu, EXTERNAL_HEADERS/mach-o.
 export type MachO = {
   cpu: number;
@@ -10,6 +12,9 @@ export type MachO = {
   imports: { name: string; library: string }[];
   // Whether LC_MAIN leads to the function `main`.
   startsAtMain: boolean;
+  // What the program asks for, zero for the usual 8 MB.
+  stack: number;
+  // Whether the hashes of the signature are those of the file.
   isSigned: boolean;
   sections: string[];
 };
@@ -18,6 +23,15 @@ const magic64 = 0xfeedfacf;
 const commands = { symbols: 0x2, loadLibrary: 0xc, loader: 0xe, segment: 0x19, signature: 0x1d, main: 0x80000028, buildVersion: 0x32 };
 // A name that is not defined here.
 const isOutside = (type: number): boolean => (type & 0xe) === 0 && (type & 1) === 1;
+
+// The numbers of a signature begin with the highest byte; its first part is the list of hashes, one for every page.
+function isSealed(data: Buffer, at: number): boolean {
+  const list = at + data.readUInt32BE(at + 16);
+  if (data.readUInt32BE(at) !== 0xfade0cc0 || data.readUInt32BE(list) !== 0xfade0c02) return false;
+  const [first, count, end, size] = [list + data.readUInt32BE(list + 16), data.readUInt32BE(list + 28), data.readUInt32BE(list + 32), 2 ** data.readUInt8(list + 39)];
+  const hashOf = (page: number): Buffer => createHash("sha256").update(data.subarray(page * size, Math.min((page + 1) * size, end))).digest();
+  return end === at && count === Math.ceil(end / size) && Array.from({ length: count }, (_, page) => page).every((page) => hashOf(page).equals(data.subarray(first + page * 32, first + page * 32 + 32)));
+}
 
 export function readMachO(data: Buffer): MachO {
   if (data.readUInt32LE(0) !== magic64) throw new Error("not a 64-bit Mach-O");
@@ -30,6 +44,7 @@ export function readMachO(data: Buffer): MachO {
     libraries: [],
     imports: [],
     startsAtMain: false,
+    stack: 0,
     isSigned: false,
     sections: [],
   };
@@ -59,13 +74,13 @@ export function readMachO(data: Buffer): MachO {
         break;
       case commands.main:
         entry = data.readBigUInt64LE(at + 8);
+        made.stack = Number(data.readBigUInt64LE(at + 16));
         break;
       case commands.buildVersion:
         made.leastSystem = word(2) === 1 ? `${word(3) >>> 16}.${(word(3) >>> 8) & 255}` : "";
         break;
       case commands.signature:
-        // The big-endian number that a signature begins with.
-        made.isSigned = data.readUInt32BE(word(2)) === 0xfade0cc0;
+        made.isSigned = isSealed(data, word(2));
         break;
     }
     at += word(1);

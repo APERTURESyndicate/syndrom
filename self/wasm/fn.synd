@@ -1,0 +1,918 @@
+// One function of the middle form as WebAssembly. A function with `yield` has its frame on the heap, and in it the
+// place to go on from.
+use std/mem
+use diag
+use table
+use wide
+use llvm/layout as lay
+use parse/ast
+use sema/defs as d
+use sema/program as p
+use sema/solve
+use sema/types as t
+use sir/glue as g
+use sir/resolve
+use sir/sir as mid
+use wasm/border
+use wasm/code as c
+use wasm/flow
+use wasm/helpers as h
+use wasm/image as img
+use wasm/intrinsics as own
+use wasm/module as m
+use wasm/numbers as n
+use wasm/value as v
+
+// What of the arguments goes into the frame.
+struct:copy Arrival
+	id(int)
+	from(int)
+	offset(int)
+
+// The function as a whole.
+
+fn:pub write_fn e(m.Module):mut s(p.Program):mut sir(shared<mid.SirFn>) typeArgs(list<t.Type>):own to(int)
+	subst t.subst_of sir.typeParams typeArgs
+	types(list<t.Type>) []
+	vars(list<m.Var>) []
+	for local:ref in sir.locals
+		types add (t.substitute local.type subst)
+		vars add m.Var.Nowhere
+	isTracked m.is_tracked s sir
+	isGen false
+	if :id sir.decl
+		isGen = (d.fn_at s.defs id).isGen
+	isCore (d.module_at s.defs sir.module).path starts "std/core/"
+	params (m.ref_at e to).params.len
+	if isGen
+		params = 1
+	e.w = m.Writing (c.new_code params) (sir clone) typeArgs subst to types vars (isTracked or !isCore) isTracked isGen
+	if isGen
+		write_gen e:mut s:mut
+		ret
+	e.w.frame = v.local e:mut c.Kind.I32
+	arrivals place_vars e:mut s:mut sir
+	write_body e:mut s:mut
+	start c.new_code params
+	frame e.w.frame
+	c.get_global start:mut m.STACK
+	c.put start:mut frame
+	if e.w.frameSize > 0
+		c.get start:mut frame
+		c.with_small start:mut e.w.frameSize c.I32_ADD
+		c.put_global start:mut m.STACK
+		c.get_global start:mut m.STACK
+		c.with_small start:mut m.STACK_END c.I32_GT_U
+		c.open start:mut c.IF
+		c.call start:mut (h.helper e:mut s:mut "overflow")
+		c.op start:mut c.UNREACHABLE
+		c.close start:mut
+	for one in arrivals
+		c.get start:mut frame
+		c.get start:mut one.from
+		type (table.at e.w.types one.id) clone
+		v.store_into e:mut s start:mut type one.offset
+	finish e:mut to start
+
+// Puts the code that has been written into the module.
+fn finish e(m.Module):mut to(int) start(c.Code):own
+	code mem.replace e.w.code:mut (c.new_code 0)
+	m.add_body e:mut to (c.finish code start)
+
+fn place_vars e(m.Module):mut s(p.Program):mut sir(mid.SirFn) -> list<Arrival>
+	arrivals(list<Arrival>) []
+	pointed find_pointed sir
+	types e.w.types clone
+	param 0
+	gives (table.at types 0):ref
+	if (m.size_of e:mut s gives) > 0 and (m.kind_of e:mut s gives).is_none
+		table.put e.w.vars:mut 0 (m.Var.Memory 0 0)
+		param = 1
+	for id in 1..sir.paramCount
+		type (table.at types id):ref
+		if (m.size_of e:mut s type) == 0
+			next
+		from param
+		param += 1
+		if (m.kind_of e:mut s type).is_none
+			table.put e.w.vars:mut id (m.Var.Memory from 0)
+		elif !(table.at pointed id)
+			table.put e.w.vars:mut id (m.Var.Value from)
+		else
+			offset room e:mut s type
+			table.put e.w.vars:mut id (m.Var.Memory e.w.frame offset)
+			arrivals add (Arrival id from offset)
+	if e.w.isTracked
+		e.w.place = param
+	for id, type:ref in types
+		if (table.at e.w.vars id) != m.Var.Nowhere or (m.size_of e:mut s type) == 0
+			next
+		kind m.kind_of e:mut s type
+		if kind.is_some and !(table.at pointed id)
+			at v.local e:mut (kind or c.Kind.I32)
+			table.put e.w.vars:mut id (m.Var.Value at)
+		else
+			offset room e:mut s type
+			table.put e.w.vars:mut id (m.Var.Memory e.w.frame offset)
+	ret arrivals
+
+// The variables that something points at: they have to lie in memory.
+fn find_pointed sir(mid.SirFn) -> list<bool>
+	found(list<bool>) []
+	for _ in sir.locals
+		found add false
+	for block:ref in sir.blocks
+		for stmt:ref in block.stmts
+			match stmt.kind
+				mid.StmtKind.Assign dest from
+					match from
+						mid.Rvalue.Ref place _ -> note_pointed found:mut place
+						_ -> pass
+					note_parts found:mut dest
+				mid.StmtKind.Call dest _ _ _ _ _ -> note_parts found:mut dest
+				mid.StmtKind.Invoke dest _ _ _ -> note_parts found:mut dest
+				mid.StmtKind.Drop place _ -> note_pointed found:mut place
+				_ -> pass
+			// Whoever holds a value of one number and looks into it: `box` and the like.
+			for arg:ref in (mid.operands_of stmt)
+				match (mid.place_of arg)
+					some place
+						match place.proj get 0
+							some first
+								match first
+									mid.Proj.Field _ _ _ -> table.put found:mut place.local true
+									_ -> pass
+							none -> pass
+					none -> pass
+	ret found
+
+fn starts_inside place(mid.Place) -> bool
+	match place.proj get 0
+		some first
+			match first
+				mid.Proj.Deref _ -> ret true
+				_ -> ret false
+		none -> ret false
+
+fn note_pointed found(list<bool>):mut place(mid.Place)
+	if !(starts_inside place)
+		table.put found:mut place.local true
+
+fn note_parts found(list<bool>):mut dest(mid.Place)
+	if !dest.proj.is_empty and !(starts_inside dest)
+		table.put found:mut dest.local true
+
+fn room e(m.Module):mut s(p.Program) type(t.Type) -> int
+	layout m.layout_of e:mut s type
+	offset lay.round_up e.w.frameSize layout.align
+	e.w.frameSize = offset + (lay.round_up layout.size 8)
+	ret offset
+
+// Memory for a value on its way into a call. It is free again after the statement.
+fn scratch e(m.Module):mut size(int) -> v.Spot
+	from lay.round_up e.w.scratchUsed 16
+	e.w.scratchUsed = from + size
+	e.w.mostScratch = e.w.mostScratch max e.w.scratchUsed
+	ret v.Spot e.w.frame (e.w.scratchStart + from)
+
+fn write_body e(m.Module):mut s(p.Program):mut
+	sir e.w.sir clone
+	e.w.frameSize = lay.round_up e.w.frameSize 16
+	e.w.scratchStart = e.w.frameSize
+	next_(list<list<int>>) []
+	for block:ref in sir.blocks
+		to settled_way e s:mut block
+		e.w.settled add to
+		if to >= 0
+			next_ add [[to]]
+			next
+		match block.term.kind
+			mid.TermKind.Trap _ _ -> next_ add (list<int>)
+			mid.TermKind.Check ahead _ isTrap
+				if s.defs.canQuit and !isTrap
+					next_ add [(mid.next_of block.term)]
+				else
+					next_ add [[ahead]]
+			_ -> next_ add [(mid.next_of block.term)]
+	if !e.w.isGen
+		match (flow.find_flow next_):own
+			some found -> e.w.flow = some (shared found)
+			none -> pass
+	if e.w.flow.is_some
+		write_tree e:mut s:mut 0
+	else
+		by_numbers e:mut s:mut
+	v.op e:mut c.UNREACHABLE
+	e.w.frameSize = lay.round_up (e.w.scratchStart + e.w.mostScratch) 16
+
+// `if _has_tasks` and the like are decided here, so that what is not needed does not get into the program.
+fn settled_way e(m.Module) s(p.Program):mut block(mid.Block) -> int
+	match block.term.kind
+		mid.TermKind.If cond then otherwise
+			match (mid.place_of cond)
+				some place
+					if !place.proj.is_empty
+						ret -1
+					match (settled_answer e s:mut block place.local)
+						some answer -> ret then if answer else otherwise
+						none -> ret -1
+				none -> ret -1
+		_ -> ret -1
+
+fn settled_answer e(m.Module) s(p.Program):mut block(mid.Block) local(int) -> option<bool>
+	at block.stmts.len
+	while at > 0
+		at -= 1
+		match (table.at block.stmts at).kind
+			mid.StmtKind.Assign dest _
+				if dest.local == local
+					ret none
+			mid.StmtKind.Invoke dest _ _ _
+				if dest.local == local
+					ret none
+			mid.StmtKind.Call dest callee typeArgs _ _ _
+				if dest.local != local
+					next
+				if !dest.proj.is_empty
+					ret none
+				all v.mono_all e typeArgs
+				match (resolve.resolve_call s:mut callee all)
+					resolve.Resolved.Intrinsic name -> ret m.known_flag s:mut name (all get_clone 0 or t.Type.Unit)
+					_ -> ret none
+			_ -> pass
+	ret none
+
+// Generators.
+
+fn write_gen e(m.Module):mut s(p.Program):mut
+	sir e.w.sir clone
+	self_ e.w.to
+	e.w.frame = 0
+	e.w.frameSize = h.GEN_VARS
+	if e.w.isTracked
+		e.w.place = v.local e:mut c.Kind.I32
+	types e.w.types clone
+	for id, type:ref in types
+		if (m.size_of e:mut s type) > 0 and id > 0
+			offset room e:mut s type
+			table.put e.w.vars:mut id (m.Var.Memory 0 offset)
+	write_body e:mut s:mut
+	start c.new_code 1
+	c.get start:mut 0
+	c.memory start:mut c.I32_LOAD h.GEN_STATE
+	c.with_small start:mut h.GEN_OVER c.I32_EQ
+	c.open start:mut c.IF
+	c.back_out start:mut
+	if e.w.isTracked
+		c.get start:mut 0
+		c.memory start:mut c.I32_LOAD h.GEN_PLACE
+		c.put start:mut e.w.place
+	body m.add_ref e:mut "{sir.name}.body" [c.Kind.I32] []
+	finish e:mut body start
+	// The function itself makes the frame, fills it and goes to the first pause.
+	maker c.new_code (m.ref_at e self_).params.len
+	frame c.local maker:mut c.Kind.I32
+	c.small maker:mut e.w.frameSize
+	c.small maker:mut 16
+	c.call maker:mut (h.helper e:mut s:mut "alloc")
+	c.put maker:mut frame
+	slot m.slot_of e:mut body
+	for (at, word) in [(h.GEN_BODY, slot), (h.GEN_STATE, 0), (h.GEN_LEFT, 0), (h.GEN_SIZE, e.w.frameSize)]
+		c.get maker:mut frame
+		c.small maker:mut word
+		c.memory maker:mut c.I32_STORE at
+	param 1
+	for id in 1..sir.paramCount
+		type (table.at types id):ref
+		match (table.at e.w.vars id)
+			m.Var.Memory _ offset
+				c.get maker:mut frame
+				if (m.kind_of e:mut s type).is_some
+					c.get maker:mut param
+					v.store_into e:mut s maker:mut type offset
+				else
+					c.with_small maker:mut offset c.I32_ADD
+					c.get maker:mut param
+					c.small maker:mut (m.size_of e:mut s type)
+					c.copy_memory maker:mut
+				param += 1
+			_ -> pass
+	c.get maker:mut frame
+	if e.w.isTracked
+		c.get maker:mut param
+	else
+		c.small maker:mut 0
+	c.memory maker:mut c.I32_STORE h.GEN_PLACE
+	c.get maker:mut frame
+	c.call maker:mut body
+	c.get maker:mut 0
+	c.small maker:mut slot
+	store_address maker:mut 0
+	c.get maker:mut 0
+	c.get maker:mut frame
+	store_address maker:mut 8
+	c.get maker:mut 0
+	dropped h.helper e:mut s:mut "dropGen"
+	c.small maker:mut (m.slot_of e:mut dropped)
+	store_address maker:mut 16
+	m.add_body e:mut self_ (c.finish maker (c.new_code 0))
+
+// An address takes eight bytes in memory, as everywhere.
+fn store_address code(c.Code):mut offset(int)
+	c.op code:mut c.I64_EXTEND_U
+	c.memory code:mut c.I64_STORE offset
+
+// Blocks one after another, chosen by a number: for generators and for loops that have several beginnings.
+fn by_numbers e(m.Module):mut s(p.Program):mut
+	sir e.w.sir clone
+	count 0
+	of(list<int>) []
+	for block:ref in sir.blocks
+		of add count
+		count += 1
+		if e.w.isGen
+			for stmt:ref in block.stmts
+				match stmt.kind
+					mid.StmtKind.Call _ callee _ _ _ _
+						if (own.is_pausing (d.fn_at s.defs callee).intrinsic)
+							count += 1
+					_ -> pass
+	next_ v.local e:mut c.Kind.I32
+	if e.w.isGen
+		v.get e:mut 0
+		c.memory e.w.code:mut c.I32_LOAD h.GEN_STATE
+		v.put_in e:mut next_
+	c.open e.w.code:mut c.LOOP
+	e.w.steps = some (m.Steps (of clone) next_ e.w.code.depth 0)
+	levels(list<int>) []
+	for _ in 0..<count
+		c.open e.w.code:mut c.BLOCK
+		levels add e.w.code.depth
+	// The first one is the innermost.
+	levels reverse
+	other levels.pop or 0
+	v.get e:mut next_
+	c.branch_table e.w.code:mut levels other
+	c.close e.w.code:mut
+	for number, _ in sir.blocks
+		match e.w.steps:mut
+			some steps -> steps.at = table.at of number
+			none -> pass
+		_ write_block e:mut s:mut number
+		// The end of the block that the next one stands behind.
+		if number < sir.blocks.len - 1
+			c.close e.w.code:mut
+	c.close e.w.code:mut
+
+// Blocks inside of blocks.
+
+// Writes the block and all that stands behind it. Nothing falls through its end.
+fn write_tree e(m.Module):mut s(p.Program):mut first(int)
+	way match (e.w.flow clone)
+		some found -> found
+		none -> ret
+	outside e.w.open.len
+	level e.w.code.depth
+	pending(list<int>) []
+	block(option<int>) some first
+	while :at block
+		if (table.at way.isLoop at)
+			enter e:mut m.OpenKind.Loop at
+		after (table.at way.after at):ref
+		place after.len
+		while place > 0
+			place -= 1
+			one table.at after place
+			enter e:mut m.OpenKind.Block one
+			pending add one
+		block = write_block e:mut s:mut at
+		if block.is_some
+			next
+		// The way is over: what stands behind the nearest open block is next.
+		block = pending.pop
+		while block.is_some and e.w.open.len > outside
+			c.close e.w.code:mut
+			match e.w.open.pop
+				some one
+					if one.what == m.OpenKind.Block
+						break
+				none -> pass
+	while e.w.open.len > outside
+		_ e.w.open.pop
+	while e.w.code.depth > level
+		c.close e.w.code:mut
+
+fn enter e(m.Module):mut what(m.OpenKind) block(int)
+	c.open e.w.code:mut (c.LOOP if what == m.OpenKind.Loop else c.BLOCK)
+	e.w.open add (m.Opened what block e.w.code.depth)
+
+// Goes to a block: a jump, or the block itself if nobody else leads there. The latter is given back to be written next
+// when nothing stands after this way.
+fn go_to e(m.Module):mut s(p.Program):mut from(int) to(int) isLast(bool) -> option<int>
+	if :steps e.w.steps
+		number table.at steps.of to
+		c.small e.w.code:mut number
+		c.put e.w.code:mut steps.next_
+		c.branch e.w.code:mut steps.level
+		ret none
+	isBack false
+	match e.w.flow
+		some way
+			isBack = (table.at way.order to) <= (table.at way.order from)
+			if !isBack and !(table.at way.isMeeting to)
+				if isLast
+					ret some to
+				write_tree e:mut s:mut to
+				ret none
+		none -> ret some (v.lost "a function without an order")
+	what m.OpenKind.Loop if isBack else m.OpenKind.Block
+	at e.w.open.len
+	while at > 0
+		at -= 1
+		one table.at e.w.open at
+		if one.block == to and one.what == what
+			c.branch e.w.code:mut one.level
+			ret none
+	ret some (v.lost "a jump to nowhere")
+
+fn write_block e(m.Module):mut s(p.Program):mut number(int) -> option<int>
+	sir e.w.sir clone
+	block (table.at sir.blocks number):ref
+	for stmt:ref in block.stmts
+		e.w.scratchUsed = 0
+		write_statement e:mut s:mut stmt
+	e.w.scratchUsed = 0
+	settled table.at e.w.settled number
+	if settled >= 0
+		ret go_to e:mut s:mut number settled true
+	ret write_end e:mut s:mut block.term number
+
+fn write_end e(m.Module):mut s(p.Program):mut term(mid.Term) from(int) -> option<int>
+	match term.kind
+		mid.TermKind.Goto to -> ret go_to e:mut s:mut from to true
+		mid.TermKind.Check to unwind isTrap
+			if s.defs.canQuit and !isTrap
+				c.get_global e.w.code:mut m.CUT
+				c.open e.w.code:mut c.IF
+				_ go_to e:mut s:mut from unwind false
+				c.close e.w.code:mut
+			ret go_to e:mut s:mut from to true
+		mid.TermKind.If cond then otherwise
+			v.value e:mut s:mut cond
+			c.open e.w.code:mut c.IF
+			_ go_to e:mut s:mut from then false
+			c.close e.w.code:mut
+			ret go_to e:mut s:mut from otherwise true
+		mid.TermKind.Switch given cases otherwise -> ret choose e:mut s:mut given cases otherwise from
+		mid.TermKind.Ret
+			type (table.at e.w.types 0) clone
+			if !e.w.isGen and (m.kind_of e:mut s type).is_some
+				v.load_place e:mut s:mut (mid.local_place 0 (type clone)) type
+			leave e:mut
+		mid.TermKind.Unwound
+			// Nobody looks at the result.
+			if !e.w.isGen
+				results (m.ref_at e e.w.to).results clone
+				for kind in results
+					own.zero e.w.code:mut kind
+			leave e:mut
+		mid.TermKind.Trap reason _ -> v.halt e:mut reason term.span
+		mid.TermKind.Unreachable -> v.op e:mut c.UNREACHABLE
+	ret none
+
+fn leave e(m.Module):mut
+	if e.w.isGen
+		v.get e:mut 0
+		v.small e:mut h.GEN_OVER
+		c.memory e.w.code:mut c.I32_STORE h.GEN_STATE
+	else
+		v.get e:mut e.w.frame
+		c.put_global e.w.code:mut m.STACK
+	v.op e:mut c.RETURN
+
+fn choose e(m.Module):mut s(p.Program):mut given(mid.Operand) cases(list<mid.Case>) other(int) from(int) -> option<int>
+	kind m.kind_of e:mut s (v.type_of e given) or c.Kind.I32
+	isWide kind == c.Kind.I64
+	zero wide.of 0
+	least zero
+	most zero
+	if :first cases get 0
+		least = first.value
+		most = first.value
+	for one in cases
+		least = wide.smaller least one.value
+		most = wide.larger most one.value
+	spread wide.sub most least
+	v.value e:mut s:mut given
+	if cases.len < 4 or (wide.cmp spread (wide.of (cases.len * 4))) > 0
+		got v.local e:mut kind
+		v.put_in e:mut got
+		for one in cases
+			v.get e:mut got
+			if isWide
+				c.with_whole e.w.code:mut (wide.low_int one.value) c.I64_EQ
+			else
+				c.with_small e.w.code:mut (wide.low_int one.value) c.I32_EQ
+			c.open e.w.code:mut c.IF
+			_ go_to e:mut s:mut from one.to false
+			c.close e.w.code:mut
+		c.release e.w.code:mut kind got
+		ret go_to e:mut s:mut from other true
+	// A table: every way out stands behind a block of its own.
+	ways(list<int>) []
+	for one in cases
+		if !(ways has one.to)
+			ways add one.to
+	if !(ways has other)
+		ways add other
+	got v.local e:mut c.Kind.I32
+	if isWide
+		// What does not fit the table does not fit 32 bits either, so it is cut only after it has been compared.
+		whole_ v.local e:mut c.Kind.I64
+		c.with_whole e.w.code:mut (wide.low_int least) c.I64_SUB
+		c.keep e.w.code:mut whole_
+		v.op e:mut c.I32_WRAP
+		v.small e:mut -1
+		v.get e:mut whole_
+		c.with_whole e.w.code:mut (wide.low_int spread) c.I64_LE_U
+		v.op e:mut c.SELECT
+		v.put_in e:mut got
+		c.release e.w.code:mut c.Kind.I64 whole_
+	else
+		c.with_small e.w.code:mut (wide.low_int least) c.I32_SUB
+		v.put_in e:mut got
+	// The blocks are opened from the last way to the first.
+	depth e.w.code.depth
+	for _ in ways
+		c.open e.w.code:mut c.BLOCK
+	rows(list<int>) []
+	for at in 0..(wide.low_int spread)
+		to other
+		for one in cases
+			if (wide.cmp one.value (wide.add least (wide.of at))) == 0
+				to = one.to
+				break
+		rows add (level_of ways to depth)
+	v.get e:mut got
+	c.branch_table e.w.code:mut rows (level_of ways other depth)
+	c.release e.w.code:mut c.Kind.I32 got
+	for at, to in ways
+		c.close e.w.code:mut
+		if at < ways.len - 1
+			_ go_to e:mut s:mut from to false
+	ret go_to e:mut s:mut from (ways.last or other) true
+
+fn level_of ways(list<int>) to(int) depth(int) -> int
+	for at, one in ways
+		if one == to
+			ret depth + ways.len - at
+	ret depth
+
+// Statements.
+
+fn write_statement e(m.Module):mut s(p.Program):mut stmt(mid.SirStmt)
+	match stmt.kind
+		mid.StmtKind.Assign dest from -> assign e:mut s:mut dest from stmt.span
+		mid.StmtKind.Call dest callee typeArgs args held _
+			isShielded held == mid.Hold.Whole and s.defs.canQuit
+			shield_if e:mut isShielded 1
+			write_call e:mut s:mut callee (v.mono_all e typeArgs) args dest stmt.span
+			shield_if e:mut isShielded -1
+		mid.StmtKind.Invoke dest callee args held
+			isShielded held == mid.Hold.Whole and s.defs.canQuit
+			shield_if e:mut isShielded 1
+			invoke e:mut s:mut callee args dest
+			shield_if e:mut isShielded -1
+		mid.StmtKind.Drop place flag
+			type v.mono e place.type
+			if !(solve.needs_drop s.facts:mut s.defs type)
+				ret
+			if :id flag
+				ofFlag (table.at e.w.types id) clone
+				v.load_place e:mut s:mut (mid.local_place id (ofFlag clone)) ofFlag
+				c.open e.w.code:mut c.IF
+			shield_if e:mut s.defs.canQuit 1
+			at v.hold e:mut s:mut place
+			v.release e:mut s:mut at type
+			v.let_go e:mut at
+			shield_if e:mut s.defs.canQuit -1
+			if flag.is_some
+				c.close e.w.code:mut
+		mid.StmtKind.Unwinding isOver
+			if !s.defs.canQuit
+				ret
+			v.small e:mut (1 if isOver else 0)
+			c.put_global e.w.code:mut m.CUT
+			shield_if e:mut true (-1 if isOver else 1)
+		_ -> pass
+
+// `exit` inside of such a call ends the program at once.
+fn shield_if e(m.Module):mut isShielded(bool) by(int)
+	if isShielded
+		c.get_global e.w.code:mut m.SHIELDS
+		c.with_small e.w.code:mut by c.I32_ADD
+		c.put_global e.w.code:mut m.SHIELDS
+
+fn assign e(m.Module):mut s(p.Program):mut dest(mid.Place) from(mid.Rvalue) span(diag.Span)
+	type v.mono e dest.type
+	if (m.size_of e:mut s type) == 0
+		ret
+	if (m.kind_of e:mut s type).is_some
+		goal v.goal_of e:mut s:mut dest
+		compute e:mut s:mut from type span
+		v.reach e:mut goal
+		ret
+	to v.hold e:mut s:mut dest
+	match from
+		mid.Rvalue.Use arg -> v.put e:mut s:mut to arg
+		mid.Rvalue.Make variant fields -> make e:mut s:mut to type variant fields
+		mid.Rvalue.FnValue callee typeArgs
+			code m.shim e:mut s:mut callee (v.mono_all e typeArgs) type span
+			slot m.slot_of e:mut code
+			for (at, word) in [(0, slot), (8, 0), (16, 0)]
+				v.get e:mut to.base
+				v.small e:mut word
+				store_address e.w.code:mut (to.offset + at)
+		mid.Rvalue.Closure body env -> closure e:mut s:mut to body env
+		mid.Rvalue.Dyn arg
+			match type
+				t.Type.Dyn id args
+					held box_up e:mut s:mut arg
+					v.get e:mut to.base
+					v.get e:mut held
+					store_address e.w.code:mut to.offset
+					v.get e:mut to.base
+					operations m.table_of e:mut s:mut (v.type_of e arg) id args
+					v.small e:mut operations
+					store_address e.w.code:mut (to.offset + 8)
+					c.release e.w.code:mut c.Kind.I32 held
+				_ -> _ v.lost "not a dyn"
+		_ -> _ v.lost "not a whole value"
+	v.let_go e:mut to
+
+fn closure e(m.Module):mut s(p.Program):mut to(v.Spot) body(shared<mid.SirFn>) env(mid.Operand)
+	code m.instance e:mut s:mut body (e.w.typeArgs clone)
+	slot m.slot_of e:mut code
+	type v.type_of e env
+	isRef t.is_ref type
+	isEmpty isRef or (m.size_of e:mut s type) == 0
+	held -1
+	if !isEmpty
+		held = box_up e:mut s:mut env
+	v.get e:mut to.base
+	v.small e:mut slot
+	store_address e.w.code:mut to.offset
+	v.get e:mut to.base
+	if isRef
+		v.value e:mut s:mut env
+	elif isEmpty
+		v.small e:mut 0
+	else
+		v.get e:mut held
+	store_address e.w.code:mut (to.offset + 8)
+	v.get e:mut to.base
+	if isEmpty
+		v.small e:mut 0
+	else
+		released m.glue e:mut s:mut g.Glue.Release type
+		v.small e:mut (m.slot_of e:mut released)
+	store_address e.w.code:mut (to.offset + 16)
+	if !isEmpty
+		c.release e.w.code:mut c.Kind.I32 held
+
+// Moves a value to the heap.
+fn box_up e(m.Module):mut s(p.Program):mut arg(mid.Operand) -> int
+	layout m.layout_of e:mut s (v.type_of e arg)
+	at v.local e:mut c.Kind.I32
+	v.small e:mut layout.size
+	v.small e:mut layout.align
+	v.call_helper e:mut s:mut "alloc"
+	v.put_in e:mut at
+	v.put e:mut s:mut (v.Spot at 0) arg
+	ret at
+
+fn make e(m.Module):mut s(p.Program):mut to(v.Spot) type(t.Type) variant(int) fields(list<mid.Operand>)
+	for at, field:ref in fields
+		offset lay.offset_of e.layouts:mut s.defs type variant at
+		v.put e:mut s:mut (v.Spot to.base (to.offset + offset)) field
+	match type
+		t.Type.Adt id _ _
+			if !(d.adt_at s.defs id).isEnum
+				ret
+		_ -> ret
+	match (m.layout_of e:mut s type).tag
+		lay.Tag.Niche offset empty
+			if variant == empty
+				v.get e:mut to.base
+				v.small e:mut 0
+				store_address e.w.code:mut (to.offset + offset)
+		lay.Tag.Number offset size
+			v.get e:mut to.base
+			v.small e:mut variant
+			operation match size
+				1 -> c.I32_STORE8
+				2 -> c.I32_STORE16
+				_ -> c.I32_STORE
+			c.memory e.w.code:mut operation (to.offset + offset)
+		lay.Tag.None -> pass
+
+fn write_tag e(m.Module):mut s(p.Program):mut place(mid.Place)
+	type v.mono e place.type
+	layout m.layout_of e:mut s type
+	if layout.tag == lay.Tag.None or layout.size == 0
+		v.small e:mut 0
+		ret
+	if (m.kind_of e:mut s type).is_some
+		v.load_place e:mut s:mut place type
+		ret
+	offset v.address e:mut s:mut place
+	match layout.tag
+		lay.Tag.Number at size
+			operation match size
+				1 -> c.I32_LOAD8_U
+				2 -> c.I32_LOAD16_U
+				_ -> c.I32_LOAD
+			c.memory e.w.code:mut operation (offset + at)
+		lay.Tag.Niche at empty
+			c.memory e.w.code:mut c.I32_LOAD (offset + at)
+			v.op e:mut c.I32_EQZ
+			if empty == 0
+				v.op e:mut c.I32_EQZ
+		lay.Tag.None -> pass
+
+fn compute e(m.Module):mut s(p.Program):mut from(mid.Rvalue) type(t.Type) span(diag.Span)
+	match from
+		mid.Rvalue.Use arg -> v.value e:mut s:mut arg
+		mid.Rvalue.Ref place _ -> v.pointer e:mut s:mut place
+		mid.Rvalue.Make variant _ -> v.small e:mut variant
+		mid.Rvalue.Tag place
+			write_tag e:mut s:mut place
+			if (t.is_int type)
+				v.op e:mut c.I64_EXTEND_U
+		mid.Rvalue.Not arg
+			v.value e:mut s:mut arg
+			v.op e:mut c.I32_EQZ
+		mid.Rvalue.Negate arg
+			match type
+				t.Type.Float bits
+					v.value e:mut s:mut arg
+					v.op e:mut (c.F32_NEG if bits == 32 else c.F32_NEG + c.TO_F64)
+				_ -> n.math e:mut s:mut ast.BinaryOp.Sub (mid.const_int 0 (type clone)) arg type false span
+		mid.Rvalue.Math operation left right isProved -> n.math e:mut s:mut operation left right type isProved span
+		mid.Rvalue.Compare operation left right -> n.compare_operands e:mut s:mut operation left right
+		mid.Rvalue.Convert arg
+			v.value e:mut s:mut arg
+			n.convert e:mut s (v.type_of e arg) type
+		mid.Rvalue.Limit arg limit
+			v.value e:mut s:mut arg
+			n.limited e:mut s type limit span
+		_ -> _ v.lost "not one number"
+
+// Calls.
+
+// What is called after the arguments lie on the stack.
+enum Reach
+	Direct to(int)
+	// The value of a `dyn` lies at the address in the variable.
+	Virtual at(int) index(int) type(int)
+	Closure at(int) shape(m.Shape)
+
+fn write_call e(m.Module):mut s(p.Program):mut callee(int) typeArgs(list<t.Type>) args(list<mid.Operand>) dest(mid.Place) span(diag.Span)
+	it d.fn_of s.defs callee
+	found resolve.resolve_call s:mut callee typeArgs
+	// Whoever never comes back gives nothing, wherever it stands; with `exit` it does come back, on the way out.
+	gives v.mono e dest.type
+	if (t.is_never it.gives)
+		gives = t.Type.Never
+	match found
+		resolve.Resolved.Intrinsic name -> own.write e:mut s:mut name typeArgs args dest span
+		resolve.Resolved.Foreign
+			match (foreign e:mut s:mut it args gives)
+				some to -> arrive e:mut s:mut gives dest args (Reach.Direct to) none
+				none -> v.halt e:mut "`{it.name}` is a function of another language, and there are none here" span
+		resolve.Resolved.Virtual index
+			at v.local e:mut c.Kind.I32
+			v.value e:mut s:mut (table.at args 0)
+			v.put_in e:mut at
+			types(list<t.Type>) []
+			rest(list<mid.Operand>) []
+			for number, arg:ref in args
+				if number > 0
+					types add (v.type_of e arg)
+					rest add (arg clone)
+			kinds [c.Kind.I32]
+			kinds add (m.kinds_of e:mut s types)
+			shape m.shape_of e:mut s kinds gives
+			type m.type_of e:mut shape
+			arrive e:mut s:mut gives dest rest (Reach.Virtual at index type) none
+			c.release e.w.code:mut c.Kind.I32 at
+		resolve.Resolved.Fn id all
+			to m.fn_instance e:mut s:mut id all
+			place(option<diag.Span>) none
+			if (d.is_tracked (d.fn_at s.defs id))
+				place = some span
+			arrive e:mut s:mut gives dest args (Reach.Direct to) place
+		resolve.Resolved.Glue what type
+			to m.glue e:mut s:mut what type
+			arrive e:mut s:mut gives dest args (Reach.Direct to) none
+
+// A function that is not of the program, if there is one.
+fn foreign e(m.Module):mut s(p.Program):mut it(d.Fn) args(list<mid.Operand>) gives(t.Type) -> option<int>
+	library ""
+	if :one it.foreign
+		library = one.library clone
+	if library == "runtime" and (h.is_helper it.name)
+		ret some (h.helper e:mut s:mut it.name)
+	types(list<t.Type>) []
+	for arg:ref in args
+		types add (v.type_of e arg)
+	if e.isFile and library != "runtime"
+		ret some (border.foreign e:mut s library it.name types gives)
+	if library != "syndrom"
+		ret none
+	params(list<c.Kind>) []
+	for type:ref in types
+		if :kind m.kind_of e:mut s type
+			params add kind
+	results(list<c.Kind>) []
+	if :kind m.kind_of e:mut s gives
+		results add kind
+	ret some (m.bring e:mut "syndrom" it.name params results)
+
+fn invoke e(m.Module):mut s(p.Program):mut callee(mid.Operand) args(list<mid.Operand>) dest(mid.Place)
+	type v.type_of e callee
+	if (t.is_ref type)
+		type = t.deref_type type
+	at v.local e:mut c.Kind.I32
+	v.value e:mut s:mut callee
+	v.put_in e:mut at
+	match type
+		t.Type.Fn params gives
+			kinds [c.Kind.I32]
+			kinds add (m.kinds_of e:mut s (t.list_of params))
+			shape m.shape_of e:mut s kinds gives
+			arrive e:mut s:mut gives dest args (Reach.Closure at shape) none
+		_ -> _ v.lost "a call of what is not a function"
+	c.release e.w.code:mut c.Kind.I32 at
+
+// Puts the arguments on the stack, calls and takes the result. `place`: the function speaks for this place.
+fn arrive e(m.Module):mut s(p.Program):mut gives(t.Type) dest(mid.Place) args(list<mid.Operand>) reach(Reach) place(option<diag.Span>)
+	hasResult (m.size_of e:mut s gives) > 0
+	isNumber hasResult and (m.kind_of e:mut s gives).is_some
+	goal(option<v.Goal>) none
+	if isNumber
+		goal = some (v.goal_of e:mut s:mut dest)
+	elif hasResult
+		v.pointer e:mut s:mut dest
+	match reach
+		Reach.Virtual at _ _
+			v.get e:mut at
+			c.memory e.w.code:mut c.I32_LOAD 0
+		Reach.Closure at _
+			v.get e:mut at
+			c.memory e.w.code:mut c.I32_LOAD 8
+		Reach.Direct _ -> pass
+	for arg:ref in args
+		// Where the result goes, nothing of the arguments may lie: the function writes there while it still reads them.
+		isCopied false
+		if hasResult and !isNumber
+			if :from mid.place_of arg
+				isCopied = from.local == dest.local
+		argument e:mut s:mut arg isCopied
+	match reach
+		Reach.Direct to
+			if :span place
+				v.push_place e:mut span
+			c.call e.w.code:mut to
+		Reach.Virtual at index type
+			v.get e:mut at
+			c.memory e.w.code:mut c.I32_LOAD 8
+			c.memory e.w.code:mut c.I32_LOAD (8 * (index + 1))
+			c.call_by e.w.code:mut type
+		Reach.Closure at shape
+			v.get e:mut at
+			c.memory e.w.code:mut c.I32_LOAD 0
+			type m.type_of e:mut (shape clone)
+			c.call_by e.w.code:mut type
+	if :to goal
+		v.reach e:mut to
+
+// The function owns the memory it gets: a value that is given away lends its own place.
+fn argument e(m.Module):mut s(p.Program):mut arg(mid.Operand) isCopied(bool)
+	type v.type_of e arg
+	size m.size_of e:mut s type
+	if size == 0
+		ret
+	if (m.kind_of e:mut s type).is_some
+		v.value e:mut s:mut arg
+		ret
+	match arg.kind
+		mid.OperandKind.Move place
+			if place.proj.is_empty and !isCopied
+				v.pointer e:mut s:mut place
+				ret
+		_ -> pass
+	copy scratch e:mut size
+	v.put e:mut s:mut copy arg
+	v.get e:mut copy.base
+	c.with_small e.w.code:mut copy.offset c.I32_ADD

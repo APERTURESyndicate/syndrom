@@ -48,7 +48,7 @@ main
 	data embed_file "big/data.bin"
 	sum 0
 	for byte in data
-		sum += byte.to_int or 0
+		sum += byte.to_int
 	text embed_text "big/text.txt"
 	print data.len sum text.len ((embed_text "big/text.txt") == text)
 `,

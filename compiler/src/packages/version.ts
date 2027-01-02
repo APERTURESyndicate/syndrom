@@ -4,7 +4,7 @@ export type Version = { numbers: [number, number, number]; tag: string[]; text: 
 export type Range = { isCaret: boolean; from: Version; text: string };
 
 // The version of Syndrom itself.
-export const ownVersion = "3.0.0";
+export const ownVersion = "3.2.0";
 
 // What a new project writes as its `language`.
 export const languageVersion = ownVersion.replace(/\.\d+$/, "");
@@ -43,11 +43,13 @@ export function compareVersions(a: Version, b: Version): number {
   return a.tag.length === b.tag.length ? 0 : -1;
 }
 
-// `language "1.0"` and `language "3.1"` name the oldest Syndrom that will do. There has been no Syndrom 2, and what was
-// written for 1.x builds with 3.x as well.
+const languageOf = (text: string): Version | undefined => parseVersion(text) ?? parseVersion(`${text}.0`) ?? parseVersion(`${text}.0.0`);
+
+// `language "1.0"` and `language "3.1"` name the oldest Syndrom that will do. There has been no Syndrom 2: 1.x is older
+// than 3.x, and most of what was written for it still builds.
 export function isKnownLanguage(language: string): boolean {
   const own = parseVersion(ownVersion);
-  const asked = parseVersion(language) ?? parseVersion(`${language}.0`) ?? parseVersion(`${language}.0.0`);
+  const asked = languageOf(language);
   return !!own && !!asked && [1, own.numbers[0]].includes(asked.numbers[0]) && compareVersions(asked, own) <= 0;
 }
 

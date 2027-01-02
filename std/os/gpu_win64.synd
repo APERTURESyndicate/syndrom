@@ -22,11 +22,13 @@ extern "com"
 	fn:slot<7> _d3d_new_view it(ptr<u8>) of(ptr<u8>) about(ptr<u32>) made(ptr<u8>):mut -> i32
 	fn:slot<8> _d3d_new_access it(ptr<u8>) of(ptr<u8>) about(ptr<u32>) made(ptr<u8>):mut -> i32
 	fn:slot<9> _d3d_new_target it(ptr<u8>) of(ptr<u8>) about(ptr<u32>) made(ptr<u8>):mut -> i32
+	fn:slot<10> _d3d_new_depth it(ptr<u8>) of(ptr<u8>) about(ptr<u32>) made(ptr<u8>):mut -> i32
 	fn:slot<11> _d3d_new_layout it(ptr<u8>) parts(ptr<int>) count(u32) code(ptr<u8>) size(int) made(ptr<u8>):mut -> i32
 	fn:slot<12> _d3d_new_vertex it(ptr<u8>) code(ptr<u8>) size(int) linkage(ptr<u8>) made(ptr<u8>):mut -> i32
 	fn:slot<15> _d3d_new_pixel it(ptr<u8>) code(ptr<u8>) size(int) linkage(ptr<u8>) made(ptr<u8>):mut -> i32
 	fn:slot<18> _d3d_new_compute it(ptr<u8>) code(ptr<u8>) size(int) linkage(ptr<u8>) made(ptr<u8>):mut -> i32
 	fn:slot<20> _d3d_new_blend it(ptr<u8>) about(ptr<u32>) made(ptr<u8>):mut -> i32
+	fn:slot<21> _d3d_new_depth_state it(ptr<u8>) about(ptr<u32>) made(ptr<u8>):mut -> i32
 	fn:slot<22> _d3d_new_raster it(ptr<u8>) about(ptr<u32>) made(ptr<u8>):mut -> i32
 	fn:slot<23> _d3d_new_sampler it(ptr<u8>) about(ptr<u32>) made(ptr<u8>):mut -> i32
 	// ID3D11DeviceContext
@@ -44,6 +46,7 @@ extern "com"
 	fn:slot<24> _d3d_topology it(ptr<u8>) kind(u32)
 	fn:slot<33> _d3d_targets it(ptr<u8>) count(u32) all(ptr<ptr<u8>>) depth(ptr<u8>)
 	fn:slot<35> _d3d_blend it(ptr<u8>) state(ptr<u8>) factor(ptr<f32>) mask(u32)
+	fn:slot<36> _d3d_depth_state it(ptr<u8>) state(ptr<u8>) mark(u32)
 	fn:slot<41> _d3d_dispatch it(ptr<u8>) x(u32) y(u32) z(u32)
 	fn:slot<43> _d3d_raster it(ptr<u8>) state(ptr<u8>)
 	fn:slot<44> _d3d_viewports it(ptr<u8>) count(u32) all(ptr<f32>)
@@ -52,7 +55,9 @@ extern "com"
 	fn:slot<47> _d3d_copy it(ptr<u8>) to(ptr<u8>) from(ptr<u8>)
 	fn:slot<48> _d3d_put it(ptr<u8>) to(ptr<u8>) part(u32) area(ptr<u32>) data(ptr<u8>) row(u32) layer(u32)
 	fn:slot<50> _d3d_clear it(ptr<u8>) target(ptr<u8>) color(ptr<f32>)
+	fn:slot<53> _d3d_clear_depth it(ptr<u8>) target(ptr<u8>) what(u32) depth(f32) mark(u8)
 	fn:slot<54> _d3d_mips it(ptr<u8>) view(ptr<u8>)
+	fn:slot<57> _d3d_resolve it(ptr<u8>) to(ptr<u8>) toPart(u32) from(ptr<u8>) fromPart(u32) format(u32)
 	fn:slot<67> _d3d_compute_views it(ptr<u8>) from(u32) count(u32) all(ptr<ptr<u8>>)
 	fn:slot<68> _d3d_compute_accesses it(ptr<u8>) from(u32) count(u32) all(ptr<ptr<u8>>) counts(ptr<u32>)
 	fn:slot<69> _d3d_compute_shader it(ptr<u8>) shader(ptr<u8>) classes(ptr<u8>) count(u32)
@@ -115,8 +120,14 @@ Point quad_vertex(Quad q)
 	Point p;
 	float2 side = float2(q.corner & 1, q.corner >> 1) * 2.0 - 1.0;
 	float2 at = q.at + q.axes.xy * side.x + q.axes.zw * side.y;
-	p.at = float4(at * syn_scale + float2(-1.0, 1.0), 0.0, 1.0);
 	p.uv = lerp(q.uv.xy, q.uv.zw, side * 0.5 + 0.5);
+	if (q.kind == 3)
+	{
+		// The fourth corner is the third one once more.
+		at = q.corner == 0 ? q.at : q.corner == 1 ? q.axes.xy : q.axes.zw;
+		p.uv = q.corner == 0 ? q.uv.x : q.corner == 1 ? q.uv.y : q.uv.z;
+	}
+	p.at = float4(at * syn_scale + float2(-1.0, 1.0), 0.0, 1.0);
 	p.shape = q.shape;
 	float3 light = q.tint.rgb <= 0.04045 ? q.tint.rgb / 12.92 : pow(abs((q.tint.rgb + 0.055) / 1.055), 2.4);
 	p.tint = float4(light, q.tint.a);
@@ -131,7 +142,86 @@ float4 quad_pixel(Point p) : SV_Target
 	float4 picture = syn_picture.Sample(syn_how, p.uv);
 	float letter = syn_letters.Sample(syn_smooth, p.uv).r;
 	if (p.kind == 0) return float4(picture.rgb * p.tint.rgb, picture.a) * p.tint.a;
-	return tint * (p.kind == 1 ? cover : letter);
+	return tint * (p.kind == 1 ? cover : p.kind == 2 ? letter : p.uv.x);
+}
+"""
+
+// Solids of a 3D scene. Places are counted from the camera, so that those far from zero do not tremble, and the depth is
+// the nearest distance divided by the distance: this way the picture needs no farthest one.
+_OS_GPU_SOLIDS:const raw """
+Texture2D syn_picture : register(t0);
+SamplerState syn_how : register(s0);
+
+cbuffer Scene : register(b0)
+{
+	float4 syn_eye;
+	float4 syn_right;
+	float4 syn_up;
+	float4 syn_ahead;
+	float4 syn_sun;
+	float4 syn_light;
+};
+
+struct Corner
+{
+	float3 at : AT;
+	float3 normal : NORMAL;
+	float2 uv : UV;
+	float4 paint : PAINT;
+	float4 x : X;
+	float4 y : Y;
+	float4 z : Z;
+	float4 tint : TINT;
+	float tile : TILE;
+};
+
+struct Seen
+{
+	float4 at : SV_Position;
+	float3 place : PLACE;
+	float3 normal : NORMAL;
+	float2 uv : UV;
+	float4 tint : TINT;
+};
+
+float4 syn_as_light(float4 c)
+{
+	return float4(c.rgb <= 0.04045 ? c.rgb / 12.92 : pow(abs((c.rgb + 0.055) / 1.055), 2.4), c.a);
+}
+
+Seen solid_vertex(Corner c)
+{
+	Seen s;
+	float3 place = float3(dot(c.x.xyz, c.at), dot(c.y.xyz, c.at), dot(c.z.xyz, c.at)) + (float3(c.x.w, c.y.w, c.z.w) - syn_eye.xyz);
+	s.at = float4(dot(syn_right.xyz, place), dot(syn_up.xyz, place), syn_eye.w, dot(syn_ahead.xyz, place));
+	s.place = place;
+	// Across the surface also when the solid is stretched.
+	s.normal = float3(dot(cross(c.y.xyz, c.z.xyz), c.normal), dot(cross(c.z.xyz, c.x.xyz), c.normal), dot(cross(c.x.xyz, c.y.xyz), c.normal));
+	s.uv = c.uv;
+	if (c.tile > 0.0)
+	{
+		float3 size = float3(length(float3(c.x.x, c.y.x, c.z.x)), length(float3(c.x.y, c.y.y, c.z.y)), length(float3(c.x.z, c.y.z, c.z.z)));
+		s.uv *= (abs(c.normal.x) > 0.5 ? size.zy : abs(c.normal.y) > 0.5 ? size.xz : size.xy) / c.tile;
+	}
+	s.tint = syn_as_light(c.paint) * syn_as_light(c.tint);
+	return s;
+}
+
+float4 solid_pixel(Seen s) : SV_Target
+{
+	float4 picture = syn_picture.Sample(syn_how, s.uv);
+	float3 side = cross(ddx(s.place), ddy(s.place));
+	if (dot(side, s.place) > 0.0) side = -side;
+	// The side that is seen is the one that the light falls on.
+	float3 normal = normalize(s.normal);
+	if (dot(normal, side) < 0.0) normal = -normal;
+	float opacity = picture.a * s.tint.a;
+	if (opacity < 0.002) discard;
+	float shade = syn_sun.w;
+	// Of two sides in the shade the one that looks down is a little darker.
+	shade *= 1.0 - (1.0 - shade) * (0.15 - 0.15 * normal.y);
+	float3 light = shade + (1.0 - shade) * saturate(dot(normal, syn_sun.xyz)) * syn_light.rgb;
+	return float4(picture.rgb * s.tint.rgb * light * s.tint.a, opacity);
 }
 """
 
@@ -176,12 +266,50 @@ struct:racy _OsPicture
 	target(ptr<u8>)
 	width(int)
 	height(int)
+	// Where a 3D scene is drawn before it gets here; null until there is one.
+	layer(ptr<_OsLayer>)
 
 impl Drop for _OsPicture
 	fn drop self:mut
+		if !(_is_null self.layer)
+			_drop_at self.layer
+			_free self.layer 1
 		_com_drop self.target:mut
 		_com_drop self.view:mut
 		_com_drop self.texture:mut
+
+// Four samples for every pixel, so that edges are smooth, how far each of them is, and the picture made of them.
+struct:racy _OsLayer
+	texture(ptr<u8>)
+	target(ptr<u8>)
+	depth(ptr<u8>)
+	far(ptr<u8>)
+	picture(_OsPicture)
+
+impl Drop for _OsLayer
+	fn drop self:mut
+		_com_drop self.far:mut
+		_com_drop self.depth:mut
+		_com_drop self.target:mut
+		_com_drop self.texture:mut
+
+// What solids are drawn with.
+struct:racy _OsStage
+	vertex(ptr<u8>)
+	layout(ptr<u8>)
+	pixel(ptr<u8>)
+	depth(ptr<u8>)
+	smooth(ptr<u8>)
+	sharp(ptr<u8>)
+
+impl Drop for _OsStage
+	fn drop self:mut
+		_com_drop self.sharp:mut
+		_com_drop self.smooth:mut
+		_com_drop self.depth:mut
+		_com_drop self.pixel:mut
+		_com_drop self.layout:mut
+		_com_drop self.vertex:mut
 
 struct:racy _OsBuffer
 	buffer(ptr<u8>)
@@ -193,6 +321,9 @@ impl Drop for _OsBuffer
 		_com_drop self.access:mut
 		_com_drop self.view:mut
 		_com_drop self.buffer:mut
+
+fn _os_no_buffer -> _OsBuffer
+	ret _OsBuffer (_null<u8>) (_null<u8>) (_null<u8>)
 
 // A compiled shader with room for its parameters.
 struct:racy _OsShader
@@ -227,7 +358,9 @@ struct:racy _OsSwap
 	signal(ptr<u8>)
 
 _OS_GPU_RING:const 16384
+// A quad and a solid take the same room.
 _OS_GPU_QUAD:const 64
+_OS_GPU_CORNER:const 36
 _OS_GPU_PARAMS:const 1024
 
 impl Drop for _OsGpu
@@ -283,13 +416,14 @@ fn:safe _os_gpu_new isSoft(bool) -> _OsGpu
 	made._set_up:pass "{_OS_GPU_HEAD}{_OS_GPU_QUADS}"
 	ret made
 
-fn:safe _os_gpu_sampler device(ptr<u8>) filter(int) to(ptr<u8>):mut
+// `edge` is what lies outside of a picture: 1 is the same picture again, 3 is its last pixel.
+fn:safe _os_gpu_sampler device(ptr<u8>) filter(int) edge(u32) to(ptr<u8>):mut
 	about(array<u32, 13>)
 	_store about._first (_to_u32 filter)
-	_store (_at about._first 1) 3
-	_store (_at about._first 2) 3
-	_store (_at about._first 3) 3
-	_store (_at about._first 5) 1
+	_store (_at about._first 1) edge
+	_store (_at about._first 2) edge
+	_store (_at about._first 3) edge
+	_store (_at about._first 5) 8
 	_store (_at about._first 6) 1
 	_store (_at about._first 12) (_bit_cast<u32, f32> 1000.0)
 	_os_gpu_must:pass "could not prepare drawing" (_d3d_new_sampler device about._first to:mut)
@@ -316,7 +450,7 @@ impl _OsGpu
 		device self.device
 		code _os_gpu_compile:pass text "quad_vertex" "vs_5_0"
 		_os_gpu_must:pass what (_d3d_new_vertex device (_blob_data code.blob) (_blob_size code.blob) (_null<u8>) self.vertex:mut)
-		self._lay_out:pass code
+		self.layout = self._lay_out:pass code ["AT", "AXES", "UV", "SHAPE", "TINT", "KIND"] [16, 2, 2, 2, _D3D_BYTES, 42] [0, 8, 24, 40, 56, 60] 0
 		pixels _os_gpu_compile:pass text "quad_pixel" "ps_5_0"
 		_os_gpu_must:pass what (_d3d_new_pixel device (_blob_data pixels.blob) (_blob_size pixels.blob) (_null<u8>) self.pixel:mut)
 		// Colors come multiplied by their opacity.
@@ -337,44 +471,37 @@ impl _OsGpu
 		_store (_at raster._first 6) 1
 		_store (_at raster._first 7) 1
 		_os_gpu_must:pass what (_d3d_new_raster device raster._first self.raster:mut)
-		_os_gpu_sampler:pass device 0x15 self.smooth:mut
+		_os_gpu_sampler:pass device 0x15 3 self.smooth:mut
 		// Exactly the nearest pixel up close, a smooth picture from afar.
-		_os_gpu_sampler:pass device 0x11 self.sharp:mut
+		_os_gpu_sampler:pass device 0x11 3 self.sharp:mut
 		_os_gpu_buffer:pass device (_OS_GPU_RING * _OS_GPU_QUAD) _D3D_DYNAMIC 1 0x10000 0 0 self.ring:mut
 		_os_gpu_buffer:pass device 16 _D3D_DYNAMIC 4 0x10000 0 0 self.scale:mut
 		_os_gpu_buffer:pass device _OS_GPU_PARAMS _D3D_DYNAMIC 4 0x10000 0 0 self.params:mut
 
-	// What one quad is made of: std/gpu.synd, `_GpuQuad`.
-	fn:safe _lay_out self:mut code(_OsCode):ref
-		names ["AT", "AXES", "UV", "SHAPE", "TINT", "KIND"]
-		formats(array<int, 6>)
-		_store formats._first 16
-		_store (_at formats._first 1) 2
-		_store (_at formats._first 2) 2
-		_store (_at formats._first 3) 2
-		_store (_at formats._first 4) _D3D_BYTES
-		_store (_at formats._first 5) 42
-		offsets(array<int, 6>)
-		_store (_at offsets._first 1) 8
-		_store (_at offsets._first 2) 24
-		_store (_at offsets._first 3) 40
-		_store (_at offsets._first 4) 56
-		_store (_at offsets._first 5) 60
+	// What one quad is made of: std/gpu.synd, `_GpuQuad`; and a solid: `_Corner` in std/_mesh.synd, then `_GpuSolid`. The
+	// first `corners` of the parts are in a buffer of their own, one for every corner.
+	fn:safe _lay_out self:ref code(_OsCode):ref names(list<str>):ref formats(list<int>):ref offsets(list<int>):ref corners(int) -> ptr<u8>
 		texts(list<buf<u8>>) []
-		parts(array<int, 24>)
+		parts(array<int, 48>)
 		at 0
-		while at < 6
+		while at < names.len
 			texts._push (_os_gpu_bytes (_ref (_at names.data at)))
 			part _at parts._first (at * 4)
 			_store part (_bit_cast<int, ptr<u8>> (_ref (_at texts.data at)).items.data)
+			slot 0
+			if corners > 0 and at >= corners
+				slot = 1
 			// The index of the name, then the format.
-			_store (_at part 1) (_shl<int> (_load (_at formats._first at)) 32)
+			_store (_at part 1) (_shl<int> (_load (_at formats.data at)) 32)
 			// The slot, then the offset.
-			_store (_at part 2) (_shl<int> (_load (_at offsets._first at)) 32)
-			// One for every quad.
-			_store (_at part 3) (1 + (_shl<int> 1 32))
+			_store (_at part 2) (slot + (_shl<int> (_load (_at offsets.data at)) 32))
+			// One for every quad or solid.
+			if at >= corners
+				_store (_at part 3) (1 + (_shl<int> 1 32))
 			at += 1
-		_os_gpu_must:pass "could not prepare drawing" (_d3d_new_layout self.device parts._first 6 (_blob_data code.blob) (_blob_size code.blob) self.layout:mut)
+		made _null<u8>
+		_os_gpu_must:pass "could not prepare drawing" (_d3d_new_layout self.device parts._first (_to_u32 names.len) (_blob_data code.blob) (_blob_size code.blob) made:mut)
+		ret made
 
 	// Keeps the first failure; the next steps say nothing new.
 	fn:inline _note self:mut code(i32)
@@ -389,7 +516,7 @@ impl _OsGpu
 	// `format`: colors or one byte of opacity. With `hasMips` smaller copies are made for drawing from afar.
 	fn:safe _new_picture self:ref width(int) height(int) format(int) canDraw(bool) hasMips(bool) -> _OsPicture
 		nothing _null<u8>
-		made _OsPicture nothing nothing nothing width height
+		made _OsPicture nothing nothing nothing width height (_null<_OsLayer>)
 		binds 8
 		if canDraw or hasMips
 			binds = 0x28
@@ -527,16 +654,138 @@ impl _OsGpu
 		_d3d_pixel_samplers context 0 3 samplers
 		done 0
 		while done < count
-			// What the card may still be drawing is never written over: a full ring is replaced.
-			how 5
-			if self.ringAt >= _OS_GPU_RING or self.ringAt == 0
-				self.ringAt = 0
-				how = 4
-			part (count - done) min (_OS_GPU_RING - self.ringAt)
-			self._fill self.ring how (self.ringAt * _OS_GPU_QUAD) (_at quads (done * _OS_GPU_QUAD)) (part * _OS_GPU_QUAD)
-			_d3d_draw context 4 (_to_u32 part) 0 (_to_u32 self.ringAt)
-			self.ringAt += part
+			part self._put_ring quads done count
+			_d3d_draw context 4 (_to_u32 part) 0 (_to_u32 (self.ringAt - part))
 			done += part
+
+	// Puts as many of them into the ring as there is room for, and tells how many.
+	fn _put_ring self:mut all(ptr<u8>) from(int) count(int) -> int
+		// What the card may still be drawing is never written over: a full ring is replaced.
+		how 5
+		if self.ringAt >= _OS_GPU_RING or self.ringAt == 0
+			self.ringAt = 0
+			how = 4
+		part (count - from) min (_OS_GPU_RING - self.ringAt)
+		self._fill self.ring how (self.ringAt * _OS_GPU_QUAD) (_at all (from * _OS_GPU_QUAD)) (part * _OS_GPU_QUAD)
+		self.ringAt += part
+		ret part
+
+	// Solids: std/gpu.synd, `_GpuScene`.
+
+	fn:safe _new_stage self:ref -> _OsStage
+		what "could not prepare drawing"
+		nothing _null<u8>
+		made _OsStage nothing nothing nothing nothing nothing nothing
+		code _os_gpu_compile:pass _OS_GPU_SOLIDS "solid_vertex" "vs_5_0"
+		_os_gpu_must:pass what (_d3d_new_vertex self.device (_blob_data code.blob) (_blob_size code.blob) nothing made.vertex:mut)
+		made.layout = self._lay_out:pass code ["AT", "NORMAL", "UV", "PAINT", "X", "Y", "Z", "TINT", "TILE"] [6, 6, 16, _D3D_BYTES, 2, 2, 2, _D3D_BYTES, 41] [0, 12, 24, 32, 0, 16, 32, 48, 52] 4
+		pixels _os_gpu_compile:pass _OS_GPU_SOLIDS "solid_pixel" "ps_5_0"
+		_os_gpu_must:pass what (_d3d_new_pixel self.device (_blob_data pixels.blob) (_blob_size pixels.blob) nothing made.pixel:mut)
+		// What is as near or nearer wins: the nearer, the larger the number.
+		about(array<u32, 13>)
+		_store about._first 1
+		_store (_at about._first 1) 1
+		_store (_at about._first 2) 7
+		for at in 5..12
+			_store (_at about._first at) 1
+		_store (_at about._first 8) 8
+		_store (_at about._first 12) 8
+		_os_gpu_must:pass what (_d3d_new_depth_state self.device about._first made.depth:mut)
+		// The ground goes far away under a small angle.
+		_os_gpu_sampler:pass self.device 0x55 1 made.smooth:mut
+		_os_gpu_sampler:pass self.device 0x11 1 made.sharp:mut
+		ret made
+
+	fn:safe _new_layer self:ref width(int) height(int) -> _OsLayer
+		what "could not create a {width}×{height} picture for a 3D scene"
+		nothing _null<u8>
+		made _OsLayer nothing nothing nothing nothing (self._new_picture:pass width height _OS_GPU_COLORS false false)
+		about(array<u32, 11>)
+		_store about._first (_to_u32 width)
+		_store (_at about._first 1) (_to_u32 height)
+		_store (_at about._first 2) 1
+		_store (_at about._first 3) 1
+		_store (_at about._first 4) (_to_u32 _OS_GPU_COLORS)
+		_store (_at about._first 5) 4
+		_store (_at about._first 8) 0x20
+		_os_gpu_must:pass what (_d3d_new_texture self.device about._first (_null<int>) made.texture:mut)
+		_os_gpu_must:pass what (_d3d_new_target self.device made.texture (_null<u32>) made.target:mut)
+		_store (_at about._first 4) 40
+		_store (_at about._first 8) 0x40
+		_os_gpu_must:pass what (_d3d_new_texture self.device about._first (_null<int>) made.depth:mut)
+		_os_gpu_must:pass what (_d3d_new_depth self.device made.depth (_null<u32>) made.far:mut)
+		ret made
+
+	fn _clear_layer self:ref layer(_OsLayer):ref isFresh(bool)
+		empty(array<f32, 4>)
+		_d3d_clear self.context layer.target empty._first
+		if isFresh
+			_d3d_clear_depth self.context layer.far 1 0.0 0
+
+	// Everything that stays the same while solids are drawn: six rows of numbers of the shader, and the part of the picture
+	// that the camera fills.
+	fn _begin_solids self:mut stage(_OsStage):ref layer(_OsLayer):ref rows(ptr<f32>) left(int) top(int) width(int) height(int)
+		context self.context
+		self._fill self.params 4 0 (_ptr_cast<u8, f32> rows) 96
+		emptyRoom(array<int, 10>)
+		_d3d_pixel_views context 0 10 (_ptr_cast<ptr<u8>, int> emptyRoom._first)
+		oneRoom(array<int, 1>)
+		one _ptr_cast<ptr<u8>, int> oneRoom._first
+		_store one layer.target
+		_d3d_targets context 1 one layer.far
+		area(array<f32, 6>)
+		_store area._first (_to_f32 left)
+		_store (_at area._first 1) (_to_f32 top)
+		_store (_at area._first 2) (_to_f32 width)
+		_store (_at area._first 3) (_to_f32 height)
+		_store (_at area._first 5) 1.0
+		_d3d_viewports context 1 area._first
+		_d3d_blend context self.blend (_null<f32>) 0xFFFFFFFF
+		_d3d_raster context self.raster
+		_d3d_depth_state context stage.depth 0
+		_d3d_topology context 4
+		_d3d_layout context stage.layout
+		_d3d_vertex_shader context stage.vertex (_null<u8>) 0
+		_d3d_pixel_shader context stage.pixel (_null<u8>) 0
+		_store one self.params
+		_d3d_vertex_constants context 0 1 one
+		_d3d_pixel_constants context 0 1 one
+
+	// The same corners for every solid.
+	fn _draw_solids self:mut stage(_OsStage):ref corners(_OsBuffer):ref first(int) size(int) solids(ptr<u8>) count(int) view(ptr<u8>) isSmooth(bool)
+		context self.context
+		oneRoom(array<int, 2>)
+		one _ptr_cast<ptr<u8>, int> oneRoom._first
+		_store one view
+		_d3d_pixel_views context 0 1 one
+		_store one stage.sharp
+		if isSmooth
+			_store one stage.smooth
+		_d3d_pixel_samplers context 0 1 one
+		_store one corners.buffer
+		_store (_at one 1) self.ring
+		strides(array<u32, 2>)
+		_store strides._first (_to_u32 _OS_GPU_CORNER)
+		_store (_at strides._first 1) (_to_u32 _OS_GPU_QUAD)
+		zeros(array<u32, 2>)
+		_d3d_vertices context 0 2 one strides._first zeros._first
+		done 0
+		while done < count
+			part self._put_ring solids done count
+			_d3d_draw context (_to_u32 size) (_to_u32 part) (_to_u32 first) (_to_u32 (self.ringAt - part))
+			done += part
+
+	// Makes one picture of all the samples.
+	fn _finish_layer self:ref layer(_OsLayer):ref
+		emptyRoom(array<int, 1>)
+		_d3d_targets self.context 0 (_ptr_cast<ptr<u8>, int> emptyRoom._first) (_null<u8>)
+		_d3d_resolve self.context layer.picture.texture 0 layer.texture 0 (_to_u32 _OS_GPU_COLORS)
+
+	fn:safe _new_corners self:ref data(ptr<u8>) size(int) -> _OsBuffer
+		made _OsBuffer (_null<u8>) (_null<u8>) (_null<u8>)
+		_os_gpu_buffer:pass self.device size 0 1 0 0 0 made.buffer:mut
+		self._put_items made 0 data size
+		ret made
 
 	fn:safe _new_pixel_shader self:ref text(str):ref -> _OsShader
 		code _os_gpu_compile:pass "{_OS_GPU_HEAD}{text}" "main" "ps_5_0"
@@ -608,7 +857,7 @@ impl _OsGpu
 		what "could not connect the window to the GPU"
 		nothing _null<u8>
 		// Three objects on the way to the last one; they are let go together.
-		found _OsPicture nothing nothing nothing 0 0
+		found _OsPicture nothing nothing nothing 0 0 (_null<_OsLayer>)
 		id _com_id 0x48BA6276_77DB970F 0x2C39B443_010728BA
 		_os_gpu_must:pass what (_com_query self.device id._first found.texture:mut)
 		_os_gpu_must:pass what (_dxgi_adapter found.texture found.view:mut)

@@ -2,6 +2,147 @@
 
 To add an entry: put a new section above the others with the heading `## 1.0.1 — 2027-01-15` (version, dash, ISO date). Write what changes for people who use the language, one line per change, grouped under Language, Library, Tools, Platforms, Packages and Known limits. Start a line with **Breaking** if old code stops building, and say what to write instead. The site shows this file, so the text above the first version is not published.
 
+## 3.2.0 — 2027-01-02
+
+Games get 3D, a page in a browser and rules that anyone may write; a package asks before it touches your files. The language has fewer signs to learn: six of its rules have become simpler, and older programs need a few edits. `synd fix` makes most of them by itself.
+
+### Changed in the language
+
+- `xs.(i)`, `xs.0`, `ages."Ann"`, `field.(x, y)` and `xs.(2..5)` are the element itself, or the part itself, everywhere: for reading, for writing and for its fields and methods, `level.sectors.(i).lines add 1`. When there is none, the program stops and says which: `no element 7: there are 3, from 0 to 2`. To ask whether it is there, write `xs get i or 0`, `ages get "Ann"`, `field get x y`, `if :hero team get 0`. With a list of `bool`, `used.(i) or true` would have become true for every element, so it is a mistake now. `synd fix` puts all of it right.
+- `:own` is not needed where a value is used for the last time, now also in a choice, `take (a if ready else b)`, and in a task, `job task save notes`. It may still be written. A value that a task gave away twice is a mistake while building; it could bring the program down.
+- `struct:pub Point` opens a struct with all its fields, and `:private` closes one of them. `:pub` after a field is gone, and `synd fix` takes it away. Look through the structs of your libraries: a field that had no `:pub` was closed, and now it needs `:private`.
+- A number that always fits is the number itself: `byte.to_int` of a `u8` is an `int` and takes no `or 0`. `synd fix` removes it.
+- A package that reads files, uses the network, starts programs, reads the environment or calls C needs a line in the section `allow` of `project.synx`. The message names the command that writes it.
+- `match hero.kind` cannot look at a part that a function with `capture [hero:mut]` still holds, however many cases there are. With four numbers or more it could.
+
+### Language
+
+- A method may take an element of the list that it changes: `xs remove xs.0`, `team.points add team.best`. The element is copied first.
+- An element may become another of the same list: `xs.(a) = xs.(b)`. It was an error when the place of the element was found by a call.
+- A variable, a parameter or a name of a loop may have the name of a function: in its block the name is the variable. `count 0` declares one when the lines below use it so, even if there is a function `count`.
+- A branch of `match` may have a block below `->`. `synd fmt` takes the arrow away.
+- `type Act func<mut World, int, unit>` gives a type a second name, `type Pairs<T> list<(T, T)>` one with a parameter. `(int, str)` is now a type too.
+- `w.act clone` copies a function out of a field or a variable, and structs with functions in them have `clone`. The name of such a function without its arguments is a value.
+- The values of a constructor are worked out in the order in which they are written, and a value that is given away whole may still be read by the others: `Game record: record:own skill: record.skill`.
+- `name(str)<1..20>` and `team(list<Hero>)<1..5>`: a `str` and a `list` have bounds of their length, checked wherever those of numbers are. A test makes values that keep to them.
+- `n.wrap_u8` … `n.wrap_u64` keep the low bits of a whole number, and `math.wrap_add`, `wrap_sub` and `wrap_mul` go round instead of stopping the program.
+- `Fx` is an exact number with a fraction: 64 bits with steps of 1/65536, the same answer on every machine and in WebAssembly. A literal beside it or in its place is an `Fx` too. `sqrt`, `hypot`, `sin`, `cos` and `atan2` work without any `float`.
+- `Fx` and `decimal` have bounds like any number, `share(Fx)<0..1>` and `price(decimal)<0..99.99>`: the ends are exact, without any `float`. A test makes such numbers by itself: `test "a price" price(decimal)<0..99.99>`.
+- `x max 0 min 10` now says what to write: `(x max 0) min 10` or `x.clamp 0 10`. A name of an argument without its colon is told apart from the variable of the same name.
+
+### Rules of a game
+
+- `synd build --target wasm-rules` makes the rules of a game: a small module that a game written in any language loads and calls. It asks the computer for nothing, `0.5` in it is an `Fx`, and a `float` is a mistake while building, so every player gets the same world.
+- `extern host "game"` lists the functions that the game gives, with numbers, texts, lists and structs, and without `unsafe`. In a test `fake towns_of my_towns` stands in for one of them.
+- `synd build game.synd --emit rust` writes the Rust side of the same list, and the crate `hosts/rust` loads the rules, calls them, limits their time and memory and replaces them while the game runs.
+- `value.to_bytes` and `Town:from_bytes data` turn a value into bytes and back, the same in Syndrom and in Rust, with a check that both mean the same struct. Bytes from a stranger are safe to read.
+- A mod replaces functions of the rules and calls what was there before: `use before` and `before.growth country rate`. `Rules::with_mods` lays mods over one another, `rules.changes()` tells whose function is called and whose work is lost, and `rules.replace_mod` takes another version of one mod while the game runs. Fuel and memory count for all of them together.
+- A game may add functions and rename parameters without breaking old mods. When a function that a mod calls has changed, the error shows both signatures or the fields that differ.
+- Rules carry the names, types and comments of their functions, so that a game or an editor can list them. `docs/rules.md` shows the whole way, with an example to run.
+
+### Library
+
+- `std/gpu` draws in 3D: `gpu.camera at target`, `gpu.sun`, cubes, spheres, planes, your own meshes and `.obj` and `.glb` models, with depth, textures and smooth edges. `gpu.ray gpu.mouse` tells what is under the mouse.
+- `gpu.capture_mouse true` hides the pointer and keeps it in the window, and `gpu.mouse_move` says how far the mouse has gone since the last frame, on Windows and Linux.
+- `texture.write pixels` puts new pixels into the same texture, and `texture.write numbers palette` takes a frame of numbers of colors, as old games draw it.
+- `audio.from_samples samples rate` makes a sound of numbers; `channels 2` takes them in pairs, left and right. `pan` of `audio.play` and `audio.loop`, and `voice.pan`, put a sound to the left (−1.0) or to the right (1.0).
+- `read_bytes:safe "a.bin"` and `write_bytes:safe "a.bin" data` read and write a file as bytes, a `buf<u8>`, in one line.
+- `std/io` reads and writes binary formats: `io.reader data` with `u8 i16 u32 f32 text skip seek`, `io.writer` the other way round, and `order "big"` for formats with the highest byte first.
+- `mem.Pool` and `mem.Id` are saved in `:json` and `:synx` structures: the links between the values are read back as they were.
+- `line:mut fill -1` puts one value into every place of a list or an array. With `line(array<int, 320>)` a function that is called all the time has its own row of numbers and asks for no memory.
+- Searches in big texts are up to three times faster: a regular expression reads only the lines with the text that every match has. `read_file` checks texts with letters beyond ASCII three times faster.
+- A list of middle size, up to 16 KB, is made and let go without asking the system each time. Programs that make many such lists are up to twice as fast.
+- Programs in WebAssembly that multiply a lot are up to twice as fast: the check of a product no longer calls a function.
+- `gpu.ray` in an `on` block no longer stops the program.
+
+### Tools
+
+- Packages ask before they read files, use the network, start programs, read the environment or call C: `synd add` shows it, `project.synx` keeps the answer in the section `allow`, and a package that does more is not built.
+- `synd build game.synd --target wasm` makes a game into one page, `game.html`: drawing in 2D and 3D, `std/ui`, the keyboard, the mouse and sound work in Chrome, Edge, Firefox and Safari and on a phone, from the same source, and the pictures and sounds that the program names are inside. `--out site/index.html` names the page.
+- `--quick` with `--target wasm` or `--target wasm-rules` builds at once and without LLVM: a tool or a game that builds scripts by itself needs nothing but `synd`. Such a program is slower than one made with `--release`; everything else about it is the same.
+- A test makes lists, maps, sets, options, structures and enumerations too: `test "a fight" heroes(list<Hero>)`.
+- A failed test with values shows the simplest ones that fail at the same place, and the first ones with their try and seed.
+- `test:instant "…"`: waiting takes no time, and the tasks take turns in 200 orders chosen by the seed, so a mistake in their order is found and repeats.
+- A test that reads its input finds the end at once instead of waiting for a minute.
+- After `heroes.(i).` an editor offers the fields and methods of the element itself.
+- An editor with several files of one project open could take a part of it for the whole: references and a rename left out the other files. A file opened while another one was being checked could stay without its mistakes until the next edit. Both are put right.
+- `synd check` in a project also checks the files next to the entry that nothing uses yet. A mistake in them was told only by `synd check` with their name.
+- `synd check` remembers what it has found: an unchanged project is answered at once, and after an edit inside a function only that function is checked. An editor does the same. On 83 thousand lines a check takes 0.05 s without a change and 0.4 s after an edit, where it took 2 s.
+- `synd test --changed` runs only the tests that the edits since the last run reach. Tests that have failed and tests that use files, the network, the clock or chance always run.
+- `synd check` and everything that checks first takes a fifth less time on a large program.
+- `synd build --release --debug` is the code of the release with the names of its functions and their lines, for a profiler such as the one in Visual Studio, `samply` or `perf`.
+
+### Platforms
+
+- The stack of a program for macOS is 64 MB, as on the other systems: it was 8.
+- On Windows with the newest Xeon processors a program that ran out of its stack in a task ended with a fault of Windows instead of exit code 101, and some said nothing at all. The report has enough room there now.
+- A release carries the linker of LLVM once, as `lld`, and not under four names: the installed language takes some 200 MB less. `SYNDROM_LLVM` may lead to a folder with `clang` and `lld` alone.
+- A program for macOS that is built on Windows is the same in any folder: the path of the build no longer goes into its signature.
+
+### Packages
+
+- `@syndrom/verify` checks a model: every reachable state, `always` and `eventually` rules, deadlocks, and the shortest path to a mistake.
+- `@syndrom/mcp` makes a program a tool for AI assistants: an MCP server with tools described by structs, resources and prompts.
+- `@syndrom/film` makes films from code: scenes in time, easing, sound, one frame to try, a preview and an mp4 through ffmpeg.
+
+### Known limits
+
+- There is no archive of `synd` for a Mac yet. Programs for it are built on Windows or Linux with `--target macos-arm64`; windows, sound and `--hot` do not work there.
+- What a function of the game does itself is not counted in the limit of work of `syndrom-rules`, only the bytes that go through it.
+- A game in a page needs Chrome or Edge 137, Firefox 153, Safari 27 or newer, and has no computing on the graphics card, no tasks, no network and no folders; files that it writes are gone when the page is closed.
+
+## 3.1.0 — 2027-01-02
+
+What people wrote the long way round takes a word now, above all in games. This version did not come out by itself: all of it is in 3.2.0.
+
+### Language
+
+- Whole and fractional numbers go together: `count * price`, `x += 1` and `if total > n` work with an `int` beside a `float`, and a whole number goes wherever a `float` is wanted: an argument, a field, a list, what a function returns. The library keeps vectors and colors in `f32`, and an ordinary number goes in: `pos.x += speed * dt`. From `float` to `int` you still say how to round. Where a name has a function for `int` and one for `float`, each number still finds its own.
+- `0..<n` stops before `n`: `for i in 0..<xs.len`, `xs.(1..<4)`, `if x in 0.0..<1.0`, and in a pattern of `match`.
+- The last use of a variable gives it away, so `tasks add item` needs no `:own`. When the variable is used after that, the error names the line that has taken it.
+- `(n * 0.5).sqrt` and `size(f32) n * 0.5`: a fraction beside a whole number is an `f32` where one is wanted.
+- `field Grid 20 14 0` is a field of cells: a map of tiles, a board, a maze. `field.(x, y)` is a cell, `field get x y` asks whether there is one, and `field.(x, y) = 5` and `field.(x, y) += 1` write; past the edge the program stops: `no cell 25, 3: the grid is 20 by 14`. There are `width`, `height`, `has`, `near x y` with `corners true`, `row`, `rows`, `cells`, `fill` and `map`, `for x, y, cell in field` goes over the cells, and `print field` shows them in rows. A `Grid` of your own still means yours.
+- `save "best.synx" best` writes a value into a file and `Best:load "best.synx" or (Best 0)` reads it back. The end of the name says whether as SYNX or as JSON, and the old file stays whole until the new one is ready.
+- A range has the methods of a list of numbers: `(1..5) map fn n => n * n`, `sum`, `any`, `all`, `filter`, `find`, `fold`, `to_list`.
+- `{n:x}`, `{n:X}` and `{n:b}` write a whole number in hexadecimal and binary, with zeros as `{n:02x}`.
+- `fn:inline` puts the body of a function where it is called. A function that leads back to itself cannot be one.
+- In `fn:shader`, `match` works and so does a constant list: `COLORS:const [...]`.
+- Clearer errors: `SIZE:const(f32) 40.0`, `(c, d) (3, 4)`, `print (Cell 1 0 == Cell 1 0)` and `a distance b` of two vectors are answered with the right way to write them, and a function of yours that hides one of the library is named.
+- `(field.cells) filter <x == ".">` and the like: a method of a list that a function has lent reads it and gives a new list, as with a list in a variable. It asked for a copy.
+- A `defer` of a task that is being cut short runs to its end when it waits for something. Its rest could be dropped, and a server could lose a place for a request for good.
+- Two new warnings: `x.to_int:safe or 0` of a fractional number, which gives the fallback for 3.7, and `["" -> 0]`, which is a map with an empty key and not an empty map.
+
+### Library
+
+- `x.floor_int`, `x.round_int` and `x.ceil_int` make an `int` of a `float`, an `f32` or a `decimal` at once. What is too big becomes the nearest `int` that is not, and NaN becomes 0.
+- `[1, 2, 3] join ", "` works with everything that can be printed. `".5"`, `"1."` and `"-.5"` are read as numbers.
+- `xs view 10 20` looks at a part of a list, an `array` or a `buf` without a copy. `reserve` and `truncate` work the same way for `list`, `buf` and `str`.
+- `text.escape_html` makes a text of a stranger safe in a page, `text.format_bytes 1536` gives `1.5 KB`.
+- `std/gpu`: `if gpu.button "Play" at size` draws a button and says whether it was pressed.
+- `std/gpu`: `gpu.window "Snake" 900 760 fit true` draws in 900 × 760 whatever the size of the window, and the mouse counts the same way. `wait true` lets the loop sleep until something happens, and `gpu.redraw` wakes it.
+- `std/gpu`: `gpu.draw_text "Paused" at white align "center" anchor "middle"`, `gpu.draw_polygon`, `gpu.clipboard` and `gpu.set_clipboard`.
+- Colors by name, `white`, `red`, `transparent`, and as on a web page: `color "#4c8dff"`. A name of your own comes first.
+- `std/net`: `form req.form:pass` reads a form of a page, with `form.text "name"`, `form.texts`, `form.file "photo"` and `form.files`. A file has `name`, `kind` and `data`, and its name cannot lead out of a folder.
+- `std/net`: `ret (file_response "music/song.mp3")` or `(file_response data "song.mp3")` answers with a file, whole or the part that is asked for; `download true` makes a browser save it.
+- `std/net`: `reader, writer conn:own split` divides a connection between two tasks: one reads while the other one writes, with TLS as well.
+- A wrong range in a request to `static`, such as `5-2`, is answered with 416. It used to bring the whole file.
+
+### Tools
+
+- `synd test --output` shows what the tests that pass have printed as well.
+- `synd fix` has no more need to write `:own`.
+- `synd test` and `synd bench` tell a mistake in the title line of a test, such as `test:safe "adds"`. A file that nothing uses was left out without a word, and the answer was green.
+
+### Speed
+
+- A loop asks about its places in lists once, before the first round, and then runs without asking. A place past the end still stops the program with the same words.
+- An error that nobody looks at, as in `text.to_int:safe or 0`, is not made at all.
+- Longer functions are copied to where they are called, and a long body of a request goes from the network straight to its place.
+
+### Platforms
+
+- Windows: a program that opens a window is built without a black terminal beside it. Started from a terminal, it still writes there. `console true` in the `build` section of `project.synx` brings the terminal back. A command-line tool that only draws in a hidden window wants that line, because a terminal does not wait for a program with a window.
+
 ## 3.0.0 — 2026-12-27
 
 The version jumps from 1.1 to 3.0 so that Syndrom and SYNX come to one number; there is no Syndrom 2. Projects and packages with `language "1.0"` or any other 1.x go on building.

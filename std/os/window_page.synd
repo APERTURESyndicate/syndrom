@@ -1,0 +1,212 @@
+// The window of std/gpu in a browser: a picture on the page. What happens to it is heard by JavaScript
+// (runtime/wasm/page.js) and waits there until the program takes it.
+extern "c" "syndrom_page"
+	// The number of the window: std/ui sees by it that this is another one.
+	fn page_open title(ptr<u8>) size(i32) width(i32) height(i32) isHidden(i32) -> i32
+	fn page_close
+	fn page_title title(ptr<u8>) size(i32)
+	// Whether the picture takes all the room that there is, and, if it does not, its size.
+	fn page_fit isWhole(i32) width(i32) height(i32)
+	fn page_whole_screen isOn(i32)
+	fn page_scale -> f32
+	// The program sleeps in these two while the page does its own work.
+	fn page_turn
+	fn page_wait ms(i32)
+	// What has happened next: its kind, 0 - nothing, and the numbers that belong to it.
+	fn page_hear to(ptr<float>) -> i32
+	// Puts an event behind the others, for tests.
+	fn page_say kind(i32) code(i32) x(f32) y(f32)
+	fn page_catch_mouse -> i32
+	fn page_let_mouse
+	fn page_has_mouse -> i32
+	fn page_clipboard -> i32
+	fn page_set_clipboard text(ptr<u8>) size(i32) -> i32
+
+// Kinds of events; runtime/wasm/page.js knows them by these numbers.
+_PAGE_KEY_DOWN:const 1
+_PAGE_KEY_UP:const 2
+_PAGE_MOUSE:const 3
+_PAGE_PRESS:const 4
+_PAGE_RELEASE:const 5
+_PAGE_WHEEL:const 6
+_PAGE_LETTER:const 7
+_PAGE_SIZE:const 8
+_PAGE_LEFT:const 9
+_PAGE_CLOSE:const 10
+_PAGE_SHIFT:const 11
+_PAGE_MOUSE_LOST:const 12
+_PAGE_HIDDEN:const 13
+
+// A page has one thread.
+fn:inline _os_thread_number -> int
+	ret 1
+
+// There is one window, and its place is the same as elsewhere.
+fn _page_window -> ptr<_GpuWindow>
+	ret _bit_cast<ptr<_GpuWindow>, int> (_load (_word _GPU_LISTENER))
+
+fn:safe _os_window_new title(str):ref look(_GpuWindowLook) -> ptr<_GpuWindow>
+	number page_open title.data (_cast<i32, int> title.len) (_cast<i32, int> look.width) (_cast<i32, int> look.height) (_cast<i32, bool> look.isHidden)
+	made _new (_gpu_window_new (_bit_cast<ptr<u8>, int> (_cast<int, i32> number)) look)
+	_store (_word _GPU_LISTENER) (_bit_cast<int, ptr<_GpuWindow>> made)
+	window _ref_mut made
+	window._ask look.width look.height
+	window._settle
+	if look.isFullscreen
+		window._set_fullscreen true
+	ret made
+
+fn _os_window_free window(ptr<_GpuWindow>)
+	(_ref_mut window)._leave
+	_store (_word _GPU_LISTENER) 0
+	_drop_at window
+	_free window 1
+
+impl _GpuWindow
+	fn _leave self:mut
+		if !self._is_open
+			ret
+		self._let_mouse
+		self.handle = _null<u8>
+		page_close
+
+	fn _scale self:ref -> f32
+		ret page_scale
+
+	// A program with a size of its own draws in all the room that the page has, and the library puts its picture in the
+	// middle: so letters stay sharp. Any other gets the size that it has asked for, and the page makes the picture larger.
+	fn _settle self:mut
+		if !self._is_open or self.isHidden
+			ret
+		// What a browser shows is never faster than its screen.
+		self.isVsync = true
+		isWhole self.fitWidth > 0 or self.isFullscreen
+		width _load self.place._first
+		height _load (_at self.place._first 1)
+		page_fit (_cast<i32, bool> isWhole) width height
+
+	fn _ask self:mut width(int) height(int)
+		_store self.place._first (_cast<i32, int> width)
+		_store (_at self.place._first 1) (_cast<i32, int> height)
+
+	fn _resize self:mut width(int) height(int)
+		self._ask width height
+		if self.isHidden
+			self._sized width height
+		self._settle
+
+	fn _set_fullscreen self:mut isOn(bool)
+		if self.isFullscreen == isOn or !self._is_open
+			ret
+		self.isFullscreen = isOn
+		page_whole_screen (_cast<i32, bool> isOn)
+		self._settle
+
+	// A page cannot be put away by its program; a hidden window of a test hears about it.
+	fn _minimize self:mut isDown(bool)
+		if self.isHidden
+			self.isMinimized = isDown
+
+	fn _set_title self:mut title(str):ref
+		page_title title.data (_cast<i32, int> title.len)
+
+	fn _hear self:mut kind(int) code(int) x(f32) y(f32)
+		if kind == _PAGE_KEY_DOWN or kind == _PAGE_KEY_UP
+			self._key code (kind == _PAGE_KEY_DOWN)
+		elif kind == _PAGE_MOUSE
+			if !self.isCaught
+				self._point x y
+				self._tell _GPU_MOUSE_MOVE 0 self.mouseX self.mouseY
+		elif kind == _PAGE_PRESS or kind == _PAGE_RELEASE
+			self._point x y
+			self._press code (kind == _PAGE_PRESS)
+		elif kind == _PAGE_WHEEL
+			self._tell _GPU_MOUSE_WHEEL 0 0.0 y
+		elif kind == _PAGE_LETTER
+			self._letter code
+		elif kind == _PAGE_SIZE
+			self._sized (_cast<int, f32> x) (_cast<int, f32> y)
+		elif kind == _PAGE_LEFT
+			self._let_all_go
+		elif kind == _PAGE_CLOSE
+			self.isLeaving = true
+			self._tell _GPU_CLOSE 0 0.0 0.0
+		elif kind == _PAGE_SHIFT
+			self._shift x y
+		elif kind == _PAGE_MOUSE_LOST
+			self._take_mouse_back
+		elif kind == _PAGE_HIDDEN
+			// Another page is in front of this one.
+			self.isMinimized = code != 0
+		self.isStale = true
+
+fn _os_window_pump
+	first _page_window
+	if !(_is_null first)
+		// The library says after the window is open that the program draws in a size of its own.
+		(_ref_mut first)._settle
+	page_turn
+	to(array<float, 3>)
+	loop
+		kind page_hear to._first
+		window _page_window
+		if kind == 0 or _is_null window
+			ret
+		code _cast<int, float> (_load to._first)
+		x _cast<f32, float> (_load (_at to._first 1))
+		y _cast<f32, float> (_load (_at to._first 2))
+		(_ref_mut window)._hear (_cast<int, i32> kind) code x y
+
+// Sleeps until something happens, but not longer than this.
+fn _os_window_wait ms(int)
+	page_wait (_cast<i32, int> ms)
+
+// The browser gives the mouse only after a click or a key.
+fn _os_mouse_catch _window(_GpuWindow):mut -> bool
+	ret page_catch_mouse != 0
+
+fn _os_mouse_let _window(_GpuWindow):mut
+	page_let_mouse
+
+fn _os_mouse_is_in _window(ptr<u8>) -> bool
+	ret page_has_mouse != 0
+
+fn _page_post kind(int) code(int) x(int) y(int)
+	page_say (_cast<i32, int> kind) (_cast<i32, int> code) (_to_f32 x) (_to_f32 y)
+
+fn _os_window_send_key _window(_GpuWindow):ref code(int) isDown(bool)
+	kind _PAGE_KEY_UP
+	if isDown
+		kind = _PAGE_KEY_DOWN
+	_page_post kind code 0 0
+
+fn _os_window_send_mouse _window(_GpuWindow):ref x(int) y(int)
+	_page_post _PAGE_MOUSE 0 x y
+
+fn _os_window_send_shift _window(_GpuWindow):ref x(int) y(int)
+	_page_post _PAGE_SHIFT 0 x y
+
+fn _os_window_send_button _window(_GpuWindow):ref number(int) isDown(bool) x(int) y(int)
+	kind _PAGE_RELEASE
+	if isDown
+		kind = _PAGE_PRESS
+	_page_post kind number x y
+
+fn _os_window_send_wheel _window(_GpuWindow):ref steps(f32)
+	page_say (_cast<i32, int> _PAGE_WHEEL) 0 0.0 steps
+
+fn _os_window_send_text _window(_GpuWindow):ref text(str):ref
+	for char in text
+		_page_post _PAGE_LETTER (_code_at char.data) 0 0
+
+fn _os_window_send_close _window(_GpuWindow):ref
+	_page_post _PAGE_CLOSE 0 0 0
+
+// The person may be asked by the browser whether the page may see it.
+fn _os_clipboard _window(ptr<u8>) -> str
+	if page_clipboard == 0
+		ret ""
+	ret ((_os_ask 5 "") or "") replace "\r\n" "\n"
+
+fn _os_set_clipboard _window(ptr<u8>) text(str):ref -> bool
+	ret (page_set_clipboard text.data (_cast<i32, int> text.len)) != 0

@@ -1,6 +1,7 @@
 import { basename, join, parse } from "node:path";
 import type { LibraryName } from "./check/library.ts";
 import { templates, type Template } from "./driver/new.ts";
+import { packageRights, parseRights, type PackageRight } from "./packages/allow.ts";
 import { isPackageName } from "./packages/spec.ts";
 import { ownVersion, parseRange } from "./packages/version.ts";
 import { closestName } from "./sema/closest-name.ts";
@@ -10,12 +11,16 @@ export const usage = `usage:
   synd                                          in a console: try lines of code one by one
   synd new <name> [--template console|game|server|window|library]
                                                 start a project in a new folder; \`.\` is this empty one
-  synd build [file] [--release] [--out <file>] [--target windows-x64|linux-x64|macos-arm64|wasm|wasm-plugin]
+  synd build [file] [--release] [--out <file>] [--target windows-x64|linux-x64|macos-arm64|wasm|wasm-plugin|wasm-rules]
                                                 build the program (out/<name>.exe by default)
+  synd build --quick --target wasm|wasm-rules [file]
+                                                at once and without LLVM: for tries and for tools that build by themselves
   synd build --lib [--python] [file] [--out <file>] [--target windows-x64|linux-x64|macos-arm64]
                                                 a library of the functions :export for C, C++, C# and, with --python, Python
-  synd build --debug [--test <name>] [file]     build it, or one test of it, for a debugger: with lines, variables and types
+  synd build --debug [--test <name>] [file]     build it, or one test of it, for a debugger: with lines, variables and types;
+                                                with --release, functions and lines for a profiler
   synd build --emit ir [file]                   print the LLVM IR
+  synd build --emit rust [file] [--out <file>]  the Rust side of a game for what the file says under extern host
   synd bind <header.h> --lib <library> [--out <file>] [--include <dir>]... [--define <name[=value]>]...
       [--prefix <start of names>] [--target windows-x64|linux-x64|macos-arm64|wasm] [--force]
                                                 a module of \`extern "c"\` for a C library by its header (src/<name>.synd)
@@ -26,6 +31,8 @@ export const usage = `usage:
   synd check --var <name> [file]                what is known about a variable before the program runs
   synd check --watch [file]                     check after every change
   synd test [file] [--filter <part of a name>] [--seed <number>] [--release]
+  synd test --output [file]                     show what the tests that pass have printed as well
+  synd test --changed [file]                    only the tests that the edits since the last run reach
   synd test --coverage[=lcov] [file]            which lines the tests have run; lcov writes out/coverage.lcov
   synd bench [file] [--filter <part of a name>]  measure the time of the bench blocks, built as with --release
   synd profile [--json <file>] [file] [program arguments]
@@ -36,12 +43,14 @@ export const usage = `usage:
   synd doc [--out <folder>]                     the documentation of the project as one page (out/doc by default)
   synd doc <std | std/fs | list | file>         show the documentation of the library, a module or a type right here
   synd lock                                     record which packages the project is built from
-  synd add <@scope/name[@version]> [--as <name>]
-                                                add a package of the registry to deps and download it
+  synd add <@scope/name[@version]> [--as <name>] [--allow files,net,programs,env,native]
+                                                add a package of the registry to deps and download it; --allow says what it may do
   synd remove <name>                            take a package out of deps
   synd install                                  download the packages of the project and write down their versions
   synd update [name] [--dry-run]                take the newest versions that deps allows
-  synd packages                                 show the packages on this computer and which of them projects use
+  synd allow [name [files net programs env native | none]]
+                                                what a package of the project may do; without rights it asks
+  synd packages                                 show what the packages of the project do, and the packages on this computer
   synd packages open                            open the folder of the packages
   synd packages clean [--dry-run]               remove the versions that no project uses
   synd publish [--dry-run]                      send the project to the registry as a package
@@ -90,10 +99,11 @@ export type Command = Common &
     | { kind: "new"; name: string; template: Template }
     | { kind: "check"; file?: string; name?: string; isWatch: boolean }
     | { kind: "ir"; file?: string; system?: System }
+    | { kind: "rust"; file?: string; out?: string }
     | { kind: "bind"; header: string; library: string; out?: string; system?: System; includes: string[]; defines: string[]; prefix: string; force: boolean }
-    | { kind: "build"; file?: string; release: boolean; isDebug: boolean; test?: string; out?: string; system?: System; hot?: "program" | "module"; isLib: boolean; isForPython: boolean }
+    | { kind: "build"; file?: string; release: boolean; isDebug: boolean; isQuick: boolean; test?: string; out?: string; system?: System; hot?: "program" | "module"; isLib: boolean; isForPython: boolean }
     | { kind: "run"; file?: string; release: boolean; isHot: boolean; args: string[] }
-    | { kind: "test"; file?: string; release: boolean; filter?: string; seed?: number; coverage?: "lines" | "lcov" }
+    | { kind: "test"; file?: string; release: boolean; showsOutput: boolean; filter?: string; seed?: number; coverage?: "lines" | "lcov"; isChanged: boolean }
     | { kind: "bench"; file?: string; filter?: string }
     | { kind: "profile"; file?: string; json?: string; args: string[] }
     | { kind: "fix"; paths: string[]; isDryRun: boolean }
@@ -101,7 +111,8 @@ export type Command = Common &
     | { kind: "lint"; paths: string[] }
     | { kind: "doc"; subject?: string; out?: string }
     | { kind: "lock" }
-    | { kind: "add"; name: string; range?: string; alias?: string }
+    | { kind: "add"; name: string; range?: string; alias?: string; allow?: PackageRight[] }
+    | { kind: "allow"; name?: string; rights?: PackageRight[] }
     | { kind: "remove"; name: string }
     | { kind: "install" }
     | { kind: "update"; name?: string; isDryRun: boolean }
@@ -127,11 +138,11 @@ type Options = { flags: Set<string>; values: Map<string, string>; files: string[
 
 const allowed: Record<string, { flags: string[]; values: string[] }> = {
   new: { flags: [], values: ["--template"] },
-  build: { flags: ["--release", "--debug", "--hot", "--plugin", "--lib", "--python"], values: ["--out", "--emit", "--target", "--test"] },
+  build: { flags: ["--release", "--debug", "--quick", "--hot", "--plugin", "--lib", "--python"], values: ["--out", "--emit", "--target", "--test"] },
   run: { flags: ["--release", "--hot"], values: [] },
   bind: { flags: ["--force"], values: ["--lib", "--out", "--include", "--define", "--prefix", "--target"] },
   check: { flags: ["--watch"], values: ["--var"] },
-  test: { flags: ["--release", "--coverage", "--coverage=lcov"], values: ["--filter", "--seed"] },
+  test: { flags: ["--release", "--output", "--changed", "--coverage", "--coverage=lcov"], values: ["--filter", "--seed"] },
   bench: { flags: [], values: ["--filter"] },
   profile: { flags: [], values: ["--json"] },
   fix: { flags: ["--dry-run"], values: [] },
@@ -139,7 +150,8 @@ const allowed: Record<string, { flags: string[]; values: string[] }> = {
   lint: { flags: [], values: [] },
   doc: { flags: [], values: ["--out"] },
   lock: { flags: [], values: [] },
-  add: { flags: [], values: ["--as"] },
+  add: { flags: [], values: ["--as", "--allow"] },
+  allow: { flags: [], values: [] },
   remove: { flags: [], values: [] },
   install: { flags: [], values: [] },
   update: { flags: ["--dry-run"], values: [] },
@@ -232,6 +244,13 @@ function bindCommand(common: Common, files: string[], values: Map<string, string
   };
 }
 
+function rightsFrom(text: string): PackageRight[] {
+  const read = parseRights(text);
+  if ("rights" in read) return read.rights;
+  const near = closestName(read.odd.toLowerCase(), [...packageRights, "none"]);
+  refuse(`there is no right \`${read.odd}\`; there are: ${packageRights.join(", ")}, or none alone${near ? `; did you mean \`${near}\`?` : ""}`);
+}
+
 export function readArgs(args: string[]): Command {
   const [kind = "", ...tail] = args;
   const { flags, values, files, rest } = readOptions(kind, tail);
@@ -256,6 +275,10 @@ export function readArgs(args: string[]): Command {
     if (files.length > 1) refuse("synd update takes one name from deps, or nothing");
     const [name] = files;
     return { ...common, kind, isDryRun: flags.has("--dry-run"), ...(name !== undefined && { name }) };
+  }
+  if (kind === "allow") {
+    const [name, ...words] = files;
+    return { ...common, kind, ...(name !== undefined && { name }), ...(words.length > 0 && { rights: rightsFrom(words.join(" ")) }) };
   }
   if (kind === "packages") {
     const [word = "list", ...more] = files;
@@ -286,7 +309,9 @@ export function readArgs(args: string[]): Command {
       const filter = values.get("--filter");
       if (seed !== undefined && !/^\d{1,15}$/.test(seed)) refuse(`--seed is an integer of up to 15 digits, not ${seed}`);
       const coverage = flags.has("--coverage=lcov") ? "lcov" : flags.has("--coverage") ? "lines" : undefined;
-      return { ...base, kind, release, ...(filter !== undefined && { filter }), ...(seed !== undefined && { seed: Number(seed) }), ...(coverage !== undefined && { coverage }) };
+      const isChanged = flags.has("--changed");
+      if (isChanged && coverage !== undefined) refuse("--coverage counts the lines of all the tests: take --changed away");
+      return { ...base, kind, release, showsOutput: flags.has("--output"), isChanged, ...(filter !== undefined && { filter }), ...(seed !== undefined && { seed: Number(seed) }), ...(coverage !== undefined && { coverage }) };
     }
     case "bench": {
       const filter = values.get("--filter");
@@ -309,8 +334,8 @@ export function readArgs(args: string[]): Command {
       if (!isPackageName(name) || (range !== undefined && !parseRange(range))) {
         refuse(`"${file}" is not a package of the registry: write @scope/name or @scope/name@1.0.0`);
       }
-      const alias = values.get("--as");
-      return { ...common, kind, name, ...(range !== undefined && { range }), ...(alias !== undefined && { alias }) };
+      const [alias, rights] = [values.get("--as"), values.get("--allow")];
+      return { ...common, kind, name, ...(range !== undefined && { range }), ...(alias !== undefined && { alias }), ...(rights !== undefined && { allow: rightsFrom(rights) }) };
     }
     case "remove":
       return { ...common, kind, name: file ?? "" };
@@ -333,16 +358,22 @@ export function readArgs(args: string[]): Command {
       const hot = isHot ? { hot: "program" as const } : isModule ? { hot: "module" as const } : {};
       const system = target === undefined ? {} : { system: findSystem(target) };
       const isDebug = flags.has("--debug");
-      if (isDebug && (release || isHot || isModule || isLib)) refuse("--debug is for a program as it was written, without --release, --hot, --plugin and --lib");
+      if (isDebug && (isHot || isModule || isLib)) refuse("--debug is for a whole program, without --hot, --plugin and --lib");
+      const isQuick = flags.has("--quick");
+      if (isQuick && (release || isDebug || isHot || isModule || isLib || emit !== undefined)) refuse("--quick builds without LLVM, so nothing is optimized and there is nothing else to choose: of the other flags only --out and --target work with it");
       const test = values.get("--test");
       if (test !== undefined && !isDebug) refuse("--test builds one test for a debugger, together with --debug: to run tests, there is synd test --filter");
       if (emit !== undefined) {
-        if (emit !== "ir") refuse(`--emit can only be ir, not ${emit}`);
+        if (emit === "rust") {
+          if (release || isDebug || isHot || isModule || target !== undefined) refuse("--emit rust writes the side of a game for its rules: only --out goes with it");
+          return { ...base, kind: "rust", ...(out !== undefined && { out }) };
+        }
+        if (emit !== "ir") refuse(`--emit can only be ir or rust, not ${emit}`);
         // The IR is the same in both modes and goes to stdout: the other flags would be silently ignored.
         if (release || isDebug || isHot || isModule || out !== undefined) refuse("--emit ir prints the code and builds nothing: --release, --debug, --hot, --plugin and --out do not work with it");
         return { ...base, ...system, kind: "ir" };
       }
-      return { ...base, ...system, kind: "build", release, isDebug, ...(test !== undefined && { test }), isLib, isForPython, ...hot, ...(out !== undefined && { out }) };
+      return { ...base, ...system, kind: "build", release, isDebug, isQuick, ...(test !== undefined && { test }), isLib, isForPython, ...hot, ...(out !== undefined && { out }) };
     }
   }
 }

@@ -87,9 +87,10 @@ export function documentModule(path: string, source: string, program: ast.Progra
   for (const item of program.items) {
     if (item.kind === "fn" && isPub(item.markers)) add("fn", item.name.name, reader.member(item.name.span));
     if (item.kind === "struct" && isPub(item.markers)) {
-      const open = item.fields.filter(({ markers }) => isPub(markers));
+      const open = item.fields.filter(({ markers }) => !markers.some(({ name }) => name === "private"));
       add("type", item.name.name, reader.member(item.name.span), open.map(({ name }) => reader.member(name.span)));
     }
+    if (item.kind === "alias" && isPub(item.markers)) add("type", item.name.name, reader.member(item.name.span));
     if (item.kind === "enum" && isPub(item.markers)) {
       add("type", item.name.name, reader.member(item.name.span), item.variants.map(({ name }) => reader.member(name.span)));
     }

@@ -1,16 +1,17 @@
 import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
-import { absentFrom, stdFiles, type FileSet } from "../../../std/index.ts";
+import { absentFrom, rulesFiles, stdFiles, type FileSet } from "../../../std/index.ts";
 import { DiagError, type Diag, type Span } from "../diag.ts";
 import { lexFile } from "../lex/lexer.ts";
 import type { Token } from "../lex/token.ts";
 import { homeOf, readyAdvice } from "../habits.ts";
-import type { Program, UseDecl } from "../parse/ast.ts";
+import type { FnHead, Marker, Program, UseDecl } from "../parse/ast.ts";
 import { fail } from "../parse/cursor.ts";
 import { parseProgram } from "../parse/parser.ts";
 import { isConstDecl } from "../sema/collect.ts";
 import type { LibraryName } from "../check/library.ts";
-import type { Locales, Module } from "../sema/defs.ts";
+import type { Guest } from "../check/needs.ts";
+import { gameBefore, type Locales, type Module } from "../sema/defs.ts";
 import { readSource } from "../source.ts";
 import { hostSystem, type System } from "../system.ts";
 
@@ -21,8 +22,9 @@ const localesFolder = "locales";
 // its own folder.
 // `isHot`: functions `:hot` may be replaced while the program runs. `onFile` hears of every file of the program that is
 // looked for, whether it is there or not: whoever waits for a mistake to be corrected has to know them all.
-// `lib`: a library for programs in other languages is built.
-export type Site = { root?: string; packages?: Packages; system?: System; isHot?: boolean; lib?: LibraryName; onFile?: (file: string) => void; opened?: ReadonlyMap<string, string> };
+// `lib`: a library for programs in other languages is built. `guests`: what project.synx allows the packages. `isRules`: these are the rules of a game, also where they
+// are built for this machine to be tested.
+export type Site = { root?: string; packages?: Packages; system?: System; isRules?: boolean; isHot?: boolean; lib?: LibraryName; guests?: Guest[]; onFile?: (file: string) => void; opened?: ReadonlyMap<string, string> };
 // `entry` is what `use pkg/name` without a longer path means. `name` is that of the registry, empty for a folder on the
 // disk.
 export type Package = { root: string; entry: string; packages: Packages; name: string };
@@ -30,14 +32,22 @@ export type Packages = Map<string, Package>;
 
 // Reads the entry file and everything it uses. A module comes after the ones it uses, the entry is the last.
 export function loadModules(entry: string, site: Site = {}): Module[] {
-  return new Loader(site.system ?? hostSystem, site.isHot ?? false, site.lib !== undefined, site.onFile, site.opened).load(entry, { root: site.root ?? dirname(entry), packages: site.packages ?? new Map() });
+  const system = site.system ?? hostSystem;
+  const load = (isRules: boolean): Module[] => new Loader(system, isRules, site.isHot ?? false, site.lib !== undefined, site.onFile, site.opened).load(entry, { root: site.root ?? dirname(entry), packages: site.packages ?? new Map() });
+  if (site.isRules || system.files === "rules") return load(true);
+  const modules = load(false);
+  // Who takes something from a game is its rules, whatever the project says.
+  return modules.some(takesFromGame) ? load(true) : modules;
 }
+
+const takesFromGame = ({ isStd, ast }: Module): boolean => !isStd && ast.items.some((item) => item.kind === "extern" && item.abi === "host");
 
 // `isClosed`: a package of the registry, whose files may name nothing outside its folder.
 type Home = { root: string; packages: Packages; prefix?: string; isClosed?: boolean };
 
 // The library is the same for every program that one process checks; only the calls to the system differ.
-const stdAsts: Record<FileSet, Map<string, Program>> = { windows: new Map(), linux: new Map(), macos: new Map(), wasm: new Map(), plugin: new Map() };
+const stdAsts: Record<FileSet, Map<string, Program>> = { windows: new Map(), linux: new Map(), macos: new Map(), wasm: new Map(), plugin: new Map(), rules: new Map() };
+const rulesAsts = new Map<string, Program>();
 
 function parseText(file: string, source: string, look?: (tokens: Token[]) => void): Program {
   const { tokens, inspects } = lexFile(file, source);
@@ -50,7 +60,8 @@ function parseText(file: string, source: string, look?: (tokens: Token[]) => voi
 function refuseTasks(tokens: Token[], where: string): void {
   tokens.forEach((token, at) => {
     const next = tokens[at + 1];
-    const isWord = token.kind === "kw" && ["task", "await", "select"].includes(token.text);
+    // `select` with something behind it is a part of an interface.
+    const isWord = token.kind === "kw" && (["task", "await"].includes(token.text) || (token.text === "select" && next?.kind === "nl"));
     const isType = token.kind === "id" && token.text === "chan" && next?.text === "<";
     const isEvery = token.kind === "id" && token.text === "every" && isStart(tokens[at - 1]) && next?.kind === "int";
     if (isWord || isType || isEvery) fail("E6001", token.span, `${token.text}: tasks do not work in ${where} yet`);
@@ -83,19 +94,21 @@ class Loader {
 
   constructor(
     private readonly system: System,
+    private readonly isRules: boolean,
     private readonly isHot: boolean,
     private readonly isLib: boolean,
     private readonly onFile: (file: string) => void = () => {},
     // Texts that stand in for what is on the disk, by their full paths: `synd fix` tries its edits so.
     private readonly opened: ReadonlyMap<string, string> = new Map(),
   ) {
-    this.files = stdFiles[system.files];
+    this.files = isRules ? { ...stdFiles[system.files], ...rulesFiles } : stdFiles[system.files];
   }
 
   load(entry: string, home: Home): Module[] {
-    for (const path of Object.keys(this.files)) if (path.startsWith(corePrefix) && !dataFiles.has(path) && !isSystemPart(path)) this.std(path);
+    for (const path of Object.keys(this.files)) if (path.startsWith(corePrefix) && !dataFiles.has(path) && !packFiles.has(path) && !isSystemPart(path)) this.std(path);
     if (this.isHot) for (const part of ["_os_hot", "_hot"]) this.std(corePrefix + part);
     if (this.isLib) this.std(`${corePrefix}_lib`);
+    if (this.isRules) for (const part of ["_decimal", "_fx", "_pack", "_game"]) this.std(corePrefix + part);
     const file = entry.replaceAll("\\", "/");
     this.known.set(keyOf(entry), "busy");
     this.onFile(entry);
@@ -108,6 +121,8 @@ class Loader {
     if (module) this.follow(module);
     if (module) this.addLog(module, source);
     if (this.known.has("std/i18n")) this.addLocales();
+    if (this.known.has("std/mem") && this.known.has(`${corePrefix}_derive`)) this.std(`${corePrefix}_pool_data`);
+    for (const [one, other, both] of sharedParts) if (this.known.has(corePrefix + one) && this.known.has(corePrefix + other)) this.std(corePrefix + both);
     // The block is known without `use std/cli`.
     if (module && [...module.ast.main, ...module.ast.consts].some((stmt) => stmt.kind === "cli")) this.std("std/cli");
     if (this.diags.length > 0) throw new DiagError(this.diags);
@@ -131,18 +146,18 @@ class Loader {
 
   private parse(path: string, file: string, source: string, isStd: boolean): Module | undefined {
     return this.attempt(() => {
-      const asts = stdAsts[this.system.files];
+      const asts = this.isRules && rulesFiles[path] !== undefined ? rulesAsts : stdAsts[this.system.files];
       const isWasm = this.system.family === "wasm";
-      const alone = isWasm ? (this.system.title ?? "WebAssembly") : this.isLib ? "a library" : undefined;
+      const alone = this.isRules ? "rules" : isWasm ? (this.system.title ?? "WebAssembly") : this.isLib ? "a library" : undefined;
       const ast = (isStd ? asts.get(path) : undefined) ?? parseText(file, source, alone !== undefined && !isStd ? (tokens) => refuseTasks(tokens, alone) : undefined);
       if (isStd) asts.set(path, ast);
       if (isStd) for (const part of this.partsOf(path)) this.std(part);
       if (isStd ? ["std/json", "std/synx", "std/db", "std/net"].includes(path) : dataWords.test(source)) for (const file of dataFiles) this.std(file);
-      if (!isStd) for (const [marker, file] of markerModules) if (marker.test(source)) this.std(file);
-      if (!isStd && isWasm && /:export\b/.test(source)) this.std(`${corePrefix}_os_export`);
+      if (!isStd) for (const [marker, file] of markerModules) if (marker.test(source) && !(this.isRules && absentFrom.rules.includes(file))) this.std(file);
+      if (!isStd && isWasm && !this.isRules && /:export\b/.test(source)) this.std(`${corePrefix}_os_export`);
       const usesTasks = alone === undefined && (isStd ? taskModules.includes(path) : taskWords.test(source));
       const rows = new Set(isStd ? [] : Array.from(source.matchAll(rowTypes), ([, name = ""]) => name));
-      return { path, file, isStd, ast, scope: new Map(), allowsUnsafe: ast.directives.has("unsafe"), usesTasks, usesExit: !isStd && !this.isLib && /\bexit\b/.test(source), usesServer: !isStd && serverWord.test(source) && partWord.test(source), rows };
+      return { path, file, isStd, ...(this.isRules && !isStd && { isRules: true }), ast, scope: new Map(), allowsUnsafe: ast.directives.has("unsafe"), usesTasks, usesExit: !isStd && !this.isLib && /\bexit\b/.test(source), usesServer: !isStd && serverWord.test(source) && partWord.test(source), rows };
     });
   }
 
@@ -154,7 +169,8 @@ class Loader {
     const source = this.files[path];
     if (source === undefined) return undefined;
     this.known.set(path, "busy");
-    const module = this.parse(path, `${path}.synd`, source, true);
+    const isOfRules = this.isRules && rulesFiles[path] !== undefined;
+    const module = this.parse(path, isOfRules ? `${path.replace("std/", "std/rules/")}.synd` : `${path}.synd`, source, true);
     if (!module) return undefined;
     this.follow(module);
     this.known.set(path, module);
@@ -192,7 +208,24 @@ class Loader {
     const home = this.homes.get(from);
     if (!home) throw new Error(`load: ${from.path} belongs to nothing`);
     if (path.startsWith("pkg/")) return this.findPackage(path, home, span);
+    if (path === gameBefore && !existsSync(join(home.root, `${path}.synd`))) return this.before(from, home, span) ?? this.open(path, home, span);
     return path.endsWith(".synx") ? this.openData(path, home, span) : this.open(path, home, span);
+  }
+
+  // `use before` without such a file: the functions `:export` of this one, each as it was before this file took its place.
+  private before(from: Module, home: Home, span: Span): Module | undefined {
+    const fns = from.ast.items.flatMap((item): FnHead[] => {
+      if (item.kind !== "fn" || item.generics.length > 0 || !item.markers.some(({ name }) => name === "export")) return [];
+      const { body: _, ...head } = item;
+      const pub: Marker = { name: "pub", args: [], span: item.name.span };
+      return [{ ...head, markers: [pub, ...item.markers.filter(({ name }) => name === "safe")] }];
+    });
+    if (fns.length === 0) return undefined;
+    this.onFile(join(home.root, `${gameBefore}.synd`).replaceAll("\\", "/"));
+    const tree: Program = { file: from.file, directives: new Set(), isScript: false, items: [{ kind: "extern", abi: "host", library: gameBefore, fns, span }], main: [], consts: [], inspects: [] };
+    const module: Module = { path: gameBefore, file: from.file, isStd: false, ...(this.isRules && { isRules: true }), ast: tree, scope: new Map(), allowsUnsafe: false, usesTasks: false, usesExit: false, writtenFor: from };
+    this.loaded.push(module);
+    return module;
   }
 
   // `use config/app.synx`: the text is read later, by the library itself.
@@ -231,6 +264,7 @@ class Loader {
   }
 
   private failMissing(path: string, home: Home, span: Span): never {
+    if (path === gameBefore) fail("E2001", span, "there is no file before: without it these are the functions `:export` of the file as they were before, and the file has none");
     const plain = path.replaceAll('"', "").replace(/::|\./g, "/");
     if (plain !== path && plain.startsWith("std/")) fail("E2001", span, `a path is written with \`/\` and without quotes: \`use ${plain}\``);
     // `use shapes` for a package and `use math` for a module of the library.
@@ -304,6 +338,9 @@ class Loader {
       fail("E2001", span, `the standard library has no ${plain}${home ? `: ${home}` : `; there are: ${all.join(", ")}`}`);
     }
     const lacks = this.partsOf(plain).some((part) => this.files[part] === undefined);
+    if (this.isRules && !isInside && absentFrom.rules.includes(plain)) {
+      fail("E6001", span, `the module ${plain} does not work in rules: a game gives its rules what they need, and nothing else comes from outside`);
+    }
     if (lacks || absentFrom[this.system.files].includes(plain)) fail("E6001", span, `the module ${plain} does not work ${this.system.title ? `in ${this.system.title}` : `on ${this.system.name} yet`}`);
     if (this.isLib && !isInside && taskModules.includes(plain)) fail("E6001", span, `the module ${plain} needs tasks, and they do not work in a library yet`);
     return this.std(plain);
@@ -321,11 +358,15 @@ class Loader {
 
 // The part of the core that knows JSON and SYNX: it is big, and most programs do without it.
 const dataFiles = new Set(
-  "_os_fs _os_io data _pattern _synx _synx_active _synx_write _deflate _synxb _synxl synx _decimal _derive _synx_static".split(" ").map((name) => corePrefix + name),
+  "_os_fs _os_io data _pattern _synx _synx_active _synx_write _deflate _synxb _synxl synx _decimal _fx _fx_decimal _derive _synx_static".split(" ").map((name) => corePrefix + name),
 );
+// What two parts of the core have for each other: read when a program needs both.
+const sharedParts = [["_decimal", "_fx", "_fx_decimal"], ["_fx", "_tries", "_fx_tried"], ["_decimal", "_tries", "_decimal_tried"]] as const;
+// Read only by who needs them: how values become bytes, and what stands between rules and a game.
+const packFiles = new Set([`${corePrefix}_pack`, `${corePrefix}_game`]);
 // The calls to the system that one module needs are read together with it.
 const isSystemPart = (path: string): boolean =>
-  /^std\/core\/(_http$|_hot$|_lib$|_net$|_sha$|_aes$|_mix$|_vorbis$|_wav$|_gpu_window$|_sqlite$|_tries$|_bench$|_ui_|_wasm(?:_run)?$|_os_(?!time$|task$|port$|profile$))/.test(path);
+  /^std\/core\/(_http$|_hot$|_lib$|_net$|_sha$|_aes$|_mix$|_vorbis$|_wav$|_gpu_window$|_sqlite$|_tries$|_fx_tried$|_decimal_tried$|_bench$|_pool_data$|_ui_|_wasm(?:_run)?$|_os_(?!time$|task$|port$|profile$))/.test(path);
 export const moreParts: Record<string, string[]> = {
   "std/fs": ["_os_watch"],
   "std/net": ["_net", "_os_tls", "_http"],
@@ -344,7 +385,7 @@ const dataWords = /json|synx|:export\b/i;
 // The structures that a program reads rows of a database into.
 const rowTypes = /\b(?:query|one)<(?:\w+\.)*(\w+)>/g;
 // `num_re:regex raw "…"`, `q:sql "…"` `format_float ms 3`, `{ms:.3}` and `x pow 0.5` work without `use`.
-const markerModules: [RegExp, string][] = [[/:regex\b/, "std/regex"], [/:sql\b/, "std/db"], [/\bformat_float\b|:[^\s"{}]*\.\d/, "std/text"], [/\bpow\b/, "std/math"], [/\b(?:to_)?decimal\b/, `${corePrefix}_decimal`], [/^test\b.*\(/m, `${corePrefix}_tries`], [/^bench[ \t]+"/m, `${corePrefix}_bench`]];
+const markerModules: [RegExp, string][] = [[/:regex\b/, "std/regex"], [/:sql\b/, "std/db"], [/\bformat_float\b|:[^\s"{}]*\.\d/, "std/text"], [/\bpow\b/, "std/math"], [/\b(?:to_)?decimal\b/, `${corePrefix}_decimal`], [/\b(?:Fx|to_fx)\b/, `${corePrefix}_fx`], ...["_decimal", "_fx", "_pack"].map((part): [RegExp, string] => [/\b(?:to|from)_bytes\b/, corePrefix + part]), [/^test\b(?:.*\(|[^"\n]*:instant\b)/m, `${corePrefix}_tries`], [/^bench[ \t]+"/m, `${corePrefix}_bench`]];
 // A line that begins like `server 8080`, and one that begins like a part of it.
 const serverWord = /(?:^|->)[ \t]*server\b/m;
 const partWord = /(?:^|->)[ \t]*(?:route|before|static)\b/m;
@@ -380,7 +421,8 @@ function expectSameLetters(path: string, file: string, home: Home, span: Span): 
   }
 }
 
-function keyOf(file: string): string {
+// The same for every way that leads to the file, through a link or in other letters.
+export function keyOf(file: string): string {
   const real = existsSync(file) ? realpathSync.native(file) : resolve(file);
   return process.platform === "win32" ? real.toLowerCase() : real;
 }

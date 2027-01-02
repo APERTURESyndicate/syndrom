@@ -1,0 +1,475 @@
+// What the program does often and what would take too much room every time: functions written by hand.
+use sema/defs as d
+use sema/program as p
+use wasm/code as c
+use wasm/image as img
+use wasm/module as m
+
+// Small blocks are cut from big ones and wait in lists for whoever asks for the same size next.
+SMALLEST:const 16
+MOST_SMALL:const 512
+CHUNK_SIZE:const 65536
+HEAP_WORDS:const 200
+MOST_BYTES:const 2147483647
+LEAST:const -9223372036854775807 - 1
+
+// At the beginning of the frame of a generator: the number of its body, where it goes on, where the next value goes,
+// whether nobody will ask any more, how big the frame is, and the place that its traps name.
+GEN_BODY:const:pub 0
+GEN_STATE:const:pub 4
+GEN_SLOT:const:pub 8
+GEN_LEFT:const:pub 12
+GEN_SIZE:const:pub 16
+GEN_PLACE:const:pub 20
+GEN_VARS:const:pub 32
+GEN_OVER:const:pub -1
+
+I:const c.Kind.I32
+W:const c.Kind.I64
+
+// The function with this name, written when it is asked for first.
+fn:pub helper e(m.Module):mut s(p.Program):mut name(str) -> int
+	match (m.known_helper e name)
+		some known -> ret known
+		none -> pass
+	params(list<c.Kind>) []
+	results(list<c.Kind>) []
+	match name
+		"alloc", "allocWide"
+			params = [I, I]
+			results = [I]
+		"take"
+			params = [I]
+			results = [I]
+		"allocItems"
+			params = [W, I, I]
+			results = [I]
+		"free" -> params = [I, I, I]
+		"realloc"
+			params = [I, W, W, I, I]
+			results = [I]
+		"compareMemory"
+			params = [I, I, I]
+			results = [W]
+		"mulOver", "mulOverU"
+			params = [W, W]
+			results = [I]
+		"mulHigh"
+			params = [W, W]
+			results = [W]
+		"dropGen" -> params = [I]
+		"syn_heap" -> results = [I]
+		"syn_heap_base", "syn_memory_end" -> results = [W]
+		"syn_memory_grow"
+			params = [W]
+			results = [I]
+		_ -> pass
+	code c.new_code params.len
+	to m.add_ref e:mut name params results
+	m.note_helper e:mut name to
+	match name
+		"overflow"
+			halt e:mut code:mut "stack overflow"
+			c.op code:mut c.UNREACHABLE
+		"noMemory" -> halt e:mut code:mut "out of memory"
+		"alloc" -> write_alloc e:mut s:mut code:mut
+		"take" -> write_take e:mut s:mut code:mut
+		"allocWide" -> write_alloc_wide e:mut s:mut code:mut
+		"allocItems" -> write_alloc_items e:mut s:mut code:mut
+		"free" -> write_free e:mut s:mut code:mut
+		"realloc" -> write_realloc e:mut s:mut code:mut
+		"compareMemory" -> write_compare code:mut
+		"mulOver" -> write_mul_over code:mut
+		"mulOverU" -> write_mul_over_u code:mut
+		"mulHigh" -> write_mul_high code:mut
+		"dropGen" -> write_drop_gen e:mut s:mut code:mut
+		"syn_heap"
+			if e.heap == 0
+				e.heap = img.room e.image:mut (HEAP_WORDS * 8) 8
+			c.small code:mut e.heap
+		"syn_heap_base"
+			c.get_global code:mut m.HEAP_BASE
+			c.op code:mut c.I64_EXTEND_U
+		"syn_memory_end"
+			c.memory_size code:mut
+			c.op code:mut c.I64_EXTEND_U
+			c.with_whole code:mut 16 c.I64_SHL
+		"syn_memory_grow"
+			c.get code:mut 0
+			c.op code:mut c.I32_WRAP
+			c.grow_memory code:mut
+			c.with_small code:mut -1 c.I32_NE
+		_ -> pass
+	m.add_body e:mut to (c.finish code (c.new_code 0))
+	ret to
+
+fn:pub is_helper name(str) -> bool
+	ret name == "syn_heap" or name == "syn_heap_base" or name == "syn_memory_end" or name == "syn_memory_grow"
+
+fn of_heap e(m.Module):mut s(p.Program):mut name(str) -> int
+	ret m.fn_instance e:mut s:mut (d.lang_fn s.defs name) []
+
+fn halt e(m.Module):mut code(c.Code):mut why(str)
+	c.small code:mut (m.reason_of e:mut why)
+	c.small code:mut 0
+	c.call code:mut (m.host e:mut "halt" [I, I] [])
+
+fn no_memory e(m.Module):mut s(p.Program):mut code(c.Code):mut
+	c.open code:mut c.IF
+	c.call code:mut (helper e:mut s:mut "noMemory")
+	c.op code:mut c.UNREACHABLE
+	c.close code:mut
+
+// The address of the list for a block of so many bytes, and its size rounded up.
+fn find_list e(m.Module):mut code(c.Code):mut bytes(int) room(int) list_(int)
+	c.get code:mut bytes
+	c.with_small code:mut 15 c.I32_ADD
+	c.with_small code:mut -16 c.I32_AND
+	c.keep code:mut room
+	c.with_small code:mut 2 c.I32_DIV_U
+	if e.lists == 0
+		e.lists = img.room e.image:mut ((MOST_SMALL / SMALLEST + 1) * 8) 8
+	c.with_small code:mut e.lists c.I32_ADD
+	c.put code:mut list_
+
+// Bytes, alignment. An empty block has an address that is never read.
+fn write_alloc e(m.Module):mut s(p.Program):mut code(c.Code):mut
+	room c.local code:mut I
+	list_ c.local code:mut I
+	at c.local code:mut I
+	c.get code:mut 0
+	c.op code:mut c.I32_EQZ
+	c.open code:mut c.IF
+	c.get code:mut 1
+	c.back_out code:mut
+	c.get code:mut 1
+	c.with_small code:mut 16 c.I32_GT_U
+	c.open code:mut c.IF
+	c.get code:mut 0
+	c.get code:mut 1
+	c.call code:mut (helper e:mut s:mut "allocWide")
+	c.back_out code:mut
+	c.get code:mut 0
+	c.with_small code:mut MOST_SMALL c.I32_GT_U
+	c.open code:mut c.IF
+	c.get code:mut 0
+	c.call code:mut (helper e:mut s:mut "take")
+	c.back_out code:mut
+	find_list e:mut code:mut 0 room list_
+	c.get code:mut list_
+	c.memory code:mut c.I32_LOAD 0
+	c.keep code:mut at
+	c.open code:mut c.IF
+	c.get code:mut list_
+	c.get code:mut at
+	c.memory code:mut c.I32_LOAD 0
+	c.memory code:mut c.I32_STORE 0
+	c.get code:mut at
+	c.back_out code:mut
+	c.get_global code:mut m.CHUNK
+	c.get code:mut room
+	c.op code:mut c.I32_ADD
+	c.get_global code:mut m.CHUNK_END
+	c.op code:mut c.I32_GT_U
+	c.open code:mut c.IF
+	c.small code:mut CHUNK_SIZE
+	c.call code:mut (helper e:mut s:mut "take")
+	c.keep code:mut at
+	c.put_global code:mut m.CHUNK
+	c.get code:mut at
+	c.with_small code:mut CHUNK_SIZE c.I32_ADD
+	c.put_global code:mut m.CHUNK_END
+	c.close code:mut
+	c.get_global code:mut m.CHUNK
+	c.keep code:mut at
+	c.get code:mut room
+	c.op code:mut c.I32_ADD
+	c.put_global code:mut m.CHUNK
+	c.get code:mut at
+
+fn write_take e(m.Module):mut s(p.Program):mut code(c.Code):mut
+	at c.local code:mut I
+	c.get code:mut 0
+	c.op code:mut c.I64_EXTEND_U
+	c.call code:mut (of_heap e:mut s:mut "_heap_take")
+	c.keep code:mut at
+	c.op code:mut c.I32_EQZ
+	no_memory e:mut s:mut code:mut
+	c.get code:mut at
+
+// The block itself is remembered right before the address that is given away.
+fn write_alloc_wide e(m.Module):mut s(p.Program):mut code(c.Code):mut
+	own c.local code:mut I
+	at c.local code:mut I
+	c.of_two code:mut 0 1 c.I32_ADD
+	c.with_small code:mut 16 c.I32_ADD
+	c.call code:mut (helper e:mut s:mut "take")
+	c.keep code:mut own
+	c.with_small code:mut 16 c.I32_ADD
+	c.get code:mut 1
+	c.op code:mut c.I32_ADD
+	c.with_small code:mut 1 c.I32_SUB
+	c.small code:mut 0
+	c.get code:mut 1
+	c.ops code:mut [c.I32_SUB, c.I32_AND]
+	c.keep code:mut at
+	c.with_small code:mut 8 c.I32_SUB
+	c.get code:mut own
+	c.memory code:mut c.I32_STORE 0
+	c.get code:mut at
+
+// How many, the size and the alignment of one.
+fn write_alloc_items e(m.Module):mut s(p.Program):mut code(c.Code):mut
+	c.get code:mut 0
+	c.with_whole code:mut MOST_BYTES c.I64_GT_U
+	no_memory e:mut s:mut code:mut
+	c.get code:mut 0
+	c.get code:mut 1
+	c.ops code:mut [c.I64_EXTEND_U, c.I64_MUL]
+	c.with_whole code:mut MOST_BYTES c.I64_GT_U
+	no_memory e:mut s:mut code:mut
+	c.get code:mut 0
+	c.op code:mut c.I32_WRAP
+	c.get code:mut 1
+	c.op code:mut c.I32_MUL
+	c.get code:mut 2
+	c.call code:mut (helper e:mut s:mut "alloc")
+
+// Address, bytes, alignment.
+fn write_free e(m.Module):mut s(p.Program):mut code(c.Code):mut
+	room c.local code:mut I
+	list_ c.local code:mut I
+	c.get code:mut 1
+	c.op code:mut c.I32_EQZ
+	c.open code:mut c.IF
+	c.back_out code:mut
+	c.get code:mut 2
+	c.with_small code:mut 16 c.I32_GT_U
+	c.open code:mut c.IF
+	c.get code:mut 0
+	c.with_small code:mut 8 c.I32_SUB
+	c.memory code:mut c.I32_LOAD 0
+	c.call code:mut (of_heap e:mut s:mut "_heap_give")
+	c.back_out code:mut
+	c.get code:mut 1
+	c.with_small code:mut MOST_SMALL c.I32_GT_U
+	c.open code:mut c.IF
+	c.get code:mut 0
+	c.call code:mut (of_heap e:mut s:mut "_heap_give")
+	c.back_out code:mut
+	find_list e:mut code:mut 1 room list_
+	c.get code:mut 0
+	c.get code:mut list_
+	c.memory code:mut c.I32_LOAD 0
+	c.memory code:mut c.I32_STORE 0
+	c.get code:mut list_
+	c.get code:mut 0
+	c.memory code:mut c.I32_STORE 0
+
+// Address, how many there were, how many are wanted, the size and the alignment of one.
+fn write_realloc e(m.Module):mut s(p.Program):mut code(c.Code):mut
+	before c.local code:mut I
+	after c.local code:mut I
+	at c.local code:mut I
+	c.get code:mut 1
+	c.op code:mut c.I32_WRAP
+	c.get code:mut 3
+	c.op code:mut c.I32_MUL
+	c.put code:mut before
+	c.get code:mut 2
+	c.get code:mut 3
+	c.ops code:mut [c.I64_EXTEND_U, c.I64_MUL, c.I32_WRAP]
+	c.put code:mut after
+	c.get code:mut before
+	c.with_small code:mut MOST_SMALL c.I32_GT_U
+	c.get code:mut after
+	c.with_small code:mut MOST_SMALL c.I32_GT_U
+	c.op code:mut c.I32_AND
+	c.get code:mut 4
+	c.with_small code:mut 16 c.I32_LE_U
+	c.op code:mut c.I32_AND
+	c.get code:mut 2
+	c.with_whole code:mut MOST_BYTES c.I64_LE_U
+	c.op code:mut c.I32_AND
+	c.open code:mut c.IF
+	c.get code:mut 0
+	c.get code:mut 2
+	c.get code:mut 3
+	c.ops code:mut [c.I64_EXTEND_U, c.I64_MUL]
+	c.call code:mut (of_heap e:mut s:mut "_heap_resize")
+	c.keep code:mut at
+	c.open code:mut c.IF
+	c.get code:mut at
+	c.back_out code:mut
+	c.call code:mut (helper e:mut s:mut "noMemory")
+	c.op code:mut c.UNREACHABLE
+	c.close code:mut
+	for one in [2, 3, 4]
+		c.get code:mut one
+	c.call code:mut (helper e:mut s:mut "allocItems")
+	c.keep code:mut at
+	c.get code:mut 0
+	for one in [before, after, before, after]
+		c.get code:mut one
+	c.ops code:mut [c.I32_LT_U, c.SELECT]
+	c.copy_memory code:mut
+	for one in [0, before, 4]
+		c.get code:mut one
+	c.call code:mut (helper e:mut s:mut "free")
+	c.get code:mut at
+
+// Goes on by so many bytes in both of the texts that are compared.
+fn step code(c.Code):mut by(int) to(int)
+	for one in 0..1
+		c.get code:mut one
+		c.with_small code:mut by c.I32_ADD
+		c.put code:mut one
+	c.branch code:mut to
+
+// Bytes: 0 when they are equal, otherwise the sign of the first difference.
+fn write_compare code(c.Code):mut
+	end c.local code:mut I
+	a c.local code:mut I
+	b c.local code:mut I
+	c.of_two code:mut 0 2 c.I32_ADD
+	c.put code:mut end
+	c.open code:mut c.BLOCK
+	words code.depth
+	c.open code:mut c.LOOP
+	word code.depth
+	c.get code:mut 0
+	c.with_small code:mut 8 c.I32_ADD
+	c.get code:mut end
+	c.op code:mut c.I32_GT_U
+	c.branch_if code:mut words
+	c.get code:mut 0
+	c.memory code:mut c.I64_LOAD 0
+	c.get code:mut 1
+	c.memory code:mut c.I64_LOAD 0
+	c.op code:mut c.I64_NE
+	c.branch_if code:mut words
+	step code:mut 8 word
+	c.close code:mut
+	c.close code:mut
+	c.open code:mut c.LOOP
+	byte code.depth
+	c.of_two code:mut 0 end c.I32_GE_U
+	c.open code:mut c.IF
+	c.whole code:mut 0
+	c.back_out code:mut
+	c.get code:mut 0
+	c.memory code:mut c.I32_LOAD8_U 0
+	c.keep code:mut a
+	c.get code:mut 1
+	c.memory code:mut c.I32_LOAD8_U 0
+	c.keep code:mut b
+	c.op code:mut c.I32_NE
+	c.open code:mut c.IF
+	c.whole code:mut -1
+	c.whole code:mut 1
+	c.of_two code:mut a b c.I32_LT_U
+	c.op code:mut c.SELECT
+	c.back_out code:mut
+	step code:mut 1 byte
+	c.close code:mut
+	c.op code:mut c.UNREACHABLE
+
+// Gives 0 and leaves the function if what lies on the stack holds.
+fn no_if code(c.Code):mut
+	c.open code:mut c.IF
+	c.small code:mut 0
+	c.back_out code:mut
+
+// Whether the product of two numbers does not fit 64 bits.
+fn write_mul_over code(c.Code):mut
+	// Small ones are met much more often.
+	for one in 0..1
+		c.get code:mut one
+		c.op code:mut c.I64_EXTEND32
+		c.get code:mut one
+		c.op code:mut c.I64_EQ
+	c.op code:mut c.I32_AND
+	no_if code:mut
+	c.get code:mut 0
+	c.op code:mut c.I64_EQZ
+	no_if code:mut
+	c.get code:mut 0
+	c.with_whole code:mut -1 c.I64_EQ
+	c.open code:mut c.IF
+	c.get code:mut 1
+	c.with_whole code:mut LEAST c.I64_EQ
+	c.back_out code:mut
+	c.of_two code:mut 0 1 c.I64_MUL
+	c.get code:mut 0
+	c.op code:mut c.I64_DIV_S
+	c.get code:mut 1
+	c.op code:mut c.I64_NE
+
+fn write_mul_over_u code(c.Code):mut
+	c.of_two code:mut 0 1 c.I64_OR
+	c.with_whole code:mut 32 c.I64_SHR_U
+	c.op code:mut c.I64_EQZ
+	no_if code:mut
+	c.get code:mut 0
+	c.op code:mut c.I64_EQZ
+	no_if code:mut
+	c.of_two code:mut 0 1 c.I64_MUL
+	c.get code:mut 0
+	c.op code:mut c.I64_DIV_U
+	c.get code:mut 1
+	c.op code:mut c.I64_NE
+
+fn low code(c.Code):mut local(int)
+	c.get code:mut local
+	c.with_whole code:mut 4294967295 c.I64_AND
+
+fn high code(c.Code):mut local(int)
+	c.get code:mut local
+	c.with_whole code:mut 32 c.I64_SHR_U
+
+// The upper half of the product of two numbers without a sign, by halves of 32 bits.
+fn write_mul_high code(c.Code):mut
+	middle c.local code:mut W
+	other c.local code:mut W
+	high code:mut 0
+	low code:mut 1
+	c.op code:mut c.I64_MUL
+	low code:mut 0
+	low code:mut 1
+	c.op code:mut c.I64_MUL
+	c.with_whole code:mut 32 c.I64_SHR_U
+	c.op code:mut c.I64_ADD
+	c.put code:mut middle
+	low code:mut 0
+	high code:mut 1
+	c.op code:mut c.I64_MUL
+	low code:mut middle
+	c.op code:mut c.I64_ADD
+	c.put code:mut other
+	high code:mut 0
+	high code:mut 1
+	c.op code:mut c.I64_MUL
+	high code:mut middle
+	c.op code:mut c.I64_ADD
+	high code:mut other
+	c.op code:mut c.I64_ADD
+
+// Nobody will ask a generator any more: it goes on once more only to release what it has.
+fn write_drop_gen e(m.Module):mut s(p.Program):mut code(c.Code):mut
+	c.get code:mut 0
+	c.small code:mut 1
+	c.memory code:mut c.I32_STORE GEN_LEFT
+	c.get code:mut 0
+	c.memory code:mut c.I32_LOAD GEN_STATE
+	c.with_small code:mut GEN_OVER c.I32_NE
+	c.open code:mut c.IF
+	c.get code:mut 0
+	c.get code:mut 0
+	c.memory code:mut c.I32_LOAD GEN_BODY
+	c.call_by code:mut (m.type_of e:mut (m.Shape [I] []))
+	c.close code:mut
+	c.get code:mut 0
+	c.get code:mut 0
+	c.memory code:mut c.I32_LOAD GEN_SIZE
+	c.small code:mut 16
+	c.call code:mut (helper e:mut s:mut "free")

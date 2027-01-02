@@ -11,6 +11,7 @@ use sema/solve
 use sema/types as t
 use sir/borrow
 use sir/clean
+use sir/exact as exactly
 use sir/moves
 use sir/sir as mid
 
@@ -24,15 +25,15 @@ enum:pub:copy Cancel
 	Never
 
 struct:pub Source
-	name(str):pub
-	module(int):pub
-	typeParams(list<int>):pub
-	gives(t.Type):pub
-	span(diag.Span):pub
+	name(str)
+	module(int)
+	typeParams(list<int>)
+	gives(t.Type)
+	span(diag.Span)
 	// The function as it was declared.
-	decl(option<int>):pub
-	isMain(bool):pub
-	cancel(option<Cancel>):pub
+	decl(option<int>)
+	isMain(bool)
+	cancel(option<Cancel>)
 
 // What has to be done when control leaves a scope, in the reverse order of its appearance. Every entry has a number of
 // its own, by which the blocks that do it are found again.
@@ -116,12 +117,14 @@ struct Lowerer
 	canTrap(bool)
 	// A statement of this block may trap, and what is to be released then has not changed since.
 	isRisky(bool)
+	// A `defer` runs on the ordinary way out: a cancellation that is still pending does not cut it short.
+	isDeferred(bool)
 	mistakes(map<int, list<diag.Diag>>)
 
 // The middle form of a body, and the mistakes of ownership in the closures that it makes, by their numbers.
 struct:pub Lowered
-	sir(mid.SirFn):pub
-	mistakes(map<int, list<diag.Diag>>):pub
+	sir(mid.SirFn)
+	mistakes(map<int, list<diag.Diag>>)
 
 // The library is written with raw memory, so only the functions that are marked for it are left in the middle.
 // Nobody can cancel the first task of the program, but `exit` ends it in the same way.
@@ -191,12 +194,12 @@ fn:pub lower_body s(p.Program):mut body(shared<hir.Body>) source(Source):own -> 
 	places reserve body.locals.len
 	for _ in body.locals
 		places add none
-	l lowerer s:mut (body clone) source:own false places:own
+	l lowerer s:mut (body clone) source false places
 	for param in body.params
 		add_param s:mut l:mut param
 	finish s:mut l:mut body.value
 	match l:own
-		Lowerer _ _ sir _ _ _ _ _ _ _ _ _ _ _ _ mistakes -> ret Lowered sir mistakes
+		Lowerer _ _ sir _ _ _ _ _ _ _ _ _ _ _ _ _ mistakes -> ret Lowered sir mistakes
 
 fn lowerer s(p.Program):mut body(shared<hir.Body>):own source(Source):own isClosure(bool) places(list<option<mid.Place>>):own -> Lowerer
 	cancel Cancel.Never
@@ -212,8 +215,8 @@ fn lowerer s(p.Program):mut body(shared<hir.Body>):own source(Source):own isClos
 	mistakes(map<int, list<diag.Diag>>)
 	gives source.gives clone
 	span source.span
-	l Lowerer (shared source:own) body:own sir:own [] 0 [(Scope [] true)] places:own parts labels [] none [] cancel canTrap false mistakes
-	drop (new_local s:mut l:mut gives:own span none)
+	l Lowerer (shared source) body sir [] 0 [(Scope [] true)] places parts labels [] none [] cancel canTrap false false mistakes
+	drop (new_local s:mut l:mut gives span none)
 	l.current = new_block l:mut
 	ret l
 
@@ -231,11 +234,11 @@ fn finish s(p.Program):mut l(Lowerer):mut value(hir.Hir)
 	if l.source.isMain
 		// `main` without `ret` ends with the code 0.
 		effect s:mut l:mut value
-		put s:mut l:mut (mid.local_place 0 (gives clone)) (mid.Rvalue.Use (mid.const_int 0 gives:own)) span
+		put s:mut l:mut (mid.local_place 0 (gives clone)) (mid.Rvalue.Use (mid.const_int 0 gives)) span
 	elif (is_gen s l)
 		effect s:mut l:mut value
 	else
-		into s:mut l:mut value (mid.local_place 0 gives:own)
+		into s:mut l:mut value (mid.local_place 0 gives)
 	exit_to s:mut l:mut 0 span
 	end s:mut l:mut mid.TermKind.Ret span
 	mid.prune_blocks l.sir:mut
@@ -245,7 +248,7 @@ fn finish s(p.Program):mut l(Lowerer):mut value(hir.Hir)
 
 fn new_local s(p.Program):mut l(Lowerer):mut type(t.Type):own span(diag.Span) name(option<str>):own -> int
 	l.owners add (solve.needs_drop s.facts:mut s.defs type)
-	l.sir.locals add (mid.SirLocal type:own span name:own none false none)
+	l.sir.locals add (mid.SirLocal type span name none false none)
 	ret l.sir.locals.len - 1
 
 // A variable of the source, which has a name unless the compiler has made it up.
@@ -253,12 +256,12 @@ fn new_named s(p.Program):mut l(Lowerer):mut local(hir.Local) type(t.Type):own -
 	name(option<str>) none
 	if !local.isHidden
 		name = some (local.name clone)
-	ret new_local s:mut l:mut type:own local.span name:own
+	ret new_local s:mut l:mut type local.span name
 
 // A value without a name; it is released at the end of the statement.
 fn new_temp s(p.Program):mut l(Lowerer):mut type(t.Type):own span(diag.Span) -> mid.Place
 	made mid.local_place 0 (type clone)
-	made.local = new_local s:mut l:mut type:own span none
+	made.local = new_local s:mut l:mut type span none
 	add_entry l:mut (depth_of l true) (EntryKind.Local made.local)
 	ret made
 
@@ -278,17 +281,17 @@ fn depth_of l(Lowerer) isStatement(bool) -> int
 
 fn new_entry l(Lowerer):mut kind(EntryKind):own -> Entry
 	l.releases add []
-	ret Entry (l.releases.len - 1) kind:own
+	ret Entry (l.releases.len - 1) kind
 
 fn add_entry l(Lowerer):mut depth(int) kind(EntryKind):own
-	entry new_entry l:mut kind:own
-	(table.edit l.scopes:mut depth).entries add entry:own
+	entry new_entry l:mut kind
+	(table.edit l.scopes:mut depth).entries add entry
 
 fn set_place l(Lowerer):mut local(int) place(mid.Place):own
-	table.put l.places:mut local (some place:own)
+	table.put l.places:mut local (some place)
 
 fn push s(p.Program):mut l(Lowerer):mut kind(mid.StmtKind):own span(diag.Span)
-	stmt mid.SirStmt span kind:own
+	stmt mid.SirStmt span kind
 	if l.isRisky and !(clean.moves_nothing s:mut stmt)
 		split_risky s:mut l:mut span
 	if l.canTrap and (may_trap stmt.kind)
@@ -296,7 +299,7 @@ fn push s(p.Program):mut l(Lowerer):mut kind(mid.StmtKind):own span(diag.Span)
 	block table.edit l.sir.blocks:mut l.current
 	// Most blocks have one statement, and it is a large one: without this there would be room for four at once.
 	block.stmts reserve 1
-	block.stmts add stmt:own
+	block.stmts add stmt
 
 // From here on something else is to be released, so the traps so far need a way out of their own.
 fn split_risky s(p.Program):mut l(Lowerer):mut span(diag.Span)
@@ -316,19 +319,19 @@ fn trap s(p.Program):mut l(Lowerer):mut reason(str):own span(diag.Span) followin
 	unwind(option<int>) none
 	if l.canTrap
 		unwind = some (unwinding s:mut l:mut none span)
-	end_with s:mut l:mut (mid.TermKind.Trap reason:own unwind) span following
+	end_with s:mut l:mut (mid.TermKind.Trap reason unwind) span following
 
 fn put s(p.Program):mut l(Lowerer):mut dest(mid.Place) value(mid.Rvalue):own span(diag.Span)
-	push s:mut l:mut (mid.StmtKind.Assign (dest clone) value:own) span
+	push s:mut l:mut (mid.StmtKind.Assign (dest clone) value) span
 
 // Closes the block; what is lowered after a jump lands in a block that nothing leads to.
 fn end s(p.Program):mut l(Lowerer):mut kind(mid.TermKind):own span(diag.Span)
-	end_with s:mut l:mut kind:own span (new_block l:mut)
+	end_with s:mut l:mut kind span (new_block l:mut)
 
 fn end_with s(p.Program):mut l(Lowerer):mut kind(mid.TermKind):own span(diag.Span) following(int)
 	split_here s:mut l:mut span
 	block table.edit l.sir.blocks:mut l.current
-	block.term = mid.Term span kind:own
+	block.term = mid.Term span kind
 	l.current = following
 
 fn goto s(p.Program):mut l(Lowerer):mut to(int) span(diag.Span) following(int)
@@ -336,7 +339,7 @@ fn goto s(p.Program):mut l(Lowerer):mut to(int) span(diag.Span) following(int)
 
 // Goes to `yes` when the answer is true.
 fn branch s(p.Program):mut l(Lowerer):mut answer(mid.Place):own yes(int) no(int) span(diag.Span) following(int)
-	end_with s:mut l:mut (mid.TermKind.If (mid.copy_of answer:own) yes no) span following
+	end_with s:mut l:mut (mid.TermKind.If (mid.copy_of answer) yes no) span following
 
 // Scopes.
 
@@ -365,10 +368,13 @@ fn exit_to s(p.Program):mut l(Lowerer):mut depth(int) span(diag.Span)
 					// The cleanup sees what was there when it was registered.
 					split_here s:mut l:mut span
 					below scopes_below l at left
-					kept mem.replace l.scopes:mut below:own
+					kept mem.replace l.scopes:mut below
+					isDeferred l.isDeferred
+					l.isDeferred = s.defs.hasTasks and l.cancel == Cancel.Leave
 					run_defer s:mut l:mut body span
+					l.isDeferred = isDeferred
 					split_here s:mut l:mut span
-					l.scopes = kept:own
+					l.scopes = kept
 			left -= 1
 		at -= 1
 
@@ -393,6 +399,13 @@ fn run_defer s(p.Program):mut l(Lowerer):mut body(hir.Hir) span(diag.Span)
 
 // Cancellation.
 
+fn hold_of l(Lowerer) -> mid.Hold
+	if l.cancel == Cancel.Finish
+		ret mid.Hold.Whole
+	if l.isDeferred
+		ret mid.Hold.Deferred
+	ret mid.Hold.Free
+
 // After a call: when the task has been cancelled during it, the function releases all it has and leaves too.
 fn may_unwind s(p.Program):mut l(Lowerer):mut dest(mid.Place) span(diag.Span)
 	isCut l.cancel == Cancel.Leave
@@ -413,10 +426,10 @@ fn unwinding s(p.Program):mut l(Lowerer):mut lost(option<int>) span(diag.Span) -
 		none -> pass
 	stmts add (mid.SirStmt span (mid.StmtKind.Unwinding false))
 	to release_all s:mut l:mut span
-	ret side_block l:mut stmts:own to span
+	ret side_block l:mut stmts to span
 
 fn side_block l(Lowerer):mut stmts(list<mid.SirStmt>):own to(int) span(diag.Span) -> int
-	l.sir.blocks add (mid.Block stmts:own (mid.Term span (mid.TermKind.Goto to)))
+	l.sir.blocks add (mid.Block stmts (mid.Term span (mid.TermKind.Goto to)))
 	ret l.sir.blocks.len - 1
 
 fn release_all s(p.Program):mut l(Lowerer):mut span(diag.Span) -> int
@@ -447,7 +460,7 @@ fn final_release l(Lowerer):mut -> int
 	if table.at l.owners 0
 		stmts add (mid.SirStmt span (mid.StmtKind.Drop (whole l 0) none))
 	stmts add (mid.SirStmt span (mid.StmtKind.Unwinding true))
-	l.sir.blocks add (mid.Block stmts:own (mid.Term span mid.TermKind.Unwound))
+	l.sir.blocks add (mid.Block stmts (mid.Term span mid.TermKind.Unwound))
 	ret l.sir.blocks.len - 1
 
 // A block that releases one entry of a scope and goes on to `to`.
@@ -464,27 +477,30 @@ fn release s(p.Program):mut l(Lowerer):mut depth(int) index(int) to(int) span(di
 			stmts add (mid.SirStmt span (mid.StmtKind.Assign (mid_copy place) (mid.Rvalue.Use (mid.const_bool false))))
 		EntryKind.Defer body
 			below scopes_below l depth index
-			kept mem.replace l.scopes:mut below:own
+			kept mem.replace l.scopes:mut below
 			// The call that is being cut short has not given back yet what it was lent.
 			loaned mem.take l.loaned:mut
 			cancel l.cancel
 			canTrap l.canTrap
 			isRisky l.isRisky
+			isDeferred l.isDeferred
 			current l.current
 			l.cancel = Cancel.Never
 			l.canTrap = false
 			l.isRisky = false
+			l.isDeferred = false
 			start new_block l:mut
 			l.current = start
 			run_defer s:mut l:mut body span
 			goto s:mut l:mut to span current
-			l.scopes = kept:own
-			l.loaned = loaned:own
+			l.scopes = kept
+			l.loaned = loaned
 			l.cancel = cancel
 			l.canTrap = canTrap
 			l.isRisky = isRisky
+			l.isDeferred = isDeferred
 			ret start
-	ret side_block l:mut stmts:own to span
+	ret side_block l:mut stmts to span
 
 // Statements and values.
 
@@ -506,6 +522,7 @@ fn statement s(p.Program):mut l(Lowerer):mut it(hir.Hir)
 			id new_named s:mut l:mut local (local.type clone)
 			made table.edit l.sir.locals:mut id
 			made.limit = local.limit clone
+			made.isWalk = local.isWalk
 			set_place l:mut number (whole l id)
 			add_entry l:mut (depth_of l false) (EntryKind.Local id)
 			match init
@@ -544,13 +561,18 @@ fn into s(p.Program):mut l(Lowerer):mut it(hir.Hir) dest(mid.Place)
 			match ready.pop
 				some first
 					ready reverse
-					push s:mut l:mut (mid.StmtKind.Invoke (dest clone) first:own ready:own (l.cancel == Cancel.Finish)) span
+					push s:mut l:mut (mid.StmtKind.Invoke (dest clone) first ready (hold_of l)) span
 				none -> pass
 			may_unwind s:mut l:mut dest span
 			take_back s:mut l:mut
 			end_never s:mut l:mut it
 		hir.HirKind.FnValue callee typeArgs -> put s:mut l:mut dest (mid.Rvalue.FnValue callee (typeArgs clone)) span
-		hir.HirKind.Make variant fields -> put s:mut l:mut dest (mid.Rvalue.Make variant (operands s:mut l:mut (each_of fields))) span
+		hir.HirKind.Make variant fields
+			args operands s:mut l:mut (each_of fields)
+			put s:mut l:mut dest (mid.Rvalue.Make variant (given_last s:mut l:mut args span)) span
+		hir.HirKind.MakeInOrder variant fields order
+			args operands_in s:mut l:mut fields order
+			put s:mut l:mut dest (mid.Rvalue.Make variant (given_last s:mut l:mut args span)) span
 		hir.HirKind.Negate arg -> put s:mut l:mut dest (mid.Rvalue.Negate (operand s:mut l:mut arg)) span
 		hir.HirKind.Not arg -> put s:mut l:mut dest (mid.Rvalue.Not (operand s:mut l:mut arg)) span
 		hir.HirKind.Math op left right isProved
@@ -628,7 +650,7 @@ fn end_never s(p.Program):mut l(Lowerer):mut it(hir.Hir)
 		end s:mut l:mut mid.TermKind.Unreachable it.span
 
 fn leave s(p.Program):mut l(Lowerer):mut id(int) value(option<shared<hir.Hir>>) span(diag.Span)
-	match l.labels.(id)
+	match l.labels get id
 		some target
 			depth target.depth
 			block target.block
@@ -661,9 +683,9 @@ fn call s(p.Program):mut l(Lowerer):mut it(hir.Hir) callee(int) typeArgs(list<t.
 	ready operands s:mut l:mut (each_of args)
 	target d.fn_of s.defs callee
 	match target.makes
-		some made -> put s:mut l:mut dest (mid.Rvalue.Make made.variant ready:own) span
+		some made -> put s:mut l:mut dest (mid.Rvalue.Make made.variant ready) span
 		none
-			push s:mut l:mut (mid.StmtKind.Call (dest clone) callee (typeArgs clone) ready:own (l.cancel == Cancel.Finish) false) span
+			push s:mut l:mut (mid.StmtKind.Call (dest clone) callee (typeArgs clone) ready (hold_of l) false) span
 			if (target.intrinsic == "_raise" or target.intrinsic == "_quit") and l.cancel == Cancel.Leave
 				goto s:mut l:mut (unwinding s:mut l:mut none span) span (new_block l:mut)
 			elif l.canTrap and (target.intrinsic == "_trap" or target.intrinsic == "_trap_at")
@@ -704,7 +726,7 @@ fn operand s(p.Program):mut l(Lowerer):mut it(hir.Hir) -> mid.Operand
 		_ -> pass
 	temp new_temp s:mut l:mut (stored it.type) it.span
 	into s:mut l:mut it temp
-	ret mid.move_of temp:own
+	ret mid.move_of temp
 
 fn const_of value(t.Scalar) type(t.Type) -> mid.Operand
 	ret mid.Operand (type clone) (mid.OperandKind.Const value)
@@ -712,7 +734,7 @@ fn const_of value(t.Scalar) type(t.Type) -> mid.Operand
 // An operand that is ready, or a reference that is made right before the statement.
 enum Late
 	Ready arg(mid.Operand)
-	Lent place(mid.Place) isMut(bool) limit(option<shared<t.Limit>>) type(t.Type) span(diag.Span)
+	Lent place(mid.Place) isMut(bool) lent(option<hir.Lent>) type(t.Type) span(diag.Span)
 
 // The operands of one statement, from left to right. References are made last, so that `xs add (xs len)` may still
 // read what it is about to change.
@@ -727,33 +749,62 @@ fn operands s(p.Program):mut l(Lowerer):mut parts(list<ref hir.Hir>) -> list<mid
 	late(list<Late>) []
 	for at, part in parts
 		match part.kind
-			hir.HirKind.Ref to isMut limit
+			hir.HirKind.Ref to isMut lent
 				if (literal_in to) == none
 					place lent_place s:mut l:mut to
 					if has_effects_after parts at
 						place = settled s:mut l:mut place part.span
-					late add (Late.Lent place:own isMut (limit clone) (part.type clone) part.span)
+					late add (Late.Lent place isMut (lent clone) (part.type clone) part.span)
 					next
 			_ -> pass
 		arg operand s:mut l:mut part
 		if (is_copy arg) and (isChanging or (has_effects_after parts at))
 			temp new_temp s:mut l:mut (part.type clone) part.span
-			put s:mut l:mut temp (mid.Rvalue.Use arg:own) part.span
-			late add (Late.Ready (mid.Operand (part.type clone) (mid.OperandKind.Move temp:own)))
+			put s:mut l:mut temp (mid.Rvalue.Use arg) part.span
+			late add (Late.Ready (mid.Operand (part.type clone) (mid.OperandKind.Move temp)))
 		else
-			late add (Late.Ready arg:own)
+			late add (Late.Ready arg)
 	ready(list<mid.Operand>) []
 	for one:own in late:own
 		match one:own
-			Late.Ready arg -> ready add arg:own
-			Late.Lent place isMut limit type span
-				temp new_temp s:mut l:mut type:own span
+			Late.Ready arg -> ready add arg
+			Late.Lent place isMut lent type span
+				temp new_temp s:mut l:mut type span
 				put s:mut l:mut temp (mid.Rvalue.Ref (place clone) isMut) span
-				match limit
+				match lent
 					some known -> temp = loan s:mut l:mut temp place known span
 					none -> pass
-				ready add (mid.move_of temp:own)
+				ready add (mid.move_of temp)
 	ret ready
+
+// The same for the values of a constructor that are not written in the order of its fields.
+fn operands_in s(p.Program):mut l(Lowerer):mut parts(list<hir.Hir>) order(list<int>) -> list<mid.Operand>
+	inOrder(list<ref hir.Hir>) []
+	for at in order
+		part(ref hir.Hir) table.at parts at
+		inOrder add part:ref
+	ready operands s:mut l:mut inOrder
+	made(list<mid.Operand>) []
+	for at in 0..(parts.len - 1)
+		made add ((table.at ready ((order index_of at) or 0)) clone)
+	ret made
+
+// `Game record: record skill: record.skill`: what is given to a constructor leaves last, so the other values may still
+// look at it, wherever they stand.
+fn given_last s(p.Program):mut l(Lowerer):mut args(list<mid.Operand>):own span(diag.Span) -> list<mid.Operand>
+	given(set<int>) []
+	for arg:mut in args
+		match arg.kind
+			mid.OperandKind.Move from
+				if from.proj.is_empty
+					given add from.local
+			mid.OperandKind.Copy from
+				if given has from.local
+					temp new_temp s:mut l:mut (arg.type clone) span
+					put s:mut l:mut temp (mid.Rvalue.Use (arg clone)) span
+					arg = mid.move_of temp
+			_ -> pass
+	ret args
 
 // The place with the indexes that it has now, whatever becomes of the variables that they were read from.
 fn settled s(p.Program):mut l(Lowerer):mut place(mid.Place) span(diag.Span) -> mid.Place
@@ -765,47 +816,58 @@ fn settled s(p.Program):mut l(Lowerer):mut place(mid.Place) span(diag.Span) -> m
 					mid.OperandKind.Copy from
 						temp new_temp s:mut l:mut (from.type clone) span
 						put s:mut l:mut temp (mid.Rvalue.Use (mid.copy_of (from clone))) span
-						proj add (mid.Proj.Item (shared (mid.copy_of temp:own)) (type clone))
+						proj add (mid.Proj.Item (shared (mid.copy_of temp)) (type clone))
 						next
 					_ -> pass
 			_ -> pass
 		proj add (step clone)
-	ret mid.Place place.local proj:own (place.type clone)
+	ret mid.Place place.local proj (place.type clone)
 
 // The function works on a copy: it may leave there what the limit does not allow, and may never come back from the
 // call. The reference to the place stays until then, so that nobody else touches it meanwhile.
-fn loan s(p.Program):mut l(Lowerer):mut owner(mid.Place) from(mid.Place) limit(shared<t.Limit>) span(diag.Span) -> mid.Place
+fn loan s(p.Program):mut l(Lowerer):mut owner(mid.Place) from(mid.Place) lent(hir.Lent) span(diag.Span) -> mid.Place
+	place mid.deref_place owner (from.type clone)
+	// One item more: whether there is room for it is known without a copy.
+	if lent.isGrowing
+		measure s:mut l:mut place lent.limit 1 span
+		ret owner clone
 	kept new_temp s:mut l:mut (from.type clone) span
 	name (table.at l.sir.locals from.local).name clone
 	made table.edit l.sir.locals:mut kept.local
-	made.stands = name:own
+	made.stands = name
 	made.isTrial = true
-	place mid.deref_place owner (from.type clone)
 	if solve.is_copy s.facts:mut s.defs from.type
 		put s:mut l:mut kept (mid.Rvalue.Use (mid.copy_of (place clone))) span
 	else
 		seen [(look_at s:mut l:mut place span)]
-		push s:mut l:mut (mid.StmtKind.Call (kept clone) (d.lang_method s.defs "clone" "clone") [(from.type clone)] seen:own false false) span
+		push s:mut l:mut (mid.StmtKind.Call (kept clone) (d.lang_method s.defs "clone" "clone") [(from.type clone)] seen mid.Hold.Free false) span
 	temp new_temp s:mut l:mut (owner.type clone) span
 	put s:mut l:mut temp (mid.Rvalue.Ref (kept clone) true) span
-	l.loaned add (Loaned place:own kept:own (limit clone) span)
+	l.loaned add (Loaned place kept (lent.limit clone) span)
 	ret temp
 
 // After the call: what it has left in the copies goes into the places if their limits allow it.
 fn take_back s(p.Program):mut l(Lowerer):mut
 	for one:own in (mem.take l.loaned:mut)
+		if (t.is_exact one.kept.type)
+			left exactly.keep l:mut s:mut one.kept one.limit one.span
+			put s:mut l:mut one.place (mid.Rvalue.Use left) one.span
+			next
 		if solve.is_copy s.facts:mut s.defs one.kept.type
 			put s:mut l:mut one.place (mid.Rvalue.Limit (mid.copy_of (one.kept clone)) (one.limit clone)) one.span
 			next
-		one_of s:mut l:mut one.kept one.limit one.span
+		if one.limit.isLength
+			measure s:mut l:mut one.kept one.limit 0 one.span
+		else
+			one_of s:mut l:mut one.kept one.limit one.span
 		push s:mut l:mut (mid.StmtKind.Drop (one.place clone) none) one.span
 		put s:mut l:mut one.place (mid.Rvalue.Use (mid.move_of (one.kept clone))) one.span
 
 fn look_at s(p.Program):mut l(Lowerer):mut place(mid.Place) span(diag.Span) -> mid.Operand
 	type t.ref_of (place.type clone) false
-	temp mid.local_place (new_local s:mut l:mut (type clone) span none) type:own
+	temp mid.local_place (new_local s:mut l:mut (type clone) span none) type
 	put s:mut l:mut temp (mid.Rvalue.Ref (place clone) false) span
-	ret mid.copy_of temp:own
+	ret mid.copy_of temp
 
 fn is_copy arg(mid.Operand) -> bool
 	match arg.kind
@@ -847,14 +909,14 @@ fn place_at s(p.Program):mut l(Lowerer):mut it(hir.Hir) -> mid.Place
 						ret seen_at l way.local way.path
 				none -> pass
 			place place_at s:mut l:mut base
-			ret further place:own (mid.Proj.Field variant index (it.type clone)) it.type
+			ret further place (mid.Proj.Field variant index (it.type clone)) it.type
 		hir.HirKind.Deref base
 			place place_at s:mut l:mut base
-			ret further place:own (mid.Proj.Deref (it.type clone)) it.type
+			ret further place (mid.Proj.Deref (it.type clone)) it.type
 		hir.HirKind.Item base index
 			place place_at s:mut l:mut base
 			at operand s:mut l:mut index
-			ret further place:own (mid.Proj.Item (shared at:own) (it.type clone)) it.type
+			ret further place (mid.Proj.Item (shared at) (it.type clone)) it.type
 		_ -> pass
 	temp new_temp s:mut l:mut (it.type clone) it.span
 	match it.kind
@@ -863,7 +925,7 @@ fn place_at s(p.Program):mut l(Lowerer):mut it(hir.Hir) -> mid.Place
 	ret temp
 
 fn further place(mid.Place):own by(mid.Proj):own type(t.Type) -> mid.Place
-	place.proj add by:own
+	place.proj add by
 	place.type = type clone
 	ret place
 
@@ -878,7 +940,7 @@ fn seen_at l(Lowerer) local(int) path(list<Hop>) -> mid.Place
 	place mid.local_place 0 t.Type.Error
 	known 0
 	isPart false
-	match l.parts.(local)
+	match l.parts get local
 		some parts
 			for part:ref in parts
 				if !isPart and (is_start part.path path)
@@ -902,6 +964,8 @@ fn built_with s(p.Program) it(hir.Hir) -> option<bool>
 				ret some s.defs.hasTasks
 			if target.intrinsic == "_has_guard"
 				ret some s.defs.hasGuard
+			if target.intrinsic == "_has_instant"
+				ret some s.defs.hasInstant
 			if target.intrinsic == "_is_profiled"
 				ret some s.defs.isProfiled
 			if target.intrinsic == "_is_traced"
@@ -936,21 +1000,50 @@ fn condition s(p.Program):mut l(Lowerer):mut it(hir.Hir) yes(int) no(int)
 			open l:mut true
 			into s:mut l:mut it answer
 			close s:mut l:mut it.span
-			branch s:mut l:mut answer:own yes no it.span (new_block l:mut)
+			branch s:mut l:mut answer yes no it.span (new_block l:mut)
 
 fn put_limited s(p.Program):mut l(Lowerer):mut it(hir.Hir) arg(hir.Hir) limit(shared<t.Limit>) dest(mid.Place)
-	if limit.values.is_none and !(t.is_ref it.type)
+	if limit.values.is_none and !limit.isLength and !(t.is_ref it.type) and !(t.is_exact it.type)
 		put s:mut l:mut dest (mid.Rvalue.Limit (operand s:mut l:mut arg) (limit clone)) it.span
 		ret unit
 	value new_temp s:mut l:mut (it.type clone) it.span
 	into s:mut l:mut arg value
 	place lent_through (value clone)
+	if (t.is_exact place.type)
+		kept exactly.keep l:mut s:mut place limit it.span
+		if (t.is_ref it.type)
+			kept = mid.move_of value
+		put s:mut l:mut dest (mid.Rvalue.Use kept) it.span
+		ret unit
 	if limit.values.is_some
 		one_of s:mut l:mut place limit it.span
+	elif limit.isLength
+		measure s:mut l:mut place limit 0 it.span
 	else
 		seen new_temp s:mut l:mut (place.type clone) it.span
-		put s:mut l:mut seen (mid.Rvalue.Limit (mid.copy_of place:own) (limit clone)) it.span
-	put s:mut l:mut dest (mid.Rvalue.Use (mid.move_of value:own)) it.span
+		put s:mut l:mut seen (mid.Rvalue.Limit (mid.copy_of place) (limit clone)) it.span
+	put s:mut l:mut dest (mid.Rvalue.Use (mid.move_of value)) it.span
+
+impl exactly.Hands for Lowerer
+	fn hold self:mut s(p.Program):mut type(t.Type) span(diag.Span) -> mid.Place
+		ret new_temp s:mut self:mut (type clone) span
+
+	fn assign self:mut s(p.Program):mut dest(mid.Place) value(mid.Rvalue):own span(diag.Span)
+		put s:mut self:mut dest value span
+
+	fn ask self:mut s(p.Program):mut name(str) args(list<mid.Operand>):own dest(mid.Place) span(diag.Span)
+		push s:mut self:mut (mid.StmtKind.Call (dest clone) (d.lang_fn s.defs name) [] args mid.Hold.Free false) span
+
+// Goes on only when the string or the list at the place, with so many `more` in it, is as long as the limit says.
+fn measure s(p.Program):mut l(Lowerer):mut place(mid.Place) limit(shared<t.Limit>) more(int) span(diag.Span)
+	count new_temp s:mut l:mut t.int_type span
+	hook "_str_count" if t.is_str place.type else "_list_count"
+	seen [(look_at s:mut l:mut place span)]
+	push s:mut l:mut (mid.StmtKind.Call (count clone) (d.lang_fn s.defs hook) (t.args_of place.type) seen mid.Hold.Free false) span
+	sum new_temp s:mut l:mut t.int_type span
+	put s:mut l:mut sum (mid.Rvalue.Math ast.BinaryOp.Add (mid.copy_of count) (mid.const_int more t.int_type) true) span
+	checked new_temp s:mut l:mut t.int_type span
+	put s:mut l:mut checked (mid.Rvalue.Limit (mid.copy_of sum) (limit clone)) span
 
 // Goes on only when the text at the place is one of those that the limit names.
 fn one_of s(p.Program):mut l(Lowerer):mut place(mid.Place) limit(t.Limit) span(diag.Span)
@@ -960,17 +1053,17 @@ fn one_of s(p.Program):mut l(Lowerer):mut place(mid.Place) limit(t.Limit) span(d
 			for text:ref in values
 				test_str s:mut l:mut place text done span
 		none -> pass
-	trap s:mut l:mut "value out of {t.show_limit limit}" span done
+	trap s:mut l:mut (t.out_of limit) span done
 
 // Goes to `yes` when the string at the place has this text, otherwise goes on.
 fn test_str s(p.Program):mut l(Lowerer):mut place(mid.Place) text(str) yes(int) span(diag.Span)
 	mine look_at s:mut l:mut place span
 	answer new_answer s:mut l:mut span
 	to mine.type clone
-	both [mine:own, (mid.Operand to:own (mid.OperandKind.StrRef (text clone)))]
-	push s:mut l:mut (mid.StmtKind.Call (answer clone) (d.lang_method s.defs "eq" "eq") [(place.type clone)] both:own false false) span
+	both [mine, (mid.Operand to (mid.OperandKind.StrRef (text clone)))]
+	push s:mut l:mut (mid.StmtKind.Call (answer clone) (d.lang_method s.defs "eq" "eq") [(place.type clone)] both mid.Hold.Free false) span
 	following new_block l:mut
-	branch s:mut l:mut answer:own yes following span following
+	branch s:mut l:mut answer yes following span following
 
 // Closures.
 
@@ -989,29 +1082,31 @@ fn closure s(p.Program):mut l(Lowerer):mut frame(int) params(list<int>) value(hi
 		type one.type clone
 		types add (type clone)
 		if one.mode == hir.CaptureMode.Own
-			parts add (mid.Operand type:own (mid.OperandKind.Move (place_of l one.outer)))
+			parts add (mid.Operand type (mid.OperandKind.Move (place_of l one.outer)))
 		elif one.mode == hir.CaptureMode.Copy and one.path.is_empty
-			parts add (mid.Operand type:own (mid.OperandKind.Copy (place_of l one.outer)))
+			parts add (mid.Operand type (mid.OperandKind.Copy (place_of l one.outer)))
 		else
-			temp new_temp s:mut l:mut type:own span
+			temp new_temp s:mut l:mut type span
 			put s:mut l:mut temp (mid.Rvalue.Ref (seen_at l one.outer one.path) (one.mode == hir.CaptureMode.Mut)) span
-			parts add (mid.move_of temp:own)
+			parts add (mid.move_of temp)
 	match flag
 		some type
 			raised new_temp s:mut l:mut (type clone) span
 			put s:mut l:mut raised (mid.Rvalue.Make 0 [(mid.const_bool false)]) span
 			types add (type clone)
-			parts add (mid.move_of raised:own)
+			parts add (mid.move_of raised)
 		none -> pass
-	envType t.tuple_of types:own
+	envType t.tuple_of types
 	held new_temp s:mut l:mut (envType clone) span
-	put s:mut l:mut held (mid.Rvalue.Make 0 parts:own) span
-	if isLent
-		lent new_temp s:mut l:mut (t.ref_of envType:own true) span
-		put s:mut l:mut lent (mid.Rvalue.Ref held:own true) span
-		put s:mut l:mut dest (mid.Rvalue.Closure (shared made:own) (mid.move_of lent:own)) span
+	isBare parts.is_empty
+	put s:mut l:mut held (mid.Rvalue.Make 0 parts) span
+	// One without captures has nothing to lend, and looks the same wherever it is: `clone` goes by that.
+	if isLent and !isBare
+		lent new_temp s:mut l:mut (t.ref_of envType true) span
+		put s:mut l:mut lent (mid.Rvalue.Ref held true) span
+		put s:mut l:mut dest (mid.Rvalue.Closure (shared made) (mid.move_of lent)) span
 	else
-		put s:mut l:mut dest (mid.Rvalue.Closure (shared made:own) (mid.move_of held:own)) span
+		put s:mut l:mut dest (mid.Rvalue.Closure (shared made) (mid.move_of held)) span
 
 fn taken_by l(Lowerer) captures(list<hir.Capture>) value(hir.Hir) -> list<Taken>
 	read(set<int>)
@@ -1023,14 +1118,14 @@ fn taken_by l(Lowerer) captures(list<hir.Capture>) value(hir.Hir) -> list<Taken>
 	for capture in captures
 		own (table.at l.body.locals capture.inner).type clone
 		paths(list<list<Hop>>) [[]]
-		match looks.(capture.inner)
+		match looks get capture.inner
 			some known -> paths = known clone
 			none -> pass
 		for path:own in paths:own
 			type own clone
 			if !path.is_empty
 				type = t.ref_of ((table.at path (path.len - 1)).type clone) false
-			all add (Taken capture.outer capture.inner capture.mode path:own type:own)
+			all add (Taken capture.outer capture.inner capture.mode path type)
 	ret all
 
 // The fields on the way from a captured variable; none if it does not begin at one.
@@ -1088,7 +1183,7 @@ fn look_in looks(map<int, list<list<Hop>>>):mut it(hir.Hir) wanted(set<int>) fra
 			for capture in captures
 				if !(wanted has capture.outer)
 					next
-				match inside.(capture.inner)
+				match inside get capture.inner
 					some paths
 						for path:ref in paths
 							add_look looks:mut capture.outer path
@@ -1099,7 +1194,7 @@ fn look_in looks(map<int, list<list<Hop>>>):mut it(hir.Hir) wanted(set<int>) fra
 
 fn add_look looks(map<int, list<list<Hop>>>):mut local(int) path(list<Hop>)
 	left(list<list<Hop>>) []
-	match looks.(local)
+	match looks get local
 		some known
 			for one:ref in known
 				if (is_start one path)
@@ -1108,7 +1203,7 @@ fn add_look looks(map<int, list<list<Hop>>>):mut local(int) path(list<Hop>)
 					left add (one clone)
 		none -> pass
 	left add (path clone)
-	looks set local left:own
+	looks set local left
 
 // Not the reference in a variable, but what it looks at.
 fn lent_through place(mid.Place):own -> mid.Place
@@ -1157,7 +1252,7 @@ fn enter_once s(p.Program):mut l(Lowerer):mut flag(mid.Place):own span(diag.Span
 	branch s:mut l:mut (flag clone) busy free span busy
 	trap s:mut l:mut "a function that changes what it has captured is called again before it is done" span free
 	put s:mut l:mut flag (mid.Rvalue.Use (mid.const_bool true)) span
-	add_entry l:mut 0 (EntryKind.Unset (shared flag:own))
+	add_entry l:mut 0 (EntryKind.Unset (shared flag))
 
 fn lower_closure s(p.Program):mut l(Lowerer):mut captures(list<Taken>) params(list<int>) value(hir.Hir) flag(option<t.Type>):own span(diag.Span) dest(mid.Place) -> mid.SirFn
 	gives value.type clone
@@ -1168,8 +1263,8 @@ fn lower_closure s(p.Program):mut l(Lowerer):mut captures(list<Taken>) params(li
 	cancel cancel_of s.defs l.source
 	if cancel == Cancel.Never
 		cancel = Cancel.Leave
-	source Source "{l.source.name}.fn" l.source.module (l.source.typeParams clone) gives:own span none false (some cancel)
-	inner lowerer s:mut (l.body clone) source:own true (mem.take l.places:mut)
+	source Source "{l.source.name}.fn" l.source.module (l.source.typeParams clone) gives span none false (some cancel)
+	inner lowerer s:mut (l.body clone) source true (mem.take l.places:mut)
 	inner.mistakes = mem.take l.mistakes:mut
 	inner.parts = mem.take l.parts:mut
 	inside add_env s:mut inner:mut captures flag span
@@ -1185,11 +1280,11 @@ fn lower_closure s(p.Program):mut l(Lowerer):mut captures(list<Taken>) params(li
 	l.parts = mem.take inner.parts:mut
 	l.mistakes = mem.take inner.mistakes:mut
 	match inner:own
-		Lowerer _ _ sir _ _ _ _ _ _ _ _ _ _ _ _ _
-			made sir:own
+		Lowerer _ _ sir _ _ _ _ _ _ _ _ _ _ _ _ _ _
+			made sir
 			found settle s:mut made:mut
 			if !found.is_empty
-				l.mistakes set made.id found:own
+				l.mistakes set made.id found
 			ret made
 
 // Settles who owns what in one function, without the closures in it.
@@ -1207,25 +1302,25 @@ fn add_env s(p.Program):mut l(Lowerer):mut captures(list<Taken>) flag(option<t.T
 	match flag
 		some one -> types add (one clone)
 		none -> pass
-	type t.tuple_of types:own
+	type t.tuple_of types
 	to t.ref_of (type clone) true
 	id new_local s:mut l:mut (to clone) span none
 	l.sir.paramCount += 1
 	for one:ref in captures
 		l.sir.captures add (title_of s.defs l.body one)
-	held mid.deref_place (mid.local_place id to:own) type:own
+	held mid.deref_place (mid.local_place id to) type
 	for index, one:ref in captures
 		place mid.field_place held 0 index (one.type clone)
 		if one.path.is_empty
-			set_place l:mut one.inner place:own
+			set_place l:mut one.inner place
 			next
 		part Part (one.path clone) (mid.deref_place place (t.deref_type one.type))
 		match l.parts get_mut one.inner
 			some known
-				known add part:own
+				known add part
 				next
 			none -> pass
-		l.parts set one.inner [part:own]
+		l.parts set one.inner [part]
 	ret held
 
 // Changes of places.
@@ -1235,6 +1330,22 @@ fn is_moved_from value(mid.Operand) local(int) -> bool
 		mid.OperandKind.Move place -> ret place.local == local
 		_ -> ret false
 
+// Whether the value is a copy of what a reference shows.
+fn is_read_through value(mid.Operand) -> bool
+	match value.kind
+		mid.OperandKind.Copy place
+			for step:ref in place.proj
+				match step
+					mid.Proj.Deref _ -> ret true
+					_ -> pass
+			ret false
+		_ -> ret false
+
+fn kept_aside s(p.Program):mut l(Lowerer):mut value(mid.Operand):own span(diag.Span) -> mid.Operand
+	temp new_temp s:mut l:mut (value.type clone) span
+	push s:mut l:mut (mid.StmtKind.Assign (temp clone) (mid.Rvalue.Use value)) span
+	ret mid.move_of temp
+
 fn assign_to s(p.Program):mut l(Lowerer):mut to(hir.Hir) from(hir.Hir) span(diag.Span)
 	early(option<mid.Place>) none
 	// Only the indexes come first: a reference that a call returns as the place would be in the way of the value.
@@ -1242,15 +1353,16 @@ fn assign_to s(p.Program):mut l(Lowerer):mut to(hir.Hir) from(hir.Hir) span(diag
 		place place_at s:mut l:mut to
 		early = some (settled s:mut l:mut place span)
 	value operand s:mut l:mut from
-	dest early:own or (place_at s:mut l:mut to)
+	// `xs.(a) = xs.(b)`: the value is read before the call that finds the place.
+	if early.is_none and (is_read_through value) and (has_effects to)
+		value = kept_aside s:mut l:mut value span
+	dest early or (place_at s:mut l:mut to)
 	// `xs = xs`: the value leaves the place before the old one is released there.
 	if (is_moved_from value dest.local)
-		temp new_temp s:mut l:mut (value.type clone) span
-		push s:mut l:mut (mid.StmtKind.Assign (temp clone) (mid.Rvalue.Use value:own)) span
-		value = mid.move_of temp:own
+		value = kept_aside s:mut l:mut value span
 	if solve.needs_drop s.facts:mut s.defs dest.type
 		push s:mut l:mut (mid.StmtKind.Drop (dest clone) none) span
-	push s:mut l:mut (mid.StmtKind.Assign dest:own (mid.Rvalue.Use value:own)) span
+	push s:mut l:mut (mid.StmtKind.Assign dest (mid.Rvalue.Use value)) span
 
 fn unpack s(p.Program):mut l(Lowerer):mut locals(list<option<int>>) value(hir.Hir) span(diag.Span)
 	from new_temp s:mut l:mut (value.type clone) span
@@ -1265,13 +1377,13 @@ fn unpack s(p.Program):mut l(Lowerer):mut locals(list<option<int>>) value(hir.Hi
 		part mid.field_place from 0 index (type clone)
 		match one
 			some number
-				id new_named s:mut l:mut (table.at body.locals number) type:own
+				id new_named s:mut l:mut (table.at body.locals number) type
 				set_place l:mut number (whole l id)
 				add_entry l:mut depth (EntryKind.Local id)
-				put s:mut l:mut (whole l id) (mid.Rvalue.Use (mid.peek_of part:own)) span
+				put s:mut l:mut (whole l id) (mid.Rvalue.Use (mid.peek_of part)) span
 			none
 				if solve.needs_drop s.facts:mut s.defs type
-					push s:mut l:mut (mid.StmtKind.Drop part:own none) span
+					push s:mut l:mut (mid.StmtKind.Drop part none) span
 	push s:mut l:mut (mid.StmtKind.Forget from.local) span
 
 // Matching.
@@ -1282,7 +1394,7 @@ fn match_arms s(p.Program):mut l(Lowerer):mut subject(hir.Hir) isOwn(bool) arms(
 		from = new_temp s:mut l:mut (subject.type clone) span
 		name moved_name l subject
 		made table.edit l.sir.locals:mut from.local
-		made.stands = name:own
+		made.stands = name
 		into s:mut l:mut subject from
 	else
 		from = place_at s:mut l:mut subject
@@ -1308,7 +1420,7 @@ fn match_arms s(p.Program):mut l(Lowerer):mut subject(hir.Hir) isOwn(bool) arms(
 		if isOwn and (hir.takes_parts arm.pattern)
 			// From here on the parts answer for themselves.
 			push s:mut l:mut (mid.StmtKind.Forget from.local) arm.span
-			release_first s:mut l:mut rest:own
+			release_first s:mut l:mut rest
 		into s:mut l:mut arm.body dest
 		close s:mut l:mut arm.span
 		goto s:mut l:mut after arm.span following
@@ -1364,11 +1476,11 @@ fn let_go s(p.Program):mut l(Lowerer):mut held(mid.Place) span(diag.Span)
 fn release_first s(p.Program):mut l(Lowerer):mut places(list<mid.Place>):own
 	entries(list<Entry>) []
 	for place:own in places:own
-		entries add (new_entry l:mut (EntryKind.Place (shared place:own)))
+		entries add (new_entry l:mut (EntryKind.Place (shared place)))
 	depth l.scopes.len - 1
 	scope table.edit l.scopes:mut depth
 	entries add (mem.take scope.entries:mut)
-	scope.entries = entries:own
+	scope.entries = entries
 
 // The arms at the beginning that only name numbers, if there are enough of them: one jump finds the right one. Returns
 // how many of them it has taken care of, and goes on where none of them fits.
@@ -1381,7 +1493,7 @@ fn jump_table s(p.Program):mut l(Lowerer):mut arms(list<hir.Arm>) from(mid.Place
 		if arm.guard != none or found.is_empty
 			break
 		total += found.len
-		numbers add found:own
+		numbers add found
 	count numbers.len
 	if !(t.is_int place.type) or total < 4
 		ret 0
@@ -1393,7 +1505,7 @@ fn jump_table s(p.Program):mut l(Lowerer):mut arms(list<hir.Arm>) from(mid.Place
 	for at, all:ref in numbers
 		for value in all
 			cases add (mid.Case value (starts get_clone at or otherwise))
-	end_with s:mut l:mut (mid.TermKind.Switch (mid.copy_of place:own) cases:own otherwise) (table.at arms 0).span otherwise
+	end_with s:mut l:mut (mid.TermKind.Switch (mid.copy_of place) cases otherwise) (table.at arms 0).span otherwise
 	for at, start in starts
 		arm (table.at arms at)
 		l.current = start
@@ -1416,7 +1528,7 @@ fn numbers_in pattern(hir.Pattern) -> list<wide.Wide>
 				found numbers_in one
 				if found.is_empty
 					ret []
-				all add found:own
+				all add found
 		_ -> pass
 	ret all
 
@@ -1439,7 +1551,7 @@ fn check_shape s(p.Program):mut l(Lowerer):mut pattern(hir.Pattern) outer(mid.Pl
 			if (variants_of s place.type) > 1
 				tag mid.local_place (new_local s:mut l:mut (mid.tag_type) span none) (mid.tag_type)
 				put s:mut l:mut tag (mid.Rvalue.Tag (place clone)) span
-				compare s:mut l:mut ast.BinaryOp.Eq tag:own (t.Scalar.Int (wide.of variant)) no span
+				compare s:mut l:mut ast.BinaryOp.Eq tag (t.Scalar.Int (wide.of variant)) no span
 			for index, field:ref in fields
 				check_shape s:mut l:mut field (part_of s place variant index) no
 		hir.PatternKind.Either patterns
@@ -1466,9 +1578,9 @@ fn variants_of s(p.Program) type(t.Type) -> int
 fn compare s(p.Program):mut l(Lowerer):mut op(ast.BinaryOp) place(mid.Place):own value(t.Scalar) no(int) span(diag.Span)
 	right const_of value place.type
 	answer new_answer s:mut l:mut span
-	put s:mut l:mut answer (mid.Rvalue.Compare op (mid.copy_of place:own) right:own) span
+	put s:mut l:mut answer (mid.Rvalue.Compare op (mid.copy_of place) right) span
 	yes new_block l:mut
-	branch s:mut l:mut answer:own yes no span yes
+	branch s:mut l:mut answer yes no span yes
 
 // With a condition the parts are named in two steps: `Look` leaves everything where it is, and `Take` comes when the
 // arm has been chosen.
@@ -1528,7 +1640,7 @@ fn follow place(mid.Place) -> mid.Place
 				if !(t.is_ref to.type)
 					ret to
 				to.proj add (mid.Proj.Deref (inner clone))
-				to.type = inner:own
+				to.type = inner
 			none -> ret to
 
 fn part_of s(p.Program) place(mid.Place) variant(int) index(int) -> mid.Place
@@ -1569,6 +1681,11 @@ fn has_effects it(hir.Hir) -> bool
 		hir.HirKind.Both left right -> ret (has_effects left) or (has_effects right)
 		hir.HirKind.Either left right -> ret (has_effects left) or (has_effects right)
 		hir.HirKind.Make _ fields
+			for field:ref in fields
+				if has_effects field
+					ret true
+			ret false
+		hir.HirKind.MakeInOrder _ fields _
 			for field:ref in fields
 				if has_effects field
 					ret true
@@ -1621,5 +1738,5 @@ fn drop_useless_deaths sir(mid.SirFn):mut isDebug(bool)
 
 fn is_worth stmt(mid.SirStmt) borrowed(list<bool>) -> bool
 	match stmt.kind
-		mid.StmtKind.Dead local -> ret borrowed.(local) or true
+		mid.StmtKind.Dead local -> ret borrowed get local or true
 		_ -> ret true

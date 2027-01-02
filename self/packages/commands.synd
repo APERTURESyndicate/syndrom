@@ -1,6 +1,8 @@
-// `synd add`, `remove`, `install` and `lock`: which packages a project uses and which versions of them.
+// `synd add`, `allow`, `remove`, `install`, `update` and `lock`: which packages a project uses and which versions of them.
 use std/fs
 use driver/project
+use packages/allow as rights
+use packages/asking
 use packages/edit
 use packages/home
 use packages/registry
@@ -14,6 +16,7 @@ use voice
 
 struct Settled
 	before(project.Lock)
+	made(project.Project)
 	fixed(list<spec.Fixed>)
 	folders(map<str, project.Folder>)
 
@@ -131,7 +134,7 @@ fn:safe bring_chosen choice(map<str, shared<registry.Release>>) locked(project.L
 							project.expect_same:pass:safe known
 					none -> pass
 				one.digest = project.digest_of:pass:safe (home.folder_of:pass:safe name version)
-				fixed set (name clone) one:own
+				fixed set (name clone) one
 			none -> pass
 	ret fixed
 
@@ -150,7 +153,8 @@ fn:safe settle root(str) manifest(project.Manifest) s(resolve.Search):mut -> Set
 			chosen = bring_chosen:pass (resolve.choose:pass:safe s:mut asked) before s.from
 	made project.link:pass:safe manifest chosen
 	folders project.folders_of:pass:safe made
-	ret Settled before:own (made.fixed clone) folders:own
+	fixed made.fixed clone
+	ret Settled before made fixed folders
 
 // Writes the lock and remembers who uses the packages.
 fn:safe keep_lock root(str) fixed(list<spec.Fixed>) folders(map<str, project.Folder>) -> str
@@ -161,7 +165,7 @@ fn:safe keep_lock root(str) fixed(list<spec.Fixed>) folders(map<str, project.Fol
 
 fn:safe new_search -> resolve.Search
 	nothing(map<str, str>)
-	ret resolve.new_search (registry.open_registry:pass:safe) nothing:own
+	ret resolve.new_search (registry.open_registry:pass:safe) nothing
 
 fn show_changes before(project.Lock) fixed(list<spec.Fixed>)
 	now(map<str, str>)
@@ -256,6 +260,9 @@ fn:pub:safe update root(str) name(option<str>) isDryRun(bool)
 		chosen bring_chosen:pass choice before search.from
 		made project.link:pass:safe manifest chosen
 		fixed = made.fixed clone
+		match ask_again:pass root made before
+			some source -> write_file:pass:safe (fs.join [root clone, project.MANIFEST]) source
+			none -> pass
 		drop (keep_lock:pass root fixed before.folders)
 	show_changes before fixed
 	isSame fixed.len == before.fixed.len
@@ -291,6 +298,7 @@ fn:safe tell_newer s(resolve.Search):mut need(spec.Need) fixed(list<spec.Fixed>)
 				none -> pass
 		ret
 
+// What the sections that the commands change say.
 fn values_of from(project.Manifest) -> map<str, str>
 	values(map<str, str>)
 	for dep:ref in from.deps
@@ -298,7 +306,9 @@ fn values_of from(project.Manifest) -> map<str, str>
 		match dep.need
 			some need -> value = spec.show_need need
 			none -> pass
-		values set (dep.alias clone) value:own
+		values set "deps.{dep.alias}" value
+	for alias, some_:ref in from.allow
+		values set "allow.{alias}" (rights.show some_)
 	ret values
 
 fn is_same a(map<str, str>) b(map<str, str>) -> bool
@@ -316,17 +326,210 @@ fn:safe read_edited root(str) source(str) wanted(map<str, str>) -> project.Manif
 			if is_same (values_of manifest) wanted
 				ret manifest
 		err _ -> pass
-	fail voice.wrong "cannot change deps in {project.MANIFEST}: edit the file by hand and run synd install"
+	fail voice.wrong "cannot change {project.MANIFEST}: edit the file by hand and run synd install"
 
 fn is_named dep(project.Dep) name(str) -> bool
 	match dep.need
 		some need -> ret need.name == name
 		none -> ret false
 
+// The manifest with the rights of these packages in it.
+fn:safe with_rights root(str) source(str) given(list<tuple<str, list<str>>>) -> str
+	wanted values_of (project.read_text:pass:safe root source)
+	edited source clone
+	for one:ref in given
+		edited = edit.set_key edited "allow" one.0 (rights.show one.1)
+		wanted set "allow.{one.0}" (rights.show one.1)
+	drop (read_edited:pass root edited wanted)
+	ret edited
+
+fn lacks insight(asking.Insight) allowed(option<list<str>>) -> bool
+	known allowed clone or []
+	ret insight.rights any (fn right(ref str) => !(known has right))
+
+// What is allowed already and what the package does besides.
+fn both_of allowed(option<list<str>>) does(list<str>) -> list<str>
+	all allowed clone or []
+	for right:ref in does
+		all add (right clone)
+	ret rights.in_order all
+
+fn no_insight -> asking.Insight
+	ret asking.Insight [] [] ""
+
+// Newer versions may do more than the project has agreed to. The answer goes into the manifest, which is given back.
+fn:safe ask_again root(str) made(project.Project) before(project.Lock) -> option<str>
+	changed(set<str>) []
+	for one:ref in made.fixed
+		old ""
+		match before.fixed get one.name
+			some known -> old = known.version clone
+			none -> pass
+		if old != one.version
+			changed add (home.folder_of:pass:safe one.name one.version)
+	aliases(list<str>) []
+	newer(list<str>) []
+	for guest:ref in made.guests.all
+		isChanged guest.folders any (fn capture [changed:ref] folder(ref str) => changed has folder)
+		aliases add (guest.alias clone)
+		if isChanged
+			newer add (guest.alias clone)
+	seen asking.look_into:pass:safe made aliases
+	// Nobody knows what a new version with a mistake does, so it does not come in silence either.
+	unclear newer filter (fn capture [seen:ref] alias(ref str) => !(seen get_clone alias or (no_insight)).mistake.is_empty)
+	ret ask_for:pass root made seen unclear "if they may, run this and then synd update:"
+
+// Asks about every package that does more than is allowed, and about the `unclear` ones; nothing when there is none.
+fn:safe ask_for root(str) made(project.Project) seen(map<str, asking.Insight>) unclear(list<str>) advice(str) -> option<str>
+	lines(list<str>) []
+	otherwise(list<str>) []
+	given(list<tuple<str, list<str>>>) []
+	for guest:ref in made.guests.all
+		insight seen get_clone guest.alias or (no_insight)
+		if !(lacks insight guest.allowed)
+			next
+		if lines.is_empty
+			lines add "{project.MANIFEST} does not say that the packages may do this:"
+			otherwise add (advice clone)
+		lines add "  {guest.alias}:"
+		for line:ref in insight.lines
+			lines add "  {line}"
+		wanted both_of guest.allowed insight.rights
+		otherwise add "  synd allow {guest.alias} {rights.show wanted}"
+		given add ((guest.alias clone), wanted)
+	for alias:ref in unclear
+		lines add (further lines (say_mistake alias (seen get_clone alias or (no_insight)).mistake))
+	if lines.is_empty
+		ret none
+	if !unclear.is_empty
+		otherwise add "to take it all the same, run synd update in a terminal and answer y"
+		for guest:ref in made.guests.all
+			if (unclear has guest.alias) and guest.allowed.is_none and !(given any (fn capture [guest:ref] one(ref tuple<str, list<str>>) => one.0 == guest.alias))
+				given add ((guest.alias clone), (seen get_clone guest.alias or (no_insight)).rights clone)
+	asking.expect_yes:pass:safe lines otherwise
+	ret some (with_rights:pass root (read_file:pass:safe (fs.join [root clone, project.MANIFEST])) given)
+
+// `synd allow geo files net` writes just that, and with `none` the package may do nothing. Without rights it asks.
+fn:pub:safe allow root(str) name(option<str>) given(option<list<str>>)
+	fetch_locked:pass root
+	manifest project.read_manifest:pass:safe root
+	file fs.join [root clone, project.MANIFEST]
+	only ""
+	match name
+		some said
+			aliases(list<str>) []
+			for dep:ref in manifest.deps
+				aliases add (dep.alias clone)
+				if only.is_empty and (dep.alias == said or (is_named dep said))
+					only = dep.alias clone
+			if only.is_empty
+				if aliases.is_empty
+					aliases add "nothing"
+				fail voice.wrong "deps has no {said}; it has {aliases join ", "}"
+			match given
+				some wanted
+					write_file:pass:safe file (with_rights:pass root (read_file:pass:safe file) [((only clone), (wanted clone))])
+					voice.say "{only} may now: {rights.show wanted}"
+					ret
+				none -> pass
+		none -> pass
+	locked project.read_lock:pass:safe root
+	made project.link:pass:safe manifest locked.fixed
+	aliases(list<str>) []
+	for guest:ref in made.guests.all
+		if only.is_empty or guest.alias == only
+			aliases add (guest.alias clone)
+	seen asking.look_into:pass:safe made aliases
+	isUnclear false
+	for alias:ref in aliases
+		insight seen get_clone alias or (no_insight)
+		if !insight.mistake.is_empty
+			voice.complain "synd: {say_mistake alias insight.mistake}"
+			isUnclear = true
+	nobody(list<str>) []
+	agreed ask_for:pass root made seen nobody "if they may, run this:"
+	// `none` for the rest: should one of them want something later, that will not pass in silence.
+	nothing(list<str>) []
+	silent(list<tuple<str, list<str>>>) []
+	for guest:ref in made.guests.all
+		match seen get guest.alias
+			some insight
+				if guest.allowed.is_none and insight.mistake.is_empty and insight.rights.is_empty
+					silent add ((guest.alias clone), (nothing clone))
+			none -> pass
+	if agreed.is_none and silent.is_empty
+		if isUnclear
+			fail voice.wrong "nothing has been changed"
+		voice.say "nothing to allow: no package does more than project.synx says"
+		ret
+	source agreed or (read_file:pass:safe file)
+	write_file:pass:safe file (with_rights:pass root source silent)
+	voice.say "written down in {project.MANIFEST}"
+
+fn say_mistake alias(str) mistake(str) -> str
+	ret "it is not clear what {alias} does, its code has a mistake: {mistake}"
+
+// Every line of one message but the first is indented.
+fn further lines(list<str>) line(str) -> str
+	ret (line clone) if lines.is_empty else "  {line}"
+
+// `synd packages` in a project: what each of its packages does and whether it may.
+fn:pub show_rights_of root(str)
+	show_rows:safe root
+		on_fail why
+			voice.complain "synd: {why.message}"
+
+fn:safe show_rows root(str)
+	manifest project.read_manifest:pass:safe root
+	if manifest.deps.is_empty
+		ret
+	locked project.read_lock:pass:safe root
+	made project.link:pass:safe manifest locked.fixed
+	seen asking.look_into:pass:safe made (manifest.deps map (fn dep(ref project.Dep) => dep.alias clone))
+	rows(list<tuple<str, str, str>>) []
+	for dep:ref in manifest.deps
+		from "path:{dep.dir}"
+		match dep.need
+			some need
+				from = "{need.name} "
+				for one:ref in made.fixed
+					if one.name == need.name
+						from add one.version
+			none -> pass
+		insight seen get_clone dep.alias or (no_insight)
+		state state_of dep.alias insight (manifest.allow get_clone dep.alias)
+		rows add ((dep.alias clone), from, state)
+	nameWidth 0
+	fromWidth 0
+	for row:ref in rows
+		nameWidth = nameWidth max row.0.len
+		fromWidth = fromWidth max row.1.len
+	voice.say "the packages of this project:"
+	for row:ref in rows
+		voice.say "  {row.0 pad_right nameWidth}  {row.1 pad_right fromWidth}  {row.2}"
+
+fn state_of alias(str) insight(asking.Insight) allowed(option<list<str>>) -> str
+	if !insight.mistake.is_empty
+		rest ""
+		if !insight.rights.is_empty
+			rest = ", and the rest of it does {rights.show insight.rights}"
+		ret "cannot be checked: its code has a mistake{rest}"
+	if lacks insight allowed
+		ret "does {rights.show insight.rights}, which is not allowed: synd allow {alias} {rights.show (both_of allowed insight.rights)}"
+	known allowed clone or []
+	if known.is_empty
+		ret "does nothing that needs a right"
+	if insight.rights.len == known.len
+		ret "may {rights.show known}"
+	if insight.rights.is_empty
+		ret "may {rights.show known}, does nothing of it"
+	ret "may {rights.show known}, does only {rights.show insight.rights}"
+
 struct:pub Addition
-	name(str):pub
-	range(option<str>):pub
-	alias(option<str>):pub
+	name(str)
+	range(option<str>)
+	alias(option<str>)
+	allow(option<list<str>>)
 
 fn:pub:safe add root(str) wanted(Addition)
 	manifest project.read_manifest:pass:safe root
@@ -345,7 +548,7 @@ fn:pub:safe add root(str) wanted(Addition)
 		some why -> fail voice.wrong "{why}: choose another one with --as"
 		none -> pass
 	values values_of manifest
-	if old.is_empty and values has own
+	if old.is_empty and values has "deps.{own}"
 		fail voice.wrong "deps has another {own} already: choose a name with --as"
 	search new_search:pass
 	known resolve.releases_of:pass:safe search:mut name
@@ -353,13 +556,52 @@ fn:pub:safe add root(str) wanted(Addition)
 	if range.is_empty
 		range = newest_of:pass name known
 	value "{name} {range}"
-	source edit.set_dep (read_file:pass:safe (fs.join [root clone, project.MANIFEST])) own value
-	values set (own clone) (value clone)
+	source edit.set_key (read_file:pass:safe (fs.join [root clone, project.MANIFEST])) "deps" own value
+	values set "deps.{own}" (value clone)
 	settled settle:pass root (read_edited:pass root source values) search:mut
+	match agree:pass settled.made own wanted.allow
+		some agreed -> source = with_rights:pass root source [((own clone), agreed)]
+		none -> pass
 	write_file:pass:safe (fs.join [root clone, project.MANIFEST]) source
 	drop (keep_lock:pass root settled.fixed settled.before.folders)
 	show_changes settled.before settled.fixed
 	voice.say "added {value}: use pkg/{own}"
+
+// What to write down about a package that is being added; nothing when the manifest says enough already.
+fn:safe agree made(project.Project) alias(str) given(option<list<str>>) -> option<list<str>>
+	seen asking.look_into:pass:safe made [alias clone]
+	insight seen get_clone alias or (no_insight)
+	lines(list<str>) []
+	if !insight.rights.is_empty
+		lines add "{alias} wants to do this:"
+	for line:ref in insight.lines
+		lines add (line clone)
+	if !insight.mistake.is_empty
+		mistake say_mistake alias insight.mistake
+		// Whoever has said what it may do has agreed to take it; the build will hold it to that.
+		if given.is_some and !(lacks insight given)
+			voice.complain "synd: {mistake}"
+			ret given clone
+		lines add (further lines mistake)
+		least insight.rights join ","
+		if least.is_empty
+			least = "none"
+		asking.expect_yes:pass:safe lines ["to take it all the same, add --allow {least}"]
+		ret some (insight.rights clone)
+	said(option<list<str>>) none
+	for guest:ref in made.guests.all
+		if guest.alias == alias
+			said = guest.allowed clone
+	allowed given clone
+	if allowed.is_none
+		allowed = said clone
+	// One that needs nothing gets `none`: a later version that wants more will not pass in silence.
+	if !(lacks insight allowed)
+		if given.is_some or said.is_none
+			ret some (insight.rights clone)
+		ret none
+	asking.expect_yes:pass:safe lines ["if it may, add --allow {insight.rights join ","}"]
+	ret some (insight.rights clone)
 
 // Unfinished versions are taken only when there is nothing else.
 fn:safe newest_of name(str) known(list<shared<registry.Release>>) -> str
@@ -386,9 +628,11 @@ fn:pub:safe remove root(str) name(str)
 		if aliases.is_empty
 			aliases add "nothing"
 		fail voice.wrong "deps has no {name}; it has {aliases join ", "}"
-	source edit.drop_dep (read_file:pass:safe (fs.join [root clone, project.MANIFEST])) gone
+	source edit.drop_key (read_file:pass:safe (fs.join [root clone, project.MANIFEST])) "deps" gone
+	source = edit.drop_key source "allow" gone
 	values values_of manifest
-	values del gone
+	values del "deps.{gone}"
+	values del "allow.{gone}"
 	search new_search:pass
 	settled settle:pass root (read_edited:pass root source values) search:mut
 	write_file:pass:safe (fs.join [root clone, project.MANIFEST]) source

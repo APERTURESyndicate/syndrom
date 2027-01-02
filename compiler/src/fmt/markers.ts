@@ -3,8 +3,8 @@ import { isSign, type Word } from "./spacing.ts";
 // The orders of markers. A chain with a marker that is not listed for its target stays as written.
 const orders = {
   declaration: "const var shadow input words map set atomic strict clamp wrap regex sql secret".split(" "),
-  field: "pub const required secret strict clamp wrap".split(" "),
-  fn: "pub safe async comptime hot profile export repr_c fastmath shader compute".split(" "),
+  field: "private const required secret strict clamp wrap".split(" "),
+  fn: "pub safe async comptime hot inline profile export repr_c fastmath shader compute".split(" "),
   struct: "pub synx json copy debug repr_c packed align allow_extra".split(" "),
 };
 

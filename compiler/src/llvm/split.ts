@@ -5,7 +5,7 @@
 // About so much text goes into a part. A program that is not larger by a half stays whole.
 export const partBytes = 1 << 20;
 // So long a function may be to be copied into the parts that call it: LLVM can put it in the place of the call there.
-const copiedLines = 100;
+const copiedLines = 250;
 // So long a constant may be to be copied where it is needed.
 const copiedBytes = 4096;
 
@@ -31,13 +31,39 @@ const linkage = /^(define |@(?:"[^"]*"|[\w.$]+) = )(internal |private |hidden |d
 const names = /@"[^"\n]*"|"[^"\n]*"|@[\w.$]+|!\d{10}/g;
 
 // Only the function itself lies in a section and has something in front of it.
-const withoutPlace = (text: string): string => text.replace(/^(define .*?) section "[^"]*" prefix <[^>]*> <[^>]*>/, "$1");
+export const withoutPlace = (text: string): string => text.replace(/^(define .*?) section "[^"]*" prefix <[^>]*> <[^>]*>/, "$1");
 
 const nameIn = (line: string): string => /@(?:"[^"]*"|[\w.$]+)/.exec(line)?.[0] ?? "";
 // The linker gives the second kind an address, or none.
 const isForeign = (line: string): boolean => /^ = (?:external|extern_weak) /.test(line.slice(nameIn(line).length));
 const byName = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 const sortByName = (items: Item[]): Item[] => items.sort((a, b) => byName(a.name, b.name));
+
+export type Piece = Pick<Item, "kind" | "name" | "text" | "home">;
+
+// Everything that has a name goes to `onPiece`, every other line that LLVM reads to `onLine`.
+export function readProgram(ll: string, onPiece: (piece: Piece) => void, onLine: (line: string) => void = () => {}): void {
+  // The runtime has no home and comes first.
+  let home = "";
+  const add = (kind: Item["kind"], text: string, from = ""): void => onPiece({ kind, name: kind === "node" ? text.slice(0, text.indexOf(" ")) : nameIn(text), text, home: from });
+  for (let from = 0; from < ll.length; ) {
+    const isFn = ll.startsWith("define ", from);
+    const end = ll.indexOf(isFn ? "\n}\n" : "\n", from) + (isFn ? 2 : 0);
+    const text = ll.slice(from, end);
+    from = end + 1;
+    if (isFn) {
+      add("function", text, home);
+      home = "";
+    } else if (text.startsWith(";home ")) home = text.slice(";home ".length);
+    else if (text.startsWith("declare ")) add("declaration", text);
+    else if (text.startsWith("@")) add(isForeign(text) ? "declaration" : "data", text);
+    else if (/^!\d{10} /.test(text)) add("node", text);
+    else if (text !== "" && !text.startsWith(";")) onLine(text);
+  }
+}
+
+// The names that stand in a text, each once.
+export const namesIn = (text: string): string[] => [...new Set(text.match(names))];
 
 class Splitter {
   private readonly items = new Map<string, Item>();
@@ -49,27 +75,14 @@ class Splitter {
     ll: string,
     private readonly isRelease: boolean,
   ) {
-    // The runtime has no home and comes first.
-    let home = "";
-    for (let from = 0; from < ll.length; ) {
-      const isFn = ll.startsWith("define ", from);
-      const end = ll.indexOf(isFn ? "\n}\n" : "\n", from) + (isFn ? 2 : 0);
-      const text = ll.slice(from, end);
-      from = end + 1;
-      if (isFn) {
-        this.add("function", text, home);
-        home = "";
-      } else if (text.startsWith(";home ")) home = text.slice(";home ".length);
-      else if (text.startsWith("declare ")) this.add("declaration", text);
-      else if (text.startsWith("@")) this.add(isForeign(text) ? "declaration" : "data", text);
-      else if (text.startsWith("module asm ")) this.assembler.push(text);
-      else if (/^!\d{10} /.test(text)) this.add("node", text);
-      else if (text !== "" && !text.startsWith(";")) this.common.push(text);
-    }
+    readProgram(
+      ll,
+      (piece) => this.add(piece),
+      (line) => (line.startsWith("module asm ") ? this.assembler : this.common).push(line),
+    );
   }
 
-  private add(kind: Item["kind"], text: string, home = ""): void {
-    const name = kind === "node" ? text.slice(0, text.indexOf(" ")) : nameIn(text);
+  private add({ kind, name, text, home }: Piece): void {
     this.items.set(name, { kind, name, text, home, part: 0, isCopied: this.isCopied(kind, name, text), isShared: false });
   }
 
@@ -86,11 +99,15 @@ class Splitter {
     return lines <= copiedLines;
   }
 
-  // The functions of one module stay together; a large module is cut where the name of a function says so, and not by the
-  // size alone: what is cut behind the place of a change is cut there again.
+  // The functions of one module stay together, since they call each other most. Only a module that is too large for a part is
+  // cut, where the name of a function says so, and not by the size alone: what is cut behind the place of a change is cut
+  // there again.
   private share(size: number): Item[][] {
     const fns = [...this.items.values()].filter(({ kind }) => kind === "function");
     fns.sort((a, b) => byName(a.home, b.home) || byName(a.name, b.name));
+    const sizes = new Map<string, number>();
+    for (const { home, text } of fns) sizes.set(home, (sizes.get(home) ?? 0) + text.length);
+    const isTooMuch = (much: number): boolean => much * 4 >= size * 5;
     const parts: Item[][] = [[]];
     let filled = 0;
     fns.forEach((fn, at) => {
@@ -99,7 +116,11 @@ class Splitter {
       filled += fn.text.length;
       const next = fns[at + 1];
       if (!next) return;
-      const isEnough = next.home === fn.home ? filled * 4 >= size * 5 && isCutAfter(fn.name) : filled * 4 >= size * 3;
+      const all = sizes.get(next.home) ?? 0;
+      const isEnough =
+        next.home === fn.home
+          ? isTooMuch(filled) && isTooMuch(all) && isCutAfter(fn.name)
+          : filled * 4 >= size * 3 || (filled * 4 >= size && isTooMuch(filled + all) && !isTooMuch(all));
       if (!isEnough) return;
       parts.push([]);
       filled = 0;
@@ -108,7 +129,7 @@ class Splitter {
   }
 
   private find(text: string): Item[] {
-    return [...new Set(text.match(names))].flatMap((name) => this.items.get(name) ?? []);
+    return namesIn(text).flatMap((name) => this.items.get(name) ?? []);
   }
 
   private usesOf(item: Item): Item[] {

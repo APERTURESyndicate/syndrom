@@ -350,6 +350,7 @@ class Lexer {
     const isIndex = this.isAfterDot(spaceBefore);
     let text = this.wordAt(start);
     this.pos += Array.from(text).length;
+    if (this.isBased(text)) return { kind: "id", text, span: this.span(start), spaceBefore };
     if (!isIndex && !/^0[xb]/.test(text)) {
       if (this.peek() === "." && digit.test(this.peek(1))) {
         const fraction = this.wordAt(this.pos + 1);
@@ -377,6 +378,14 @@ class Lexer {
     this.fail("E1001", this.span(start), `invalid number \`${text}\`${unitAdvice(text)}`);
   }
 
+  // `{n:02x}`, `{n:>8b}`: how a number is written in a string.
+  private isBased(text: string): boolean {
+    if (!/^[0-9]+[xXb]$/.test(text) || this.peek() !== "}") return false;
+    const tokens = this.braces.at(-1)?.tokens ?? [];
+    const sign = tokens.at(-1)?.text;
+    return sign === ":" || ((sign === ">" || sign === "<") && tokens.at(-2)?.text === ":");
+  }
+
   private intToken(start: number, text: string, digits: string, spaceBefore: boolean): Token {
     const value = BigInt(digits.replaceAll("_", ""));
     if (value > intLimit) this.fail("E2101", this.span(start), `number \`${text}\` does not fit in any integer type`);
@@ -397,6 +406,7 @@ class Lexer {
     }
     let text = c;
     if (c === "!" && deniedWords.has(this.wordAt(start + 1))) text = `!${this.wordAt(start + 1)}`;
+    else if (pair === ".." && this.peek(2) === "<") text = "..<";
     else if (longOps.has(pair)) text = pair;
     else if (foreignSigns.has(pair)) this.failSign(pair);
     else if (!shortOps.has(c)) this.failSign(c);

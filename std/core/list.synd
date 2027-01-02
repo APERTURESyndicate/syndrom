@@ -1,8 +1,8 @@
 // Lists that grow, arrays of a fixed size and buffers.
 struct:pub list<T>
-	data(ptr<T>)
-	len(int)
-	cap(int)
+	data(ptr<T>):private
+	len(int):private
+	cap(int):private
 
 fn _list_new<T> size(int) -> list<T>
 	if size == 0
@@ -17,12 +17,30 @@ fn _zeros<T> count(int) -> list<T>
 
 // The place of an element, for a write that the compiler has found to be right; whether it is, is looked at anyway.
 fn:inline:track _list_slot<T> items(list<T>):mut at(int) -> T:mut<items>
-	if at < 0 or at >= items.len
+	if (_cast<u64, int> at) >= (_cast<u64, int> items.len)
 		_trap_index at items.len
 	ret _ref_mut (_at items.data at)
 
+// `xs.(i)`: the element itself, or the end of the program.
+fn:inline:track _list_item<T> items(list<T>):ref at(int) -> T:ref<items>
+	if (_cast<u64, int> at) >= (_cast<u64, int> items.len)
+		_trap_index at items.len
+	ret _ref (_at items.data at)
+
 fn:cold:track _trap_index at(int) size(int) -> never
-	_trap "index {at} is out of bounds: there are {size} items"
+	if size == 0
+		_trap "no element {at}: it is empty"
+	_trap "no element {at}: there are {size}, from 0 to {size - 1}"
+
+// How many bytes from these places on are the same, of `most`: eight at a time, so that up to seven may be left out.
+fn:inline _same_bytes a(ptr<u8>) b(ptr<u8>) most(int) -> int
+	at 0
+	while at + 8 <= most
+		apart _xor (_load64 (_at a at)) (_load64 (_at b at))
+		if apart != 0
+			ret at + (_shr (_trailing_zeros apart) 3)
+		at += 8
+	ret at
 
 // The two places give each other their values.
 fn _exchange<T> a(T):mut b(T):mut
@@ -30,10 +48,14 @@ fn _exchange<T> a(T):mut b(T):mut
 	right _addr_mut b:mut
 	kept _load left
 	_store left (_load right)
-	_store right kept:own
+	_store right kept
 
 fn:inline _list_put<T> into(list<T>):mut item(T):take
 	into._push item
+
+// What a bound of a list looks at.
+fn _list_count<T> items(list<T>):ref -> int
+	ret items.len
 
 fn _drop_items<T> data(ptr<T>) count(int)
 	if _needs_drop<T>
@@ -59,6 +81,50 @@ fn _same_items<T:Eq> a(ptr<T>) b(ptr<T>) count(int) -> bool
 			ret false
 		at += 1
 	ret true
+
+// A part of a list that is looked at where it lies. It is used like a list that cannot change.
+struct:pub:copy view<T>
+	// The first three are laid out as a list is, see `_view_items`.
+	data(ptr<T>):private
+	len(int):private
+	cap(int):private
+	// It says to the compiler that somebody else owns the items.
+	of(ref T):private
+
+fn:inline _view_of<T> data(ptr<T>) size(int) from(int) to(int) -> option<view<T>>:ref<data>
+	if from < 0 or to < from or to >= size
+		ret none
+	ret some (view<T> (_at data from) (to - from + 1) 0 (_ref (_at data from)))
+
+// The compiler takes a view for the list inside it.
+fn:inline _view_items<T> part(view<T>):ref -> list<T>:ref<part>
+	ret _ref (_ptr_cast<list<T>, view<T>> (_addr part))
+
+impl<T> view<T>
+	// A part of the part, which does not need this one any more.
+	fn:pub:inline view self from(int) to(int) -> option<view<T>>:ref<self>
+		ret _view_of self.data self.len from to
+
+impl<T:Clone> view<T>
+	// A list of its own with the same items.
+	fn:pub clone self:ref -> list<T>
+		ret (_view_items self) clone
+
+impl<T:Eq> Eq for view<T>
+	fn eq self:ref other(view<T>):ref -> bool
+		ret self.len == other.len and (_same_items self.data other.data self.len)
+
+impl<T:Ord> Ord for view<T>
+	fn cmp self:ref other(view<T>):ref -> int
+		ret (_view_items self).cmp (_view_items other)
+
+impl<T:Hash> Hash for view<T>
+	fn hash self:ref state(Hasher):mut
+		(_view_items self).hash state:mut
+
+impl<T:Display> Display for view<T>
+	fn fmt self:ref out(str):mut
+		_put_items out:mut self.data self.len
 
 impl<T> Drop for list<T>
 	fn drop self:mut
@@ -160,6 +226,15 @@ impl<T> list<T>
 		else
 			self._reserve more
 
+	// Keeps the first items, so many of them, and the room for the others; a shorter list stays as it is.
+	fn:pub:late truncate self:mut size(int)
+		self._truncate (size max 0)
+
+	// The items from one place to another, both included, as `xs.(10..20)` gives them, but without a copy: the list cannot
+	// change while the view is in use. None when the list is shorter.
+	fn:pub:late:inline view self:ref from(int) to(int) -> option<view<T>>:ref<self>
+		ret _view_of self.data self.len from to
+
 	fn:pub add self:mut item(T):own
 		self._push item
 
@@ -182,16 +257,16 @@ impl<T> list<T>
 		self.len += 1
 
 	fn:pub:safe set_at self:mut at(int) item(T):own
-		if at < 0 or at >= self.len
+		if (_cast<u64, int> at) >= (_cast<u64, int> self.len)
 			fail _no_index at self.len
 		place _ref_mut (_at self.data at)
 		place = item
 
 	// The two items change places.
 	fn:pub:safe swap self:mut a(int) b(int)
-		if a < 0 or a >= self.len
+		if (_cast<u64, int> a) >= (_cast<u64, int> self.len)
 			fail _no_index a self.len
-		if b < 0 or b >= self.len
+		if (_cast<u64, int> b) >= (_cast<u64, int> self.len)
 			fail _no_index b self.len
 		first _at self.data a
 		second _at self.data b
@@ -200,7 +275,7 @@ impl<T> list<T>
 		_store second kept
 
 	fn:pub:safe remove_at self:mut at(int) -> T
-		if at < 0 or at >= self.len
+		if (_cast<u64, int> at) >= (_cast<u64, int> self.len)
 			fail _no_index at self.len
 		ret self._take_at at
 
@@ -297,7 +372,7 @@ impl<T> Drop for _Sieve<T>
 
 impl<T:Copy> list<T>
 	fn:pub:inline get self:ref at(int) -> option<T>
-		if at < 0 or at >= self.len
+		if (_cast<u64, int> at) >= (_cast<u64, int> self.len)
 			ret none
 		ret some (_load (_at self.data at))
 
@@ -325,16 +400,16 @@ impl<T:Copy> list<T>
 		ret made
 
 	fn:pub:cut fold<A> self:ref start(A):own step(func<A, T, A>) -> A
-		total start:own
+		total start
 		at 0
 		while at < self.len
-			total = step total:own (_load (_at self.data at))
+			total = step total (_load (_at self.data at))
 			at += 1
 		ret total
 
 impl<T> list<T>
 	fn:pub:inline get self:ref at(int) -> option<ref T>:ref<self>
-		if at < 0 or at >= self.len
+		if (_cast<u64, int> at) >= (_cast<u64, int> self.len)
 			ret none
 		ret some (_ref (_at self.data at))
 
@@ -351,7 +426,7 @@ impl<T> list<T>
 	fn:pub:cut sort_by_desc<K:Ord> self:mut key(func<ref T, K>)
 		order self._keys key -1
 		order reverse
-		self._take_order order:own
+		self._take_order order
 
 	// The keys in their order, each with the place of its item; `side` tells which of two equal ones goes first.
 	fn:cut _keys<K:Ord> self:ref key(func<ref T, K>) side(int) -> list<tuple<K, int>>
@@ -374,11 +449,11 @@ impl<T> list<T>
 		// The items have moved, only their old place is left to be freed.
 		self.len = 0
 		made.len = size
-		self = made:own
+		self = made
 
 	// The item itself, to be changed where it lies.
 	fn:pub:inline get_mut self:mut at(int) -> option<mut T>:mut<self>
-		if at < 0 or at >= self.len
+		if (_cast<u64, int> at) >= (_cast<u64, int> self.len)
 			ret none
 		ret some (_ref_mut (_at self.data at))
 
@@ -412,7 +487,7 @@ impl<T> list<T>
 	fn:pub:cut map<U> self:own change(func<T, U>) -> list<U>
 		made _list_new<U> self.len
 		for item in self:own
-			made._push (change item:own)
+			made._push (change item)
 		ret made
 
 	fn:pub:cut map<U> self:ref change(func<ref T, U>) -> list<U>
@@ -424,16 +499,16 @@ impl<T> list<T>
 		ret made
 
 	fn:pub:cut fold<A> self:own start(A):own step(func<A, T, A>) -> A
-		total start:own
+		total start
 		for item in self:own
-			total = step total:own item:own
+			total = step total item
 		ret total
 
 	fn:pub:cut fold<A> self:ref start(A):own step(func<A, ref T, A>) -> A
-		total start:own
+		total start
 		at 0
 		while at < self.len
-			total = step total:own (_ref (_at self.data at))
+			total = step total (_ref (_at self.data at))
 			at += 1
 		ret total
 
@@ -512,6 +587,14 @@ impl<T> list<T>
 		ret some (_ref (_at self.data (rand (0..(self.len - 1)))))
 
 impl<T:Clone> list<T>
+	// Puts the same value into every place; the list keeps its length.
+	fn:pub fill self:mut value(T):ref
+		at 0
+		while at < self.len
+			place _ref_mut (_at self.data at)
+			place = value clone
+			at += 1
+
 	// The same items from the last one to the first, in a new list.
 	fn:pub reversed self:ref -> list<T>
 		ret self._reverse
@@ -549,7 +632,7 @@ impl<T:Clone> list<T>
 			found key (_ref (_at self.data at))
 			if found > top
 				best = at
-				top = found:own
+				top = found
 			at += 1
 		ret some (_ref (_at self.data best))
 
@@ -563,7 +646,7 @@ impl<T:Clone> list<T>
 			found key (_ref (_at self.data at))
 			if found < top
 				best = at
-				top = found:own
+				top = found
 			at += 1
 		ret some (_ref (_at self.data best))
 
@@ -602,7 +685,7 @@ impl<T:Clone> list<list<T>>
 
 impl<T:Clone> list<T>
 	fn:pub get_clone self:ref at(int) -> option<T>
-		if at < 0 or at >= self.len
+		if (_cast<u64, int> at) >= (_cast<u64, int> self.len)
 			ret none
 		item _ref (_at self.data at)
 		ret some (item clone)
@@ -830,6 +913,16 @@ impl list<str>
 			if at > 0
 				out add separator
 			out add part
+		ret out
+
+impl<T:Display> list<T>
+	// The elements as `print` writes them: `[1, 2, 3] join ", "`.
+	fn:pub join self:ref separator(str):ref -> str
+		out _str_new (self.len * (separator.len + 4))
+		for at, part:ref in self
+			if at > 0
+				out add separator
+			part.fmt out:mut
 		ret out
 
 // A stable merge sort. Halves are merged from both ends at once and without a jump on the answer of a comparison: on

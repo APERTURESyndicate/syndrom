@@ -2,9 +2,13 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Family } from "../../../std/index.ts";
 
-export type Toolchain = { clang: string; linker: string };
+// `flavor` goes before the other arguments of the linker.
+export type Toolchain = { clang: string; linker: string; flavor: string[] };
 
 const linkers: Record<Family, string> = { windows: "lld-link", linux: "ld.lld", macos: "ld64.lld", wasm: "wasm-ld" };
+// The linkers of LLVM are one program that looks at its own name. Under the plain one it asks for the flavor, and so a
+// release carries it once.
+const flavors: Record<Family, string> = { windows: "link", linux: "gnu", macos: "darwin", wasm: "wasm" };
 
 // Homebrew keeps the linker apart from the rest of LLVM.
 const usualFolders: Partial<Record<NodeJS.Platform, string[]>> = {
@@ -18,14 +22,20 @@ function pathsOf(name: string): string[] {
   return folders.map((folder) => join(folder, process.platform === "win32" ? `${name}.exe` : name));
 }
 
-function findTool(name: string): string {
-  const paths = pathsOf(name);
-  const found = paths.find((path) => existsSync(path));
-  if (!found) throw new Error(`${paths[0]} not found: LLVM is needed, the SYNDROM_LLVM variable names the folder with its programs`);
+const look = (name: string): string | undefined => pathsOf(name).find((path) => existsSync(path));
+
+function findTool(name: string, otherwise = ""): string {
+  const found = look(name);
+  if (!found) throw new Error(`${pathsOf(name)[0]} not found: LLVM is needed, the SYNDROM_LLVM variable names the folder with its programs${otherwise}`);
   return found;
 }
 
-export const findToolchain = (family: Family): Toolchain => ({ clang: findTool("clang"), linker: findTool(linkers[family]) });
+export function findToolchain(family: Family): Toolchain {
+  const clang = findTool("clang", family === "wasm" ? "; `synd build --quick --target wasm` does without it" : "");
+  const common = look(linkers[family]) ? undefined : look("lld");
+  if (common) return { clang, linker: common, flavor: ["-flavor", flavors[family]] };
+  return { clang, linker: findTool(linkers[family]), flavor: [] };
+}
 
 // Gathers what a debugger wants to know about a macOS program from its objects. The tools of Apple have it too.
 export function findGatherer(): string {

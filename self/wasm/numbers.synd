@@ -1,0 +1,313 @@
+// Arithmetic with its checks, conversions and limits. The numbers of up to 64 bits lie in variables of 64, as wide as
+// their types allow.
+use diag
+use wide
+use parse/ast
+use sema/defs as d
+use sema/program as p
+use sema/types as t
+use sir/sir as mid
+use wasm/code as c
+use wasm/module as m
+use wasm/value as v
+
+fn compare_operation kind(c.Kind) operation(ast.BinaryOp) isSigned(bool) -> int
+	order -1
+	match operation
+		ast.BinaryOp.Lt -> order = 0
+		ast.BinaryOp.Gt -> order = 1
+		ast.BinaryOp.Le -> order = 2
+		ast.BinaryOp.Ge -> order = 3
+		ast.BinaryOp.Ne -> order = -2
+		_ -> pass
+	first match kind
+		c.Kind.I32 -> c.I32_EQ
+		c.Kind.I64 -> c.I64_EQ
+		c.Kind.F32 -> c.F32_EQ
+		c.Kind.F64 -> c.F64_EQ
+	if order == -1
+		ret first
+	if order == -2
+		ret first + 1
+	if kind == c.Kind.F32 or kind == c.Kind.F64
+		ret first + 2 + order
+	ret first + 2 + 2 * order + (0 if isSigned else 1)
+
+fn is_signed type(t.Type) -> bool
+	match type
+		t.Type.Int _ isSigned -> ret isSigned
+		_ -> ret false
+
+// Of the two numbers on the stack.
+fn:pub compare e(m.Module):mut s(p.Program) operation(ast.BinaryOp) type(t.Type)
+	kind m.kind_of e:mut s type or c.Kind.I32
+	v.op e:mut (compare_operation kind operation (is_signed type))
+
+fn:pub compare_operands e(m.Module):mut s(p.Program):mut operation(ast.BinaryOp) left(mid.Operand) right(mid.Operand)
+	type v.type_of e left
+	if (m.size_of e:mut s type) == 0
+		v.small e:mut (1 if operation == ast.BinaryOp.Eq else 0)
+		ret
+	v.value e:mut s:mut left
+	v.value e:mut s:mut right
+	compare e:mut s operation type
+
+fn:pub math e(m.Module):mut s(p.Program):mut operation(ast.BinaryOp) left(mid.Operand) right(mid.Operand) type(t.Type) isProved(bool) span(diag.Span)
+	v.value e:mut s:mut left
+	match type
+		t.Type.Float bits -> fraction_math e:mut s:mut operation right bits
+		t.Type.Int bits isSigned
+			v.value e:mut s:mut right
+			whole_math e:mut s:mut operation (v.number_in right) bits isSigned isProved span
+		_ -> _ v.lost "arithmetic with {d.show s.defs type}"
+
+fn fraction_math e(m.Module):mut s(p.Program):mut operation(ast.BinaryOp) right(mid.Operand) bits(int)
+	isShort bits == 32
+	if operation == ast.BinaryOp.Rem
+		if isShort
+			v.op e:mut c.F64_PROMOTE
+		v.value e:mut s:mut right
+		if isShort
+			v.op e:mut c.F64_PROMOTE
+		v.call_host e:mut "rest" [c.Kind.F64, c.Kind.F64] [c.Kind.F64]
+		if isShort
+			v.op e:mut c.F32_DEMOTE
+		ret
+	v.value e:mut s:mut right
+	one match operation
+		ast.BinaryOp.Add -> c.F32_ADD
+		ast.BinaryOp.Sub -> c.F32_SUB
+		ast.BinaryOp.Mul -> c.F32_MUL
+		_ -> c.F32_DIV
+	v.op e:mut (one if isShort else one + c.TO_F64)
+
+fn bare operation(ast.BinaryOp) -> int
+	match operation
+		ast.BinaryOp.Add -> ret c.I64_ADD
+		ast.BinaryOp.Sub -> ret c.I64_SUB
+		_ -> ret c.I64_MUL
+
+fn whole_math e(m.Module):mut s(p.Program):mut operation(ast.BinaryOp) known(option<wide.Wide>) bits(int) isSigned(bool) isProved(bool) span(diag.Span)
+	if operation == ast.BinaryOp.Div or operation == ast.BinaryOp.Rem
+		if e.w.isChecked
+			check_division e:mut known bits isSigned span
+		one c.I64_DIV_S if operation == ast.BinaryOp.Div else c.I64_REM_S
+		v.op e:mut (one if isSigned else one + 1)
+		ret
+	if isProved or !e.w.isChecked
+		v.op e:mut (bare operation)
+		if !isProved
+			wrap_to e:mut bits isSigned
+		ret
+	if bits < 64
+		made v.local e:mut c.Kind.I64
+		v.op e:mut (bare operation)
+		c.keep e.w.code:mut made
+		outside e:mut bits isSigned
+		v.halt_if e:mut "integer overflow" span
+		v.get e:mut made
+		c.release e.w.code:mut c.Kind.I64 made
+		ret
+	// 64 bits: whether it has fitted is seen by the signs.
+	a v.local e:mut c.Kind.I64
+	b v.local e:mut c.Kind.I64
+	made v.local e:mut c.Kind.I64
+	v.put_in e:mut b
+	v.put_in e:mut a
+	isProduct operation == ast.BinaryOp.Mul
+	if isProduct
+		v.get e:mut a
+		v.get e:mut b
+		v.call_helper e:mut s:mut ("mulOver" if isSigned else "mulOverU")
+	c.of_two e.w.code:mut a b (bare operation)
+	v.put_in e:mut made
+	if !isProduct
+		over e:mut (operation == ast.BinaryOp.Add) isSigned a b made known
+	v.halt_if e:mut "integer overflow" span
+	v.get e:mut made
+	for one in [a, b, made]
+		c.release e.w.code:mut c.Kind.I64 one
+
+// Whether the sum or the difference of two numbers of 64 bits is wrong.
+fn:pub over e(m.Module):mut isSum(bool) isSigned(bool) a(int) b(int) made(int) known(option<wide.Wide>) none
+	if !isSigned
+		if isSum
+			c.of_two e.w.code:mut made a c.I64_LT_U
+		else
+			c.of_two e.w.code:mut a b c.I64_LT_U
+		ret
+	if :number known
+		isUp (wide.is_negative number) != isSum
+		c.of_two e.w.code:mut made a (c.I64_LT_S if isUp else c.I64_GT_S)
+		ret
+	c.of_two e.w.code:mut a (made if isSum else b) c.I64_XOR
+	c.of_two e.w.code:mut (b if isSum else a) made c.I64_XOR
+	v.op e:mut c.I64_AND
+	c.with_whole e.w.code:mut 0 c.I64_LT_S
+
+fn check_division e(m.Module):mut known(option<wide.Wide>) bits(int) isSigned(bool) span(diag.Span)
+	mayBeZero true
+	if :number known
+		mayBeZero = wide.is_zero number
+		if !mayBeZero and (wide.cmp number (wide.of -1)) != 0
+			ret
+	a v.local e:mut c.Kind.I64
+	b v.local e:mut c.Kind.I64
+	v.put_in e:mut b
+	v.put_in e:mut a
+	if mayBeZero
+		v.get e:mut b
+		v.op e:mut c.I64_EQZ
+		v.halt_if e:mut "division by zero" span
+	if isSigned
+		v.get e:mut a
+		c.with_whole e.w.code:mut (wide.low_int (t.int_range bits true).min) c.I64_EQ
+		v.get e:mut b
+		c.with_whole e.w.code:mut -1 c.I64_EQ
+		v.op e:mut c.I32_AND
+		v.halt_if e:mut "integer overflow" span
+	v.get e:mut a
+	v.get e:mut b
+	c.release e.w.code:mut c.Kind.I64 a
+	c.release e.w.code:mut c.Kind.I64 b
+
+fn extend bits(int) -> int
+	match bits
+		8 -> ret c.I64_EXTEND8
+		16 -> ret c.I64_EXTEND16
+		_ -> ret c.I64_EXTEND32
+
+fn:pub most bits(int) isSigned(bool) -> int
+	ret wide.low_int (t.int_range bits isSigned).max
+
+fn:pub least bits(int) isSigned(bool) -> int
+	ret wide.low_int (t.int_range bits isSigned).min
+
+// Whether the number on the stack, of up to 64 bits, is no longer of its type.
+fn:pub outside e(m.Module):mut bits(int) isSigned(bool)
+	if !isSigned
+		c.with_whole e.w.code:mut (most bits false) c.I64_GT_U
+		ret
+	got v.local e:mut c.Kind.I64
+	c.keep e.w.code:mut got
+	v.op e:mut (extend bits)
+	v.get e:mut got
+	v.op e:mut c.I64_NE
+	c.release e.w.code:mut c.Kind.I64 got
+
+fn:pub wrap_to e(m.Module):mut bits(int) isSigned(bool)
+	if bits == 64
+		ret
+	if isSigned
+		v.op e:mut (extend bits)
+	else
+		c.with_whole e.w.code:mut (most bits false) c.I64_AND
+
+fn:pub wrap_type e(m.Module):mut type(t.Type)
+	match type
+		t.Type.Int bits isSigned -> wrap_to e:mut bits isSigned
+		_ -> pass
+
+// Between numbers of any kinds: too long ones are cut, too big fractional ones become the nearest whole.
+fn:pub convert e(m.Module):mut s(p.Program) from(t.Type) to(t.Type)
+	match from
+		t.Type.Bool -> v.op e:mut c.I64_EXTEND_U
+		t.Type.Int _ isSigned
+			match to
+				t.Type.Int bits other -> wrap_to e:mut bits other
+				t.Type.Float bits
+					one c.F32_CONVERT_S if bits == 32 else c.F64_CONVERT_S
+					v.op e:mut (one if isSigned else one + 1)
+				_ -> _ v.lost "{d.show s.defs from} does not convert to {d.show s.defs to}"
+		t.Type.Float width
+			match to
+				t.Type.Float bits
+					if bits != width
+						v.op e:mut (c.F32_DEMOTE if bits == 32 else c.F64_PROMOTE)
+				t.Type.Int bits isSigned
+					isWide bits == 64
+					c.truncate e.w.code:mut width (isSigned or !isWide)
+					if !isWide
+						clamp_to e:mut (least bits isSigned) (most bits isSigned)
+				_ -> _ v.lost "{d.show s.defs from} does not convert to {d.show s.defs to}"
+		_ -> _ v.lost "{d.show s.defs from} does not convert to {d.show s.defs to}"
+
+// Signed numbers of 64 bits.
+fn clamp_to e(m.Module):mut min(int) max(int)
+	got v.local e:mut c.Kind.I64
+	for (border, isInside) in [(min, c.I64_GE_S), (max, c.I64_LE_S)]
+		c.keep e.w.code:mut got
+		c.whole e.w.code:mut border
+		v.get e:mut got
+		c.with_whole e.w.code:mut border isInside
+		v.op e:mut c.SELECT
+	c.release e.w.code:mut c.Kind.I64 got
+
+fn:pub limited e(m.Module):mut s(p.Program) type(t.Type) limit(t.Limit) span(diag.Span)
+	kind m.kind_of e:mut s type or c.Kind.I64
+	got v.local e:mut kind
+	v.put_in e:mut got
+	match (round_trip type limit)
+		some whole_
+			go_round e:mut got whole_ (is_signed type)
+			c.release e.w.code:mut kind got
+			ret
+		none -> pass
+	for (border, isInside) in [(limit.min, ast.BinaryOp.Ge), (limit.max, ast.BinaryOp.Le)]
+		if :known border
+			v.get e:mut got
+			v.constant e:mut known type
+			if limit.mode == t.LimitMode.Clamp
+				// A NaN becomes the border.
+				v.get e:mut got
+				v.constant e:mut known type
+				compare e:mut s isInside type
+				v.op e:mut c.SELECT
+				v.put_in e:mut got
+			else
+				compare e:mut s isInside type
+				v.op e:mut c.I32_EQZ
+				v.halt_if e:mut (t.out_of limit) span
+	v.get e:mut got
+	c.release e.w.code:mut kind got
+
+// The borders of a number that goes round.
+fn round_trip type(t.Type) limit(t.Limit) -> option<t.Bounds>
+	if limit.mode != t.LimitMode.Wrap or !(t.is_int type)
+		ret none
+	match limit.min
+		some low
+			match limit.max
+				some high
+					match low
+						t.Scalar.Int min
+							match high
+								t.Scalar.Int max -> ret some (t.Bounds min max)
+								_ -> ret none
+						_ -> ret none
+				none -> ret none
+		none -> ret none
+
+// One more than the greatest is the least again. Distances from the least value are taken without a sign.
+fn go_round e(m.Module):mut got(int) bounds(t.Bounds) isSigned(bool)
+	one wide.of 1
+	size wide.add (wide.sub bounds.max bounds.min) one
+	if (wide.cmp size (wide.shift_left one 64)) == 0
+		v.get e:mut got
+		ret
+	count wide.low_int size
+	min wide.low_int bounds.min
+	v.get e:mut got
+	c.with_whole e.w.code:mut min c.I64_SUB
+	c.with_whole e.w.code:mut count c.I64_REM_U
+	c.whole e.w.code:mut (wide.low_int (wide.sub size one))
+	c.whole e.w.code:mut min
+	v.get e:mut got
+	v.op e:mut c.I64_SUB
+	c.with_whole e.w.code:mut 1 c.I64_SUB
+	c.with_whole e.w.code:mut count c.I64_REM_U
+	v.op e:mut c.I64_SUB
+	v.get e:mut got
+	c.with_whole e.w.code:mut min (c.I64_GE_S if isSigned else c.I64_GE_U)
+	v.op e:mut c.SELECT
+	c.with_whole e.w.code:mut min c.I64_ADD

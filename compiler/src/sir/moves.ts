@@ -12,20 +12,20 @@ export function settleMoves(sir: SirFn): Diag[] {
   const diags: Diag[] = [];
   const seen = new Set<string>();
   const flags = new Map<number, number>();
-  const report = (place: Place, span: Span): void => {
+  const report = (place: Place, span: Span, at: number): void => {
     const local = sir.locals[place.local];
     if (!local?.name) return;
     const key = `${place.local}:${span.line}:${span.col}`;
     if (seen.has(key)) return;
     seen.add(key);
-    diags.push({ code: "E3001", span, message: describeMove(sir, place.local, local.name, span) });
+    diags.push({ code: "E3001", span, message: describeMove(sir, place.local, local.name, span, at) });
   };
   sir.blocks.forEach((block, at) => {
     const state = entry[at];
     if (!state) return;
     const kept: SirStmt[] = [];
     const check = (place: Place, span: Span): void => {
-      if (state.mayLack.has(place.local)) report(place, span);
+      if (state.mayLack.has(place.local)) report(place, span, at);
       for (const step of place.proj) if (step.kind === "item") checkOperand(step.index, span);
     };
     const checkOperand = (arg: Operand, span: Span): void => {
@@ -145,33 +145,36 @@ function takerOf(sir: SirFn, stmt: SirStmt): string {
   return name === undefined ? "" : ` to the variable \`${name}\``;
 }
 
-function describeMove(sir: SirFn, local: number, name: string, use: Span): string {
+function describeMove(sir: SirFn, local: number, name: string, use: Span, useAt: number): string {
   const moves = sir.blocks.flatMap((block, at) =>
     block.stmts.flatMap((stmt) => {
       const isMove = operandsOf(stmt).some((arg) => arg.kind === "move" && arg.place.local === local && arg.place.proj.length === 0);
       return isMove || (stmt.kind === "forget" && stmt.local === local) ? [{ span: stmt.span, at, taker: takerOf(sir, stmt) }] : [];
     }),
-  );
+  ).filter(({ at }) => at === useAt || leadsTo(sir, at, useAt));
   const before = moves.findLast(({ span }) => span.line < use.line || (span.line === use.line && span.col < use.col));
   const isGen = isAdt(sir.locals[local]?.type ?? unitType, "gen");
   const advice = isGen ? "a `gen` gives its values once, so pass a reference or make another one" : `copy it with \`${name} clone\` or pass a reference`;
+  // Whoever has not written `:own` learns here that the value is gone, and what to do about it.
+  if (before && !before.taker && !isGen) return `\`${name}\` was given away on line ${before.span.line}, and this is used after that: give a copy there, \`(${name} clone)\``;
   if (before) return `\`${name}\` was already moved on line ${before.span.line}${before.taker}: ${advice}`;
-  if (moves.some(({ span }) => span.line === use.line && span.col === use.col)) return `\`${name}\` was moved right here, by one of the values before this one: ${advice}`;
+  const here = moves.filter(({ span }) => span.line === use.line && span.col === use.col);
+  if (here.length > 0 && !here.some(({ at }) => leadsTo(sir, at, at))) return `\`${name}\` was moved right here, by one of the values before this one: ${advice}`;
   const [after] = moves;
   if (!after) return `\`${name}\` has no value yet`;
-  if (moves.some(({ at }) => isRepeated(sir, at))) return `\`${name}\` was moved in the previous iteration of the loop: ${advice}`;
+  if (moves.some(({ at }) => leadsTo(sir, at, at))) return `\`${name}\` was moved in the previous iteration of the loop: ${advice}`;
   return `\`${name}\` was moved on line ${after.span.line}, and this \`defer\` runs later: ${advice}`;
 }
 
-// Whether the block can run again after itself.
-function isRepeated(sir: SirFn, start: number): boolean {
+// Whether the block `to` can run after `from`. What only a stop of the program comes through leads nowhere.
+function leadsTo(sir: SirFn, from: number, to: number): boolean {
   const seen = new Set<number>();
-  const queue = [start];
+  const queue = [from];
   for (let at = queue.pop(); at !== undefined; at = queue.pop()) {
     const block = sir.blocks[at];
     if (!block) continue;
     for (const next of nextOf(block.term)) {
-      if (next === start) return true;
+      if (next === to) return true;
       if (seen.has(next)) continue;
       seen.add(next);
       queue.push(next);

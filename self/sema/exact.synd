@@ -1,0 +1,166 @@
+// Numbers of std/core/_decimal and std/core/_fx while the program is built: `price(decimal) 19.99` keeps the digits of
+// the source, `morale(Fx) 0.3` is the nearest step of 1/65536, and no float is made of either. What does not fit is an
+// answer here, where the library would stop the compiler.
+use std/text
+use wide
+use parse/ast
+
+// `units` of an `Fx` are its steps and `places` are zero; those of a `decimal` have the point `places` digits from the
+// right.
+struct:pub:json:copy Exact
+	isFx(bool)
+	units(wide.Wide)
+	places(int)
+
+MOST_PLACES:const 18
+
+// What an error says after the name of the type.
+fn:pub greatest isFx(bool) -> str
+	ret "the greatest one is 140737488355327.99998" if isFx else "it has at most 18 digits"
+
+fn ten -> wide.Wide
+	ret wide.of 10
+
+fn tens power(int) -> wide.Wide
+	made wide.of 1
+	for _ in 1..power
+		made = wide.mul made ten
+	ret made
+
+// One step is the 65536th part.
+fn one -> wide.Wide
+	ret wide.of 65536
+
+fn signed isBelow(bool) size(wide.Wide) -> wide.Wide
+	if isBelow
+		ret wide.negate size
+	ret size
+
+// The number of a literal, or nothing when it does not fit. The sign is there only in data files.
+fn:pub of_text isFx(bool) text(str) -> option<Exact>
+	if !isFx
+		ret digits_of text
+	match (text replace "_" "") to_fx:safe
+		ok value -> ret some (Exact true (wide.of value.to_bits) 0)
+		err _ -> ret none
+
+fn digits_of text(str) -> option<Exact>
+	parts ((text replace "_" "") lower) split "e"
+	number parts get 0 or ""
+	isBelow number starts "-"
+	halves (number replace "-" "") split "."
+	part (halves get 1 or "") clone
+	digits "{halves get 0 or ""}{part}"
+	places part.bytes - ((parts get 1 or "0") to_int or 0)
+	while digits starts "0"
+		digits = digits cut 1 digits.bytes or ""
+	if digits.is_empty
+		ret some (Exact false (wide.of 0) (places clamp 0 MOST_PLACES))
+	while places > 0 and (digits ends "0") and (places > MOST_PLACES or digits.bytes > MOST_PLACES)
+		digits = digits cut 0 (digits.bytes - 1) or ""
+		places -= 1
+	while places < 0 and digits.bytes <= MOST_PLACES
+		digits add "0"
+		places += 1
+	if digits.bytes > MOST_PLACES or places > MOST_PLACES
+		ret none
+	ret some (Exact false (signed isBelow (wide.of (digits to_int or 0))) places)
+
+fn:pub negated value(Exact) -> Exact
+	ret Exact value.isFx (wide.negate value.units) value.places
+
+// The units of a number with so many places.
+fn aligned value(Exact) places(int) -> wide.Wide
+	ret wide.mul value.units (tens (places - value.places))
+
+// Below zero, zero or above it. Both are of one kind.
+fn:pub cmp a(Exact) b(Exact) -> int
+	places a.places max b.places
+	ret wide.cmp (aligned a places) (aligned b places)
+
+// Nothing when the answer does not fit. The divisor is not zero, and nothing but arithmetic is asked for.
+fn:pub calculate op(ast.BinaryOp) a(Exact) b(Exact) -> option<Exact>
+	if op == ast.BinaryOp.Sub
+		ret calculate ast.BinaryOp.Add a (negated b)
+	if a.isFx
+		ret steps (of_steps op a.units b.units)
+	isBelow (wide.is_negative a.units) != (wide.is_negative b.units)
+	match op
+		ast.BinaryOp.Mul -> ret fitted isBelow (wide.size_of (wide.mul a.units b.units)) (a.places + b.places)
+		ast.BinaryOp.Div -> ret divided isBelow a b
+		_ -> pass
+	places a.places max b.places
+	x aligned a places
+	y aligned b places
+	made (wide.rem x y) if op == ast.BinaryOp.Rem else (wide.add x y)
+	ret fitted (wide.is_negative made) (wide.size_of made) places
+
+// An `Fx` counts its steps in 64 bits.
+fn steps units(wide.Wide) -> option<Exact>
+	if (wide.to_int units).is_none
+		ret none
+	ret some (Exact true units 0)
+
+fn of_steps op(ast.BinaryOp) a(wide.Wide) b(wide.Wide) -> wide.Wide
+	isBelow (wide.is_negative a) != (wide.is_negative b)
+	match op
+		ast.BinaryOp.Add -> ret wide.add a b
+		ast.BinaryOp.Rem -> ret wide.rem a b
+		ast.BinaryOp.Mul -> ret signed isBelow (nearest (wide.mul (wide.size_of a) (wide.size_of b)) one)
+		_ -> ret signed isBelow (nearest (wide.mul (wide.size_of a) one) (wide.size_of b))
+
+// The quotient of two numbers above zero, halves up.
+fn nearest size(wide.Wide) by(wide.Wide) -> wide.Wide
+	whole wide.div size by
+	rest wide.rem size by
+	if (wide.less rest (wide.sub by rest))
+		ret whole
+	ret wide.add whole (wide.of 1)
+
+// What does not fit is rounded off digit by digit, as in the library.
+fn fitted isBelow(bool) units(wide.Wide) places(int) -> option<Exact>
+	top tens MOST_PLACES
+	size units
+	left places
+	last wide.of 0
+	while !(wide.less size top) or left > MOST_PLACES
+		last = wide.rem size ten
+		size = wide.div size ten
+		left -= 1
+	if !(wide.less last (wide.of 5))
+		size = wide.add size (wide.of 1)
+	if size == top
+		size = wide.div size ten
+		left -= 1
+	if left < 0
+		ret none
+	ret some (Exact false (signed isBelow size) left)
+
+fn divided isBelow(bool) a(Exact) b(Exact) -> option<Exact>
+	by wide.size_of b.units
+	units wide.div (wide.size_of a.units) by
+	rest wide.rem (wide.size_of a.units) by
+	places a.places - b.places
+	while (places < 0 or (!(wide.is_zero rest) and places < MOST_PLACES)) and (wide.less units (tens (MOST_PLACES - 1)))
+		more wide.mul rest ten
+		units = wide.add (wide.mul units ten) (wide.div more by)
+		rest = wide.rem more by
+		places += 1
+	if places < 0
+		ret none
+	if !(wide.is_zero rest) and !(wide.less rest (wide.sub by rest))
+		units = wide.add units (wide.of 1)
+	ret fitted isBelow units places
+
+// As `print` shows it.
+fn:pub show value(Exact) -> str
+	if value.isFx
+		ret "{Fx.from_bits (wide.low_int value.units)}"
+	digits wide.show (wide.size_of value.units)
+	if digits.bytes <= value.places
+		digits = "{"0" repeat (value.places + 1 - digits.bytes)}{digits}"
+	sign "-" if (wide.is_negative value.units) else ""
+	if value.places == 0
+		ret "{sign}{digits}"
+	at digits.bytes - value.places
+	ret "{sign}{digits cut 0 at or ""}.{digits cut at digits.bytes or ""}"

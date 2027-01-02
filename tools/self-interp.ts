@@ -5,12 +5,14 @@
 import { Glob } from "bun";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { exactValueOf } from "../compiler/src/check/limits.ts";
 import { checkProgram, type Checked } from "../compiler/src/driver/compile.ts";
 import { DiagError, type Span } from "../compiler/src/diag.ts";
 import { Evaluator } from "../compiler/src/interp/evaluate.ts";
 import { Halt, type Machine } from "../compiler/src/interp/machine.ts";
 import type { StaticData } from "../compiler/src/interp/static.ts";
 import type { Fn, Module } from "../compiler/src/sema/defs.ts";
+import { showExact } from "../compiler/src/sema/exact.ts";
 import type { Hir } from "../compiler/src/sema/hir.ts";
 import { boolType } from "../compiler/src/sema/types.ts";
 import { SirStore } from "../compiler/src/sir/store.ts";
@@ -136,6 +138,11 @@ function compareAnswer({ hir, gave }: Computed, answer: Answer | undefined, { st
       return what === "bool" && text === `${gave.value}` ? undefined : differs(gave.value);
     case "str":
       return what === "str" && text === gave.text ? undefined : differs(gave.text);
+    case "make": {
+      const number = exactValueOf(gave);
+      if (!number) break;
+      return what === "exact" && text === `${number.units} ${number.places}` ? undefined : differs(showExact(number));
+    }
     case "static":
       return what === "static" ? differenceOf(gave.data, answer.data ?? -1, statics) : differs("static");
     case "deref":

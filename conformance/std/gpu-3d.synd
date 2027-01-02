@@ -1,0 +1,397 @@
+use std/gpu
+use std/image
+use std/io
+use std/math
+
+// What a hidden window shows at this pixel.
+struct Shot
+	pixels(buf<u8>)
+	width(int)
+
+impl Shot
+	fn at self:ref x(int) y(int) -> color
+		from (y * self.width + x) * 4
+		ret color (self.pixels.(from)) (self.pixels.(from + 1)) (self.pixels.(from + 2)) (self.pixels.(from + 3))
+
+fn:safe shot win(gpu.Window):ref -> Shot
+	ret Shot (gpu.read_pixels:pass win) win.real_size.x.to_int:pass
+
+fn is_near a(color) b(color) most(int) 3 -> bool
+	ret (a.r.to_int - b.r.to_int).abs <= most and (a.g.to_int - b.g.to_int).abs <= most and (a.b.to_int - b.b.to_int).abs <= most
+
+fn is_close a(vec3) b(vec3) -> bool
+	ret (a - b).length < 0.001
+
+// Colors as they are given, whatever side is seen.
+fn flat
+	gpu.sun (vec3 0.0 1.0 0.0) shade 1.0
+
+test "what is nearer hides what is farther, in any order"
+	win gpu.window:pass "Depth" 64 64 hidden true vsync false
+	flat
+	gpu.clear black
+	gpu.camera (vec3 0.0 0.0 5.0) (vec3 0.0 0.0 0.0)
+	gpu.draw_cube (vec3 0.0 0.0 1.0) 1.0 red
+	gpu.draw_cube (vec3 0.0 0.0 -2.0) 4.0 blue
+	gpu.draw_sphere (vec3 0.0 1.5 1.0) 0.4 white
+	seen shot:pass win
+	assert (seen.at 32 32) == red
+	assert (seen.at 20 32) == blue
+	assert (seen.at 32 10) == white
+	assert (seen.at 1 1) == black
+
+test "x goes right, y goes up, z comes to the viewer"
+	win gpu.window:pass "Axes" 64 64 hidden true vsync false
+	flat
+	gpu.clear black
+	gpu.camera (vec3 0.0 0.0 5.0) (vec3 0.0 0.0 0.0)
+	gpu.draw_cube (vec3 1.5 0.0 0.0) 1.0 red
+	gpu.draw_cube (vec3 0.0 1.5 0.0) 1.0 (color 0 255 0)
+	seen shot:pass win
+	assert (seen.at 48 32) == red and (seen.at 16 32) == black
+	assert (seen.at 32 16) == (color 0 255 0) and (seen.at 32 48) == black
+	// From above the far side is the top of the picture.
+	gpu.clear black
+	gpu.camera (vec3 0.0 5.0 0.0) (vec3 0.0 0.0 0.0)
+	gpu.draw_cube (vec3 0.0 0.0 -1.5) 1.0 red
+	gpu.draw_cube (vec3 1.5 0.0 0.0) 1.0 blue
+	seen = shot:pass win
+	assert (seen.at 32 16) == red and (seen.at 48 32) == blue and (seen.at 32 48) == black
+
+test "a side that looks at the sun has its own color, the one that looks away is dark"
+	win gpu.window:pass "Sun" 64 64 hidden true vsync false
+	gpu.camera (vec3 0.0 0.0 5.0) (vec3 0.0 0.0 0.0)
+	gpu.clear black
+	gpu.sun (vec3 0.0 0.0 1.0)
+	gpu.draw_cube (vec3 0.0 0.0 0.0) 2.0 orange
+	assert is_near ((shot:pass win).at 32 32) orange 1
+	gpu.clear black
+	gpu.sun (vec3 0.0 0.0 -1.0) shade 0.2
+	gpu.draw_cube (vec3 0.0 0.0 0.0) 2.0 white
+	dark ((shot:pass win).at 32 32).r.to_int
+	assert dark > 90 and dark < 130, "{dark}"
+	// A turned and a stretched one are lit by where they look now.
+	gpu.clear black
+	gpu.sun (vec3 1.0 0.0 1.0) shade 0.0
+	gpu.draw_cube (vec3 0.0 0.0 0.0) (vec3 1.0 3.0 1.0) white rotation (vec3 0.0 (math.pi / 4.0) 0.0)
+	seen shot:pass win
+	assert (seen.at 36 32).r.to_int > 250 and (seen.at 28 32).r.to_int < 5
+	// The light has a color.
+	gpu.clear black
+	gpu.sun (vec3 0.0 0.0 1.0) red shade 0.0
+	gpu.draw_cube (vec3 0.0 0.0 0.0) 2.0 white
+	assert is_near ((shot:pass win).at 32 32) red 1
+
+test "a texture is upright on every side, and a tile repeats"
+	win gpu.window:pass "Skin" 64 64 hidden true vsync false
+	flat
+	picture image.new 2 2 black
+	picture set 0 0 red
+	picture set 1 0 yellow
+	picture set 0 1 blue
+	picture set 1 1 white
+	skin gpu.texture:pass picture smooth false
+	for from in [vec3 0.0 0.0 3.0, vec3 3.0 0.0 0.0, vec3 0.0 0.0 -3.0, vec3 -3.0 0.0 0.0, vec3 0.0 3.0 0.0]
+		gpu.clear black
+		gpu.camera from (vec3 0.0 0.0 0.0)
+		gpu.draw_cube (vec3 0.0 0.0 0.0) 2.0 skin
+		seen shot:pass win
+		assert (seen.at 24 24) == red and (seen.at 40 24) == yellow and (seen.at 24 40) == blue and (seen.at 40 40) == white, "{from}"
+	gpu.clear black
+	gpu.camera (vec3 0.0 4.0 0.0) (vec3 0.0 0.0 0.0)
+	gpu.draw_plane (vec3 0.0 0.0 0.0) (vec2 4.0 4.0) skin tile 2.0
+	seen shot:pass win
+	// The corner of four tiles is in the middle.
+	assert (seen.at 28 28) == white and (seen.at 36 28) == blue and (seen.at 28 36) == yellow and (seen.at 36 36) == red
+	gpu.clear black
+	gpu.camera (vec3 0.0 0.0 3.0) (vec3 0.0 0.0 0.0)
+	gpu.draw_sphere (vec3 0.0 0.0 0.0) 1.0 skin tint (color 255 255 255 255)
+	assert ((shot:pass win).at 32 20) != black
+
+test "2D before the scene is under it, 2D after it is over it"
+	win gpu.window:pass "Both" 64 64 hidden true vsync false
+	flat
+	gpu.clear black
+	gpu.draw_rect (vec2 0.0 0.0) (vec2 64.0 64.0) blue
+	gpu.camera (vec3 0.0 0.0 5.0) (vec3 0.0 0.0 0.0)
+	gpu.draw_cube (vec3 0.0 0.0 0.0) 2.0 red
+	gpu.draw_rect (vec2 24.0 24.0) (vec2 8.0 8.0) white
+	// The scene goes on with its depth: this one is behind the cube.
+	gpu.draw_cube (vec3 0.0 0.0 -3.0) 4.0 yellow
+	seen shot:pass win
+	assert (seen.at 2 2) == blue and (seen.at 40 40) == red and (seen.at 28 28) == white and (seen.at 15 15) == yellow
+	// Half of the light comes through.
+	gpu.clear black
+	gpu.draw_cube (vec3 0.0 0.0 0.0) 2.0 (color 255 255 255 128)
+	assert is_near ((shot:pass win).at 32 32) (color 188 188 188)
+
+test "another camera draws over the one before"
+	win gpu.window:pass "Gun" 64 64 hidden true vsync false
+	flat
+	gpu.clear black
+	gpu.camera (vec3 0.0 0.0 5.0) (vec3 0.0 0.0 0.0)
+	gpu.draw_cube (vec3 0.0 0.0 3.0) 1.0 red
+	gpu.camera (vec3 0.0 0.0 9.0) (vec3 0.0 0.0 0.0)
+	gpu.draw_cube (vec3 0.0 0.0 0.0) 1.0 blue
+	seen shot:pass win
+	assert (seen.at 32 32) == blue and (seen.at 20 20) == red
+
+fn mirror
+	gpu.clear blue
+	gpu.camera (vec3 0.0 0.0 5.0) (vec3 0.0 0.0 0.0)
+	gpu.draw_cube (vec3 0.0 0.0 0.0) 1.0 yellow
+
+test "a scene in a canvas, and the one around it goes on"
+	win gpu.window:pass "Mirror" 64 64 hidden true vsync false
+	flat
+	small gpu.canvas:pass 16 16 smooth false
+	gpu.clear black
+	gpu.camera (vec3 0.0 0.0 5.0) (vec3 0.0 0.0 0.0)
+	gpu.draw_cube (vec3 0.0 0.0 1.0) 1.0 red
+	gpu.draw_to small (fn => mirror)
+	gpu.draw_cube (vec3 0.0 0.0 -1.0) 3.0 small
+	seen shot:pass win
+	assert (seen.at 32 32) == red and (seen.at 20 20) == blue
+	inside gpu.read_pixels:pass small
+	assert (inside.((8 * 16 + 8) * 4)).to_int == 255 and (inside.((8 * 16 + 8) * 4 + 2)).to_int == 0
+
+test "the scene keeps to the size of the program and to the clip"
+	win gpu.window:pass "Fit" 64 64 hidden true vsync false fit true
+	win.set_size 128 64
+	frame _dt
+		flat
+		gpu.clear black
+		gpu.camera (vec3 0.0 0.0 5.0) (vec3 0.0 0.0 0.0)
+		gpu.push_clip (vec2 0.0 0.0) (vec2 32.0 64.0)
+		gpu.draw_cube (vec3 0.0 0.0 0.0) 2.0 red
+		gpu.pop_clip
+		if win.real_size.x == 128.0
+			seen shot:pass win
+			assert (seen.at 62 32) == red and (seen.at 66 32) == black and (seen.at 52 32) == red and (seen.at 20 32) == black
+			break
+
+test "a ray goes through the pixel, and a place comes back to it"
+	win gpu.window:pass "Ray" 200 100 hidden true vsync false
+	gpu.camera (vec3 3.0 4.0 5.0) (vec3 0.0 0.0 0.0) fov 70.0
+	middle gpu.ray (vec2 100.0 50.0)
+	assert is_close middle.from (vec3 3.0 4.0 5.0)
+	assert is_close middle.way (vec3 -3.0 -4.0 -5.0).normalize
+	for pixel in [vec2 10.0 20.0, vec2 150.0 90.0, vec2 199.0 1.0]
+		one gpu.ray pixel
+		back (gpu.to_screen (one.from + one.way * 7.0)) or (vec2 0.0 0.0)
+		assert (back - pixel).length < 0.01, "{pixel} {back}"
+	assert (gpu.to_screen (vec3 6.0 8.0 10.0)) is_none
+	// The cube that is drawn and the one that is hit are the same.
+	gpu.clear black
+	turn vec3 0.3 0.8 -0.4
+	size vec3 1.0 2.0 3.0
+	flat
+	gpu.draw_cube (vec3 0.5 0.0 0.0) size red rotation turn
+	seen shot:pass win
+	wrong 0
+	for y in 0..99
+		for x in 0..199
+			hit (gpu.ray (vec2 (x + 0.5) (y + 0.5))).hit_cube (vec3 0.5 0.0 0.0) size turn
+			if hit.is_some != ((seen.at x y).r.to_int > 127)
+				wrong += 1
+	assert wrong < 30, "{wrong}"
+
+test "a click knows what was under it: the camera of the last picture is still there"
+	win gpu.window:pass "Click" 100 100 hidden true vsync false
+	frames 0
+	hits(list<bool>) []
+	on mouse_click left x y
+		hits add ((gpu.ray (vec2 x y)).hit_cube (vec3 0.0 0.0 0.0) 1.0).is_some
+		if frames > 0
+			assert (gpu.to_screen (vec3 0.0 0.0 0.0)).is_some
+	// Before the first picture there is nothing to hit.
+	win.send_button "left" (vec2 50.0 50.0)
+	frame _dt
+		frames += 1
+		gpu.clear black
+		gpu.camera (vec3 0.0 0.0 5.0) (vec3 0.0 0.0 0.0)
+		gpu.draw_cube (vec3 0.0 0.0 0.0) 1.0 red
+		gpu.present win
+		if frames == 2
+			win.send_button "left" (vec2 50.0 50.0)
+			win.send_button "left" (vec2 5.0 5.0)
+		if frames == 4
+			break
+	assert hits.len == 3 and (hits get 1) == (some true) and (hits get 2) == (some false)
+
+test "what a ray meets"
+	down gpu.Ray (vec3 1.0 5.0 2.0) (vec3 0.0 -1.0 0.0)
+	assert is_close (down.hit_ground or (vec3 9.0 9.0 9.0)) (vec3 1.0 0.0 2.0)
+	assert is_close ((down.hit_ground 3.0) or (vec3 9.0 9.0 9.0)) (vec3 1.0 3.0 2.0)
+	assert (down.hit_ground 6.0) is_none
+	assert is_close ((down.hit_sphere (vec3 1.0 0.0 2.0) 2.0) or (vec3 9.0 9.0 9.0)) (vec3 1.0 2.0 2.0)
+	assert (down.hit_sphere (vec3 4.0 0.0 2.0) 2.0) is_none and (down.hit_sphere (vec3 1.0 9.0 2.0) 2.0) is_none
+	// From inside it is the way out.
+	assert is_close ((down.hit_sphere (vec3 1.0 5.0 2.0) 2.0) or (vec3 9.0 9.0 9.0)) (vec3 1.0 3.0 2.0)
+	assert is_close ((down.hit_cube (vec3 1.0 0.0 2.0) 1.0) or (vec3 9.0 9.0 9.0)) (vec3 1.0 0.5 2.0)
+	assert is_close ((down.hit_cube (vec3 1.0 5.0 2.0) 1.0) or (vec3 9.0 9.0 9.0)) (vec3 1.0 4.5 2.0)
+	assert (down.hit_cube (vec3 1.0 9.0 2.0) 1.0) is_none and (down.hit_cube (vec3 3.0 0.0 2.0) 1.0) is_none
+
+test "a mesh of own points"
+	win gpu.window:pass "Mesh" 64 64 hidden true vsync false
+	flat
+	square [vec3 -1.0 -1.0 0.0, vec3 1.0 -1.0 0.0, vec3 1.0 1.0 0.0, vec3 -1.0 1.0 0.0]
+	flag gpu.mesh:pass square triangles [0, 1, 2, 0, 2, 3] colors [red, red, red, red]
+	assert is_close flag.size (vec3 2.0 2.0 0.0) and is_close flag.middle (vec3 0.0 0.0 0.0)
+	gpu.clear black
+	gpu.camera (vec3 0.0 0.0 5.0) (vec3 0.0 0.0 0.0)
+	gpu.draw_mesh flag (vec3 -1.0 0.0 0.0) scale 0.5
+	gpu.draw_mesh flag (vec3 1.0 0.0 0.0) scale 0.5 tint (color 128 255 255)
+	seen shot:pass win
+	assert (seen.at 21 32) == red and is_near (seen.at 43 32) (color 128 0 0) and (seen.at 32 32) == black
+	// Seen from behind it is the same, and the light falls on the side that is seen.
+	gpu.clear black
+	gpu.sun (vec3 0.0 0.0 -1.0) shade 0.0
+	gpu.camera (vec3 0.0 0.0 -5.0) (vec3 0.0 0.0 0.0)
+	gpu.draw_mesh flag (vec3 0.0 0.0 0.0)
+	assert is_near ((shot:pass win).at 32 32) red
+	// With a texture over its colors.
+	gpu.clear black
+	flat
+	gpu.camera (vec3 0.0 0.0 5.0) (vec3 0.0 0.0 0.0)
+	skin gpu.texture:pass (image.new 1 1 white)
+	plain gpu.mesh:pass square triangles [0, 1, 2, 0, 2, 3] uv [vec2 0.0 1.0, vec2 1.0 1.0, vec2 1.0 0.0, vec2 0.0 0.0]
+	gpu.draw_mesh plain (vec3 0.0 0.0 0.0) skin tint blue
+	assert ((shot:pass win).at 32 32) == blue
+	nothing(list<vec3>) []
+	empty gpu.mesh:pass nothing
+	gpu.draw_mesh empty (vec3 0.0 0.0 0.0)
+	assert is_close empty.size (vec3 0.0 0.0 0.0)
+
+test "smooth edges between triangles"
+	win gpu.window:pass "Roof" 64 64 hidden true vsync false
+	// A roof whose sides look left and right, with the edge in the middle.
+	points [vec3 -1.0 -1.0 0.0, vec3 0.0 -1.0 1.0, vec3 0.0 1.0 1.0, vec3 -1.0 -1.0 0.0, vec3 0.0 1.0 1.0, vec3 -1.0 1.0 0.0, vec3 0.0 -1.0 1.0, vec3 1.0 -1.0 0.0, vec3 1.0 1.0 0.0, vec3 0.0 -1.0 1.0, vec3 1.0 1.0 0.0, vec3 0.0 1.0 1.0]
+	gpu.sun (vec3 -1.0 0.0 1.0) shade 0.0
+	for isSmooth in [false, true]
+		roof gpu.mesh:pass points smooth isSmooth
+		gpu.clear black
+		gpu.camera (vec3 0.0 0.0 5.0) (vec3 0.0 0.0 0.0)
+		gpu.draw_mesh roof (vec3 0.0 0.0 0.0)
+		seen shot:pass win
+		left (seen.at 30 32).r.to_int
+		right (seen.at 34 32).r.to_int
+		if isSmooth
+			assert (left - right).abs < 45 and right > 150, "{left} {right}"
+		else
+			assert left > 250 and right < 5, "{left} {right}"
+
+test "mistakes in a mesh are told"
+	points [vec3 0.0 0.0 0.0, vec3 1.0 0.0 0.0, vec3 0.0 1.0 0.0, vec3 1.0 1.0 0.0]
+	assert (wrong_of (gpu.mesh:safe points)) == "mesh: every three points are a triangle, and there are 4 points"
+	assert (wrong_of (gpu.mesh:safe points triangles [0, 1, 4])) == "mesh: a triangle asks for the point 4, and there are 4, counted from zero"
+	assert (wrong_of (gpu.mesh:safe points triangles [0, 1])) == "mesh: a triangle takes three numbers of points, and there are 2 numbers"
+	assert (wrong_of (gpu.mesh:safe points triangles [0, 1, 2] colors [red])) == "mesh: `colors` has one for every point: 4 are needed, and there are 1"
+
+fn wrong_of made(result<gpu.Mesh, Error>):own -> str
+	match made:own
+		ok _ -> ret ""
+		err wrong -> ret "{wrong}"
+
+test "after the loss of the card shapes are there again, and own ones have to be made anew"
+	win gpu.window:pass "Loss" 64 64 hidden true vsync false
+	square [vec3 -1.0 -1.0 0.0, vec3 1.0 -1.0 0.0, vec3 1.0 1.0 0.0]
+	flag gpu.mesh:pass square
+	turns 0
+	lost 0
+	on gpu.error _err
+		lost += 1
+	frame _dt
+		turns += 1
+		flat
+		gpu.clear black
+		gpu.camera (vec3 0.0 0.0 5.0) (vec3 0.0 0.0 0.0)
+		gpu.draw_mesh flag (vec3 1.0 0.0 0.0)
+		gpu.draw_cube (vec3 -1.0 0.0 0.0) 1.0 red
+		if turns == 1
+			gpu.lose_device
+		if turns == 3
+			seen shot:pass win
+			assert (seen.at 21 32) == red and (seen.at 46 36) == black and flag.is_lost
+			flag = gpu.mesh:pass square
+		if turns == 4
+			assert ((shot:pass win).at 46 36) == white and lost == 1
+			break
+		gpu.present win
+
+test:isolated "an .obj with its colors and a picture"
+	win gpu.window:pass "Obj" 64 64 hidden true vsync false
+	flat
+	write_file:pass "two.mtl" "newmtl red paint\nKd 1 0 0\nnewmtl skin\nKd 0.8 0.8 0.8\nmap_Kd C:\\author\\skin.png\n"
+	picture image.new 16 16 blue
+	picture fill_rect 0 8 16 8 yellow
+	picture.save:pass "skin.png"
+	write_file:pass "two.obj" "# two squares\r\nmtllib two.mtl\r\nv -2 -1 0\nv 0 -1 0\nv 0 1 0\nv -2 1 0\nv 2 -1 0\nv 2 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvn 0 0 1\nusemtl red paint\nf 1//1 2//1 3//1 4//1\nusemtl skin\nf 2/1/1 5/2/1 6/3/1\nf -4/1 -1/3 -4/4\n"
+	two gpu.load_mesh:pass "two.obj"
+	assert is_close two.size (vec3 4.0 2.0 0.0)
+	gpu.clear black
+	gpu.camera (vec3 0.0 0.0 5.0) (vec3 0.0 0.0 0.0)
+	gpu.draw_mesh two (vec3 0.0 0.0 0.0)
+	seen shot:pass win
+	assert (seen.at 22 32) == red, "{(seen.at 22 32).r} {(seen.at 22 32).g}"
+	assert (seen.at 50 38) == yellow and (seen.at 52 24) == blue
+	write_file:pass "bad.obj" "v 0 0 0\nf 1 2 3\n"
+	assert (wrong_of (gpu.load_mesh:safe "bad.obj")) ends "bad.obj: a face asks for the number 2, and there are 1"
+	assert (wrong_of (gpu.load_mesh:safe "a.fbx")) == "a.fbx: a model is an .obj or a .glb file: export it as .glb"
+
+fn:safe glb about(str):ref bytes(buf<u8>):ref -> buf<u8>
+	text about clone
+	while text.len % 4 != 0
+		text add " "
+	out io.writer
+	out.text "glTF"
+	out.u32 2
+	out.u32 (28 + text.len + bytes.len)
+	out.u32 text.len
+	out.text "JSON"
+	out.text text
+	out.u32 bytes.len
+	out.u32 0x004E4942
+	out.bytes bytes
+	ret out.to_buf
+
+test:isolated "a .glb with a tree of parts"
+	win gpu.window:pass "Glb" 64 64 hidden true vsync false
+	flat
+	data io.writer
+	// A square by its points, the places of a picture and the numbers of points.
+	for one in [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0]
+		data.f32 one.to_f32
+	for one in [0, 255, 255, 255, 255, 0, 0, 0]
+		data.u8 one
+	for one in [0, 1, 2, 0, 2, 3]
+		data.u16 one
+	picture image.new 16 16 blue
+	picture fill_rect 0 8 16 8 yellow
+	png picture.encode_png
+	data.bytes png
+	while data.size % 4 != 0
+		data.u8 0
+	about """{{"asset": {{"version": "2.0"}}, "scene": 0, "scenes": [{{"nodes": [0]}}],
+"nodes": [{{"scale": [0.5, 0.5, 0.5], "children": [1, 2]}}, {{"mesh": 0, "translation": [-2, 0, 0]}}, {{"mesh": 1, "translation": [2, 0, 0], "rotation": [0, 0, 1, 0]}}],
+"meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}, "indices": 2, "material": 0}}]}}, {{"primitives": [{{"attributes": {{"POSITION": 0, "TEXCOORD_0": 1}}, "indices": 2, "material": 1}}]}}],
+"materials": [{{"pbrMetallicRoughness": {{"baseColorFactor": [1, 0, 0, 0.5]}}}}, {{"pbrMetallicRoughness": {{"baseColorTexture": {{"index": 0}}}}}}],
+"textures": [{{"source": 0}}], "images": [{{"bufferView": 3, "mimeType": "image/png"}}],
+"accessors": [{{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"}}, {{"bufferView": 1, "componentType": 5121, "normalized": true, "count": 4, "type": "VEC2"}}, {{"bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR"}}],
+"bufferViews": [{{"buffer": 0, "byteLength": 48}}, {{"buffer": 0, "byteOffset": 48, "byteLength": 8}}, {{"buffer": 0, "byteOffset": 56, "byteLength": 12}}, {{"buffer": 0, "byteOffset": 68, "byteLength": {png.len}}}],
+"buffers": [{{"byteLength": {data.size}}}]}}"""
+	file glb:pass about data.to_buf
+	write_bytes:pass "two.glb" file
+	two gpu.load_mesh:pass "two.glb"
+	assert is_close two.size (vec3 3.0 1.0 0.0), "{two.size}"
+	gpu.clear black
+	gpu.camera (vec3 0.0 0.0 5.0) (vec3 0.0 0.0 0.0)
+	gpu.draw_mesh two (vec3 0.0 0.0 0.0)
+	seen shot:pass win
+	// The second square stands on its head.
+	assert (seen.at 21 32) == red and (seen.at 43 30) == yellow and (seen.at 43 35) == blue and (seen.at 32 32) == black
+	// A piece of it is an error and never a wrong place in memory.
+	bytes file.to_list
+	for size in [0, 3, 19, 30, 400, bytes.len - 60, bytes.len - 1]
+		write_bytes:pass "cut.glb" ((bytes slice 0 size) or []).to_buf
+		assert (wrong_of (gpu.load_mesh:safe "cut.glb")) != ""

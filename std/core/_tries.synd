@@ -1,4 +1,4 @@
-// `test "damage" hp(int)<0..100> hit(int)<0..50>`: the values of such a test. It runs many times, each time with other
+// `test "damage" hp(int)<0..100> hits(list<int>)`: the values of such a test. It runs many times, each time with other
 // ones: first with the ends of the bounds, then with values where mistakes usually are, then with any at all. The same
 // ones every time, so that a test that has failed fails again.
 
@@ -6,17 +6,319 @@ _TRIES:const 200
 // The first tries take no value by chance alone.
 _ODD_TRIES:const 100
 _ODD_VALUES:const 8
+// What grows without an end, such as a tree, has to stop somewhere.
+_MOST_PARTS:const 2000
+_MOST_DEPTH:const 16
+// In a longer row nobody looks for parts that are the same.
+_MOST_TWINS:const 300
+// So many bytes of a value are shown.
+_MOST_SHOWN:const 400
+
+// Whatever a test gets is made out of a row of parts, and the same row always makes the same values. Zero is the simplest
+// part of every kind. A list, a structure and the like stand between an opening and a closing one.
+_TRY_OPEN:const 0
+_TRY_CLOSE:const 1
+// How far a number lies from the one nearest to zero that its bounds let in; or which of the choices it is.
+_TRY_NUMBER:const 2
+// The bits of a fractional number without its sign.
+_TRY_FRACTION:const 3
+_TRY_LETTER:const 4
+// An `Fx` or a `decimal`: this kind and so many more as the number has digits after the point. The amount is the number
+// without its point, so a number with fewer digits is the simpler one: 0.25 is 25 with two more.
+_TRY_EXACT:const 5
+_TRY_MOST_PLACES:const 18
+
+struct:copy _Part
+	kind(int)
+	amount(u64)
+	// Below zero. Of an opening part: what stands in it may be taken out piece by piece.
+	isSet(bool)
+
+struct _Tries
+	turn(int) 0
+	// How many values the test has, and which of them is being made: -1 once something in it has taken the number.
+	of(int) 0
+	at(int) 0
+	// How many things inside of values have been made, how many values lie around this one, and how many lists do.
+	inner(int) 0
+	deep(int) 0
+	listed(int) 0
+	// Whether one of several variants has been chosen already in this try.
+	hasPicked(bool) false
+	shown(str) ""
+	parts(list<_Part>) []
+	// The row that the values are made from instead of chance, the place in it, and how many openings it lacks.
+	given(list<_Part>) []
+	isGiven(bool) false
+	place(int) 0
+	lost(int) 0
+	// Whether `rand` in the test is to give the same numbers in every run.
+	hasSeed(bool) false
+	// While a smaller example is looked for: the cuts that lead to the row that is known to fail, whether its values have
+	// run, the row itself, all that can be cut off it and the cut that is tried; -1 when there is nothing to try.
+	isSmaller(bool) false
+	steps(list<int>) []
+	hasRun(bool) false
+	isLooking(bool) false
+	base(list<_Part>) []
+	cuts(list<_Cut>) []
+	cut(int) -1
+
+// What a test can make. For the types of the program the compiler writes this by itself: see compiler/src/sema/derive.ts.
+trait _Tried
+	fn _tried -> Self
+
+// With bounds of its length; `high` is -1 when there is no upper one.
+trait _TriedIn
+	fn _tried_in low(int) high(int) -> Self
+
+fn _try_state -> ptr<_Tries>
+	known _load (_at _globals _TRY)
+	if known != 0
+		ret _bit_cast<ptr<_Tries>, u64> known
+	made _new (_Tries)
+	_store (_at _globals _TRY) (_bit_cast<u64, ptr<_Tries>> made)
+	one _ref_mut made
+	one.hasSeed = (_os_env "SYNDROM_SEED").is_some
+	way (_os_env "SYNDROM_SMALLER") or ""
+	if !way.is_empty
+		_try_follow one:mut way
+	ret made
+
+// How much longer than the shortest a text by chance may be, and how long the longest one that is tried.
+_WIDE_TEXT:const 200
+_LONG_TEXT:const 100000
 
 // Goes on to the next try; false when there are no more.
 fn _try_more -> bool
-	place _at _globals _TRY
-	made _load place
-	_store place (made + 1)
-	ret (_cast<int, u64> made) + 1 < _TRIES
+	s _ref_mut _try_state
+	choices _instant_end
+	// A `test:instant` without values runs again only for the sake of other orders of its tasks.
+	if s.of == 0 and s.turn == 0 and choices == 0
+		ret false
+	if s.isLooking
+		s.cut += 1
+		if s.cut >= s.cuts.len
+			ret false
+		s.given = _cut_off s.base s.cuts s.cut
+		s.isGiven = true
+		ret true
+	if s.isSmaller
+		ret !s.hasRun
+	s.turn += 1
+	ret s.turn < _TRIES
 
-// Which of the values that are worth trying this one is to be, -1 for any at all. `of` is how many values the test has.
-fn _try_choice at(int) of(int) -> int
-	turn _cast<int, u64> (_load (_at _globals _TRY))
+// All the values are there: tells the runner which ones, and the number of the try before them. It shows those after the
+// last sign. False when they are only a step on the way to a smaller example, and the test is not to run with them.
+fn _try_ready -> bool
+	s _ref_mut _try_state
+	if _try_step s:mut
+		ret false
+	s.hasRun = true
+	// The chance of the test itself is then the same in a try and when it is repeated.
+	if s.hasSeed
+		_seed (_try_drawn s 0 255)
+	out _str_new 64
+	out._put_byte 30
+	_out_put out
+	if s.isLooking
+		out add "{s.cut}"
+	else
+		out add "{s.turn} {s.shown}"
+	out._put_byte 10
+	_stderr_put out.data out.len
+	ret true
+
+// The same for a `test:instant`: from here on it has a time of its own, and everything in it repeats.
+fn _try_ready_instant -> bool
+	s _ref_mut _try_state
+	if s.of == 0
+		_try_begin 0 0
+	s.hasSeed = true
+	if !_try_ready
+		ret false
+	chance(u64) 0
+	if s.turn > 0
+		chance = _or (_try_drawn s 0 253) 1
+	_instant_begin chance
+	ret true
+
+// The value number `at` of `of` begins.
+fn _try_begin at(int) of(int)
+	s _ref_mut _try_state
+	s.at = at
+	if at > 0
+		ret
+	s.of = of
+	s.inner = 0
+	s.deep = 0
+	s.listed = 0
+	s.hasPicked = false
+	s.shown = ""
+	s.parts clear
+	s.place = 0
+	s.lost = 0
+
+fn _try_note name(str):ref shown(str):ref
+	s _ref_mut _try_state
+	if _try_is_quiet s
+		ret
+	if !s.shown.is_empty
+		s.shown add ", "
+	s.shown add name
+	s.shown add ": "
+	s.shown add shown
+
+fn _try_int<T:_Int> at(int) of(int) name(str):ref low(T) high(T) -> T
+	_try_begin at of
+	made _try_within<T> low high
+	_try_note name "{made}"
+	ret made
+
+fn _try_float<T:_Float> at(int) of(int) name(str):ref low(T) high(T) -> T
+	_try_begin at of
+	made _try_between<T> low high
+	_try_note name "{made}"
+	ret made
+
+// `mode(str)<enum: fast slow>`: one of the words.
+fn _try_word at(int) of(int) name(str):ref words(str):ref -> str
+	_try_begin at of
+	made _try_word_of words
+	_try_note name (_try_quoted made)
+	ret made
+
+fn _try_str at(int) of(int) name(str):ref -> str
+	_try_begin at of
+	made _try_one<str>
+	_try_note name (_try_quoted made)
+	ret made
+
+// `nick(str)<1..20>`. `high` is -1 when there is no upper bound.
+fn _try_sized at(int) of(int) name(str):ref low(int) high(int) -> str
+	_try_begin at of
+	made _try_in<str> low high
+	_try_note name (_try_quoted made)
+	ret made
+
+fn _try_value<T:_Tried+_Show> at(int) of(int) name(str):ref -> T
+	_try_begin at of
+	made T._tried
+	_try_tell name made
+	ret made
+
+// `team(list<Hero>)<1..5>`.
+fn _try_items<T:_TriedIn+_Show> at(int) of(int) name(str):ref low(int) high(int) -> T
+	_try_begin at of
+	made _try_in<T> low high
+	_try_tell name made
+	ret made
+
+fn _try_tell<T:_Show> name(str):ref made(T):ref
+	if _try_is_quiet (_ref _try_state)
+		ret
+	long ""
+	made._show long:mut
+	_try_note name (_try_line long)
+
+fn _try_one<T:_Tried> -> T
+	ret T._tried
+
+fn _try_in<T:_TriedIn> low(int) high(int) -> T
+	ret T._tried_in low high
+
+// What a value shows may have lines of its own, and the runner reads one.
+fn _try_line text(str):ref -> str
+	out ""
+	size text.len
+	if size > _MOST_SHOWN
+		size = _start_of text _MOST_SHOWN
+	for at in 0..<size
+		byte _load (_at text.data at)
+		if byte == 10
+			out add "\\n"
+		elif byte < 32
+			out add " "
+		else
+			out._put_byte byte
+	if size < text.len
+		out add "…"
+	ret out
+
+// The row of parts.
+
+fn _try_put kind(int) amount(u64) isSet(bool)
+	s _ref_mut _try_state
+	s.parts add (_Part kind amount isSet)
+
+// The next part of the row that is given, when it is of this kind. Where the row has something else, or has ended, the
+// value is the simplest one.
+fn _try_read kind(int) more(int) 0 -> option<_Part>
+	s _ref_mut _try_state
+	if !(_try_sees s kind more)
+		ret none
+	s.place += 1
+	ret some (_load (_at s.given.data (s.place - 1)))
+
+// `more`: how many kinds after this one will do as well.
+fn _try_sees s(_Tries):ref kind(int) more(int) 0 -> bool
+	if !s.isGiven or s.lost > 0 or s.place >= s.given.len
+		ret false
+	found (_ref (_at s.given.data s.place)).kind
+	ret found >= kind and found <= kind + more
+
+fn _try_open canShrink(bool)
+	s _ref_mut _try_state
+	s.deep += 1
+	s.parts add (_Part _TRY_OPEN 0 canShrink)
+	if !s.isGiven
+		ret
+	if _try_sees s _TRY_OPEN
+		s.place += 1
+	else
+		s.lost += 1
+
+// Whatever the row has up to the closing part belongs to another value than the one that has been made.
+fn _try_close
+	s _ref_mut _try_state
+	s.deep -= 1
+	s.parts add (_Part _TRY_CLOSE 0 false)
+	if !s.isGiven
+		ret
+	if s.lost > 0
+		s.lost -= 1
+		ret
+	level 1
+	while level > 0 and s.place < s.given.len
+		match (_ref (_at s.given.data s.place)).kind
+			0 -> level += 1
+			1 -> level -= 1
+			_ -> pass
+		s.place += 1
+
+// Chance.
+
+// The number that chance depends on: the first thing in a value has that of the value itself.
+fn _try_number s(_Tries):mut -> int
+	at s.at
+	if at >= 0
+		s.at = -1
+		ret at
+	s.inner += 1
+	ret s.of + s.inner - 1
+
+fn _try_is_full s(_Tries):ref -> bool
+	ret s.deep > _MOST_DEPTH or s.parts.len > _MOST_PARTS
+
+// Which of the values that are worth trying this one is to be, -1 for any at all.
+fn _try_choice s(_Tries):ref at(int) -> int
+	turn s.turn
+	of s.of
+	if at >= of
+		drawn _try_drawn s at 4
+		if drawn % 3 != 0
+			ret -1
+		ret _cast<int, u64> (_and (_shr drawn 8) 7)
 	ends _cast<int, u64> (_shl 1 (_cast<u64, int> (of min 6)))
 	if turn < ends
 		ret _cast<int, u64> (_and (_shr (_cast<u64, int> turn) (_cast<u64, int> (at % 6))) 1)
@@ -32,43 +334,74 @@ fn _try_choice at(int) of(int) -> int
 			ret left / _ODD_VALUES
 		ret -1
 	if turn < _ODD_TRIES
-		ret _cast<int, u64> ((_try_drawn at 0) % 8)
+		ret _cast<int, u64> ((_try_drawn s at 0) % 8)
 	ret -1
 
 // A number by chance that depends only on the try, the value and `salt`.
-fn _try_drawn at(int) salt(int) -> u64
-	turn _load (_at _globals _TRY)
+fn _try_drawn s(_Tries):ref at(int) salt(int) -> u64
+	turn _cast<u64, int> s.turn
 	state _wrap_add (_load (_at _globals _TRY_SEED)) (_wrap_mul (_wrap_add (_shl turn 32) (_cast<u64, int> (at * 256 + salt + 1))) 0x9E3779B97F4A7C15)
 	z _wrap_mul (_xor state (_shr state 30)) 0xBF58476D1CE4E5B9
 	z = _wrap_mul (_xor z (_shr z 27)) 0x94D049BB133111EB
 	ret _xor z (_shr z 31)
 
-// Tells the runner about the values: it shows those after the last sign.
-fn _try_note at(int) of(int) name(str):ref shown(str):ref
-	out _str_new 64
-	if at == 0
-		out._put_byte 30
-		_out_put out
-	else
-		out add ", "
-	out add name
-	out add ": "
-	out add shown
-	if at == of - 1
-		out._put_byte 10
-	_stderr_put out.data out.len
+// Numbers.
 
-fn _try_int<T:_Int> at(int) of(int) name(str):ref low(T) high(T) -> T
-	made _cast<T, u64> (_try_whole at of (_cast<u64, T> low) (_cast<u64, T> high))
-	_try_note at of name "{made}"
-	ret made
+impl<T:_Int> _Tried for T
+	fn _tried -> T
+		ret _try_within<T> (_try_int_low<T>) (_try_int_high<T>)
+
+fn _try_int_low<T:_Int> -> T
+	if _is_signed<T>
+		ret _cast<T, u64> (_try_half<T>)
+	ret _cast<T, int> 0
+
+fn _try_int_high<T:_Int> -> T
+	if _is_signed<T>
+		ret _cast<T, u64> (_try_half<T> - 1)
+	ret _cast<T, int> -1
+
+fn _try_half<T> -> u64
+	ret _shl 1 (_cast<u64, int> (_bits_of<T> - 1))
 
 // Everything is counted from the lower end: so numbers with a sign and without one are the same here.
-fn _try_whole at(int) of(int) low(u64) high(u64) -> u64
-	size _wrap_sub high low
-	zero _wrap_sub 0 low
+fn _try_within<T:_Int> low(T) high(T) -> T
+	from _cast<u64, T> low
+	size _wrap_sub (_cast<u64, T> high) from
+	// The place of the simplest number: zero, or the end that is nearest to it.
+	plain(u64) 0
+	if high < 0
+		plain = size
+	elif low <= 0
+		plain = _wrap_sub 0 from
+	ret _cast<T, u64> (_wrap_add from (_try_far size plain from))
+
+fn _try_far size(u64) plain(u64) from(u64) -> u64
+	s _ref_mut _try_state
+	far plain
+	match _try_read _TRY_NUMBER
+		some part
+			if part.isSet
+				far = plain - (part.amount min plain)
+			else
+				far = plain + (part.amount min (size - plain))
+		none
+			if !s.isGiven
+				far = _try_whole s:mut size (_wrap_sub 0 from)
+	if far < plain
+		_try_put _TRY_NUMBER (plain - far) true
+	else
+		_try_put _TRY_NUMBER (far - plain) false
+	ret far
+
+fn _try_whole s(_Tries):mut size(u64) zero(u64) -> u64
+	at _try_number s:mut
+	ret _try_place s at (_try_choice s at) size zero
+
+// How far the chosen number lies from the lower end, -1 for one by chance; `zero` is the place of zero.
+fn _try_place s(_Tries):ref at(int) chosen(int) size(u64) zero(u64) -> u64
 	far(u64) 0
-	match (_try_choice at of)
+	match chosen
 		0 -> pass
 		1 -> far = size
 		2 -> far = zero
@@ -78,10 +411,10 @@ fn _try_whole at(int) of(int) low(u64) high(u64) -> u64
 		6 -> far = _wrap_sub size 1
 		7 -> far = size / 2
 		_
-			drawn _try_drawn at 1
+			drawn _try_drawn s at 1
 			// Half of them are near zero: small numbers are met more often than large ones.
-			near _shr drawn (_and (_try_drawn at 2) 63)
-			far = match (_and (_try_drawn at 3) 3)
+			near _shr drawn (_and (_try_drawn s at 2) 63)
+			far = match (_and (_try_drawn s at 3) 3)
 				0 -> _wrap_add zero near
 				1 -> _wrap_sub zero near
 				_ -> drawn
@@ -89,21 +422,47 @@ fn _try_whole at(int) of(int) low(u64) high(u64) -> u64
 				far = drawn
 	if far > size
 		far = far % (size + 1)
-	ret _wrap_add low far
+	ret far
 
-fn _try_float<T:_Float> at(int) of(int) name(str):ref low(T) high(T) -> T
-	made _cast<T, float> (_try_real at of (_cast<float, T> low) (_cast<float, T> high))
+impl<T:_Float> _Tried for T
+	fn _tried -> T
+		ret _try_between<T> (_try_real_low<T>) (_try_real_high<T>)
+
+fn _try_real_low<T:_Float> -> T
+	ret -(_try_real_high<T>)
+
+// Far enough from the largest number for a sum not to be infinity.
+fn _try_real_high<T:_Float> -> T
+	most(float) 1e300
+	if _bits_of<T> == 32
+		most = 1e30
+	ret _cast<T, float> most
+
+fn _try_between<T:_Float> low(T) high(T) -> T
+	s _ref_mut _try_state
+	real 0.0
+	match _try_read _TRY_FRACTION
+		some part
+			real = _bit_cast<float, u64> part.amount
+			if part.isSet
+				real = -real
+		none
+			if !s.isGiven
+				real = _try_real s:mut (_cast<float, T> low) (_cast<float, T> high)
+	made _cast<T, float> real
 	if made < low
 		made = low
 	if made > high
 		made = high
-	_try_note at of name "{made}"
+	real = _cast<float, T> made
+	_try_put _TRY_FRACTION (_bit_cast<u64, float> (_abs real)) (real < 0.0)
 	ret made
 
-fn _try_real at(int) of(int) low(float) high(float) -> float
-	part (_cast<float, u64> (_shr (_try_drawn at 1) 11)) / 9007199254740992.0
+fn _try_real s(_Tries):mut low(float) high(float) -> float
+	at _try_number s:mut
+	part (_cast<float, u64> (_shr (_try_drawn s at 1) 11)) / 9007199254740992.0
 	made low
-	match (_try_choice at of)
+	match (_try_choice s at)
 		0 -> pass
 		1 -> made = high
 		2 -> made = 0.0
@@ -114,7 +473,7 @@ fn _try_real at(int) of(int) low(float) high(float) -> float
 		7 -> made = low + 0.5
 		_
 			made = low * (1.0 - part) + high * part
-			small match (_and (_try_drawn at 2) 3)
+			small match (_and (_try_drawn s at 2) 3)
 				0 -> part * 2000.0 - 1000.0
 				1 -> part * 2.0 - 1.0
 				_ -> made
@@ -124,26 +483,142 @@ fn _try_real at(int) of(int) low(float) high(float) -> float
 		ret made
 	ret low
 
-fn _try_bool at(int) of(int) name(str):ref -> bool
-	chosen _try_choice at of
-	if chosen < 0
-		chosen = _cast<int, u64> (_and (_try_drawn at 1) 1)
-	made chosen % 2 == 1
-	_try_note at of name "{made}"
+// One of several.
+
+impl _Tried for bool
+	fn _tried -> bool
+		ret _try_flag 1
+
+// By chance it is true half of the time with `mask` 1, and three times out of four with 3.
+fn _try_flag mask(int) -> bool
+	s _ref_mut _try_state
+	made false
+	match _try_read _TRY_NUMBER
+		some part -> made = part.amount != 0
+		none
+			if !s.isGiven
+				at _try_number s:mut
+				chosen _try_choice s at
+				if chosen < 0
+					chosen = _cast<int, u64> (_and (_try_drawn s at 1) 3)
+				made = (_and chosen mask) != 0
+	_try_put _TRY_NUMBER (1 if made else 0) false
 	ret made
 
-// `mode(str)<enum: fast slow>`: one of the words.
-fn _try_word at(int) of(int) name(str):ref words(str):ref -> str
+// The number of a variant; the one with number zero needs nothing that could go on without an end.
+fn _try_pick count(int) -> int
+	s _ref_mut _try_state
+	made 0
+	match _try_read _TRY_NUMBER
+		some part -> made = _cast<int, u64> (part.amount min (_cast<u64, int> (count - 1)))
+		none
+			if !s.isGiven and !(_try_is_full s)
+				drawn _try_drawn s (_try_number s:mut) 1
+				made = _cast<int, u64> (drawn % (_cast<u64, int> count))
+				// The first choice of a try goes through all the variants, so that none is left out.
+				if !s.hasPicked
+					made = s.turn % count
+				s.hasPicked = true
+	_try_put _TRY_NUMBER (_cast<u64, int> made) false
+	ret made
+
+fn _try_word_of words(str):ref -> str
+	s _ref_mut _try_state
 	all words split " "
-	chosen _try_choice at of
-	if chosen < 0 or chosen >= all.len
-		chosen = _cast<int, u64> ((_try_drawn at 1) % (_cast<u64, int> all.len))
-	made (all.(chosen) or "") clone
-	_try_note at of name (_try_quoted made)
-	ret made
+	made 0
+	match _try_read _TRY_NUMBER
+		some part -> made = _cast<int, u64> (part.amount min (_cast<u64, int> (all.len - 1)))
+		none
+			if !s.isGiven
+				at _try_number s:mut
+				made = _try_choice s at
+				if made < 0 or made >= all.len
+					made = _cast<int, u64> ((_try_drawn s at 1) % (_cast<u64, int> all.len))
+	_try_put _TRY_NUMBER (_cast<u64, int> made) false
+	ret (all get made or "") clone
 
-fn _try_str at(int) of(int) name(str):ref -> str
-	made match (_try_choice at of)
+impl<T:_Tried> _Tried for option<T>
+	fn _tried -> option<T>
+		made(option<T>) none
+		isFull _try_is_full (_ref _try_state)
+		_try_open false
+		if !isFull and (_try_flag 3)
+			made = some (T._tried)
+		_try_close
+		ret made
+
+impl<T:_Tried> _Tried for box<T>
+	fn _tried -> box<T>
+		ret box.new (T._tried)
+
+impl<T:_Tried> _Tried for shared<T>
+	fn _tried -> shared<T>
+		ret shared.new (T._tried)
+
+// Text.
+
+// The letters that one likes to see in an example come first.
+_TRY_LETTERS:const "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ "
+
+impl _Tried for str
+	fn _tried -> str
+		ret _try_in<str> 0 (-1)
+
+impl _TriedIn for str
+	fn _tried_in low(int) high(int) -> str
+		s _ref_mut _try_state
+		out ""
+		count 0
+		_try_open true
+		if !s.isGiven
+			out = _try_letters s:mut low high
+			for letter in out
+				_try_put _TRY_LETTER (_try_amount_of letter) false
+				count += 1
+		while high < 0 or count < high
+			amount(u64) 0
+			match _try_read _TRY_LETTER
+				some part -> amount = part.amount
+				none
+					if count >= low
+						break
+			out._put_code (_try_code_of amount)
+			_try_put _TRY_LETTER amount false
+			count += 1
+		_try_close
+		ret out
+
+fn _try_amount_of letter(str):ref -> u64
+	match _TRY_LETTERS index_of letter
+		some at -> ret _cast<u64, int> at
+		none -> ret _cast<u64, int> (_TRY_LETTERS.len + (_code_at letter.data))
+
+fn _try_code_of amount(u64) -> int
+	at _cast<int, u64> amount
+	if at < _TRY_LETTERS.len
+		ret _cast<int, u8> (_TRY_LETTERS._byte at)
+	ret at - _TRY_LETTERS.len
+
+fn _try_letters s(_Tries):mut low(int) high(int) -> str
+	isInner s.at < 0
+	at _try_number s:mut
+	if _try_is_full s
+		ret "a" repeat low
+	chosen _try_choice s at
+	isSized low > 0 or high >= 0
+	size _cast<int, u64> ((_try_drawn s at 1) % 24)
+	most low + _WIDE_TEXT
+	if high >= 0
+		most = high
+	if isSized
+		wide (most - low) min (20 if isInner else _WIDE_TEXT)
+		size = low + (_cast<int, u64> ((_try_drawn s at 1) % (_cast<u64, int> (wide + 1))))
+		// First the shortest one and the longest one.
+		if chosen == 0
+			ret "a" repeat low
+		if chosen == 1
+			ret "a" repeat ((most min (low + 20 if isInner else _LONG_TEXT)) max low)
+	made match chosen
 		0 -> ""
 		1 -> "a"
 		2 -> " "
@@ -151,23 +626,151 @@ fn _try_str at(int) of(int) name(str):ref -> str
 		4 -> "\n"
 		5 -> "\"quoted\" \\ 'too', <b>&amp;</b>"
 		6 -> "Γειά, 日本 🙂"
-		7 -> "long " repeat 200
-		_ -> _try_text at
-	_try_note at of name (_try_quoted made)
+		7 -> "long " repeat (20 if isInner else 200)
+		_ -> _try_text s at size
+	if isSized
+		size = _str_count made
+		if size > most
+			made = (made slice 0 most) or ""
+		elif size < low
+			made add ("a" repeat (low - size))
 	ret made
 
-fn _try_text at(int) -> str
+fn _try_text s(_Tries):ref at(int) size(int) -> str
 	out ""
-	size _cast<int, u64> ((_try_drawn at 1) % 24)
 	pool "abcxyzABZ019_-+.,:;!?/\\\"'()[]<>&%#@ \t\n"
 	wide "éßΩλ日本🙂"
 	for n in 1..size
-		drawn _try_drawn at (n + 8)
+		drawn _try_drawn s at (n + 8)
 		if (_and drawn 7) == 0
 			out add ((wide slice ((_cast<int, u64> (_shr drawn 8)) % 7) 1) or "")
 		else
 			out add ((pool slice ((_cast<int, u64> (_shr drawn 8)) % pool.len) 1) or "")
 	ret out
+
+// Many of one kind.
+
+// Opens a list and says how many items chance gives it; those inside of others are shorter.
+fn _try_many low(int) 0 high(int) -1 -> int
+	s _ref_mut _try_state
+	size 0
+	if !s.isGiven and !(_try_is_full s)
+		at _try_number s:mut
+		size = match (_try_choice s at)
+			0 -> 0
+			1 -> 20 if high < 0 else (high min 100)
+			2 -> 1
+			3 -> 2
+			4 -> 3
+			5 -> 5
+			6 -> 8
+			7 -> 13
+			_ -> _cast<int, u64> ((_try_drawn s at 1) % 12)
+		size = _shr size s.listed
+		if high >= 0
+			size = size min high
+	_try_open true
+	s.listed += 1
+	ret size
+
+fn _try_many_end
+	s _ref_mut _try_state
+	s.listed -= 1
+	_try_close
+
+// Opens the next item, when there is to be one. Without an item that is needed the list would be too short.
+fn _try_next left(int):mut isNeeded(bool) false -> bool
+	s _ref _try_state
+	if isNeeded
+		pass
+	elif s.isGiven
+		if !(_try_sees s _TRY_OPEN)
+			ret false
+	elif left <= 0 or s.parts.len > _MOST_PARTS
+		ret false
+	left -= 1
+	_try_open false
+	ret true
+
+impl<T:_Tried> _Tried for list<T>
+	fn _tried -> list<T>
+		ret _try_in<list<T>> 0 (-1)
+
+impl<T:_Tried> _TriedIn for list<T>
+	fn _tried_in low(int) high(int) -> list<T>
+		made(list<T>) []
+		left _try_many low high
+		while (high < 0 or made.len < high) and (_try_next left:mut (made.len < low))
+			made add T._tried
+			_try_close
+		_try_many_end
+		ret made
+
+impl<T:_Tried+Hash+Eq> _Tried for set<T>
+	fn _tried -> set<T>
+		made(set<T>)
+		left _try_many
+		while _try_next left:mut
+			made add T._tried
+			_try_close
+		_try_many_end
+		ret made
+
+impl<K:_Tried+Hash+Eq, V:_Tried> _Tried for map<K, V>
+	fn _tried -> map<K, V>
+		made(map<K, V>)
+		left _try_many
+		while _try_next left:mut
+			key K._tried
+			made set key:own (V._tried)
+			_try_close
+		_try_many_end
+		ret made
+
+impl<T:_Tried, N> _Tried for array<T, N>
+	fn _tried -> array<T, N>
+		items(list<T>) []
+		for _ in 1.._count<N>
+			items add T._tried
+		// The items move out all at once, and the list is left with nothing but its memory.
+		made _load (_ptr_cast<array<T, N>, T> items.data)
+		items.len = 0
+		ret made
+
+impl<A:_Tried, B:_Tried> _Tried for tuple<A, B>
+	fn _tried -> tuple<A, B>
+		a A._tried
+		ret (a, B._tried)
+
+impl<A:_Tried, B:_Tried, C:_Tried> _Tried for tuple<A, B, C>
+	fn _tried -> tuple<A, B, C>
+		a A._tried
+		b B._tried
+		ret (a, b, C._tried)
+
+impl<A:_Tried, B:_Tried, C:_Tried, D:_Tried> _Tried for tuple<A, B, C, D>
+	fn _tried -> tuple<A, B, C, D>
+		a A._tried
+		b B._tried
+		c C._tried
+		ret (a, b, c, D._tried)
+
+impl<A:_Tried, B:_Tried, C:_Tried, D:_Tried, E:_Tried> _Tried for tuple<A, B, C, D, E>
+	fn _tried -> tuple<A, B, C, D, E>
+		a A._tried
+		b B._tried
+		c C._tried
+		d D._tried
+		ret (a, b, c, d, E._tried)
+
+impl<A:_Tried, B:_Tried, C:_Tried, D:_Tried, E:_Tried, F:_Tried> _Tried for tuple<A, B, C, D, E, F>
+	fn _tried -> tuple<A, B, C, D, E, F>
+		a A._tried
+		b B._tried
+		c C._tried
+		d D._tried
+		e E._tried
+		ret (a, b, c, d, e, F._tried)
 
 fn _try_length text(str):ref -> int
 	count 0
@@ -192,3 +795,292 @@ fn _try_quoted text(str):ref -> str
 			_ -> out._put_byte byte
 	out add "\""
 	ret out
+
+// A smaller example.
+
+// When a test has failed, the runner starts the program again with `SYNDROM_SMALLER`: `17.3.12:40` is try 17 with the
+// cuts 3 and 12 made in it, and from the cut 40 on each one is tried. The process ends with the first one that fails as
+// well, and the runner goes on from there. Without `:40` the values at the end of this way run once, as in any try.
+
+_CUT_OUT:const 0
+_CUT_LOWER:const 1
+_CUT_UP:const 2
+_CUT_ALL:const 3
+
+// Takes out the parts from one place up to another, and the same ones `amount` places further on unless that is zero;
+// lowers the part `from`, and `to` with it unless that is -1; puts it above zero; lowers all that are like it. A part
+// that is lowered becomes one of the kind `into`.
+struct:copy _Cut
+	kind(int)
+	from(int)
+	to(int)
+	amount(u64)
+	into(int)
+
+fn _try_follow s(_Tries):mut way(str):ref
+	halves way split ":"
+	for at, number in (halves get 0 or "") split "."
+		if at == 0
+			s.turn = number.to_int:safe or 0
+		else
+			s.steps add (number.to_int:safe or 0)
+	s.cut = (halves get 1 or "").to_int:safe or (-1)
+	s.isSmaller = true
+
+// Whether the values that are being made are only a step on the way.
+fn _try_is_quiet s(_Tries):ref -> bool
+	ret s.isLooking or s.cut >= 0 or !s.steps.is_empty
+
+// Takes the next step; false when the body of the test is to run.
+fn _try_step s(_Tries):mut -> bool
+	if s.isLooking
+		ret !(_is_simpler s.parts s.base)
+	if !s.steps.is_empty
+		step s.steps remove_at:safe 0 or 0
+		s.given = _cut_off s.parts (_cuts_of s.parts) step
+		s.isGiven = true
+		ret true
+	if s.cut < 0
+		ret false
+	s.base = s.parts clone
+	s.cuts = _cuts_of s.parts
+	s.cut -= 1
+	s.isLooking = true
+	ret true
+
+// Everything that could make the row simpler: first what takes out the most, then lower numbers.
+fn _cuts_of parts(list<_Part>):ref -> list<_Cut>
+	cuts(list<_Cut>) []
+	for at in 0..<parts.len
+		one _load (_at parts.data at)
+		if one.kind == _TRY_OPEN
+			if one.isSet
+				_cuts_out cuts:mut parts at 0
+			else
+				cuts add (_Cut _CUT_OUT (at + 1) (_try_end parts at) 0 0)
+	for at in 0..<parts.len
+		one _load (_at parts.data at)
+		if one.kind < _TRY_NUMBER
+			next
+		if one.isSet
+			cuts add (_Cut _CUT_UP at -1 0 0)
+		for less in _try_less one
+			cuts add (_Cut _CUT_LOWER at -1 less.amount less.kind)
+	// `assert a != b`: both have to go down at once.
+	if parts.len <= _MOST_TWINS
+		for at in 0..<parts.len
+			if (_try_kind parts at) == _TRY_OPEN
+				_cuts_both cuts:mut parts at
+			else
+				_cuts_twins cuts:mut parts at
+	ret cuts
+
+// Runs of items of a list: all, each half, each quarter and so on down to single ones. `twin` is how much further the same
+// list stands once more, zero when it is not to change.
+fn _cuts_out cuts(list<_Cut>):mut parts(list<_Part>):ref at(int) twin(int)
+	starts(list<int>) []
+	place at + 1
+	while (_try_kind parts place) != _TRY_CLOSE
+		starts add place
+		place = (_try_end parts place) + 1
+	count starts.len
+	starts add place
+	size count
+	while size > 0
+		from 0
+		while from < count
+			cuts add (_Cut _CUT_OUT (starts get from or 0) (starts get ((from + size) min count) or 0) (_cast<u64, int> twin) 0)
+			from += size
+		size /= 2
+
+fn _try_kind parts(list<_Part>):ref at(int) -> int
+	if at >= parts.len
+		ret _TRY_CLOSE
+	ret (_ref (_at parts.data at)).kind
+
+// The closing part of an opening one; any other part is its own end.
+fn _try_end parts(list<_Part>):ref at(int) -> int
+	place at
+	level 0
+	while place < parts.len
+		match (_try_kind parts place)
+			0 -> level += 1
+			1 -> level -= 1
+			_ -> pass
+		if level <= 0
+			ret place
+		place += 1
+	ret place
+
+// Two lists or two texts that are the same get shorter together.
+fn _cuts_both cuts(list<_Cut>):mut parts(list<_Part>):ref at(int)
+	size (_try_end parts at) - at
+	if size < 2 or !(_ref (_at parts.data at)).isSet
+		ret
+	for place in (at + size + 1)..<(parts.len - size)
+		if _is_same_row parts at place size
+			_cuts_out cuts:mut parts at (place - at)
+			ret
+
+fn _is_same_row parts(list<_Part>):ref one(int) two(int) size(int) -> bool
+	for at in 0..size
+		a _load (_at parts.data (one + at))
+		b _load (_at parts.data (two + at))
+		if a.kind != b.kind or a.amount != b.amount or a.isSet != b.isSet
+			ret false
+	ret true
+
+fn _cuts_twins cuts(list<_Cut>):mut parts(list<_Part>):ref at(int)
+	one _load (_at parts.data at)
+	if one.kind < _TRY_NUMBER or one.amount == 0
+		ret
+	twins 0
+	for place in (at + 1)..<parts.len
+		other _ref (_at parts.data place)
+		if other.kind != one.kind or other.amount != one.amount
+			next
+		twins += 1
+		if twins > 2
+			ret
+		kind _CUT_LOWER
+		if twins == 2
+			kind = _CUT_ALL
+		for less in _try_less one
+			cuts add (_Cut kind at place less.amount less.kind)
+
+// What may stand in the place of a part.
+fn _try_less one(_Part) -> list<_Part>
+	if one.kind >= _TRY_EXACT
+		ret _try_less_exact one
+	made(list<_Part>) []
+	for amount in _try_lower one
+		made add (_Part one.kind amount false)
+	ret made
+
+// Zero, then numbers with fewer digits after the point, then lower ones with as many.
+fn _try_less_exact one(_Part) -> list<_Part>
+	made(list<_Part>) []
+	places one.kind - _TRY_EXACT
+	if places > 0
+		whole one.amount / (_try_top places)
+		if whole > 0
+			made add (_Part _TRY_EXACT 0 false)
+		made add (_Part _TRY_EXACT whole false)
+		made add (_Part _TRY_EXACT (whole + 1) false)
+		for fewer in 1..<places
+			made add (_Part (_TRY_EXACT + fewer) (one.amount / (_try_top (places - fewer))) false)
+	for amount in _try_lower one
+		made add (_Part one.kind amount false)
+	ret made
+
+// 1 with so many zeros.
+fn _try_top places(int) -> u64
+	made(u64) 1
+	for _ in 1..places
+		made *= 10
+	ret made
+
+// What the amount of a part may go down to: the least first, then closer and closer to what it is.
+fn _try_lower one(_Part) -> list<u64>
+	amount one.amount
+	if one.kind == _TRY_FRACTION
+		ret _try_lower_real (_bit_cast<float, u64> amount)
+	made(list<u64>) []
+	// Of the letters that nobody types only the first ones of each kind are worth trying.
+	if one.kind == _TRY_LETTER and (_cast<int, u64> amount) >= _TRY_LETTERS.len
+		for at in [0, 26, 36, 62]
+			made add (_cast<u64, int> at)
+		ret made
+	if amount <= 8
+		for at in 0..<(_cast<int, u64> amount)
+			made add (_cast<u64, int> at)
+		ret made
+	made add 0
+	step amount / 2
+	while step > 0
+		made add (amount - step)
+		step /= 2
+	ret made
+
+fn _try_lower_real real(float) -> list<u64>
+	made(list<float>) []
+	scale _try_scale real
+	if real > 0.0
+		made add 0.0
+	if scale != 1.0 and real < _WHOLE
+		whole _trunc real
+		made add whole
+		made add (whole + 1.0)
+		made add ((_trunc (real * 10.0)) / 10.0)
+		made add ((_trunc (real * 100.0)) / 100.0)
+	if scale > 0.0 and real * scale < _WHOLE
+		whole _cast<u64, float> (_round (real * scale))
+		for amount in _try_lower (_Part _TRY_NUMBER whole false)
+			made add ((_cast<float, u64> amount) / scale)
+	else
+		for by in [2.0, 1000.0, 1e9, 1e100]
+			made add (real / by)
+	bits(list<u64>) []
+	for one in made
+		bits add (_bit_cast<u64, float> one)
+	ret bits
+
+// Every whole number below it has its own place among the fractional ones.
+_WHOLE:const 9007199254740992.0
+
+// 1 for a whole number, 10 and 100 for one with one and two digits after the point, 0 for any other.
+fn _try_scale real(float) -> float
+	for scale in [1.0, 10.0, 100.0]
+		if (_round (real * scale)) / scale == real
+			ret scale
+	ret 0.0
+
+fn _cut_off parts(list<_Part>):ref cuts(list<_Cut>):ref at(int) -> list<_Part>
+	if at < 0 or at >= cuts.len
+		ret parts clone
+	cut _load (_at cuts.data at)
+	made(list<_Part>) []
+	from _load (_at parts.data cut.from)
+	twin _cast<int, u64> cut.amount
+	for place in 0..<parts.len
+		one _load (_at parts.data place)
+		if cut.kind == _CUT_OUT
+			if (place >= cut.from and place < cut.to) or (place >= cut.from + twin and place < cut.to + twin)
+				next
+		elif place == cut.from and cut.kind == _CUT_UP
+			one.isSet = false
+		elif place == cut.from or place == cut.to or (cut.kind == _CUT_ALL and one.kind == from.kind and one.amount == from.amount)
+			one.kind = cut.into
+			one.amount = cut.amount
+		made add one
+	ret made
+
+// Whether one row makes a simpler example than the other: a shorter one, or one of the same length with something simpler
+// at the first place where they differ.
+fn _is_simpler parts(list<_Part>):ref other(list<_Part>):ref -> bool
+	if parts.len != other.len
+		ret parts.len < other.len
+	for at in 0..<parts.len
+		one _load (_at parts.data at)
+		two _load (_at other.data at)
+		if one.kind != two.kind
+			ret one.kind < two.kind
+		if one.amount != two.amount
+			if one.kind != _TRY_FRACTION
+				ret one.amount < two.amount
+			a _bit_cast<float, u64> one.amount
+			b _bit_cast<float, u64> two.amount
+			rank _try_rank a
+			other_ _try_rank b
+			if rank != other_
+				ret rank < other_
+			ret a < b
+		if one.isSet != two.isSet
+			ret two.isSet
+	ret false
+
+fn _try_rank real(float) -> float
+	scale _try_scale real
+	if scale == 0.0
+		ret 1000.0
+	ret scale

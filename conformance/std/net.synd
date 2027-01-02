@@ -144,3 +144,113 @@ test "a cancelled connection does not stay open"
 		drop job
 	sleep 1200
 	assert left == 0
+
+fn:safe count_down writer(net.Writer):own
+	for i in 1..3
+		writer.write:pass "{i}\n"
+		sleep 5
+
+fn:safe read_all reader(net.Reader):own -> str
+	all(list<str>) []
+	loop
+		match reader.read_line:pass
+			some line -> all add line:own
+			none -> ret (all join " ")
+
+test "two halves: one task reads while another one writes"
+	inbox net.listen:pass 0
+	port inbox.port
+	task
+		// Answers only when the other side has said everything.
+		conn inbox.accept:pass
+		conn.write:pass "hello\n"
+		said read_lines:pass conn:mut
+		conn.write:pass "heard {said}\n"
+	reader, writer (net.connect:pass "127.0.0.1" port) split
+	assert reader.peer == "127.0.0.1:{port}" and writer.peer == reader.peer
+	heard task read_all reader:own
+	count_down:pass writer:own
+	assert (await heard or "?") == "hello heard 1 2 3"
+
+fn:safe read_lines conn(net.Conn):mut -> str
+	all(list<str>) []
+	loop
+		match conn.read_line:pass
+			some line -> all add line:own
+			none -> ret (all join " ")
+
+fn:safe write_much writer(net.Writer):own size(int) -> bool
+	writer.write:pass ("b" repeat size)
+	ret true
+
+test "two halves: much goes both ways at once"
+	inbox net.listen:pass 0
+	port inbox.port
+	size 5000000
+	parts ["a", "c", "d"]
+	task
+		reader, writer (inbox.accept:pass) split
+		for part in parts
+			task
+				writer.write:pass (part repeat size)
+		got reader.read_exact:pass size
+		assert got.len == size
+		// The tasks above end together with this one.
+		sleep 60_s
+	reader, writer (net.connect:pass "127.0.0.1" port) split
+	sent task write_much writer:own size
+	// Three tasks write at once, and what one of them says is never cut by another one.
+	for part in parts
+		got reader.read_exact:pass size
+		assert got == (part repeat size).to_buf
+	assert await sent or false
+
+test "two halves: each may go first, and the connection closes with the last one"
+	inbox net.listen:pass 0
+	port inbox.port
+	reader, writer (net.connect:pass "127.0.0.1" port) split
+	other inbox.accept:pass
+	writer.write:pass "one\n"
+	drop reader
+	writer.write:pass "two\n"
+	assert (other.read_line:pass or "-") == "one" and (other.read_line:pass or "-") == "two"
+	drop writer
+	assert (other.read_line:pass).is_none
+	other.close
+
+	reader2, writer2 (net.connect:pass "127.0.0.1" port) split
+	more inbox.accept:pass
+	writer2.close
+	match writer2.write:safe "late"
+		ok _ -> assert false
+		err e -> assert e.message ends "the connection is closed for writing"
+	drop writer2
+	assert (more.read_line:pass).is_none
+	more.write:pass "still here\nand more"
+	reader2.set_timeout 5_s
+	assert (reader2.read_line:pass or "-") == "still here"
+	assert (reader2.read_exact:pass 3).to_text:pass == "and"
+	assert (reader2.read:pass 100).to_text:pass == " more"
+	reader2.set_timeout 20_ms
+	match reader2.read:safe 1
+		ok _ -> assert false
+		err e -> assert e.code == "Timeout"
+	drop reader2
+	assert (more.read:pass 1).is_empty
+
+fn:safe write_for_ever writer(net.Writer):own
+	loop
+		writer.write:pass "on and on\n"
+		sleep 1
+
+test "two halves: a cancelled task lets go of its half"
+	inbox net.listen:pass 0
+	port inbox.port
+	reader, writer (net.connect:pass "127.0.0.1" port) split
+	other inbox.accept:pass
+	endless task write_for_ever writer:own
+	assert (other.read_line:pass or "-") == "on and on"
+	drop endless
+	assert (read_lines:pass other:mut) != "?"
+	other.write:pass "bye\n"
+	assert (reader.read_line:pass or "-") == "bye"

@@ -15,11 +15,11 @@ import { toJson, World } from "./self-world.ts";
 
 const root = join(import.meta.dir, "..");
 type Json = Record<string, unknown>;
-type Tables = Record<"modules" | "defs" | "overloads" | "adts" | "traits" | "impls" | "fns" | "consts", Json[]> & { prelude: Record<string, number> };
+type Tables = Record<"modules" | "defs" | "overloads" | "adts" | "traits" | "impls" | "fns" | "consts" | "gameFns" | "gameExports", Json[]> & { prelude: Record<string, number>; gameLog: number | null };
 
 // What the loader gives, with the texts of the files.
 export function sourceOf(modules: Module[]): string {
-  const world = new World({ modules, fns: [], adts: [], solver: { traits: [], impls: [] }, prelude: new Map(), hasTasks: false, canQuit: false, hasGaps: false, isProfiled: false, isTraced: false, isDebug: false, isCovered: false } as unknown as Program);
+  const world = new World({ modules, fns: [], adts: [], solver: { traits: [], impls: [] }, prelude: new Map(), hasTasks: false, canQuit: false, hasGaps: false, isProfiled: false, isTraced: false, isDebug: false, isCovered: false, isRules: false, isInGame: false, root: "", gameFns: [], gameExports: [], writtenLines: new Map() } as unknown as Program);
   const used = world.usedImports();
   const { modules: shapes, defs } = world.tables() as unknown as { modules: unknown; defs: unknown };
   const std = stdFiles[hostSystem.files];
@@ -60,10 +60,14 @@ export function ordered(tables: Tables): Tables {
     if (isKind(def.kind, "Const")) return { ...def, kind: { Const: { id: consts.of(def.kind.Const?.id as number) } } };
     return def;
   });
+  const byNumber = (all: unknown, ...names: string[]): Json[] => (all as Json[]).map((one) => ({ ...one, ...Object.fromEntries(names.map((name) => [name, fns.of(one[name] as number)])) }));
   const hasDefault = (all: unknown): Json[] => (all as Json[]).map((one) => ({ ...one, default: one.default ? true : null }));
   const methods = (all: unknown): Json[] => (all as { name: string; fns: number[] }[]).map((one) => ({ ...one, fns: one.fns.map(fns.of) }));
   return {
     ...tables,
+    gameFns: byNumber(tables.gameFns, "fn_id"),
+    gameExports: byNumber(tables.gameExports, "fn_id", "around"),
+    gameLog: tables.gameLog === null ? null : fns.of(tables.gameLog),
     prelude,
     modules: modules.map((module, at) => ({ ...module, shared: shared[at], rows: (module as Json).rows })),
     defs: kinds,

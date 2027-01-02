@@ -19,25 +19,29 @@ import {
   intType,
   hasPart,
   isAdt,
+  isExact,
+  isFx,
   isGeneric,
   isNumber,
   neverType,
   paramOf,
   refOf,
   showType,
+  unitsOf,
   unitType,
+  type Border,
   type Limit,
   type Type,
   type TypeParam,
 } from "../sema/types.ts";
 import { isSecret } from "../sema/secret.ts";
-import { blockOf, failQuietly, isGuarded, isHandle, isPlace, leave, readLocal, unalignedField, unitAt, type Loop, type NewLocal, type Owner } from "./cx.ts";
+import { whyNotMade } from "../sema/tried.ts";
+import { blockOf, failQuietly, isGuarded, isHandle, isPlace, leave, readLocal, slotNames, unalignedField, unitAt, type Loop, type NewLocal, type Owner } from "./cx.ts";
 import type { GameLoop } from "./frames.ts";
 import type { Children } from "./tasks.ts";
-import type { Way } from "./bounds.ts";
 import { askingNames, noKeyboard, signAdvice, splitMark, type CallArg } from "./calls.ts";
-import { pathText, sourceOfIndex } from "./expr.ts";
-import { intervalOf, limited, limitOf } from "./limits.ts";
+import { pathText } from "./expr.ts";
+import { beforeOf, exactAt, intervalOf, limited, limitOf } from "./limits.ts";
 import { lostTasks } from "./lost-tasks.ts";
 import { Interfaces, type Rows } from "./ui.ts";
 
@@ -65,6 +69,7 @@ type Declaration = {
   span: Span;
 };
 
+const manyNames = "three names go over a grid alone, `for x, y, cell in field`; a list gives one or two, `for item in items` and `for at, item in items`";
 const plainKinds = new Set(["int", "float", "bool", "measure", "list", "none"]);
 
 // What stands after `input`, `confirm` or `choose` begins with a text in quotes. `choose "Color" xs` is no value at all.
@@ -215,7 +220,6 @@ export class Checker extends Interfaces {
         return [
           this.loop(span, (loop) => {
             const cond = this.program.attempt(() => this.condition(stmt.cond, "the condition of `while`"));
-            if (cond) this.bounds.learn(cond, true);
             const body = this.block(stmt.body, span);
             const exit = leave(loop.end, undefined, span);
             if (!cond) return [body];
@@ -459,19 +463,8 @@ export class Checker extends Interfaces {
       return made ?? blockOf([], undefined, span);
     }
     const cond = this.program.attempt(() => this.condition(arm.cond));
-    const learn = (isTrue: boolean): void => cond && this.bounds.learn(cond, isTrue);
-    const [then, other] = this.bounds.either(
-      () => {
-        learn(true);
-        return this.block(arm.body, arm.cond.span);
-      },
-      () => {
-        learn(false);
-        return this.ifStmt(stmt, at + 1);
-      },
-    );
-    // `if i >= xs.len` with `ret` in it: whoever goes on knows better.
-    if (then.type.kind === "never" && !stmt.else && at === stmt.arms.length - 1) learn(false);
+    const then = this.block(arm.body, arm.cond.span);
+    const other = this.ifStmt(stmt, at + 1);
     const isEndless = then.type.kind === "never" && other.type.kind === "never";
     const type = isEndless ? neverType : unitType;
     return { kind: "if", cond: cond ?? { kind: "bool", value: true, type: boolType, span }, then, else: other, type, span };
@@ -482,7 +475,7 @@ export class Checker extends Interfaces {
     this.loops.push(loop);
     let body: Hir[];
     try {
-      body = this.bounds.loop(() => build(loop), (check) => void this.program.attempt(check));
+      body = build(loop);
     } finally {
       this.loops.pop();
     }
@@ -529,6 +522,9 @@ export class Checker extends Interfaces {
     }
     const isEmpty = isPlace(hir) && hir.kind !== "temp";
     const answer = this.owner.ok.kind === "unit" ? "" : "; `ret` gives the answer of a function";
+    const unused = this.strip(hir);
+    // The call was meant, and the function is not one without parameters.
+    if (isEmpty && unused.type.kind === "fn") this.invoke(unused, unused.type, [], head.kind === "field" ? head.name.name : pathText(head), span);
     if (isEmpty) fail("E1101", span, `the line does nothing: \`${showType(derefType(hir.type))}\` is not used anywhere${answer}`);
     if (isOption(derefType(hir.type))) {
       fail("E2301", span, `nobody reads the answer of this call, \`${showType(derefType(hir.type))}\`: read it or drop it explicitly with \`_ call\``);
@@ -538,8 +534,7 @@ export class Checker extends Interfaces {
 
   // `subject` with the handler below it: the value inside, or whatever the handler recovers with. Nobody needs the value
   // of a line of its own, so its handler may come to the end without one.
-  private handled(given: Hir, onFail: ast.OnFail, span: Span, isAlone = false): Hir {
-    const subject = this.asResult(given);
+  private handled(subject: Hir, onFail: ast.OnFail, span: Span, isAlone = false): Hir {
     const type = derefType(subject.type);
     if (type.kind === "error") failQuietly();
     if (!isOption(type) && !isResult(type)) {
@@ -591,7 +586,8 @@ export class Checker extends Interfaces {
     if (local === "broken") failQuietly();
     const named = local ? undefined : this.program.names.find(this.module, head.name);
     // `speed 5` outside of functions: the name stands for the constant that this very line declares.
-    const isOwn = (named?.kind === "const" && named.const.decl === stmt) || (named !== undefined && init !== undefined && this.isFreeWord(head.name, named, init));
+    const isVariable = this.program.variableLines.has(stmt);
+    const isOwn = isVariable || (named?.kind === "const" && named.const.decl === stmt) || (named !== undefined && init !== undefined && this.isFreeWord(head.name, named, init));
     const def = isOwn ? undefined : named;
     if (!init) {
       if (block.length > 0 && !local && !def) {
@@ -603,12 +599,15 @@ export class Checker extends Interfaces {
     const isMatch = "ok" in init && init.ok.kind === "match";
     if (isMatch && def?.kind === "module" && !isImplied(def)) this.expr({ kind: "name", name: head.name, span: head.span });
     const isCallable = def?.kind === "fn" || (def?.kind === "module" && !isImplied(def));
+    if (def?.kind === "fn") return this.calledLine(stmt, def.fns, () => this.exprStmt(read(call), onFail, block, span));
     if (isCallable || (local && this.isOperation(local, call))) return [this.exprStmt(read(call), onFail, block, span)];
     if (def?.kind === "const" && "ok" in call && this.isMethodLine(this.constValue(def.const).type, call.ok)) {
       return [this.exprStmt(call.ok, onFail, block, span)];
     }
     if (local) {
       if ("error" in call && !isMatch) throw call.error;
+      const hidden = this.hiddenFn(head.name);
+      if (hidden) fail("E2001", head.span, `${hidden}; a change is written \`${head.name} = …\``);
       const change = `\`${head.name}\` is already declared on line ${local.span.line}: a change is written \`${head.name} = …\``;
       fail("E2001", head.span, `${change}, and a new variable with the same name is \`${head.name}:shadow …\``);
     }
@@ -622,10 +621,44 @@ export class Checker extends Interfaces {
         throw this.slipIn(head, value, error);
       }
     };
+    if (isVariable && named?.kind === "fn") return this.declaredLine(stmt, declare, () => this.exprStmt(read(call), onFail, block, span));
     const made = this.habitual(head, declare, method, "ok" in init ? this.argsFrom(init.ok) : undefined);
     const declared = method && this.lookup(head.name);
     if (declared && declared !== "broken") this.meant.set(declared, method);
     return made;
+  }
+
+  // `show 5` where there is a function `show`. A line below it may still say that a variable was meant.
+  private calledLine(line: ast.StmtOf<"line">, fns: Fn[], run: () => Hir): Hir[] {
+    const known = { name: line.head.name, line, scope: this.scopes.at(-1) ?? new Map(), isWrong: true, isSettled: false };
+    try {
+      const made = run();
+      known.isWrong = made.type.kind === "error";
+      known.isSettled = !known.isWrong && fns.every(({ module, ret }) => !module.isStd && ret.kind === "unit");
+      return [made];
+    } finally {
+      this.calledLines.push(known);
+    }
+  }
+
+  // The same line once more, as a variable. If it cannot be one, the function was meant after all.
+  private declaredLine({ head }: ast.StmtOf<"line">, declare: () => Hir[], run: () => Hir): Hir[] {
+    const told = [...this.unknown];
+    try {
+      return declare();
+    } catch (error) {
+      // What the first reading has met is not told yet.
+      this.unknown.clear();
+      for (const name of told) this.unknown.add(name);
+      const scope = this.scopes.at(-1);
+      scope?.delete(head.name);
+      try {
+        run();
+      } finally {
+        scope?.set(head.name, "broken");
+      }
+      throw error;
+    }
   }
 
   // `input "Name? "` asks, and `input 5` is a variable: these words were free for longer than the language has asked.
@@ -636,7 +669,38 @@ export class Checker extends Interfaces {
   // The same goes for `dbg 5`, which would show nothing new.
   private isFreeWord(name: string, def: Def, init: ast.Reading<ast.Expr>): boolean {
     if (name === "dbg") return def === this.program.names.prelude.get(name) && "ok" in init && plainKinds.has(init.ok.kind);
+    if (name === "save") return def === this.program.names.prelude.get(name) && !this.isSaving(init);
     return this.isAskingName(name, def) && !isQuestion(init);
+  }
+
+  // `save "best.synx" best` and `save path best` write a file; `save 5`, `save name upper` and `save make 5` make a
+  // variable, as they did before there was such a function.
+  private isSaving(init: ast.Reading<ast.Expr>): boolean {
+    if ("error" in init) return true;
+    const first = firstOf(init.ok);
+    if (first.kind !== "seq") return false;
+    if (first.head.kind === "str") return true;
+    let word = first.args[0]?.value;
+    while (word?.kind === "marked" || word?.kind === "generic") word = word.base;
+    const method = word?.kind === "name" && !this.lookup(word.name) ? word.name : undefined;
+    const type = this.typeAt(first.head);
+    if (type) return isAdt(type, "str") && !(method !== undefined && this.methodsNamed(type, method));
+    // `save (named 5) best`.
+    return !["name", "field", "marked", "generic"].includes(first.head.kind) && !(method !== undefined && this.solver.isMethodName(method));
+  }
+
+  // The type of `path` and `self.path`, without reading them.
+  private typeAt(expr: ast.Expr): Type | undefined {
+    if (expr.kind === "field") {
+      const base = this.typeAt(expr.base);
+      const found = base && this.fieldOf(base, expr.name.name);
+      return found && derefType(found.type);
+    }
+    if (expr.kind !== "name") return undefined;
+    const local = this.lookup(expr.name);
+    if (local) return local === "broken" ? undefined : derefType(local.type);
+    const def = this.program.names.find(this.module, expr.name);
+    return def?.kind === "const" ? derefType(this.constValue(def.const).type) : undefined;
   }
 
   // `sort xs` and `add xs 5` read as declarations, but in other languages they are calls.
@@ -674,7 +738,8 @@ export class Checker extends Interfaces {
       if (!(error instanceof DiagError)) throw error;
       // Nothing else in the line made sense; what is wrong with a value or in the lines below is said as it is.
       const [diag, more] = error.diags;
-      const isSame = diag && !more && diag.span.line === head.span.line && diag.code !== "E2301";
+      // `from xs.(0) or 0` is a good name and an old way to ask for an element.
+      const isSame = diag && !more && diag.span.line === head.span.line && diag.code !== "E2301" && !diag.message.includes("` is the element itself, and `");
       if (isSame && diag.span.col < (args ?? Infinity)) fail("E1101", head.span, wrong);
       throw error;
     }
@@ -734,13 +799,15 @@ export class Checker extends Interfaces {
     while (name?.kind === "marked" || name?.kind === "generic") name = name.base;
     if (name?.kind !== "name" || this.lookup(name.name)) return false;
     const type = derefType(outer);
-    // `xs set 0 5`: a list has `set_at`, and the type `set` was not meant.
-    const isSetAt = name.name === "set" && this.methodsNamed(type, "set_at") !== undefined;
+    // `xs set 0 5`: a list has `set_at`, a grid `field.(x, y) = 5`, and the type `set` was not meant.
+    const isSetAt = name.name === "set" && (isAdt(type, "grid") || this.methodsNamed(type, "set_at") !== undefined);
     return isSetAt || this.methodsNamed(type, name.name) !== undefined || !this.isKnownName(name.name);
   }
 
   private isKnownName(name: string): boolean {
-    return this.program.names.find(this.module, name) !== undefined;
+    const def = this.program.names.find(this.module, name);
+    // `best save "best.synx"`: it goes first.
+    return def !== undefined && !(name === "save" && def === this.program.names.prelude.get(name));
   }
 
   private declaration(decl: Declaration): Hir[] {
@@ -844,9 +911,13 @@ export class Checker extends Interfaces {
       ...(decl.isTemp && { isTemp: true }),
     });
     if (!name.name.startsWith("_")) this.declared.push(local);
-    const items = decl.init ? (decl.init.kind === "list" ? decl.init.items.length : undefined) : decl.block.length;
-    this.bounds.declared(local, checked, items);
+    this.noteCaptured(local, checked);
     return [...made, this.let(local, checked, span)];
+  }
+
+  private noteCaptured(local: Local, value: Hir): void {
+    const names = value.kind === "closure" ? value.frame.captures.map(({ outer }) => `\`${outer.name}\``) : [];
+    if (names.length > 0) this.captured.set(local, names.join(", "));
   }
 
   private atomicDeclaration(decl: Declaration, value: Hir, type: Type, limit: Limit | undefined): Hir {
@@ -1012,16 +1083,16 @@ export class Checker extends Interfaces {
   }
 
   protected limitTest(local: Local, limit: Limit, span: Span): Hir {
-    const { type } = local;
-    const number = (value: bigint | number): Hir =>
-      type.kind === "float" ? { kind: "float", value: Number(value), type, span } : { kind: "int", value: BigInt(value), type, span };
+    const type = limit.isLength ? intType : local.type;
+    const value = (): Hir => (limit.isLength ? this.callHook("_str_count", [], [this.borrow(readLocal(local, span), false)], span) : this.take(readLocal(local, span)));
+    const test = (op: ">=" | "<=", border: Border): Hir => {
+      if (typeof border === "object") return this.compared(op, value(), exactAt(border, type, span), span);
+      const right: Hir = type.kind === "float" ? { kind: "float", value: Number(border), type, span } : { kind: "int", value: BigInt(border), type, span };
+      return { kind: "compare", op, left: value(), right, type: boolType, span };
+    };
     const tests: Hir[] = [];
-    if (limit.min !== undefined) {
-      tests.push({ kind: "compare", op: ">=", left: this.take(readLocal(local, span)), right: number(limit.min), type: boolType, span });
-    }
-    if (limit.max !== undefined) {
-      tests.push({ kind: "compare", op: "<=", left: this.take(readLocal(local, span)), right: number(limit.max), type: boolType, span });
-    }
+    if (limit.min !== undefined) tests.push(test(">=", limit.min));
+    if (limit.max !== undefined) tests.push(test("<=", limit.max));
     if (limit.values) {
       const eq = this.solver.trait("eq").methods.get("eq");
       if (!eq) throw new Error("limitTest: Eq has no eq");
@@ -1061,7 +1132,7 @@ export class Checker extends Interfaces {
     }
     if (onFail) fail("E1101", onFail.span, `\`on_fail\` cannot go under \`${op}\`: first get the value on its own line`);
     const early: Hir[] = [];
-    owner = this.steady(owner, early);
+    owner = this.steady(this.placed(owner), early);
     const [method] = this.methodsNamed(owner.type, "set") ?? [];
     const keys = items.map((item, at): CallArg => {
       const type = method?.params[at + 1]?.type;
@@ -1073,8 +1144,8 @@ export class Checker extends Interfaces {
       return { value: item, hir: readLocal(kept, item.span) };
     });
     if (!this.methodsNamed(owner.type, "get")) fail("E2101", span, `\`${op}\` reads ${what} first, and \`${showType(owner.type)}\` has no \`get\``);
-    const now = this.strip(call("get", keys.map((one) => ({ ...one }))));
-    this.rejectWrapped(now, `\`${op}\` needs the value itself`);
+    const found = call("get", keys.map((one) => ({ ...one })));
+    const now = this.strip(this.itemIn(found, target));
     const right = this.strip(this.expr(value, this.isNumeric(now.type) || now.type.kind === "adt" ? now.type : undefined));
     if (right.type.kind === "error") failQuietly();
     return [...early, put([...keys, { value, hir: this.mathOf(op.slice(0, 1) as ast.ArithOp, now, right, span) }])];
@@ -1175,6 +1246,7 @@ export class Checker extends Interfaces {
       real = this.unbox(real);
     }
     if (isAdt(real.type, "atomic")) return this.atomicChange(stmt, real, what);
+    real = this.placed(real);
     const { type } = real;
     if (type.kind === "error") failQuietly();
     // `hero = hero with hp: 5` changes the fields in place.
@@ -1186,11 +1258,13 @@ export class Checker extends Interfaces {
     }
     const early: Hir[] = [];
     const steady = op === "=" ? real : this.steady(real, early);
-    let way: Way;
     const limit = limitOf(steady);
+    // `pos.x = speed` of a `vec2`.
+    const isOfLibrary = steady.kind === "field" && steady.base.type.kind === "adt" && steady.base.type.def.module.isStd;
     let value: Hir;
     if (op === "=") {
-      const init = onFail ? this.handled(this.expr(stmt.value, type), onFail, span) : this.expr(stmt.value, type);
+      const found = onFail ? this.handled(this.expr(stmt.value, type), onFail, span) : this.expr(stmt.value, type);
+      const init = isOfLibrary ? this.soften(found, type) : found;
       value = init.type.kind === "never" ? init : this.fitTo(init, type, what, place);
     } else {
       if (onFail) fail("E1101", onFail.span, `\`on_fail\` cannot go under \`${op}\`: first get the value on its own line`);
@@ -1201,9 +1275,8 @@ export class Checker extends Interfaces {
         fail("E2101", span, `\`${op}\` works with numbers, but ${what} is \`${showType(type)}\`${add}`);
       }
       if (right.type.kind === "error") failQuietly();
+      if (isOfLibrary) right = this.soften(right, type);
       if (isNumber(type) && isNumber(right.type) && right.type !== type) this.fit(right, type, what);
-      if (op === "+=" && this.bounds.goesUp(steady, right)) way = "up";
-      if (op === "-=" && (intervalOf(right)?.min ?? -1n) >= 0n) way = "down";
       // The element is held while the sum is computed, and the value may ask the same list for something.
       if (early.some((one) => one.kind === "let" && one.init?.kind === "call") && right.kind !== "int" && right.kind !== "float") {
         const by = this.hidden("by", right.type, right.span);
@@ -1213,9 +1286,8 @@ export class Checker extends Interfaces {
       // A number times a vector is a vector, and there is no room for it here.
       value = this.fit(this.mathOf(op.slice(0, 1) as ast.ArithOp, steady, right, span), type, what);
     }
-    this.expectMutable(steady, target.span, way);
+    this.expectMutable(steady, target.span);
     if (value.type.kind === "never") return [value];
-    if (steady.kind === "local" && op === "=") this.bounds.declared(steady.local, value, stmt.value.kind === "list" ? stmt.value.items.length : undefined);
     return [...early, { kind: "assign", place: steady, value: limited(value, limit, what), type: unitType, span }];
   }
 
@@ -1272,6 +1344,7 @@ export class Checker extends Interfaces {
       const wasRead = known && known !== "broken" ? known.isRead : false;
       const place = this.use(name, span);
       if (place) {
+        if (known && known !== "broken") this.captured.delete(known);
         // Writing to a variable is not a use of its value, unless it stands for another one, as what a lock gives does.
         const isOther = place.type.kind === "ref" || isAdt(place.type, "locked");
         if (!isOther && known && known !== "broken") known.isRead = wasRead;
@@ -1279,6 +1352,7 @@ export class Checker extends Interfaces {
       }
       const def = this.program.names.find(this.module, name);
       if (def?.kind === "const") fail("E3002", span, `\`${name}\` cannot be changed: it is a module constant`);
+      this.asksVariable(name, true);
       if (def) this.failUnknown(name, span, `${describeDef(def, name)}: only a variable can be assigned to`);
       this.failUnknown(name, span, `unknown variable \`${name}\`: a declaration has no \`=\`${this.suggestion(name)}`);
     }
@@ -1289,11 +1363,6 @@ export class Checker extends Interfaces {
     if (place.type.kind === "error") failQuietly();
     const fixed = this.constantIn(target);
     if (fixed) fail("E3002", target.span, `\`${fixed}\` cannot be changed: it is a module constant`);
-    if (target.kind === "index" || target.kind === "at") {
-      const name = pathText(target.base);
-      const index = sourceOfIndex(target);
-      if (this.methodsNamed(this.bare(this.expr(target.base)).type, "set_at")) fail("E2101", target.span, `the index is not proven, so the write is checked: \`${name} set_at:safe ${index} value\``);
-    }
     if (place.kind === "call" && place.fn.name === "get" && !place.fn.module.isStd && (target.kind === "index" || target.kind === "at")) {
       const type = showType(derefType((place.args[0] as Hir).type));
       fail("E2101", target.span, `\`${type}\` has no \`set\`, so \`${pathText(target)}\` can only be read: \`fn set self:mut key(…) value(…)\` in \`impl\` writes it`);
@@ -1313,7 +1382,7 @@ export class Checker extends Interfaces {
   // Computes the index of a place once, although `+=` both reads and writes it.
   private steady(place: Hir, early: Hir[]): Hir {
     if (place.kind === "field" || place.kind === "deref") return { ...place, base: this.steady(place.base, early) };
-    if (place.kind === "call" && (["_list_slot", "_array_slot", "_map_slot"].includes(place.fn.name) || (place.fn.name === "get_mut" && !place.fn.module.isStd))) {
+    if (place.kind === "call" && (slotNames.has(place.fn.name) || (place.fn.name === "get_mut" && !place.fn.module.isStd))) {
       const slot = this.hidden("slot", place.type, place.span);
       early.push(this.let(slot, place, place.span));
       return readLocal(slot, place.span);
@@ -1372,17 +1441,17 @@ export class Checker extends Interfaces {
 
   private forSource(stmt: ast.StmtOf<"for">, source: ast.Expr, mark: string | undefined): Hir {
     const { bindings, span } = stmt;
-    const [first, second] = bindings;
-    if (!first) throw new Error("forSource: no variable");
     const back = mark ? undefined : reversedRange(source);
     if (source.kind === "range" || back) {
+      if (bindings[2]) fail("E2101", bindings[2].name.span, manyNames);
       const [from, to] = this.rangeOf(back ?? (source as ast.ExprOf<"range">));
+      const isOpen = (back ?? (source as ast.ExprOf<"range">)).isOpen === true;
       // `(0..9).reverse` gives whole numbers of the ordinary size.
-      if (back) return this.counter(stmt, this.fit(from, intType, "a range end"), this.fit(to, intType, "a range end"), true);
-      return this.counter(stmt, from, to, false);
+      if (back) return this.counter(stmt, this.fit(from, intType, "a range end"), this.fit(to, intType, "a range end"), true, isOpen);
+      return this.counter(stmt, from, to, false, isOpen);
     }
     const asked = this.strip(this.expr(source));
-    const isOwned = mark === "own" || first.marker?.name === "own" || second?.marker?.name === "own";
+    const isOwned = mark === "own" || bindings.some(({ marker }) => marker?.name === "own");
     // `for note in shelf.lock.notes`: the lock has no name either and is held as long as the loop goes on.
     const made: Hir[] = [];
     const place = isOwned ? asked : this.keepRoot(asked, made);
@@ -1409,7 +1478,11 @@ export class Checker extends Interfaces {
     const { span } = stmt;
     const { type } = place;
     if (type.kind === "error") failQuietly();
+    const spelled = this.spelledItems(place);
+    if (spelled) return this.spelledLoop(stmt, place, spelled, mark && source.span);
+    this.rejectList(place, source.span);
     this.rejectWrapped(place, "a loop needs the value itself");
+    this.expectNames(stmt.bindings, type, isOwned);
     if (isAdt(type, "range")) {
       const kept = this.hidden("range", type, span);
       const part = (at: number): Hir => this.take(this.partOf(kept, at, intType, span));
@@ -1430,6 +1503,17 @@ export class Checker extends Interfaces {
     fail("E2101", source.span, `\`${showType(type)}\` cannot be looped over`);
   }
 
+  // Three names go over a grid and over nothing else, and two would leave it unclear what the number stands for.
+  private expectNames([first, second, third]: ast.Binding[], type: Type, isOwned: boolean): void {
+    if (!isAdt(type, "grid")) {
+      if (third) fail("E2101", third.name.span, manyNames);
+    } else if (second && !third) {
+      fail("E2101", (first ?? second).name.span, "a grid gives a cell with its place or alone: `for x, y, cell in field` or `for cell in field`");
+    } else if (third && isOwned) {
+      fail("E2101", third.name.span, "a grid that is given away hands out its cells without their places: `for cell in field:own`");
+    }
+  }
+
   private rangeOf(range: ast.ExprOf<"range">): [Hir, Hir] {
     const from = this.settle(this.expr(range.from));
     const to = this.settle(this.expr(range.to, from.type));
@@ -1443,16 +1527,18 @@ export class Checker extends Interfaces {
     return this.declare(binding.name, type, more);
   }
 
-  // Both bounds are included, so the end is tested before the step: the counter never leaves the range.
-  private counter(stmt: ast.StmtOf<"for">, from: Hir, to: Hir, isBack: boolean): Hir {
+  // Both bounds are included, so the end is tested before the step: the counter never leaves the range. `isOpen`: `to`
+  // itself is not a part of it, and the last number is known only once there is one, since `n - 1` may not fit the type.
+  private counter(stmt: ast.StmtOf<"for">, from: Hir, to: Hir, isBack: boolean, isOpen = false): Hir {
     const { bindings, span } = stmt;
     const [first, second] = bindings;
     if (first?.marker) fail("E1101", first.marker.span, "a loop counter has no markers");
     const taken = second ?? first;
     if (taken?.parts) fail("E2101", taken.name.span, "a range gives one number at a time, and there is nothing to take apart: `for i in 0..10`");
     const { type } = from;
+    const last = isOpen ? beforeOf(to) : to;
     const low = intervalOf(from);
-    const high = intervalOf(to);
+    const high = intervalOf(last);
     if (this.isShader && !(low && high && high.max - low.min < longestLoop)) {
       fail("E6001", span, `in a shader the bounds of a loop are known in advance: \`for i in 0..15\` or a parameter with a bound, \`count(i32)<0..16>\`; at most ${longestLoop} iterations`);
     }
@@ -1477,10 +1563,8 @@ export class Checker extends Interfaces {
     // The distance between a negative number and a positive one may be more than the type holds.
     const isNear = least === 0n || (low !== undefined && (low.min >= 0n || (high !== undefined && high.max - low.min <= most)));
     const offset: Hir = { kind: "math", op: "-", left: wide(counter), right: wide(start), isProved: true, type: isNarrow ? intType : type, span };
-    const ends = this.bounds.ends(from, to);
     const loop = this.loop(span, (loop) => {
       const local = this.loopLocal(item, type, range ? { range } : {});
-      if (local) this.bounds.counts(local, ends);
       const lets: Hir[] = [];
       if (index && turn) lets.push(this.let(index, read(turn), span));
       else if (index) lets.push(this.let(index, offset.type === intType ? offset : { kind: "convert", arg: offset, type: intType, span }, span));
@@ -1505,11 +1589,13 @@ export class Checker extends Interfaces {
       const set = (local: Local, value: Hir): Hir => ({ kind: "assign", place: readLocal(local, span), value, type: unitType, span });
       return [body, isDone, set(counter, moved), ...(turn ? [set(turn, math("+", read(turn), one(intType)))] : [])];
     });
-    const isAny: Hir = { kind: "compare", op: "<=", left: read(start), right: read(end), type: boolType, span };
+    const edge = isOpen ? this.hidden("limit", type, span) : end;
+    const isAny: Hir = { kind: "compare", op: isOpen ? "<" : "<=", left: read(start), right: read(edge), type: boolType, span };
     const zero: Hir = { kind: "int", value: 0n, type: intType, span };
-    const run = blockOf([this.let(counter, read(isBack ? end : start), span), ...(turn ? [this.let(turn, zero, span)] : []), loop], undefined, span);
+    const closed = isOpen ? [this.let(end, { kind: "math", op: "-", left: read(edge), right: one(type), isProved: true, type, span }, span)] : [];
+    const run = blockOf([...closed, this.let(counter, read(isBack ? end : start), span), ...(turn ? [this.let(turn, zero, span)] : []), loop], undefined, span);
     const guarded: Hir = { kind: "if", cond: isAny, then: run, type: unitType, span };
-    const bounds = [this.let(start, from, span), this.let(end, to, span), ...(by && stride ? [this.let(by, stride, span), ...this.expectStep(by, stride)] : [])];
+    const bounds = [this.let(start, from, span), this.let(edge, to, span), ...(by && stride ? [this.let(by, stride, span), ...this.expectStep(by, stride)] : [])];
     return { kind: "block", body: [...bounds, guarded], type: unitType, span };
   }
 
@@ -1533,9 +1619,16 @@ export class Checker extends Interfaces {
   // `list item in items` in `ui`: only the rows that are seen.
   protected rowsLoop(items: { bindings: ast.Binding[]; iter: ast.Expr }, body: ast.Stmt[], rows: Rows, span: Span): Hir {
     const stmt: ast.StmtOf<"for"> = { kind: "for", ...items, body, span };
-    if (items.iter.kind === "range") return this.rowsOfRange(stmt, this.rangeOf(items.iter), rows);
+    const [, , third] = items.bindings;
+    if (third) fail("E2101", third.name.span, "`list` shows one line after another: `list row in field.rows`");
+    if (items.iter.kind === "range") {
+      const [from, to] = this.rangeOf(items.iter);
+      const wide: Hir = to.type === intType ? to : { kind: "convert", arg: to, type: intType, span: to.span };
+      return this.rowsOfRange(stmt, [from, items.iter.isOpen ? beforeOf(wide) : to], rows);
+    }
     const place = this.strip(this.expr(items.iter));
     if (place.type.kind === "error") failQuietly();
+    this.expectNames(items.bindings, place.type, false);
     if (!this.methodsNamed(place.type, "_iter_len")) fail("E2101", items.iter.span, `\`list\` shows a list, an array, a map or a range, but this is \`${showType(place.type)}\``);
     return this.indexLoop(stmt, place, undefined, rows);
   }
@@ -1570,14 +1663,15 @@ export class Checker extends Interfaces {
   // Lists, arrays, sets and maps are walked by position; the borrow keeps them from changing meanwhile.
   private indexLoop(stmt: ast.StmtOf<"for">, place: Hir, mark: string | undefined, rows?: Rows): Hir {
     const { bindings, span } = stmt;
-    const [first, second] = bindings;
+    const [first, second, third] = bindings;
     const { type } = place;
     // The pairs of a map or of a pool: what stands first is no number.
     const hasKeys = this.methodsNamed(type, "_key_at") !== undefined;
     if (isAdt(type, "map") && !second) fail("E2101", span, "a map gives pairs: for key, value in scores");
-    const item = second ?? first;
+    const item = bindings.at(-1);
     const isMut = item?.marker?.name === "mut" || mark === "mut";
-    if (second && first?.marker) fail("E1101", first.marker.span, hasKeys ? "a key cannot be changed" : "the number has no markers");
+    const [marked] = bindings.slice(0, -1).flatMap(({ marker }) => marker ?? []);
+    if (marked) fail("E1101", marked.span, hasKeys ? "a key cannot be changed" : "the number has no markers");
     const isHidden = isSecret(place);
     const early: Hir[] = [];
     let owner = place;
@@ -1586,9 +1680,10 @@ export class Checker extends Interfaces {
       early.push(this.let(kept, this.take(place), span));
       owner = readLocal(kept, span);
     }
-    const view = this.hidden("view", refOf(type, isMut), span);
-    // `for x in rows.(key) or []`: the list made on the way lives as long as the loop.
-    const look = this.keepTemps(this.borrow(owner, isMut), early);
+    const view = this.newLocal("view", refOf(type, isMut), span, { isHidden: true, isWalk: true });
+    // `for x in rows get key or []`: the list made on the way lives as long as the loop.
+    // A loop leaves the length of a list as it is, so the bound of the list may not mind.
+    const look = this.keepTemps(this.borrow(owner, isMut, owner.span, true), early);
     early.push(this.let(view, look, span));
     const call = (name: string, args: Hir[]): Hir =>
       this.callMethod(
@@ -1604,8 +1699,9 @@ export class Checker extends Interfaces {
     const size = this.hidden("size", intType, span);
     const at = this.hidden("at", intType, span);
     const position = (): Hir => this.take(readLocal(at, span));
+    const zero = (): Hir => ({ kind: "int", value: 0n, type: intType, span });
     if (rows) early.push(this.let(at, rows.from(call("_iter_len", [])), span), this.let(size, rows.to(), span));
-    else early.push(this.let(size, call("_iter_len", []), span), this.let(at, { kind: "int", value: 0n, type: intType, span }, span));
+    else early.push(this.let(size, call("_iter_len", []), span), this.let(at, zero(), span));
     // Where the items lie is asked once if the type can tell.
     let itemAt = (): Hir => call(isMut ? "_iter_at_mut" : "_iter_at", [position()]);
     if (this.methodsNamed(type, "_iter_data")) {
@@ -1614,6 +1710,8 @@ export class Checker extends Interfaces {
       early.push(this.let(data, start, span));
       itemAt = () => call(isMut ? "_iter_from_mut" : "_iter_from", [this.take(readLocal(data, span)), position()]);
     }
+    const cells = third && { across: this.hidden("across", intType, span), down: this.hidden("down", intType, span), wide: this.hidden("wide", intType, span) };
+    if (cells) early.push(this.let(cells.wide, call("width", []), span), this.let(cells.down, zero(), span));
     const loop = this.loop(span, (loop) => {
       const lets: Hir[] = [];
       if (rows) {
@@ -1628,20 +1726,62 @@ export class Checker extends Interfaces {
         }
         const hir = this.settleItem(value(), binding.marker);
         const local = this.declare(binding.name, hir.type, { isSecret: isPart && isHidden });
-        if (!isPart) this.bounds.walks(local, owner);
         lets.push(this.let(local, hir, span));
       };
+      const plus = (local: Local): Hir => {
+        const one: Hir = { kind: "int", value: 1n, type: intType, span };
+        const step: Hir = { kind: "math", op: "+", left: this.take(readLocal(local, span)), right: one, isProved: true, type: intType, span };
+        return { kind: "assign", place: readLocal(local, span), value: step, type: unitType, span };
+      };
+      const less = (local: Local, end: Local): Hir => ({ kind: "compare", op: "<", left: this.take(readLocal(local, span)), right: this.take(readLocal(end, span)), type: boolType, span });
+      if (cells) {
+        const { across, down, wide } = cells;
+        // A row after a row, so that nothing is asked of a cell but whether the row is over.
+        bind(first, () => this.take(readLocal(across, span)), false);
+        bind(second, () => this.take(readLocal(down, span)), false);
+        bind(third, itemAt, true);
+        const cell = this.nextLabel(loop, blockOf([...lets, this.block(stmt.body, span)], undefined, span));
+        const isOver = this.newLabel(unitType);
+        const step: Hir = { kind: "if", cond: less(across, wide), then: blockOf([cell, plus(across), plus(at)], undefined, span), else: leave(isOver, undefined, span), type: unitType, span };
+        const row: Hir = { kind: "loop", body: { kind: "block", body: [step], type: unitType, span }, type: neverType, span };
+        const round = blockOf([this.let(across, zero(), span), { kind: "label", label: isOver, body: row, type: unitType, span }, plus(down)], undefined, span);
+        return [{ kind: "if", cond: less(at, size), then: round, else: leave(loop.end, undefined, span), type: unitType, span }];
+      }
       if (second) bind(first, () => (hasKeys ? call("_key_at", [position()]) : position()), hasKeys);
       bind(item, itemAt, true);
       const body = this.nextLabel(loop, blockOf([...lets, this.block(stmt.body, span)], undefined, span));
-      const isMore: Hir = { kind: "compare", op: "<", left: position(), right: this.take(readLocal(size, span)), type: boolType, span };
-      const one: Hir = { kind: "int", value: 1n, type: intType, span };
-      const step: Hir = { kind: "math", op: "+", left: position(), right: one, isProved: true, type: intType, span };
-      const next: Hir = { kind: "assign", place: readLocal(at, span), value: step, type: unitType, span };
-      const round = blockOf([body, next], undefined, span);
-      return [{ kind: "if", cond: isMore, then: round, else: leave(loop.end, undefined, span), type: unitType, span }];
+      const round = blockOf([body, plus(at)], undefined, span);
+      return [{ kind: "if", cond: less(at, size), then: round, else: leave(loop.end, undefined, span), type: unitType, span }];
     });
     return { kind: "block", body: [...early, loop], type: unitType, span };
+  }
+
+  // `for tone in COLORS` in a shader.
+  private spelledLoop(stmt: ast.StmtOf<"for">, place: Hir, items: Hir[], marked: Span | "" | undefined): Hir {
+    const { bindings, span } = stmt;
+    const [first, second] = bindings;
+    const item = second ?? first;
+    const marker = (first?.marker ?? second?.marker)?.span ?? marked;
+    if (marker) fail("E1101", marker, "the items of a constant are only read: no marker is needed here");
+    if (item?.parts) fail("E2101", item.name.span, "a shader has no tuples: keep a struct in the list, or two lists");
+    const at = this.hidden("at", intType, span);
+    const position = (): Hir => this.take(readLocal(at, span));
+    const whole = (value: number): Hir => ({ kind: "int", value: BigInt(value), type: intType, span });
+    const loop = this.loop(span, (loop) => {
+      const lets: Hir[] = [];
+      const index = second && this.loopLocal(first, intType);
+      if (index) lets.push(this.let(index, position(), span));
+      if (item && item.name.name !== "_") {
+        const value = this.spelledAt(place, items, position(), span);
+        lets.push(this.let(this.declare(item.name, value.type), value, span));
+      }
+      const body = this.nextLabel(loop, blockOf([...lets, this.block(stmt.body, span)], undefined, span));
+      const isMore: Hir = { kind: "compare", op: "<", left: position(), right: whole(items.length), type: boolType, span };
+      const step: Hir = { kind: "math", op: "+", left: position(), right: whole(1), isProved: true, type: intType, span };
+      const next: Hir = { kind: "assign", place: readLocal(at, span), value: step, type: unitType, span };
+      return [{ kind: "if", cond: isMore, then: blockOf([body, next], undefined, span), else: leave(loop.end, undefined, span), type: unitType, span }];
+    });
+    return { kind: "block", body: [this.let(at, whole(0), span), loop], type: unitType, span };
   }
 
   // `for (name, age) in people`: the item stays where it is, and every name is one part of it.
@@ -1864,7 +2004,7 @@ export class Checker extends Interfaces {
     if (value.value) return value.value;
     value.value = "busy";
     const { decl } = value;
-    const found = this.program.attempt(() => {
+    const read = (): Hir | undefined => {
       const inner = checkerOf(this.program, value.module, `the constant \`${value.name}\``);
       inner.buildDepth = 1;
       const stmts = inner.statement(decl);
@@ -1873,7 +2013,8 @@ export class Checker extends Interfaces {
       const { known } = last.local;
       if (known?.kind === "static") return derefOf(known);
       return known ?? this.program.evaluate(blockOf(stmts, last.init, value.span), value.module);
-    });
+    };
+    const found = this.program.settled(() => this.program.attempt(read));
     value.value = found ?? "failed";
     if (!found) failQuietly();
     return found;
@@ -1916,7 +2057,7 @@ export class Checker extends Interfaces {
         this.program.attempt(() => fail("E1101", local.span, habit));
         continue;
       }
-      const near = closestName(local.name, callees);
+      const near = callees.includes(local.name) ? undefined : closestName(local.name, callees);
       const there = this.module.isStd ? undefined : this.program.names.elsewhere(this.module, local.name, "fn");
       const advice = there ? `the function of the module is called \`${there}\`` : near ? `did you mean to call \`${near}\`?` : "remove it or start its name with `_`";
       const message = `variable \`${local.name}\` is never read: ${advice}`;
@@ -1935,11 +2076,14 @@ export class Checker extends Interfaces {
     body.body[body.body.length - 1] = this.callIn("std/core/_bench", "_bench_keep", [lent.type.to], [lent], last.span);
   }
 
-  checkTries({ params, body, span, isBench }: ast.TestDecl): Body {
+  checkTries({ params, body, span, isBench, isInstant }: ast.TestDecl): Body {
     const lets = params.map((param, at) => this.tried(param, at, params.length));
     const { value, ...rest } = this.checkBody(body, [], span);
     if (isBench) this.keepValue(value);
-    return { ...rest, value: lets.length > 0 ? blockOf(lets, value, span) : value };
+    if (lets.length === 0 && !isInstant) return { ...rest, value };
+    // While a smaller example is looked for, some values are only a step on the way.
+    const run: Hir = { kind: "if", cond: this.callIn("std/core/_tries", isInstant ? "_try_ready_instant" : "_try_ready", [], [], span), then: blockOf([], value, span), type: unitType, span };
+    return { ...rest, value: blockOf(lets, run, span) };
   }
 
   private tried(param: ast.Param, at: number, of: number): Hir {
@@ -1959,10 +2103,10 @@ export class Checker extends Interfaces {
     const str = this.program.langType("str");
     const text = (value: string): Hir => this.borrow({ kind: "str", text: value, type: str, span }, false);
     const whole = (value: number): Hir => ({ kind: "int", value: BigInt(value), type: intType, span });
-    const make = (kind: string, types: Type[], more: Hir[]): Hir => this.callIn("std/core/_tries", `_try_${kind}`, types, [whole(at), whole(of), text(name), ...more], span);
+    const make = (kind: string, types: Type[], more: Hir[], path = "_tries"): Hir => this.callIn(`std/core/${path}`, `_try_${kind}`, types, [whole(at), whole(of), text(name), ...more], span);
     if (type.kind === "int") {
       const { min, max } = intRange(type);
-      const ends = [limit?.min ?? min, limit?.max ?? max].map((value): Hir => ({ kind: "int", value: BigInt(value), type, span }));
+      const ends = [limit?.min ?? min, limit?.max ?? max].map((value): Hir => ({ kind: "int", value: unitsOf(value), type, span }));
       return make("int", [type], ends);
     }
     if (type.kind === "float") {
@@ -1971,10 +2115,22 @@ export class Checker extends Interfaces {
       const ends = [limit?.min ?? -most, limit?.max ?? most].map((value): Hir => ({ kind: "float", value: Number(value), type, span }));
       return make("float", [type], ends);
     }
-    if (type === boolType) return make("bool", [], []);
-    if (isAdt(type, "str")) return limit?.values ? make("word", [], [text(limit.values.join(" "))]) : make("str", [], []);
+    if (isExact(type)) {
+      const kind = isFx(type) ? "fx" : "decimal";
+      const ends = ([["low", limit?.min], ["high", limit?.max]] as const).map(([name, end]) =>
+        typeof end === "object" ? exactAt(end, type, span) : this.callIn(`std/core/_${kind}_tried`, `_try_${kind}_${name}`, [], [], span),
+      );
+      return make(kind, [], ends, `_${kind}_tried`);
+    }
+    const lengths = (): Hir[] => [whole(Number(limit?.min ?? 0)), whole(Number(limit?.max ?? -1))];
+    if (isAdt(type, "str")) {
+      if (limit?.values) return make("word", [], [text(limit.values.join(" "))]);
+      return limit ? make("sized", [], lengths()) : make("str", [], []);
+    }
     if (type.kind === "error") failQuietly();
-    fail("E2101", span, `a test makes numbers, \`bool\` and \`str\`, but this is \`${showType(type)}\`: make it in the test out of them`);
+    const wrong = whyNotMade(type, this.module, (key) => this.program.solver.has(key, "hash") && this.program.solver.has(key, "eq"));
+    if (wrong) fail("E2101", span, wrong);
+    return limit ? make("items", [type], lengths()) : make("value", [type], []);
   }
 
   checkBody(stmts: ast.Stmt[], params: Local[], span: Span): Body {
@@ -1995,6 +2151,7 @@ export function checkerOf(program: Program, module: Module, name: string): Check
 function checkDefault(program: Program, module: Module, value: ast.Expr, { name, type, limit }: ParamDef): void {
   const what = `the default of parameter \`${name}\``;
   const hir = checkerOf(program, module, what).value(value, type, what, limit);
+  program.defaultValues.push({ module, value: hir });
   // A function is no value that a program can keep ready, and with a type parameter it is not known yet what to compute.
   const isConstant = isKnown(hir) || type.kind === "fn" || isGeneric(type) || module.isStd;
   if (!isConstant) program.evaluate(hir, module);
@@ -2005,16 +2162,24 @@ export function checkFields(program: Program, adt: Adt): void {
   for (const { fields } of adt.variants) {
     for (const { name, type, limit, default: value } of fields) {
       const what = `the default of field \`${name}\``;
-      if (value) program.attempt(() => checkerOf(program, adt.module, what).value(value, type, what, limit));
+      if (!value) continue;
+      const hir = program.attempt(() => checkerOf(program, adt.module, what).value(value, type, what, limit));
+      if (hir) program.defaultValues.push({ module: adt.module, value: hir });
     }
   }
 }
 
 export function checkFn(program: Program, fn: Fn): void {
-  const { decl, module, owner } = fn;
+  const { decl } = fn;
   if (!decl || fn.state) return;
   fn.state = "busy";
   const before = program.diags.length;
+  program.settled(() => readFn(program, fn, decl));
+  fn.state = program.diags.length > before ? "failed" : "done";
+}
+
+function readFn(program: Program, fn: Fn, decl: ast.FnDecl): void {
+  const { module, owner } = fn;
   const params = new Map(fn.typeParams.map((param): [string, TypeParam] => [param.name, param]));
   const self = owner?.kind === "impl" ? owner.impl.self : owner?.kind === "trait" ? paramOf(owner.trait.self) : undefined;
   const gives = fn.isGen && isAdt(fn.ok, "gen") ? fn.ok.args[0] : undefined;
@@ -2028,40 +2193,40 @@ export function checkFn(program: Program, fn: Fn): void {
     fn,
   );
   if (gives && fn.markers.has("profile")) program.attempt(() => fail("E1101", fn.span, `\`:profile\` measures one call, and \`${fn.name}\` works bit by bit after it: put \`profile "…"\` around the loop that asks for the values`));
+  if (gives && fn.markers.has("inline") && !module.isStd) {
+    program.attempt(() => fail("E1101", fn.span, `\`${fn.name}\` works bit by bit after the call, so it cannot be copied into the place of the call: take \`:inline\` off`));
+  }
   if (gives && fn.isSafe) {
     program.attempt(() => fail("E1101", fn.span, `\`${fn.name}\` gives its values out later, when the call is over, so it cannot be \`:safe\`: give the errors out too, \`-> gen<result<${showType(gives)}, Error>>\``));
   }
   const locals = fn.params.map((param) =>
     checker.declare({ name: param.name, span: param.span }, param.passed, { ...(param.limit && { limit: param.limit }), isShadow: true }),
   );
-  for (const [at, param] of fn.params.entries()) {
+  for (const param of fn.params) {
     const value = param.default;
     if (value) program.attempt(() => checkDefault(program, module, value, param));
-    const def = locals[at] && module.scope.get(param.name);
-    if (def?.kind === "fn" && !module.isStd) {
-      program.attempt(() => fail("E2001", param.span, `${describeDef(def, param.name)} is already on line ${def.span.line}: the parameter needs another name`));
-    }
   }
   if (fn.markers.has("shader") && !module.isStd) Object.assign(checker.owner, { isUncounted: true });
   if (decl.isUi) checker.startTree();
   const body = program.attempt(() => (gives ? checker.generator(decl.body, locals, fn.span) : checker.checkBody(decl.body, locals, fn.span)));
   // What the library has for shaders is known to compiler/src/shader; its body only says that it is not for the processor.
   if (body) fn[fn.markers.has("shader") && !module.isStd ? "shader" : "body"] = body;
-  fn.state = program.diags.length > before ? "failed" : "done";
 }
 
 export function checkMain(program: Program, module: Module): Body | undefined {
   const { main, mainSpan } = module.ast;
   const span = mainSpan ?? main[0]?.span ?? { file: module.file, line: 1, col: 1, len: 1 };
   const owner: Owner = { name: "main", ok: intType, ret: intType, isSafe: false, isMain: true };
-  const checker = new Checker(program, module, { module, params: new Map<string, TypeParam>() }, owner);
-  return program.attempt(() => checker.checkBody(main, [], span));
+  const checker = (): Checker => new Checker(program, module, { module, params: new Map<string, TypeParam>() }, { ...owner });
+  return program.settled(() => program.attempt(() => checker().checkBody(main, [], span)));
 }
 
 export function checkTest(program: Program, module: Module, test: ast.TestDecl): Body | undefined {
-  const checker = checkerOf(program, module, `test \`${test.title}\``);
-  Object.assign(checker.owner, { isTest: true, isValue: false, isUncounted: true });
-  return program.attempt(() => checker.checkTries(test));
+  return program.settled(() => {
+    const checker = checkerOf(program, module, `test \`${test.title}\``);
+    Object.assign(checker.owner, { isTest: true, isValue: false, isUncounted: true });
+    return program.attempt(() => checker.checkTries(test));
+  });
 }
 
 // `World.update` for a function in `impl World`, `Shape.describe` for one that has its body in the contract.

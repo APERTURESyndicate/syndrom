@@ -1,3 +1,5 @@
+import type { Hold } from "../sir/sir.ts";
+
 // Which calls may be left in the middle. A cancelled task is cut short only where it waits, and under `_guarded` a trap
 // cuts short what runs there, so a check stands only after calls that can come to one of the two: through functions they
 // name, function values and tables of a `dyn`. That is known when the whole program has been written down, so until then
@@ -28,10 +30,12 @@ export class Cuts {
     return this.keys.push(key) - 1;
   }
 
-  // Around a call that has to end before the task can be cancelled.
-  whole(key: string): { open: string; close: string } {
+  // Around a call during which the task cannot be cancelled. `exit` looks only at the low half of the word that counts
+  // such calls, so those of a `defer` go to the high half.
+  whole(key: string, hold: Hold): { open: string; close: string } {
     const at = this.site(key);
-    return { open: `;whole 1 ${at}`, close: `;whole -1 ${at}` };
+    const by = hold === "whole" ? 1 : 2 ** 32;
+    return { open: `;whole ${by} ${at}`, close: `;whole -${by} ${at}` };
   }
 
   // Around a call in which a trap still ends the program: whoever calls cannot be left in the middle.
@@ -53,7 +57,7 @@ export class Cuts {
     return parts.map((part) => {
       let count = 0;
       return part
-        .replace(/^ {2};whole (-?1) (\d+)$/gm, (_, by: string, at: string) => (has(this.waits, at) ? `  call void @syn_shield(i64 ${by})` : ""))
+        .replace(/^ {2};whole (-?\d+) (\d+)$/gm, (_, by: string, at: string) => (has(this.waits, at) ? `  call void @syn_shield(i64 ${by})` : ""))
         .replace(/^ {2};firm (-?1) (\d+)$/gm, (_, by: string, at: string) => (has(this.traps, at) ? `  call void @syn_firm(i64 ${by})` : ""))
         .replace(/^ {2}br label %(\w+) ;check (\d+) (\w+) (\d)(\d)/gm, (_, to: string, at: string, unwind: string, wait: string, trap: string) => {
           if (!(wait === "1" && has(this.waits, at)) && !(trap === "1" && has(this.traps, at))) return `  br label %${to}`;

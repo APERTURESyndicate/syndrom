@@ -1,0 +1,229 @@
+// A loop that only counts how many bytes of two lists are the same: `while n < most and a.(at + n) == b.(from + n)`. As long
+// as nothing else happens in a round, eight of them are done as well at a time. The last round is always left to the loop,
+// so that every variable has in the end what it would have had.
+use table
+use parse/ast
+use sema/defs as d
+use sema/types as t
+use sir/flow
+use sir/rounds
+use sir/sir as mid
+
+// Something read from the lists, by its number among what is asked: the item, or the answer that it lies in.
+struct:copy Item
+	of(int)
+	isWhole(bool)
+
+// What a condition says when the loop goes on.
+enum:copy Said
+	Same
+	Other
+	// That there is an item.
+	There
+
+// The two items that are compared, by their numbers among what is asked; nothing when the loop does something else.
+fn:pub twins_of defs(d.Defs) sir(mid.SirFn) head(int) blocks(list<int>) round(rounds.Round) -> option<tuple<int, int>>
+	if round.bound.step != 1 or !round.facts.is_empty or round.asked.len != 2
+		ret none
+	for one in round.asked
+		if !(is_byte defs sir round one)
+			ret none
+	part flow.bits sir.blocks.len
+	for at in blocks
+		flow.put part:mut at
+	all flow.bits sir.locals.len
+	for at in blocks
+		for stmt:ref in (table.at sir.blocks at).stmts
+			match (flow.dest_of stmt)
+				some dest -> flow.put all:mut dest.local
+				none -> pass
+	items(map<int, Item>)
+	tags(set<int>)
+	says(map<int, Said>)
+	made flow.bits sir.locals.len
+	flow.put made:mut round.counter
+	pair(option<tuple<int, int>>) none
+	at head
+	loop
+		block table.at sir.blocks at
+		for index, stmt:ref in block.stmts
+			match stmt.kind
+				mid.StmtKind.Dead _ -> next
+				_ -> pass
+			local -1
+			match (flow.dest_of stmt)
+				some dest
+					if dest.proj.is_empty
+						local = dest.local
+				none -> pass
+			// What is left over from the round before would be wrong after a leap.
+			if local < 0 or (reads_older stmt all made)
+				ret none
+			items del local
+			tags del local
+			says del local
+			match stmt.kind
+				mid.StmtKind.Call _ _ _ _ _ _
+					match (asked_at round at index)
+						some number -> items set local (Item number true)
+						none
+							if !(is_noted round.sizes at index)
+								ret none
+				mid.StmtKind.Assign _ value
+					match value
+						mid.Rvalue.Use arg
+							match (item_of items arg)
+								some number -> items set local (Item number false)
+								none -> pass
+						mid.Rvalue.Tag place
+							if !place.proj.is_empty or !(is_answer items place.local)
+								ret none
+							tags add local
+						mid.Rvalue.Compare op left right
+							isSame op == ast.BinaryOp.Eq
+							a item_of items left or -1
+							b item_of items right or -1
+							if a >= 0 and b >= 0 and a != b and (isSame or op == ast.BinaryOp.Ne)
+								if isSame
+									says set local Said.Same
+								else
+									says set local Said.Other
+								pair = some (a, b)
+							elif isSame and (is_const right) and (is_tag tags left)
+								says set local Said.There
+						mid.Rvalue.Math _ _ _ isProved
+							if !isProved and !(is_noted round.sums at index)
+								ret none
+						_ -> ret none
+				_ -> ret none
+			flow.put made:mut local
+		to -1
+		for next_ in (mid.next_of block.term)
+			if (flow.has part next_)
+				if to >= 0
+					ret none
+				to = next_
+		if to < 0 or (to == head) != ((mid.next_of block.term) has head)
+			ret none
+		match block.term.kind
+			mid.TermKind.If cond then _
+				said(option<Said>) none
+				match (mid.place_of cond)
+					some place -> said = says get place.local
+					none -> pass
+				match said
+					some word
+						match word
+							Said.Same
+								if to != then
+									ret none
+							Said.Other
+								if to == then
+									ret none
+							Said.There -> pass
+					none
+						if at != round.bound.at
+							ret none
+			mid.TermKind.Goto _ -> pass
+			// Nothing in such a round can be cut short.
+			mid.TermKind.Check _ _ _ -> pass
+			_ -> ret none
+		if to == head
+			ret pair
+		at = to
+
+fn is_byte defs(d.Defs) sir(mid.SirFn) round(rounds.Round) one(rounds.Asked) -> bool
+	match (table.at (table.at sir.blocks one.block).stmts one.index).kind
+		mid.StmtKind.Call _ callee _ _ _ _
+			if (d.fn_of defs callee).name != "get"
+				ret false
+		_ -> ret false
+	ret (table.at round.evens.homes one.home).item == (t.u8_type) and (steepness round.evens one.at) == (some 1)
+
+// By how much the number grows from round to round, when that is known.
+fn steepness evens(rounds.Evens) number(int) -> option<int>
+	one table.at evens.all number
+	if one.isSteady
+		ret some 0
+	match one.kind
+		rounds.EvenKind.Round -> ret some 1
+		rounds.EvenKind.Math op left right
+			match (steepness evens left)
+				some a
+					match (steepness evens right)
+						some b
+							if op == ast.BinaryOp.Add
+								ret some (a wrapping_add b)
+							if op == ast.BinaryOp.Sub
+								ret some (a wrapping_sub b)
+							factor right
+							if (table.at evens.all left).isSteady
+								factor = left
+							match (rounds.value_of evens factor)
+								some value -> ret some (value wrapping_mul (a wrapping_add b))
+								none -> ret none
+						none -> ret none
+				none -> ret none
+		_ -> ret none
+
+fn reads_older stmt(mid.SirStmt) all(flow.Bits) made(flow.Bits) -> bool
+	for arg in (mid.operands_of stmt)
+		match (mid.place_of arg)
+			some place
+				if (flow.has all place.local) and !(flow.has made place.local)
+					ret true
+			none -> pass
+	match stmt.kind
+		mid.StmtKind.Assign _ value
+			match value
+				mid.Rvalue.Tag place -> ret (flow.has all place.local) and !(flow.has made place.local)
+				_ -> pass
+		_ -> pass
+	ret false
+
+fn asked_at round(rounds.Round) block(int) index(int) -> option<int>
+	for number, one in round.asked
+		if one.block == block and one.index == index
+			ret some number
+	ret none
+
+fn is_noted all(list<tuple<int, int, int>>) block(int) index(int) -> bool
+	for one in all
+		if one.0 == block and one.1 == index
+			ret true
+	ret false
+
+fn item_of items(map<int, Item>) arg(mid.Operand) -> option<int>
+	match (mid.place_of arg)
+		some place
+			match items get place.local
+				some item
+					if !item.isWhole
+						if place.proj.is_empty
+							ret some item.of
+						ret none
+					if place.proj.len != 1
+						ret none
+					match (table.at place.proj 0)
+						mid.Proj.Field variant index _
+							if variant == 0 and index == 0
+								ret some item.of
+						_ -> pass
+				none -> pass
+		none -> pass
+	ret none
+
+fn is_answer items(map<int, Item>) local(int) -> bool
+	match items get local
+		some item -> ret item.isWhole
+		none -> ret false
+
+fn is_const arg(mid.Operand) -> bool
+	match arg.kind
+		mid.OperandKind.Const _ -> ret true
+		_ -> ret false
+
+fn is_tag tags(set<int>) arg(mid.Operand) -> bool
+	match (mid.place_of arg)
+		some place -> ret tags has place.local
+		none -> ret false

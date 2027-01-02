@@ -1,0 +1,127 @@
+// What `synd` remembers of a program between two commands lies in `SYND_HOME/checks`, each thing in a file of its own:
+//   <key>.answer and <key>.bodies   of a check, see `driver/again`
+//   <key>.tests                     of a test run, see `driver/passed`
+// The key is a hash of the question: which program, where, and which `synd` with which options asks.
+use std/crypto
+use std/fs
+use std/proc
+use std/text
+use std/time
+use args
+use check/analyze
+use driver/load
+use packages/home
+
+// With another number nothing that is there is taken any more.
+KIND:const "checks of Syndrom 1"
+// The last one is of the compiler in TypeScript.
+ENDINGS:const ".answer .bodies .tests .passed"
+MOST_DAYS:const 7
+MOST_BYTES:const 268435456
+DAY_S:const 86400
+
+// What lies in a file: the whole question, for its name is only a hash of it.
+struct Page
+	question(str)
+	sum(str)
+	body(buf<u8>)
+
+struct:pub Store
+	folder(str):private
+	question(str):private
+	name(str):private
+
+fn short text(str) -> str
+	ret (crypto.sha256 text) cut 0 40 or ""
+
+fn add_packages lines(list<str>):mut all(map<str, load.Package>) seen_(set<str>):mut
+	for name, one:ref in all
+		lines add "package {name} {one.root} {one.entry} {one.name}"
+		if seen_ add (one.root clone)
+			add_packages lines:mut one.packages seen_:mut
+
+// Everything that the answer depends on besides what the disk says during the check.
+fn:safe question_of library(str) file(str) site(load.Site) why(analyze.Purpose) more(list<str>) -> str
+	own proc.own_path:pass:safe
+	since fs.modified:pass:safe own
+	lines [KIND, args.VERSION, "{own} {fs.size:pass:safe own} {since.unix}.{since.nanosecond}"]
+	lines add (library clone)
+	lines add (fs.current_dir:pass:safe)
+	lines add (file clone)
+	lines add "{why}"
+	lines add (describe site)
+	lines add (more clone)
+	ret lines join "\n"
+
+// Everything that a site says, in words.
+fn:pub describe site(load.Site) -> str
+	lines ["{site.root}\n{site.system.name} {site.system.files} {site.isHot} {site.isRules}"]
+	known(set<str>)
+	add_packages lines:mut site.packages known:mut
+	match site.guests
+		some guests
+			for one:ref in guests.all
+				lines add "guest {one.alias} {one.folders join "; "} {(one.allowed clone or ["nothing is said"]) join " "}"
+		none -> pass
+	ret lines join "\n"
+
+fn:pub:safe open library(str) file(str) site(load.Site) why(analyze.Purpose) more(list<str>) -> Store
+	folder fs.join [home.folder:pass, "checks"]
+	question question_of:pass library file site why more
+	name short question
+	ret Store folder question name
+
+fn:pub path_of s(Store) ending(str) -> str
+	ret fs.join [s.folder clone, "{s.name}.{ending}"]
+
+// What is cut short, spoiled or the answer to another question is as good as nothing.
+fn:pub:safe read_page s(Store) ending(str) -> buf<u8>
+	page Page:from_bytes:pass (read_bytes:pass (path_of s ending))
+	if page.question != s.question or page.sum != (crypto.sha256 page.body)
+		fail Error.Custom "another question"
+	ret page.body clone
+
+// The file gets its name in one step, so nobody ever sees half of it. Two checks at once write one after the other.
+fn:pub:safe write_page s(Store) ending(str) body(buf<u8>):own
+	fs.mkdir:pass:safe s.folder
+	page Page (s.question clone) (crypto.sha256 body) body
+	path path_of s ending
+	near "{path}.{crypto.random_hex:pass:safe 4}"
+	match put_page:safe near path page
+		ok _ -> pass
+		err why
+			fs.remove:safe near or unit
+			fail why
+
+fn:safe put_page near(str) path(str) page(Page)
+	write_bytes:pass near page.to_bytes
+	fs.move:pass:safe near path true
+
+struct Old
+	path(str)
+	size(int)
+	time(int)
+
+// Removes what nobody has asked for in a week, and the oldest when there is too much. Another check may be doing the same,
+// so a file may be gone already.
+fn:pub tidy s(Store)
+	now time.unix
+	all(list<Old>) []
+	bytes 0
+	for path:own in fs.list:safe s.folder or []
+		size fs.size:safe path or 0
+		since 0
+		match fs.modified:safe path
+			ok moment -> since = moment.unix
+			err _ -> pass
+		bytes += size
+		all add (Old path size since)
+	all sort_by .time
+	for one:ref in all
+		days MOST_DAYS
+		// A check that was cut off has left it on its way in.
+		if !((ENDINGS split " ") has ".{fs.extension one.path}")
+			days = 1
+		if (now - one.time).abs > days * DAY_S or bytes > MOST_BYTES
+			fs.remove:safe one.path or unit
+			bytes -= one.size

@@ -1,14 +1,17 @@
 // What the words at the head of a call mean: a variable, a function, a type, a module, a field or a method.
+use std/mem
 use habits
 use wide
 use diag
 use table
+use interp/evaluate
 use parse/ast
 use parse/parser
 use sema/closest
 use sema/defs as d
 use sema/hir
 use sema/notes
+use sema/pack
 use sema/program as p
 use sema/secret
 use sema/scope
@@ -18,8 +21,10 @@ use sema/types as t
 use check/assets
 use check/calls
 use check/cx
+use check/files
 use check/flow
 use check/lambdas
+use check/limits
 use check/logs
 use check/messages
 use check/paths
@@ -30,19 +35,19 @@ use check/shaders
 use check/values
 
 fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
-	ret diag.wrong code span message:own
+	ret diag.wrong code span message
 
 // `f<int>:safe` taken apart.
 struct:pub Target
-	it(shared<ast.Expr>):pub
-	types(option<list<ast.TypeArg>>):pub
-	markers(list<ast.Marker>):pub
+	it(shared<ast.Expr>)
+	types(option<list<ast.TypeArg>>)
+	markers(list<ast.Marker>)
 
 struct:pub:copy Marks
-	isSafe(bool):pub
-	isPass(bool):pub
+	isSafe(bool)
+	isPass(bool)
 	// It stands on the left of `=`.
-	isWritten(bool):pub
+	isWritten(bool)
 
 fn is_mode name(str) -> bool
 	ret name == "ref" or name == "mut" or name == "own"
@@ -62,7 +67,7 @@ fn:pub target_of head(shared<ast.Expr>) -> Target
 			word = base clone
 			types = some (args clone)
 		_ -> pass
-	ret Target word:own types:own markers:own
+	ret Target word types markers
 
 // The same for an expression with nothing after it: `f<int>`, `x:mut`.
 fn:pub marked_target it(ast.Expr) -> Target
@@ -70,7 +75,7 @@ fn:pub marked_target it(ast.Expr) -> Target
 		ast.ExprKind.Marked base marks
 			target target_of base
 			target.markers = marks clone
-			ret target:own
+			ret target
 		ast.ExprKind.Generic base given_ -> ret Target (base clone) (some (given_ clone)) []
 		_ -> ret Target (shared (it clone)) none []
 
@@ -99,8 +104,8 @@ fn:pub marks_of markers(list<ast.Marker>) -> result<Marks, diag.Wrong>
 
 fn finish s(p.Program):mut made(hir.Hir):own marks(Marks) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	if marks.isPass
-		ret results.unwrap_pass s:mut made:own span
-	ret ok made:own
+		ret results.unwrap_pass s:mut made span
+	ret ok made
 
 fn explicit_of s(p.Program):mut types(option<list<ast.TypeArg>>) -> result<option<list<t.Type>>, diag.Wrong>
 	match types
@@ -137,18 +142,18 @@ fn:pub marked s(p.Program):mut it(ast.Expr) want(option<t.Type>) -> result<hir.H
 	mark(ref str) (table.at target.markers 0).name
 	inner calls.lendable:pass s:mut target.it mark want
 	if mark == "own"
-		ret cx.take s:mut (cx.strip inner:own)
+		ret cx.take s:mut (cx.strip inner)
 	if mark == "mut"
-		ret cx.borrow_mut s:mut inner:own span
-	ret ok (cx.look_at s:mut inner:own (some span))
+		ret cx.borrow_mut s:mut inner span
+	ret ok (cx.look_at s:mut inner (some span))
 
 // A call, a constructor, a field or a method — whatever the names in front of the arguments mean.
 fn:pub call_target s(p.Program):mut target(Target) args(list<ast.Arg>) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	if target.markers.len > 0 and (is_mode (table.at target.markers 0).name)
 		found calls.lendable:pass s:mut target.it (table.at target.markers 0).name none
-		ret receiver_call s:mut found:own (table.at target.markers 0).name args want span
+		ret receiver_call s:mut found (table.at target.markers 0).name args want span
 	for at, marker:ref in target.markers
-		if marker.name == "from" or marker.name == "from_json"
+		if (files.is_read_marker marker.name)
 			ret from_data s:mut target at args span
 	marks marks_of:pass target.markers
 	wanted want clone
@@ -159,18 +164,35 @@ fn:pub call_target s(p.Program):mut target(Target) args(list<ast.Arg>) want(opti
 	match target.it.kind
 		ast.ExprKind.Name name
 			made named:pass s:mut name target.it.span args marks target.types wanted span
-			ret finish s:mut made:own marks span
+			ret finish s:mut made marks span
 		ast.ExprKind.Field base name
 			made member:pass s:mut target.it base name args marks target.types wanted span
-			ret finish s:mut made:own marks span
+			ret finish s:mut made marks span
 		_ -> pass
 	// `items.0:pass` and `(f x):pass` take the value out of what stands there.
 	isValue marks.isPass and !marks.isSafe and args.is_empty
 	if target.types.is_some or (target.markers.len > 0 and !isValue)
 		ret err (wrong "E1101" span "markers and type parameters go on the function name")
-	found p.expr:pass s:mut target.it none
-	made receiver_call:pass s:mut found:own "" args wanted span
-	ret finish s:mut made:own marks span
+	method ""
+	match (args get 0)
+		some word
+			match word.value.kind
+				ast.ExprKind.Name name -> method = name clone
+				_ -> pass
+		none -> pass
+	found p.expr:pass s:mut target.it (narrowed target.it method wanted)
+	made receiver_call:pass s:mut found "" args wanted span
+	ret finish s:mut made marks span
+
+// `(0.18 - n * 0.005) max 0.07` where an `f32` is wanted: the fractions inside of the parentheses are of it as well.
+fn narrowed it(ast.Expr) method(str) want(option<t.Type>) -> option<t.Type>
+	match want
+		some given
+			type t.deref_type given
+			if (t.is_float type) and type != t.float_type and (calls.SAME_NUMBER has method) and (values.has_float it)
+				ret some (type clone)
+		none -> pass
+	ret none
 
 // `User:from_json:safe text` and `Player:from:safe data`.
 fn from_data s(p.Program):mut target(Target) at(int) args(list<ast.Arg>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
@@ -190,14 +212,19 @@ fn from_data s(p.Program):mut target(Target) at(int) args(list<ast.Arg>) span(di
 			if marks.isSafe or marks.isPass
 				ret err (wrong "E1101" span "this record is checked at build time and cannot fail here: remove `:safe`")
 			ret records.from_record s:mut record type span
+	if from.name == "load"
+		made files.loaded:pass s:mut type "{cx.show s type}:load" args (marks.isSafe or marks.isPass) span
+		ret finish s:mut made marks span
 	hook "_read_json"
 	if isSynx
 		hook = "_read_data"
+	elif from.name == "from_bytes"
+		hook = "_read_bytes"
 	site calls.plain_site "{title}:{from.name}" (calls.split_marks args) span
-	site.explicit = some [type:own]
+	site.explicit = some [type]
 	site.isSafe = marks.isSafe or marks.isPass
-	made calls.call_fns:pass s:mut [(d.fn_of s.defs (d.lang_fn s.defs hook))] site:own
-	ret finish s:mut made:own marks span
+	made calls.call_fns:pass s:mut [(d.fn_of s.defs (d.lang_fn s.defs hook))] site
+	ret finish s:mut made marks span
 
 // What stands before `:from`: a type of the program, or `T:Synx` in a function for any type.
 fn read_type s(p.Program):mut target(Target) from(ast.Marker) span(diag.Span) -> result<t.Type, diag.Wrong>
@@ -205,9 +232,14 @@ fn read_type s(p.Program):mut target(Target) from(ast.Marker) span(diag.Span) ->
 		match (named_type s:mut target.it)
 			some own
 				if (t.is_param own)
-					ret ok own:own
+					ret ok own
 			none -> pass
-	id adt_named s ((paths.path_def:pass s:mut target.it) or -1)
+	def (paths.path_def:pass s:mut target.it) or -1
+	meant none_behind
+	if def >= 0 and (is_alias s def)
+		given explicit_of:pass s:mut target.types
+		meant = behind:pass s def (paths.path_of target.it) given span
+	id d.adt_behind s.defs def
 	if id < 0
 		ret err (wrong "E1101" from.span "`:{from.name}` goes on your own type: `User:{from.name}:safe …`")
 	adt (d.adt_at s.defs id) clone
@@ -215,16 +247,25 @@ fn read_type s(p.Program):mut target(Target) from(ast.Marker) span(diag.Span) ->
 	if from.name == "from"
 		marker = "synx"
 	// Those of the library say it by a contract, `list<User>` too.
-	if adt.lang == "" and !(adt.markers has marker)
+	if (from.name == "from" or from.name == "from_json") and adt.lang == "" and !(adt.markers has marker)
 		word "struct"
 		if adt.isEnum
 			word = "enum"
 		ret err (wrong "E2101" from.span "`{adt.name}` cannot be read from {marker upper}: mark the type as `{word}:{marker} {adt.name}`")
-	explicit (explicit_of:pass s:mut target.types) or []
+	explicit(list<t.Type>) []
+	if meant.id >= 0
+		explicit = (meant.args clone) or []
+	else
+		explicit = (explicit_of:pass s:mut target.types) or []
 	if explicit.len != adt.params.len
 		ret err (wrong "E2101" span "wrong number of type parameters for `{adt.name}`: expected {adt.params.len}, found {explicit.len}")
 	explicit_adt:pass s:mut adt explicit span
-	ret ok (d.adt_type adt explicit:own)
+	type d.adt_type adt explicit
+	if from.name == "from_bytes"
+		match (pack.why_no_bytes s.defs type)
+			some why -> ret err (wrong "E2101" from.span why)
+			none -> pass
+	ret ok type
 
 // `Grid<16>` in front of a function of the type or of its fields.
 fn explicit_adt s(p.Program):mut adt(d.Adt) types(list<t.Type>) span(diag.Span) -> result<unit, diag.Wrong>
@@ -232,12 +273,52 @@ fn explicit_adt s(p.Program):mut adt(d.Adt) types(list<t.Type>) span(diag.Span) 
 		cx.link:pass s:mut (table.at adt.params at) type adt.name span
 	ret ok
 
-fn adt_named s(p.Program) def(int) -> int
-	if def >= 0
-		match (d.def_at s.defs def).kind
-			d.DefKind.Adt id -> ret id
-			_ -> pass
-	ret -1
+fn is_alias s(p.Program) def(int) -> bool
+	match (d.def_at s.defs def).kind
+		d.DefKind.Alias _ _ -> ret true
+		_ -> ret false
+
+// The struct or the enum behind a second name, with what the name says about its parameters; -1 for another type.
+struct Behind
+	id(int)
+	args(option<list<t.Type>>)
+
+fn none_behind -> Behind
+	ret Behind -1 none
+
+fn behind s(p.Program) def(int) name(str) given(option<list<t.Type>>) span(diag.Span) -> result<Behind, diag.Wrong>
+	match (d.def_at s.defs def).kind
+		d.DefKind.Alias type params
+			if (t.is_error type)
+				ret err (diag.quiet span)
+			id (t.adt_id type) or -1
+			if id < 0
+				ret ok none_behind
+			args t.args_of type
+			match given
+				some types
+					if types.len != params.len
+						ret err (wrong "E2101" span "wrong number of type parameters for `{name}`: expected {params.len}, found {types.len}")
+					own t.subst_of params types
+					ret ok (Behind id (some (args map (fn x(ref t.Type) => t.substitute x own))))
+				none -> pass
+			if params.len == 0
+				if args.is_empty
+					ret ok (Behind id none)
+				ret ok (Behind id (some (args clone)))
+			// `type Pair<T> Two<T, T>`: only `Pair<int>` says what both are.
+			isSame args.len == params.len
+			for at, arg:ref in args
+				match arg
+					t.Type.Param param -> isSame = isSame and (params get at) == (some param)
+					_ -> isSame = false
+			if isSame
+				ret ok (Behind id none)
+			sample(list<str>) []
+			for _ in params
+				sample add "int"
+			ret err (wrong "E2101" span "the type parameters of `{name}` are not known here: write them, `{name}<{sample join ", "}>`")
+		_ -> ret ok none_behind
 
 fn data_named s(p.Program) def(int) -> int
 	if def >= 0
@@ -251,7 +332,7 @@ fn data_named s(p.Program) def(int) -> int
 // `items add x`: the method stands after its receiver.
 fn:pub receiver_call s(p.Program):mut it(hir.Hir):own mark(str) args(list<ast.Arg>) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	if args.len == 0
-		ret ok it:own
+		ret ok it
 	first(ref ast.Arg) table.at args 0
 	target target_of first.value
 	name ""
@@ -274,16 +355,16 @@ fn:pub receiver_call s(p.Program):mut it(hir.Hir):own mark(str) args(list<ast.Ar
 		ret err (wrong "E1101" first.value.span "an operation name is expected after a value of type `{cx.show s (t.deref_type it.type)}`: items add x")
 	marks marks_of:pass target.markers
 	if (is_with s:mut (cx.strip (hir.copy it)).type args)
-		ret changed_copy s:mut it:own mark (rest_after args) span
+		ret changed_copy s:mut it mark (rest_after args) span
 	site calls.plain_site name (rest_of args) span
 	site.nameSpan = some target.it.span
 	site.explicit = explicit_of:pass s:mut target.types
 	site.isSafe = marks.isSafe
-	site.receiver = some (calls.Receiver it:own (mark clone))
+	site.receiver = some (calls.Receiver it (mark clone))
 	if !marks.isPass
 		site.want = want clone
-	made plugins.call_method:pass s:mut site:own first.value.span
-	ret finish s:mut made:own marks span
+	made plugins.call_method:pass s:mut site first.value.span
+	ret finish s:mut made marks span
 
 // `hero with hp: 40`; a method of that name comes first.
 fn:pub is_with s(p.Program):mut type(t.Type) args(list<ast.Arg>) -> bool
@@ -307,15 +388,15 @@ fn:pub rest_after args(list<ast.Arg>) -> list<ast.Arg>
 	ret (args slice 1 (args.len - 1)) or []
 
 struct:pub Change
-	index(int):pub
-	value(hir.Hir):pub
+	index(int)
+	value(hir.Hir)
 
 struct:pub Changes
-	lets(list<hir.Hir>):pub
-	all(list<Change>):pub
+	lets(list<hir.Hir>)
+	all(list<Change>)
 
 fn changed_copy s(p.Program):mut it(hir.Hir):own mark(str) args(list<ast.Arg>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
-	place cx.strip it:own
+	place cx.strip it
 	type place.type clone
 	if mark != "" and mark != "own"
 		ret err (wrong "E1101" span "`with` makes a copy and changes nothing else, so `:{mark}` is not needed")
@@ -327,27 +408,27 @@ fn changed_copy s(p.Program):mut it(hir.Hir):own mark(str) args(list<ast.Arg>) s
 	all(list<Change>) []
 	match found:own
 		Changes first rest
-			lets = first:own
-			all = rest:own
+			lets = first
+			all = rest
 	// What is replaced is not copied for nothing, unless the type has a way of its own to make copies.
 	if !isGiven and (solve.impls_of s.facts (d.lang_trait s.defs "clone") type).is_empty
 		fields(list<hir.Hir>) []
 		for index in 0..((d.variant_types s.defs type 0).len - 1)
 			match (changed all index)
-				some value -> fields add value:own
+				some value -> fields add value
 				none -> fields add (calls.clone_of:pass s:mut (part_at s (hir.copy place) index span) span)
-		made hir.make (hir.HirKind.Make 0 fields:own) type:own span
-		ret ok (cx.block_of lets:own (some made:own) span)
+		made hir.make (hir.HirKind.Make 0 fields) type span
+		ret ok (cx.block_of lets (some made) span)
 	copy cx.keeper s:mut "copy" place span
 	if isGiven
-		lets add (cx.let_of copy (cx.take:pass s:mut place:own) span)
+		lets add (cx.let_of copy (cx.take:pass s:mut place) span)
 	else
-		lets add (cx.let_of copy (calls.clone_of:pass s:mut place:own span) span)
+		lets add (cx.let_of copy (calls.clone_of:pass s:mut place span) span)
 	for one:own in all:own
 		match one:own
-			Change index value -> lets add (flow.assign_of (part_at s (cx.read_local s:mut copy span) index span) value:own span)
+			Change index value -> lets add (flow.assign_of (part_at s (cx.read_local s:mut copy span) index span) value span)
 	whole cx.take:pass s:mut (cx.read_local s:mut copy span)
-	ret ok (cx.block_of lets:own (some whole:own) span)
+	ret ok (cx.block_of lets (some whole) span)
 
 fn changed all(list<Change>) index(int) -> option<hir.Hir>
 	for one:ref in all
@@ -357,7 +438,7 @@ fn changed all(list<Change>) index(int) -> option<hir.Hir>
 
 fn:pub part_at s(p.Program) base(hir.Hir):own index(int) span(diag.Span) -> hir.Hir
 	type d.part_type s.defs base.type 0 index
-	ret hir.make (hir.HirKind.Field (shared base:own) 0 index) type:own span
+	ret hir.make (hir.HirKind.Field (shared base) 0 index) type span
 
 // The new values are ready before anything is copied or changed.
 fn:pub changes_of s(p.Program):mut place(hir.Hir) args(list<ast.Arg>) span(diag.Span) -> result<Changes, diag.Wrong>
@@ -369,9 +450,20 @@ fn:pub changes_of s(p.Program):mut place(hir.Hir) args(list<ast.Arg>) span(diag.
 		match arg.tag
 			some tag
 				one change_of:pass s:mut place type tag arg.value made.all made.lets:mut span
-				made.all add one:own
+				made.all add one
 			none -> ret err (wrong "E1101" arg.value.span "after `with` every value has the name of its field: `hero with hp: 40`")
-	ret ok made:own
+	ret ok made
+
+// Nobody can open a field of the library.
+fn closed_field s(p.Program) type(t.Type) name(str) -> str
+	match (d.adt_of s.defs type)
+		some adt
+			if (table.at s.defs.modules adt.module).isStd
+				ret "field `{name}` belongs to the library alone: use the methods of `{cx.show s type}`"
+			if !(adt.markers has "pub")
+				ret "field `{name}` is private with the whole of `{adt.name}`: `struct:pub {adt.name}` opens it to the other files"
+		none -> pass
+	ret "field `{name}` is private to its module: its `:private` marker closes it"
 
 fn change_of s(p.Program):mut place(hir.Hir) type(t.Type) tag(ast.Ident) written(shared<ast.Expr>) before(list<Change>) lets(list<hir.Hir>):mut span(diag.Span) -> result<Change, diag.Wrong>
 	name(ref str) tag.name
@@ -385,7 +477,7 @@ fn change_of s(p.Program):mut place(hir.Hir) type(t.Type) tag(ast.Ident) written
 			none -> pass
 		ret err (wrong "E2001" tag.span "`{cx.show s type}` has no field `{name}`{closest.near_hint name known ""}")
 	if (paths.field_place s (hir.copy place) name span).is_none
-		ret err (wrong "E2001" tag.span "field `{name}` is private to its module: open it with the `:pub` marker")
+		ret err (wrong "E2001" tag.span (closed_field s type name))
 	for one:ref in before
 		if one.index == index
 			ret err (wrong "E2001" tag.span "`{name}` is already given in this call")
@@ -397,9 +489,23 @@ fn change_of s(p.Program):mut place(hir.Hir) type(t.Type) tag(ast.Ident) written
 	value calls.value_for:pass s:mut written own "field `{name}`" limit
 	if (t.is_error value.type)
 		ret err (diag.quiet span)
-	kept cx.hidden s:mut name own:own span
-	lets add (cx.let_of kept value:own span)
+	kept cx.hidden s:mut name own span
+	lets add (cx.let_of kept value span)
 	ret ok (Change index (cx.take:pass s:mut (cx.read_local s:mut kept span)))
+
+// A function in a variable or a field. With arguments it is called, and so is one that needs none. Otherwise its name is
+// the function itself, and `f clone` is always a copy of it.
+fn fn_of_place s(p.Program):mut callee(hir.Hir):own type(t.Type) args(list<ast.Arg>) want(option<t.Type>) name(str) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	if args.is_empty and ((is_wanted_fn want) or (takes_args type))
+		ret ok callee
+	if args.len == 1 and (new_word s:mut (table.at args 0)) == "clone"
+		ret calls.clone_of_fn s:mut (cx.strip callee) span
+	ret lambdas.invoke s:mut callee type args name span
+
+fn takes_args type(t.Type) -> bool
+	match type
+		t.Type.Fn params _ -> ret !params.is_empty
+		_ -> ret false
 
 // A name at the head: a variable first, then whatever the module knows by it.
 fn named s(p.Program):mut name(str) nameSpan(diag.Span) args(list<ast.Arg>) marks(Marks) types(option<list<ast.TypeArg>>) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
@@ -413,18 +519,24 @@ fn named s(p.Program):mut name(str) nameSpan(diag.Span) args(list<ast.Arg>) mark
 			if marks.isSafe
 				ret err (wrong "E1101" span "`{name}` is a variable: the `:safe` marker goes on a function")
 			type t.deref_type it.type
-			if (t.is_fn type) and (args.len > 0 or !(is_wanted_fn want))
-				ret lambdas.invoke s:mut it:own type args name span
-			ret receiver_call s:mut it:own "" args want span
+			if (t.is_fn type)
+				ret fn_of_place s:mut it type args want name span
+			hidden ""
+			if args.len > 0 and (new_word s:mut (table.at args 0)).is_empty
+				hidden = cx.hidden_fn s:mut name
+			got(result<hir.Hir, diag.Wrong>) receiver_call s:mut it "" args want span
+			if !hidden.is_empty and got.is_err
+				ret err (wrong "E2001" nameSpan hidden)
+			ret got
 		_ -> pass
 	if name == "some" or name == "ok" or name == "err"
 		ret wrapper s:mut name args want span
-	match s.cx.types.params.(name)
+	match s.cx.types.params get name
 		some param
 			notes.add s.notes:mut nameSpan (notes.What.TypeParam param)
 			size(t.Type) t.Type.Param param
 			cx.link:pass s:mut sizes.SIZE_PLACE size "" nameSpan
-			ret receiver_call s:mut (values.call_hook s "_count" [size:own] [] nameSpan) "" args want span
+			ret receiver_call s:mut (values.call_hook s "_count" [size] [] nameSpan) "" args want span
 		none -> pass
 	match (known_name s:mut name)
 		some def -> ret use_def s:mut def name nameSpan args marks types want span
@@ -436,7 +548,7 @@ fn named s(p.Program):mut name(str) nameSpan(diag.Span) args(list<ast.Arg>) mark
 	// `len xs` is `xs.len`.
 	if args.len > 0 and (table.at args 0).tag.is_none and ((scope.basic_type name).is_some or (solve.is_method_name s.defs name))
 		match (turned:pass s:mut name nameSpan args marks types want span)
-			some made -> ret ok made:own
+			some made -> ret ok made
 			none -> pass
 	other habits.native_word name
 	if other != ""
@@ -448,6 +560,17 @@ fn named s(p.Program):mut name(str) nameSpan(diag.Span) args(list<ast.Arg>) mark
 	if advice == ""
 		advice = cx.suggestion s name isRead: true
 	ret err (cx.fail_unknown s:mut name nameSpan "{what} `{name}`{advice}")
+
+// A bare word that is neither a variable nor anything else the program knows, `max` in `count max 5`.
+fn new_word s(p.Program):mut arg(ast.Arg) -> str
+	if arg.tag.is_some
+		ret ""
+	match (target_of arg.value).it.kind
+		ast.ExprKind.Name word
+			if (cx.lookup s word).is_some or (cx.find s:mut word).is_some
+				ret ""
+			ret word clone
+		_ -> ret ""
 
 // `heroes sort_by hp`: a field of the item stands where a function of the item is wanted.
 fn key_advice s(p.Program) name(str) want(option<t.Type>) -> str
@@ -470,7 +593,7 @@ fn known_name s(p.Program):mut name(str) -> option<int>
 	if name ends "_response"
 		match s.cx.net
 			some net
-				inside (d.module_at s.defs net).scope.(name)
+				inside (d.module_at s.defs net).scope get name
 				if inside.is_some
 					ret inside
 			none -> pass
@@ -493,7 +616,7 @@ fn turned s(p.Program):mut name(str) nameSpan(diag.Span) args(list<ast.Arg>) mar
 	calls.expect_open:pass s:mut type name nameSpan
 	isMethod calls.has_method s:mut type name
 	if !isMethod and (t.is_boxed type)
-		inner cx.unbox s:mut place:own
+		inner cx.unbox s:mut place
 		isMethod = calls.has_method s:mut inner.type name
 	if isMethod
 		site calls.plain_site name (rest_of args) span
@@ -504,9 +627,9 @@ fn turned s(p.Program):mut name(str) nameSpan(diag.Span) args(list<ast.Arg>) mar
 		match first.mark
 			some one -> mark = one.name clone
 			none -> pass
-		site.receiver = some (calls.Receiver it:own mark:own)
+		site.receiver = some (calls.Receiver it mark)
 		site.want = want clone
-		ret ok (some (plugins.call_method:pass s:mut site:own nameSpan))
+		ret ok (some (plugins.call_method:pass s:mut site nameSpan))
 	isField false
 	match first.value.kind
 		ast.ExprKind.Name word -> isField = (cx.field_index s type word).is_some
@@ -525,19 +648,25 @@ fn use_def s(p.Program):mut def(int) name(str) nameSpan(diag.Span) args(list<ast
 				ret looked s:mut args span
 			if (assets.is_word name) and types.is_none and !marks.isSafe and (s.defs.prelude get_clone name) == (some def)
 				ret assets.embedded s:mut name args span
+			if name == "fake" and s.defs.isRules and (s.defs.prelude get_clone name) == (some def)
+				ret faked s:mut args span
+			if name == "save" and types.is_none and (s.defs.prelude get_clone name) == (some def)
+				ret files.saved s:mut (calls.fns_of s set_) args marks.isSafe want nameSpan span
 			if name == "print" and types.is_none and !marks.isSafe and (s.defs.prelude get_clone name) == (some def)
 				match (printed s:mut args span)
-					some line -> ret use_fns s:mut (calls.fns_of s set_) name nameSpan line marks explicit:own want span
+					some line -> ret use_fns s:mut (calls.fns_of s set_) name nameSpan line marks explicit want span
 					none -> pass
-			ret use_fns s:mut (calls.fns_of s set_) name nameSpan args marks explicit:own want span
-		d.DefKind.Adt id -> ret use_adt s:mut id name args marks explicit:own want span
+			ret use_fns s:mut (calls.fns_of s set_) name nameSpan args marks explicit want span
+		d.DefKind.Adt id -> ret use_adt s:mut id name args marks explicit want span
 		d.DefKind.Const id
 			value p.const_value:pass s:mut id
 			s.readConsts add id
 			// The value was read where it is declared, but a mistake with it is here.
 			it hir.copy value
+			if (cx.is_shader s) and !(cx.module_of s).isStd
+				it = evaluate.spell:pass s:mut value
 			it.span = span
-			ret receiver_call s:mut it:own "" args want span
+			ret receiver_call s:mut it "" args want span
 		d.DefKind.Default id variant index
 			adt d.adt_at s.defs id
 			field (table.at (table.at adt.variants variant).fields index) clone
@@ -546,12 +675,57 @@ fn use_def s(p.Program):mut def(int) name(str) nameSpan(diag.Span) args(list<ast
 				some it -> ret calls.default_of s:mut it ((want clone) or (field.type clone)) field.limit module "the default of field `{field.name}`"
 				none -> ret err (diag.quiet span)
 		d.DefKind.Closed why -> ret err (wrong "E4001" span "`{name}` {why}")
-		d.DefKind.Alias _ _ -> ret err (wrong "E2101" span "`{name}` is a type, but a value is expected here")
+		d.DefKind.Alias type _
+			meant behind:pass s def name explicit span
+			if meant.id >= 0
+				ret use_adt s:mut meant.id name args marks (meant.args clone) want span
+			basic d.show s.defs type
+			if (scope.basic_type basic).is_some
+				ret err (wrong "E2001" span "`{name}` is a type, not a function: to convert, use `to_{basic}`")
+			ret err (wrong "E2101" span "`{name}` is a type, but a value is expected here")
 		d.DefKind.Trait _ -> ret err (wrong "E2101" span "`{name}` is a contract, but a value is expected here")
 		d.DefKind.Module id
 			if (d.module_at s.defs id).data.is_some
 				ret err (wrong "E2101" span "`{name}` is a record from a SYNX file: write `{name}.key` or read it into your own type with `Type:from {name}`")
 			ret err (wrong "E2101" span "`{name}` is a module: write `{name}.name` to use something from it, and give the variable another name")
+
+fn fake_example name(str) -> str
+	ret "`fake {name} my_{name}` or `fake {name} fn … => …`"
+
+// `fake towns_of my_towns`: a test has no game, and a function of the program stands in for one that the game gives.
+fn faked s(p.Program):mut args(list<ast.Arg>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	number -1
+	place span
+	match args get 0
+		some real
+			place = real.value.span
+			if real.tag.is_none
+				match (paths.path_def:pass s:mut real.value)
+					some def
+						match (d.def_at s.defs def).kind
+							d.DefKind.Fns set_
+								for at, game:ref in s.defs.gameFns
+									if (table.at s.defs.overloads set_) has game.fn_id
+										number = at
+							_ -> pass
+					none -> pass
+		none -> pass
+	if number < 0
+		name "towns_of"
+		match s.defs.gameFns get 0
+			some first -> name = (d.fn_at s.defs first.fn_id).name clone
+			none -> pass
+		ret err (wrong "E2101" place "`fake` begins with a function that the game gives, one under `extern host`: {fake_example name}")
+	one d.fn_of s.defs (table.at s.defs.gameFns number).fn_id
+	if args.len != 2
+		ret err (wrong "E2101" span "`fake` takes the function of the game and the one that stands in for it: {fake_example one.name}")
+	params(list<t.Type>) []
+	for param:ref in one.params
+		params add (param.passed clone)
+	type t.fn_type params (one.gives clone)
+	stand calls.value_for:pass s:mut (table.at args 1).value type "what stands in for `{one.name}`" none
+	given cx.take:pass s:mut stand
+	ret ok (values.call_hook s "_fake_put" [type] [(cx.int_at number span), given] span)
 
 // `print a b` puts a space between the values, and `print` alone leaves an empty line.
 fn printed s(p.Program):mut args(list<ast.Arg>) span(diag.Span) -> option<list<ast.Arg>>
@@ -571,8 +745,8 @@ fn printed s(p.Program):mut args(list<ast.Arg>) span(diag.Span) -> option<list<a
 		if at > 0
 			parts add (ast.StrPart.Text " " " " at_)
 		parts add (ast.StrPart.Code (arg.value clone) at_)
-	whole ast.Expr span (ast.ExprKind.Str parts:own false) false
-	ret some [(ast.Arg none (shared whole:own))]
+	whole ast.Expr span (ast.ExprKind.Str parts false) false
+	ret some [(ast.Arg none (shared whole))]
 
 fn is_looking s(p.Program):mut def(int) args(list<ast.Arg>) -> bool
 	if (s.defs.prelude get_clone "dbg") != (some def)
@@ -595,7 +769,7 @@ fn looked s(p.Program):mut args(list<ast.Arg>) span(diag.Span) -> result<hir.Hir
 	place "{table.at s.files.names span.file}:{span.line}"
 	made values.call_hook s "_str_new" [] [(cx.int_at 64 span)] span
 	line cx.hidden s:mut "line" (made.type clone) span
-	work values.Building line [(cx.let_of line made:own span)]
+	work values.Building line [(cx.let_of line made span)]
 	for at, arg:ref in args
 		if at > 0
 			put_word s:mut work:mut ", " span
@@ -605,7 +779,7 @@ fn looked s(p.Program):mut args(list<ast.Arg>) span(diag.Span) -> result<hir.Hir
 		// A text in quotes is a note and not a value.
 		match arg.value.kind
 			ast.ExprKind.Str _ _
-				put_text s:mut work:mut it:own span
+				put_text s:mut work:mut it span
 				next
 			_ -> pass
 		values.expect_value:pass it "`dbg`"
@@ -614,23 +788,23 @@ fn looked s(p.Program):mut args(list<ast.Arg>) span(diag.Span) -> result<hir.Hir
 			put_word s:mut work:mut "***" span
 			next
 		into_ values.into s:mut work span
-		work.body add (shown_in:pass s:mut it:own into_:own)
+		work.body add (shown_in:pass s:mut it into_)
 	if args.is_empty
 		put_word s:mut work:mut place span
 	else
 		put_word s:mut work:mut " ({place})" span
 	last values.into s:mut work span
-	work.body add (values.call_hook s "_dbg_end" [] [last:own] span)
+	work.body add (values.call_hook s "_dbg_end" [] [last] span)
 	match work:own
-		values.Building _ body -> ret ok (hir.make (hir.HirKind.Block body:own none) t.Type.Unit span)
+		values.Building _ body -> ret ok (hir.make (hir.HirKind.Block body none) t.Type.Unit span)
 
 fn put_word s(p.Program):mut work(values.Building):mut text(str) span(diag.Span)
 	put_text s:mut work:mut (cx.str_at s text span) span
 
 fn put_text s(p.Program):mut work(values.Building):mut text(hir.Hir):own span(diag.Span)
 	given [(values.into s:mut work span)]
-	given add (cx.look s:mut text:own)
-	work.body add (values.call_hook s "_str_put" [] given:own span)
+	given add (cx.look s:mut text)
+	work.body add (values.call_hook s "_str_put" [] given span)
 
 fn shown_in s(p.Program):mut it(hir.Hir):own into_(hir.Hir):own -> result<hir.Hir, diag.Wrong>
 	type it.type clone
@@ -638,11 +812,11 @@ fn shown_in s(p.Program):mut it(hir.Hir):own into_(hir.Hir):own -> result<hir.Hi
 	isShown cx.has s:mut type "_show"
 	if !isShown and !(cx.has s:mut type "display")
 		ret err (wrong "E2101" span "`dbg` cannot show a value of type `{cx.show s type}`{calls.bound_advice s type "Display"}")
-	given [(cx.look s:mut it:own)]
-	given add into_:own
+	given [(cx.look s:mut it)]
+	given add into_
 	if isShown
-		ret ok (values.call_hook s "_show_to" [type:own] given:own span)
-	ret ok (hir.make (hir.HirKind.Call (d.lang_method s.defs "display" "fmt") [type:own] given:own) t.Type.Unit span)
+		ret ok (values.call_hook s "_show_to" [type] given span)
+	ret ok (hir.make (hir.HirKind.Call (d.lang_method s.defs "display" "fmt") [type] given) t.Type.Unit span)
 
 fn is_bare_call s(p.Program):mut name(str) isFirst(bool) -> bool
 	def cx.find s:mut name or ret solve.is_method_name s.defs name
@@ -674,13 +848,29 @@ fn use_fns s(p.Program):mut all(list<shared<d.Fn>>) name(str) nameSpan(diag.Span
 	site.nameSpan = some nameSpan
 	site.isSafe = marks.isSafe
 	if (d.has_marker first "shader") and !(cx.is_shader s)
-		ret shaders.shader_value s:mut first:own site:own
+		ret shaders.shader_value s:mut first site
 	wanted (values.bare_wish want) or t.Type.Unit
 	if args.len == 0 and (takes_all all wanted)
 		ret lambdas.fn_value s:mut all wanted name span
-	site.explicit = explicit:own
+	asks_for s:mut name all args
+	site.explicit = explicit
 	site.want = want clone
-	ret call_unsafe s:mut all site:own
+	ret call_unsafe s:mut all site
+
+// `print count` and `count max 5`, where `count` is a function that wants more than that, mean a variable.
+fn asks_for s(p.Program):mut name(str) all(list<shared<d.Fn>>) args(list<ast.Arg>)
+	if s.cx.calledLines.is_empty
+		ret
+	if !args.is_empty
+		word new_word s:mut (table.at args 0)
+		if !word.is_empty and (solve.is_method_name s.defs word)
+			cx.asks_variable s:mut name true
+		ret
+	isSure true
+	for one:ref in all
+		if !(one.params any <default.is_none and !hasZero>)
+			isSure = false
+	cx.asks_variable s:mut name isSure
 
 // Whether a function type is wanted that every one of them could stand for.
 fn takes_all all(list<shared<d.Fn>>) wanted(t.Type) -> bool
@@ -692,10 +882,37 @@ fn takes_all all(list<shared<d.Fn>>) wanted(t.Type) -> bool
 			ret true
 		_ -> ret false
 
+// `Grid<int> 20 14`: what the cells begin with is left out.
+fn lacks_cell adt(d.Adt) args(list<ast.Arg>) -> bool
+	if adt.lang != "grid" or args.len != 2
+		ret false
+	for arg:ref in args
+		if :tag arg.tag
+			if tag.name == "value"
+				ret false
+	ret true
+
+fn empty_cell s(p.Program):mut grid(option<t.Type>) span(diag.Span) -> result<calls.CallArg, diag.Wrong>
+	cell(option<t.Type>) none
+	if :wanted grid
+		type t.deref_type wanted
+		if (t.is_adt type t.Lang.Grid)
+			cell = some (t.arg_at type 0)
+	type cell or ret err (wrong "E2101" span "what lies in the cells is not known: `Grid<int> 20 14`, or a value for all of them, `Grid 20 14 0`")
+	if !(t.is_error type) and !(calls.has_zero s:mut type)
+		shown cx.show s type
+		ret err (wrong "E2101" span "`{shown}` has no zero value to fill the cells with, so give one: `Grid<{shown}> 20 14 value`")
+	arg calls.given (calls.zero:pass s:mut type none "the cells" span)
+	arg.tag = some (ast.Ident "value" span)
+	ret ok arg
+
 fn use_adt s(p.Program):mut id(int) name(str) args(list<ast.Arg>) marks(Marks) explicit(option<list<t.Type>>):own want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	adt (d.adt_at s.defs id) clone
+	match (color_of:pass s:mut adt name args marks want span)
+		some painted -> ret ok painted
+		none -> pass
 	if marks.isSafe
 		ret err (wrong "E1101" span "`{name}` is a type: the `:safe` marker is not needed here")
-	adt (d.adt_at s.defs id) clone
 	if adt.isEnum
 		example "Name"
 		if adt.variants.len > 0
@@ -713,15 +930,78 @@ fn use_adt s(p.Program):mut id(int) name(str) args(list<ast.Arg>) marks(Marks) e
 				explicit_adt:pass s:mut adt types span
 				own d.adt_type adt (types clone)
 				if makers.len > 0
-					site.onType = some own:own
+					if (lacks_cell adt args)
+						site.args add (empty_cell:pass s:mut (some (own clone)) span)
+					site.onType = some own
 				elif args.is_empty and (calls.has_zero s:mut own)
 					// `(map<str, int>)` is an empty one: it has no literal of its own.
 					ret calls.zero s:mut own none name span
-			none -> pass
+			none
+				if (lacks_cell adt args)
+					site.args add (empty_cell:pass s:mut want span)
 		if makers.len > 0
-			ret calls.call_fns s:mut makers site:own
-	site.explicit = explicit:own
-	ret calls.construct s:mut id 0 site:own
+			ret calls.call_fns s:mut makers site
+	site.explicit = explicit
+	ret calls.construct s:mut id 0 site
+
+// `color "#4c8dff"`: a text that is known here becomes numbers at once, and any other one is read by the program.
+fn color_of s(p.Program):mut adt(d.Adt) name(str) args(list<ast.Arg>) marks(Marks) want(option<t.Type>) span(diag.Span) -> result<option<hir.Hir>, diag.Wrong>
+	if adt.name != "color" or args.len != 1 or (d.module_at s.defs adt.module).path != "std/math"
+		ret ok none
+	arg(ref ast.Arg) table.at args 0
+	if arg.tag.is_some
+		ret ok none
+	if marks.isSafe or marks.isPass
+		reader (d.module_at s.defs adt.module).scope get_clone "_color_of" or -1
+		match (d.def_at s.defs reader).kind
+			d.DefKind.Fns set_
+				site calls.plain_site name (calls.split_marks args) span
+				site.want = want clone
+				site.isSafe = true
+				ret ok (some (calls.call_fns:pass s:mut (calls.fns_of s set_) site))
+			_ -> ret ok none
+	it cx.strip (p.expr:pass s:mut arg.value none)
+	if !(t.is_str it.type)
+		ret ok none
+	at arg.value.span
+	parts(list<calls.CallArg>) []
+	match (limits.known_text_of s it)
+		some text
+			pairs hex_pairs text
+			if pairs.is_empty
+				ret err (wrong "E2201" at "`{text}` is not a color: write \"#rrggbb\", \"#rgb\" or, with opacity, \"#rrggbbaa\"{by_name s text}")
+			for pair in pairs
+				parts add (calls.split_mark (ast.Arg none (shared (ast.Expr at (ast.ExprKind.Int (wide.of pair)) false))))
+		none -> ret err (wrong "E2101" span "the text of a color is known only when the program runs: `{name}:safe …` reads it and returns a `result`")
+	site calls.plain_site name parts span
+	site.want = want clone
+	ret ok (some (calls.construct:pass s:mut adt.id 0 site))
+
+fn by_name s(p.Program) text(str) -> str
+	match (cx.module_of s).shared
+		some more
+			match (d.def_at s.defs (more.names get text or ret "")).kind
+				d.DefKind.Const _ -> ret "; the color itself is written without quotes: {text}"
+				_ -> pass
+		none -> pass
+	ret ""
+
+// The numbers in `#rgb`, `#rrggbb` and `#rrggbbaa`; nothing when the text is not one of them.
+fn hex_pairs text(str) -> list<int>
+	count text.len - 1
+	if !(text starts "#") or (count != 3 and count != 6 and count != 8)
+		ret []
+	digits(list<int>) []
+	for char in text.lower.slice 1 count or ""
+		digits add ("0123456789abcdef" index_of char or ret [])
+	made(list<int>) []
+	if count == 3
+		for digit in digits
+			made add (digit * 17)
+		ret made
+	for at in 0..(count / 2 - 1)
+		made add ((table.at digits (at * 2)) * 16 + (table.at digits (at * 2 + 1)))
+	ret made
 
 // A component writes elements down, so somebody has to be there who draws them.
 fn expect_drawn s(p.Program):mut name(str) span(diag.Span) -> result<unit, diag.Wrong>
@@ -752,8 +1032,8 @@ fn call_unsafe s(p.Program):mut all(list<shared<d.Fn>>) site(calls.CallSite):own
 			if (is_unsafe one)
 				ret err (only_unsafe s site.name site.span)
 	match (logs.log_call:pass s:mut all site)
-		some made -> ret ok made:own
-		none -> ret calls.call_fns s:mut all site:own
+		some made -> ret ok made
+		none -> ret calls.call_fns s:mut all site
 
 // `some x`, `ok x` and `err x`.
 fn wrapper s(p.Program):mut name(str) args(list<ast.Arg>) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
@@ -777,20 +1057,20 @@ fn wrapper s(p.Program):mut name(str) args(list<ast.Arg>) want(option<t.Type>) s
 		field = wrapped:pass s:mut (table.at args 0) wish name
 	if name == "some"
 		type cx.lang_type s "option" [(field.type clone)]
-		ret ok (hir.make (hir.HirKind.Make 0 [field:own]) type:own span)
+		ret ok (hir.make (hir.HirKind.Make 0 [field]) type span)
 	parts [(field.type clone)]
 	match (known get_clone (1 - at))
 		some other
 			if at == 0
-				parts add other:own
+				parts add other
 			else
-				parts = [other:own, (field.type clone)]
+				parts = [other, (field.type clone)]
 		none
 			if name != "ok"
 				ret err (wrong "E2101" span "the success type of `err` cannot be inferred: declare it explicitly, for example `r(result<int, Error>) err e`")
 			parts add (cx.lang_type s "error" [])
-	type cx.lang_type s "result" parts:own
-	ret ok (hir.make (hir.HirKind.Make at [field:own]) type:own span)
+	type cx.lang_type s "result" parts
+	ret ok (hir.make (hir.HirKind.Make at [field]) type span)
 
 fn wrapped s(p.Program):mut arg(ast.Arg) wish(option<t.Type>) name(str) -> result<hir.Hir, diag.Wrong>
 	given calls.split_mark arg
@@ -798,14 +1078,14 @@ fn wrapped s(p.Program):mut arg(ast.Arg) wish(option<t.Type>) name(str) -> resul
 	match given.mark
 		some mark
 			if mark.name != "own"
-				inner = cx.borrow:pass s:mut inner:own (mark.name == "mut")
+				inner = cx.borrow:pass s:mut inner (mark.name == "mut")
 		none -> pass
 	match wish
 		some type
 			if !(values.is_unclear type)
-				ret cx.fit s:mut inner:own type "`{name}`"
+				ret cx.fit s:mut inner type "`{name}`"
 		none -> pass
-	ret cx.settle s:mut inner:own
+	ret cx.settle s:mut inner
 
 // `T`, `Self` and `int` in front of a function of a contract: `T.default`.
 fn named_type s(p.Program):mut it(ast.Expr) -> option<t.Type>
@@ -815,7 +1095,7 @@ fn named_type s(p.Program):mut it(ast.Expr) -> option<t.Type>
 				ret none
 			if name == "Self"
 				ret s.cx.types.self_type clone
-			match s.cx.types.params.(name)
+			match s.cx.types.params get name
 				some id
 					notes.add s.notes:mut it.span (notes.What.TypeParam id)
 					ret some (t.Type.Param id)
@@ -838,16 +1118,16 @@ fn call_of_type s(p.Program):mut type(t.Type):own site(calls.CallSite):own span(
 	all add (contract_fns s:mut type site.name)
 	if all.len == 0
 		ret err (wrong "E2001" span "type `{cx.show s type}` has no function `{site.name}`")
-	site.onType = some type:own
-	ret calls.call_fns s:mut all site:own
+	site.onType = some type
+	ret calls.call_fns s:mut all site
 
 fn site_of s(p.Program):mut name(ast.Ident) args(list<calls.CallArg>):own marks(Marks) types(option<list<ast.TypeArg>>) want(option<t.Type>) span(diag.Span) -> result<calls.CallSite, diag.Wrong>
-	site calls.plain_site name.name args:own span
+	site calls.plain_site name.name args span
 	site.nameSpan = some name.span
 	site.explicit = explicit_of:pass s:mut types
 	site.isSafe = marks.isSafe
 	site.want = want clone
-	ret ok site:own
+	ret ok site
 
 // `base.name` with arguments: something of a module, of a type, or a field or a method of a value.
 fn member s(p.Program):mut whole(ast.Expr) base(shared<ast.Expr>) name(ast.Ident) args(list<ast.Arg>) marks(Marks) types(option<list<ast.TypeArg>>) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
@@ -860,17 +1140,26 @@ fn member s(p.Program):mut whole(ast.Expr) base(shared<ast.Expr>) name(ast.Ident
 						ret translated s:mut module name.name args marks span
 					inner scope.member:pass s.defs module name s.cx.types.module
 					ret use_def s:mut inner (paths.path_of whole) name.span args marks types want span
-				d.DefKind.Adt id -> ret type_member s:mut id base name args marks types want span
+				d.DefKind.Adt id
+					given type_args_of:pass s:mut base
+					ret type_member s:mut id given name args marks types want span
+				d.DefKind.Alias type _
+					given type_args_of:pass s:mut base
+					meant behind:pass s def (paths.path_of base) given span
+					if meant.id >= 0
+						ret type_member s:mut meant.id (meant.args clone) name args marks types want span
+					site site_of:pass s:mut name (calls.split_marks args) marks types want span
+					ret call_of_type s:mut (type clone) site name.span
 				d.DefKind.Trait id -> ret by_contract s:mut id whole name args marks want span
 				_ -> pass
 		none -> pass
 	match (named_type s:mut base)
 		some type
 			site site_of:pass s:mut name (calls.split_marks args) marks types want span
-			ret call_of_type s:mut type:own site:own name.span
+			ret call_of_type s:mut type site name.span
 		none -> pass
-	from p.expr:pass s:mut base none
-	ret part s:mut from:own name args marks types want span
+	from p.expr:pass s:mut base (narrowed base name.name want)
+	ret part s:mut from name args marks types want span
 
 // A field or a method of a value.
 fn part s(p.Program):mut from(hir.Hir):own name(ast.Ident) args(list<ast.Arg>) marks(Marks) types(option<list<ast.TypeArg>>) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
@@ -879,24 +1168,24 @@ fn part s(p.Program):mut from(hir.Hir):own name(ast.Ident) args(list<ast.Arg>) m
 		ret err (diag.quiet span)
 	calls.expect_open:pass s:mut place.type name.name name.span
 	while (t.is_boxed place.type) and !(calls.has_method s:mut place.type name.name) and (paths.field_place s (hir.copy place) name.name span).is_none
-		place = cx.unbox s:mut place:own
+		place = cx.unbox s:mut place
 	type place.type clone
-	match (paths.field_place s place:own name.name span)
+	match (paths.field_place s place name.name span)
 		some field
 			cx.note_field s:mut field name.span
 			if types.is_some or marks.isSafe
 				ret err (wrong "E1101" span "`{name.name}` is a field: markers and type parameters are not needed here")
 			own field.type clone
-			if (t.is_fn own) and !marks.isWritten and (args.len > 0 or !(is_wanted_fn want))
-				ret lambdas.invoke s:mut field:own own args name.name span
-			ret receiver_call s:mut field:own "" args want span
+			if (t.is_fn own) and !marks.isWritten
+				ret fn_of_place s:mut field own args want name.name span
+			ret receiver_call s:mut field "" args want span
 		_ -> pass
 	if !(calls.has_method s:mut type name.name) and (cx.field_index s type name.name).is_some
-		ret err (wrong "E2001" name.span "field `{name.name}` is private to its module: open it with the `:pub` marker")
+		ret err (wrong "E2001" name.span (closed_field s type name.name))
 	site site_of:pass s:mut name (calls.split_marks args) marks types want span
-	site.receiver = some (calls.Receiver from:own "")
+	site.receiver = some (calls.Receiver from "")
 	site.isDotted = true
-	ret plugins.call_method s:mut site:own name.span
+	ret plugins.call_method s:mut site name.span
 
 // `Display.fmt x out`: a method of a contract with the value in front.
 fn by_contract s(p.Program):mut id(int) whole(ast.Expr) name(ast.Ident) args(list<ast.Arg>) marks(Marks) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
@@ -912,9 +1201,9 @@ fn by_contract s(p.Program):mut id(int) whole(ast.Expr) name(ast.Ident) args(lis
 		none -> pass
 	receiver p.expr:pass s:mut first.value none
 	site site_of:pass s:mut name (rest_of args) marks none want span
-	site.receiver = some (calls.Receiver receiver:own mark:own)
+	site.receiver = some (calls.Receiver receiver mark)
 	site.contract = some id
-	ret plugins.call_method s:mut site:own name.span
+	ret plugins.call_method s:mut site name.span
 
 fn translated s(p.Program):mut module(int) name(str) args(list<ast.Arg>) marks(Marks) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	if name == "get"
@@ -923,14 +1212,16 @@ fn translated s(p.Program):mut module(int) name(str) args(list<ast.Arg>) marks(M
 		ret err (wrong "E1101" span "`i18n.t` is checked at build time and returns no error: remove the marker")
 	ret messages.translate s:mut module args span
 
+// `Grid<int>` in front of a dot.
+fn type_args_of s(p.Program):mut base(ast.Expr) -> result<option<list<t.Type>>, diag.Wrong>
+	match base.kind
+		ast.ExprKind.Generic _ given -> ret ok (some (cx.type_args:pass s:mut given))
+		_ -> ret ok none
+
 // `Event.Message "x"`, `Error.Custom "x"`.
-fn type_member s(p.Program):mut id(int) base(ast.Expr) name(ast.Ident) args(list<ast.Arg>) marks(Marks) types(option<list<ast.TypeArg>>) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+fn type_member s(p.Program):mut id(int) explicit(option<list<t.Type>>):own name(ast.Ident) args(list<ast.Arg>) marks(Marks) types(option<list<ast.TypeArg>>) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	adt (d.adt_at s.defs id) clone
 	full "{adt.name}.{name.name}"
-	explicit(option<list<t.Type>>) none
-	match base.kind
-		ast.ExprKind.Generic _ given -> explicit = some (cx.type_args:pass s:mut given)
-		_ -> pass
 	site calls.plain_site full (calls.split_marks args) span
 	site.nameSpan = some name.span
 	site.want = want clone
@@ -940,13 +1231,13 @@ fn type_member s(p.Program):mut id(int) base(ast.Expr) name(ast.Ident) args(list
 			if variant.name == name.name
 				if types.is_some or marks.isSafe
 					ret err (wrong "E1101" span "`{full}` is a variant: markers are not needed here")
-				site.explicit = explicit:own
+				site.explicit = explicit
 				notes.add s.notes:mut name.span (notes.What.Variant id at)
-				ret calls.construct s:mut id at site:own
+				ret calls.construct s:mut id at site
 			all add (variant.name clone)
 	site.isSafe = marks.isSafe
 	statics paths.statics_of s:mut adt name.name
-	match statics.0
+	match statics get 0
 		some first
 			calls.expect_shared:pass s first name.span
 			wanted (values.bare_wish want) or t.Type.Unit
@@ -959,18 +1250,20 @@ fn type_member s(p.Program):mut id(int) base(ast.Expr) name(ast.Ident) args(list
 					explicit_adt:pass s:mut adt types_ span
 					site.onType = some (d.adt_type adt (types_ clone))
 				none -> pass
-			ret calls.call_fns s:mut statics site:own
+			ret calls.call_fns s:mut statics site
 		none -> pass
 	// `Settings.default`: a function of a contract that the type implements.
 	if adt.params.len == 0
 		type d.adt_type adt []
 		if (contract_fns s:mut type name.name).len > 0
 			site.name = name.name clone
-			ret call_of_type s:mut type:own site:own span
+			ret call_of_type s:mut type site span
 	advice ""
 	match (closest.closest_name name.name all)
 		some near -> advice = "; did you mean `{near}`?"
 		none -> pass
+	if (files.is_read_marker name.name)
+		advice = ": it is written with a colon, `{adt.name}:{name.name}`"
 	ret err (wrong "E2001" name.span "`{adt.name}` has no `{name.name}`{advice}")
 
 // `names | filter <x.len > 3> | sort`.
@@ -982,10 +1275,10 @@ fn:pub pipe s(p.Program):mut source(shared<ast.Expr>) stages(list<shared<ast.Exp
 		some one -> mark = one.name clone
 		none -> pass
 	for stage:ref in stages
-		value = staged:pass s:mut value:own mark stage
+		value = staged:pass s:mut value mark stage
 		mark = ""
 	value.span = span
-	ret ok value:own
+	ret ok value
 
 fn staged s(p.Program):mut value(hir.Hir):own mark(str) stage(shared<ast.Expr>) -> result<hir.Hir, diag.Wrong>
 	head stage clone
@@ -1003,8 +1296,8 @@ fn staged s(p.Program):mut value(hir.Hir):own mark(str) stage(shared<ast.Expr>) 
 			// Stages that change a list in place work on a copy in a pipeline.
 			if (calls.has_method s:mut (t.deref_type value.type) "_{word}")
 				name.name = "_{word}"
-			site site_of:pass s:mut name args:own marks target.types none stage.span
-			site.receiver = some (calls.Receiver value:own (mark clone))
-			made plugins.call_method:pass s:mut site:own head.span
-			ret finish s:mut made:own marks stage.span
+			site site_of:pass s:mut name args marks target.types none stage.span
+			site.receiver = some (calls.Receiver value (mark clone))
+			made plugins.call_method:pass s:mut site head.span
+			ret finish s:mut made marks stage.span
 		_ -> ret err (wrong "E1101" stage.span "a stage name is expected after `|`: filter, map, take …")

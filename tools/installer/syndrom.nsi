@@ -213,14 +213,6 @@ Function SkipFolder
   ShowWindow $0 ${SW_SHOW}
 FunctionEnd
 
-; The linkers of LLVM are one program that looks at its own name: one file on the disk under four names.
-!macro Linker name
-  System::Call 'kernel32::CreateHardLinkW(w "$INSTDIR\llvm\${name}.exe", w "$INSTDIR\llvm\lld.exe", p 0) i .r0'
-  ${If} $0 = 0
-    CopyFiles /SILENT "$INSTDIR\llvm\lld.exe" "$INSTDIR\llvm\${name}.exe"
-  ${EndIf}
-!macroend
-
 Section
   ; The version that is there takes its own files out: only it knows them all. /KEEP leaves PATH as it is, and `_?=` makes
   ; this program wait for the end. If `synd` is at work, it stops before anything is touched.
@@ -243,12 +235,6 @@ Section
     MessageBox MB_ICONSTOP "Not every file could be written to $INSTDIR." /SD IDOK
     SetErrorLevel 4
     Quit
-  ${EndIf}
-  ${If} ${FileExists} "$INSTDIR\llvm\lld.exe"
-    !insertmacro Linker "lld-link"
-    !insertmacro Linker "ld.lld"
-    !insertmacro Linker "ld64.lld"
-    !insertmacro Linker "wasm-ld"
   ${EndIf}
 
   WriteUninstaller "$INSTDIR\uninstall.exe"

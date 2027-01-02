@@ -1,0 +1,164 @@
+// `xs.(i)`, `ages."Ann"` and `grid.(x, y)`: the element itself; a program that takes one that is not there ends.
+use diag
+use wide
+use parse/ast
+use sema/defs as d
+use sema/hir
+use sema/program as p
+use sema/types as t
+use check/calls
+use check/cx
+use check/limits
+use check/results
+use check/values
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message
+
+// For reading; `placed` turns it into a place to write to.
+fn:pub item_at s(p.Program):mut it(ast.Expr) base(shared<ast.Expr>) key(shared<ast.Expr>) -> result<hir.Hir, diag.Wrong>
+	span it.span
+	isWritten (values.written_with s it).is_some
+	place cx.strip (p.expr:pass s:mut base none)
+	if (cx.is_spelled s place)
+		if isWritten
+			ret err (wrong "E3002" span "the value of a constant cannot be changed: a shader keeps what it counts in variables of its own")
+		at p.expr:pass s:mut key (some t.int_type)
+		ret values.spelled_at s:mut place at span
+	cx.reject_list:pass s place span
+	while (t.is_boxed place.type) and !(t.is_adt place.type t.Lang.Atomic) and !(calls.has_method s:mut place.type "get")
+		place = cx.unbox s:mut place
+	type place.type clone
+	if (t.is_error type)
+		ret err (diag.quiet span)
+	if (t.is_tuple type)
+		match it.kind
+			ast.ExprKind.Index _ at -> ret values.tuple_item s place at span
+			_ -> ret err (wrong "E2101" span "a tuple element is picked by number: pair.0")
+	cx.reject_wrapped:pass s place "indexing needs the value itself"
+	if (t.is_adt type t.Lang.Grid)
+		ret cell_at s:mut place key isWritten span
+	kind kind_of type
+	if kind == ""
+		ret own_item s:mut it place key isWritten
+	types t.args_of type
+	keyType t.int_type
+	what "an index"
+	if kind == "map"
+		keyType = t.arg_at type 0
+		what = "a key"
+	asked cx.strip (p.expr:pass s:mut key (some (keyType clone)))
+	if (t.is_error asked.type)
+		ret err (diag.quiet span)
+	by asked:own
+	// A key is only read: one that fits as it is stays where it lies.
+	if kind != "map" or by.type != keyType
+		by = cx.fit:pass s:mut by keyType what
+	match type
+		t.Type.Array item size
+			// What is known about an array before the program runs is said there, and a right index needs no check.
+			if (is_known:pass s by size span)
+				known hir.HirKind.Item (shared (cx.in_place place)) (shared by)
+				ret ok (hir.make known (t.copy item) span)
+			types = [(t.copy item), (t.copy size)]
+		_ -> pass
+	hook "_{kind}_item"
+	if kind == "map"
+		if (cx.has s:mut keyType "display")
+			hook = "_map_item_said"
+		by = cx.borrow:pass s:mut by false
+	from cx.borrow:pass s:mut place false
+	found values.call_hook s hook types [from, by] span
+	if isWritten
+		ret ok (cx.strip found)
+	ret ok found
+
+// The part of the name of the hook; empty for a type of one's own.
+fn kind_of type(t.Type) -> str
+	match type
+		t.Type.Array _ _ -> ret "array"
+		_ -> pass
+	if (t.is_adt type t.Lang.List)
+		ret "list"
+	if (t.is_adt type t.Lang.Buf)
+		ret "buf"
+	if (t.is_adt type t.Lang.Map)
+		ret "map"
+	if (t.is_str type)
+		ret "str"
+	ret ""
+
+fn is_known s(p.Program) index(hir.Hir) size(t.Type) span(diag.Span) -> result<bool, diag.Wrong>
+	count 0
+	match size
+		t.Type.Count known -> count = known
+		_ -> ret ok false
+	match (limits.interval_of s index)
+		some known
+			last wide.of (count - 1)
+			if (wide.less last known.min) or (wide.is_negative known.max)
+				shown wide.show known.min
+				if (wide.cmp known.min known.max) != 0
+					shown = "{shown}..{wide.show known.max}"
+				ret err (wrong "E2201" span "index {shown} is out of bounds: the array has 0..{wide.show last}")
+			ret ok (!(wide.is_negative known.min) and !(wide.less last known.max))
+		none -> ret ok false
+
+// `field.(x, y)`.
+fn cell_at s(p.Program):mut grid(hir.Hir):own key(ast.Expr) isWritten(bool) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	match key.kind
+		ast.ExprKind.Tuple items
+			if items.len == 2
+				what "the place of a cell"
+				types t.args_of grid.type
+				given(list<hir.Hir>) []
+				for one:ref in items
+					given add (cx.fit:pass s:mut (p.expr:pass s:mut one (some t.int_type)) t.int_type what)
+				all [(cx.borrow:pass s:mut grid false)]
+				all add given
+				cell values.call_hook s "_grid_item" types all span
+				if isWritten
+					ret ok (cx.strip cell)
+				ret ok cell
+		_ -> pass
+	ret err (wrong "E2101" key.span "a cell is found by two numbers, how far across and how far down: `field.(x, y)`")
+
+// `grid.(x, y)` of a type of one's own is its `get x y`; when that gives an option, what is in it.
+fn own_item s(p.Program):mut it(ast.Expr) place(hir.Hir):own key(shared<ast.Expr>) isWritten(bool) -> result<hir.Hir, diag.Wrong>
+	span it.span
+	name "get"
+	if isWritten and (calls.has_method s:mut place.type "get_mut")
+		name = "get_mut"
+	if !(calls.has_method s:mut place.type name)
+		advice ""
+		match (d.adt_of s.defs place.type)
+			some adt
+				if !adt.isStd
+					advice = ": `fn get self:ref key(…) -> …` in `impl {adt.name}` gives them"
+			none -> pass
+		ret err (wrong "E2101" span "`{cx.show s place.type}` has no elements{advice}")
+	args(list<calls.CallArg>) []
+	for one:ref in (values.keys_of s:mut place.type name key 1)
+		args add (calls.split_mark (ast.Arg none (one clone)))
+	site calls.plain_site name args span
+	site.receiver = some (calls.Receiver place "")
+	found in_item:pass s:mut (calls.call_method:pass s:mut site span) it
+	if isWritten and name == "get_mut"
+		ret ok (cx.strip found)
+	ret ok found
+
+// What `get` of a type has found, for somebody who takes the element itself.
+fn:pub in_item s(p.Program):mut found(hir.Hir):own it(ast.Expr) -> result<hir.Hir, diag.Wrong>
+	if !(t.is_option (t.deref_type found.type))
+		ret ok found
+	base values.base_of it or (shared (it clone))
+	ret present s:mut found "no such element in {values.path_text base}" it.span
+
+// The value in an option that is there for sure; the program ends with `reason` when it is not.
+fn:pub present s(p.Program):mut found(hir.Hir):own reason(str):own span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	type (t.deref_type found.type) clone
+	subject cx.take:pass s:mut (cx.strip found)
+	opened results.open s:mut subject span
+	value results.value_in:pass s:mut opened span
+	trap_ hir.make (hir.HirKind.Trap reason) t.Type.Never span
+	ret ok (results.close s:mut opened value trap_ (t.arg_at type 0) span)

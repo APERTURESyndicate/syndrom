@@ -24,6 +24,7 @@ declare dllimport i32 @HeapFree(ptr, i32, ptr)
 
 define void @syn_start() noreturn nounwind {
   %guarantee = alloca i32
+;window  call void @syn_share_console()
   %cp = call i32 @GetConsoleOutputCP()
   store i32 %cp, ptr @console_cp
   %cp_set = call i32 @SetConsoleOutputCP(i32 65001)

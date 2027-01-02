@@ -1,7 +1,7 @@
 // Compares programs of bench/src with the same programs in Rust: `bun tools/bench.ts [part of a name …] [--rounds N] [--doc]`.
 // `--doc` writes what has been measured, on what and how, to docs/speed.md.
 // Both sides get the same processor level; Rust runs once as usual and once with overflow checks, which Syndrom always has.
-import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { cpus, totalmem, version } from "node:os";
 import { join } from "node:path";
 import { buildExe } from "../compiler/src/driver/build.ts";
@@ -125,8 +125,11 @@ if (isDoc && process.exitCode) {
   const clang = join(process.env.SYNDROM_LLVM ?? "C:/Program Files/LLVM/bin", "clang.exe");
   const heads = ["program", "Syndrom", "Rust", "Rust with checks", "Syndrom / Rust", ".exe, KB (Syndrom, Rust)"];
   const table = [heads, heads.map(() => "---"), ...rows].map((row) => `| ${row.join(" | ")} |`).join("\n");
+  // The end of the page is written by tools/check-speed.ts.
+  const page = join(root, "docs/speed.md");
+  const [, rest = ""] = /(\n## The second check of a project\n[^]*)$/.exec(readFileSync(page, "utf8")) ?? [];
   writeFileSync(
-    join(root, "docs/speed.md"),
+    page,
     `# Speed next to Rust
 
 The same algorithms in Syndrom and in Rust, with the sources of both in \`bench/src\`. The time is the whole process from
@@ -150,6 +153,6 @@ Where the gap is noticeable:
 - **Rust:** ${versionOf("rustc", "--version")}, \`${flags.join(" ")}\`. By default overflow is not checked in such a build; the "with checks" column is also built with
   \`-C overflow-checks=on\`, which gives the same guarantees as Syndrom.
 - Measured on ${new Date().toISOString().slice(0, 10)} on an ordinary working machine, which is why the average and the worst stand next to the best time.
-`,
+${rest}`,
   );
 }

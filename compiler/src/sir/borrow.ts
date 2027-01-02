@@ -27,10 +27,19 @@ type State = Map<number, Loans>;
 
 const none: Loans = new Set();
 
-// The variable that the end of a block looks at to choose the way.
-function readBy(term: Term): number | undefined {
+// The place that the end of a block looks at to choose the way.
+function readBy(term: Term): Place | undefined {
   const read = term.kind === "if" ? term.cond : term.kind === "switch" ? term.value : undefined;
-  return read && "place" in read ? read.place.local : undefined;
+  return read && "place" in read ? read.place : undefined;
+}
+
+// What to do instead of changing a list in the loop that goes over it.
+function walkAdvice({ type, proj }: Place, name: string | undefined): string {
+  const own = derefType(type);
+  const isCounted = own.kind === "array" || (own.kind === "adt" && own.def.lang === "list");
+  if (!isCounted || !name) return "collect what has to change in a list of its own, and change it after the loop";
+  const list = proj.every(({ kind }) => kind === "deref") ? name : "…";
+  return `change the items themselves, \`for item:mut in ${list}\`, or go by number, \`for i in 0..<${list}.len\``;
 }
 
 export function checkBorrows(sir: SirFn, solver: Solver): Diag[] {
@@ -598,7 +607,7 @@ class BorrowChecker {
     if (!term) return live;
     if (term.kind === "ret") live.add(0);
     const read = readBy(term);
-    if (read !== undefined) live.add(read);
+    if (read) live.add(read.local);
     return live;
   }
 
@@ -646,6 +655,9 @@ class BorrowChecker {
       this.step(state, stmt);
       if ("dest" in stmt) this.check(stmt.dest, "dead", state, after, stmt.span, where, true);
     });
+    const read = readBy(term);
+    const atEnd = lives.at(-1);
+    if (read && atEnd) this.check(read, "read", state, atEnd, term.span, { at, index: stmts.length });
     if (term.kind === "ret") this.checkResult(state);
     if (term.kind === "ret" || term.kind === "unwound") this.checkKept(state);
   }
@@ -830,6 +842,9 @@ class BorrowChecker {
       const advice = `the task from line ${loan.span.line} looks at \`${name}\`, and it lives to the end of the function`;
       return this.add(`loan ${id}`, at, `${advice}: give it the value itself, \`${name}:own\``);
     }
+    if (access === "write" && this.sir.locals[holder]?.isWalk) {
+      return this.add(`loan ${id}`, span, `${what} cannot be changed while the loop from line ${loan.span.line} goes over it: ${walkAdvice(loan.place, name)}`);
+    }
     const advice = !isLost ? "" : name ? ": return or store the value itself" : ": store it in a variable first";
     this.add(`loan ${id}`, isLost ? loan.span : span, `${wrong[access]}${advice}`);
   }
@@ -847,7 +862,7 @@ class BorrowChecker {
         this.addReads(reads, stmt);
         if (reads.has(holder)) return stmt.span;
       }
-      if (readBy(block.term) === holder) return block.term.span;
+      if (readBy(block.term)?.local === holder) return block.term.span;
       for (const to of nextOf(block.term)) {
         if (seen.has(to)) continue;
         seen.add(to);

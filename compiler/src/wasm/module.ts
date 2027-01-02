@@ -7,6 +7,7 @@ import { makeGlue, makeShim, type Glue } from "../sir/glue.ts";
 import { resolveCall } from "../sir/resolve.ts";
 import type { SirFn } from "../sir/sir.ts";
 import type { SirStore } from "../sir/store.ts";
+import type { Border } from "./border.ts";
 import { Bytes, Code, kindCode, type FnRef, type Kind } from "./code.ts";
 import { FnWriter } from "./fn.ts";
 import { helpers, type HelperName } from "./helpers.ts";
@@ -48,6 +49,8 @@ export class WasmModule {
   private readonly reasons: string[] = [];
   private readonly places: Span[] = [];
   private readonly placeIds = new Map<string, number>();
+  // There when the module goes into a file and not to `Runner`.
+  border?: Border;
 
   constructor(
     readonly program: Program,
@@ -75,7 +78,7 @@ export class WasmModule {
     return kind ? [params, [kind]] : [["i32", ...params], []];
   }
 
-  private sizeOf(type: Type): number {
+  sizeOf(type: Type): number {
     return this.layouts.of(type).size;
   }
 
@@ -113,6 +116,21 @@ export class WasmModule {
     return this.instance(this.store.of(fn), typeArgs);
   }
 
+  sir(fn: Fn): SirFn {
+    return this.store.of(fn);
+  }
+
+  // A function of the library by its own name.
+  sirOf(name: string): SirFn {
+    return this.sir(this.program.langFn(name));
+  }
+
+  // Whether the program reaches the function, in any of its forms.
+  isUsed(fn: Fn): boolean {
+    const id = this.ids.get(this.sir(fn));
+    return id !== undefined && [...this.known.keys()].some((key) => key.startsWith(`${id}<`));
+  }
+
   glue(what: Glue, type: Type): FnRef {
     const key = `${what}:${type.key}`;
     const sir = this.glues.get(key) ?? makeGlue(this.program, what, type);
@@ -143,7 +161,12 @@ export class WasmModule {
     return ref;
   }
 
-  host(name: string, params: Kind[], results: Kind[], module = "host"): FnRef {
+  // What the code of the functions asks of whoever runs it.
+  host(name: string, params: Kind[], results: Kind[]): FnRef {
+    return this.border?.host(name, params, results) ?? this.bring("host", name, params, results);
+  }
+
+  bring(module: string, name: string, params: Kind[], results: Kind[]): FnRef {
     const known = this.imports.find((one) => one.module === module && one.ref.name === name);
     if (known) return known.ref;
     const ref: FnRef = { name, params, results, index: this.imports.length };
@@ -152,12 +175,14 @@ export class WasmModule {
   }
 
   // A function that is not of the program, or why there is none.
-  foreign({ name, extern }: Fn, params: Kind[], result: Kind | undefined): FnRef | string {
+  foreign(fn: Fn, types: Type[], ret: Type): FnRef | string {
+    const { name, extern } = fn;
     if (extern?.library === "runtime") {
       const own = Object.keys(helpers).find((one): one is HelperName => one === name);
       if (own) return this.helper(own);
-    }
-    if (extern?.library === "syndrom") return this.host(name, params, result ? [result] : [], "syndrom");
+    } else if (this.border) return this.border.foreign(fn, types, ret);
+    const result = this.kindOf(ret);
+    if (extern?.library === "syndrom") return this.bring("syndrom", name, types.flatMap((type) => this.kindOf(type) ?? []), result ? [result] : []);
     return `\`${name}\` is a function of another language, and there are none here`;
   }
 
@@ -207,6 +232,7 @@ export class WasmModule {
         return type.kind === "float" || (type.kind === "int" && type.isSigned);
       case "_has_tasks":
       case "_has_guard":
+      case "_has_instant":
       case "_is_profiled":
       case "_is_traced":
       case "_at_build":
@@ -235,11 +261,24 @@ export class WasmModule {
 
   // The module as a whole.
 
-  build(entries: { name: string; ref: FnRef }[]): Built {
+  // Writes what has been asked for, and what that asks for in its turn.
+  drain(): void {
     for (let one = this.waiting.pop(); one; one = this.waiting.pop()) {
       const writer = new FnWriter(this, one.sir, one.typeArgs, one.ref);
       this.add(one.ref, writer.write(), writer.last);
     }
+  }
+
+  // The functions that the module takes from outside, by where they come from.
+  taken(): Map<string, Set<string>> {
+    const all = new Map<string, Set<string>>();
+    for (const { module, ref } of this.imports) all.set(module, (all.get(module) ?? new Set()).add(ref.name));
+    return all;
+  }
+
+  build(entries: { name: string; ref: FnRef }[]): Built {
+    this.drain();
+    this.border?.close(this.reasons, this.places);
     this.fns.forEach(({ ref }, at) => (ref.index = this.imports.length + at));
     const types = this.fns.map(({ ref }) => this.typeOf(ref.params, ref.results));
     const asked = this.imports.map(({ ref }) => this.typeOf(ref.params, ref.results));
@@ -261,13 +300,17 @@ export class WasmModule {
     section(3, this.fns.length, (to) => types.forEach((type) => to.unsigned(type)));
     section(4, 1, (to) => to.byte(0x70).byte(0).unsigned(this.slots.size + 1));
     const heapBase = Math.ceil(this.image.end / 16) * 16;
-    section(5, 1, (to) => to.byte(1).unsigned(Math.ceil(heapBase / page) + 1).unsigned(mostPages));
-    const values = [stackStart, 0, 0, -1, 0, 0, heapBase];
+    section(5, 1, (to) => {
+      to.byte(this.border ? 0 : 1).unsigned(Math.ceil(heapBase / page) + 1);
+      if (!this.border) to.unsigned(mostPages);
+    });
+    const values = [this.border?.stackStart ?? stackStart, 0, 0, -1, 0, 0, heapBase];
     section(6, values.length, (to) => {
       for (const value of values) to.byte(kindCode.i32).byte(1).byte(0x41).signed(BigInt(value)).byte(0x0b);
     });
     section(7, entries.length + 2, (to) => {
-      to.text("memory").byte(2).unsigned(0).text("status").byte(3).unsigned(globals.status);
+      const [name, which] = this.border ? (["__stack_pointer", globals.stack] as const) : (["status", globals.status] as const);
+      to.text("memory").byte(2).unsigned(0).text(name).byte(3).unsigned(which);
       for (const { name, ref } of entries) to.text(name).byte(0).unsigned(ref.index);
     });
     if (this.slots.size > 0) {
@@ -281,6 +324,10 @@ export class WasmModule {
     });
     const image = this.image.take();
     section(11, 1, (to) => to.unsigned(0).byte(0x41).signed(BigInt(this.image.start)).byte(0x0b).unsigned(image.length).raw(image));
+    for (const [name, text] of this.border?.about ?? []) {
+      const body = new Bytes().text(name).raw(new TextEncoder().encode(text));
+      out.byte(0).unsigned(body.size).raw(body.take());
+    }
     return { bytes: out.take(), reasons: this.reasons, places: this.places, asked: this.imports.filter((one) => one.module === "syndrom").map((one) => one.ref.name) };
   }
 }

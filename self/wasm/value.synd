@@ -1,0 +1,460 @@
+// How the values of a function are read and put into their places. What is one number and is never pointed at lives in
+// a variable of the machine; the rest lies in a frame of memory.
+use diag
+use table
+use wide
+use llvm/layout as lay
+use sema/defs as d
+use sema/program as p
+use sema/solve
+use sema/types as t
+use sir/glue as g
+use sir/sir as mid
+use wasm/code as c
+use wasm/helpers as h
+use wasm/image as img
+use wasm/module as m
+
+// A place in memory: a variable that holds an address, and how far from it. `isBrief`: the variable is given back by
+// `let_go`.
+struct:pub:copy Spot
+	base(int)
+	offset(int)
+	isBrief(bool) false
+
+// An operation of the memory; `isWide`: an address takes eight bytes there.
+struct:copy Access
+	operation(int)
+	isWide(bool)
+
+// Where an answer goes: into a variable, or to the address that lies on the stack already.
+struct:pub:copy Goal
+	local(int):private
+	offset(int):private
+	how(Access):private
+
+// Up to so many bytes are moved through variables: a call of the engine's own copying takes longer.
+MOST_WORDS:const 48
+
+fn:pub lost why(str) -> int
+	print "bug in the compiler: wasm: {why}"
+	ret exit 70
+
+fn:pub mono e(m.Module) type(t.Type) -> t.Type
+	ret t.substitute type e.w.subst
+
+fn:pub mono_all e(m.Module) types(list<t.Type>) -> list<t.Type>
+	made(list<t.Type>) []
+	for type:ref in types
+		made add (mono e type)
+	ret made
+
+fn:pub type_of e(m.Module) arg(mid.Operand) -> t.Type
+	ret mono e arg.type
+
+fn:pub local e(m.Module):mut kind(c.Kind) -> int
+	ret c.local e.w.code:mut kind
+
+fn:pub get e(m.Module):mut at(int)
+	c.get e.w.code:mut at
+
+fn:pub put_in e(m.Module):mut at(int)
+	c.put e.w.code:mut at
+
+fn:pub op e(m.Module):mut operation(int)
+	c.op e.w.code:mut operation
+
+fn:pub small e(m.Module):mut value(int)
+	c.small e.w.code:mut value
+
+fn:pub call_helper e(m.Module):mut s(p.Program):mut name(str)
+	to h.helper e:mut s:mut name
+	c.call e.w.code:mut to
+
+fn:pub call_host e(m.Module):mut name(str) params(list<c.Kind>):own results(list<c.Kind>):own
+	to m.host e:mut name params results
+	c.call e.w.code:mut to
+
+// Places.
+
+fn var_of e(m.Module) place(mid.Place) -> m.Var
+	ret e.w.vars get place.local or m.Var.Nowhere
+
+// The variable that the whole value lives in, if it does not lie in memory.
+fn own_local e(m.Module) place(mid.Place) -> option<int>
+	if !place.proj.is_empty
+		ret none
+	match (var_of e place)
+		m.Var.Value at -> ret some at
+		_ -> ret none
+
+// Puts an address on the stack; what is given back is still to be added to it.
+fn:pub address e(m.Module):mut s(p.Program):mut place(mid.Place) -> int
+	type (table.at e.w.types place.local) clone
+	offset 0
+	isLoaded false
+	match (var_of e place)
+		m.Var.Value at
+			get e:mut at
+			isLoaded = true
+		m.Var.Memory base from
+			get e:mut base
+			offset = from
+		// What takes no room is nowhere, but its address may be asked for.
+		m.Var.Nowhere -> get e:mut e.w.frame
+	for step:ref in place.proj
+		match step
+			mid.Proj.Field variant index _
+				offset += lay.offset_of e.layouts:mut s.defs type variant index
+				type = d.part_type s.defs type variant index
+				next
+			mid.Proj.Deref to
+				if !isLoaded
+					c.memory e.w.code:mut c.I32_LOAD offset
+				offset = 0
+				// The counter of the owners lies beside a shared value.
+				if (t.is_adt type t.Lang.Shared)
+					match (d.part_type s.defs type 0 0)
+						t.Type.Ptr data -> offset = lay.offset_of e.layouts:mut s.defs data 0 1
+						_ -> pass
+				type = mono e to
+			mid.Proj.Item index to
+				inner mono e to
+				size m.size_of e:mut s inner
+				match (number_in index)
+					some number -> offset += size * (wide.low_int number)
+					none
+						value e:mut s:mut index
+						op e:mut c.I32_WRAP
+						if size != 1
+							c.with_small e.w.code:mut size c.I32_MUL
+						op e:mut c.I32_ADD
+				type = inner
+		isLoaded = false
+	ret offset
+
+// The whole number that the operand is, when it is known.
+fn:pub number_in arg(mid.Operand) -> option<wide.Wide>
+	match arg.kind
+		mid.OperandKind.Const value
+			match value
+				t.Scalar.Int number -> ret some number
+				_ -> ret none
+		_ -> ret none
+
+fn add_offset e(m.Module):mut offset(int)
+	if offset != 0
+		c.with_small e.w.code:mut offset c.I32_ADD
+
+fn:pub pointer e(m.Module):mut s(p.Program):mut place(mid.Place)
+	offset address e:mut s:mut place
+	add_offset e:mut offset
+
+// The same place several times: its address is found once.
+fn:pub hold e(m.Module):mut s(p.Program):mut place(mid.Place) -> Spot
+	match (var_of e place)
+		m.Var.Value _ -> pass
+		m.Var.Nowhere
+			if (only_fields place)
+				ret Spot e.w.frame (fields_offset e:mut s place)
+		m.Var.Memory base offset
+			if (only_fields place)
+				ret Spot base (offset + (fields_offset e:mut s place))
+	offset address e:mut s:mut place
+	base local e:mut c.Kind.I32
+	put_in e:mut base
+	ret Spot base offset true
+
+fn only_fields place(mid.Place) -> bool
+	for step:ref in place.proj
+		match step
+			mid.Proj.Field _ _ _ -> pass
+			_ -> ret false
+	ret true
+
+fn fields_offset e(m.Module):mut s(p.Program) place(mid.Place) -> int
+	offset 0
+	type (table.at e.w.types place.local) clone
+	for step:ref in place.proj
+		match step
+			mid.Proj.Field variant index _
+				offset += lay.offset_of e.layouts:mut s.defs type variant index
+				type = d.part_type s.defs type variant index
+			_ -> pass
+	ret offset
+
+fn:pub let_go e(m.Module):mut spot(Spot)
+	if spot.isBrief
+		c.release e.w.code:mut c.Kind.I32 spot.base
+
+// How a value that is one number lies in memory.
+fn load_operation e(m.Module):mut s(p.Program) type(t.Type) -> int
+	match type
+		t.Type.Int bits isSigned
+			match bits
+				8 -> ret c.I64_LOAD8_S if isSigned else c.I64_LOAD8_U
+				16 -> ret c.I64_LOAD16_S if isSigned else c.I64_LOAD16_U
+				32 -> ret c.I64_LOAD32_S if isSigned else c.I64_LOAD32_U
+				_ -> ret c.I64_LOAD
+		t.Type.Float bits -> ret c.F32_LOAD if bits == 32 else c.F64_LOAD
+		_ -> pass
+	match (m.size_of e:mut s type)
+		1 -> ret c.I32_LOAD8_U
+		2 -> ret c.I32_LOAD16_U
+		_ -> ret c.I32_LOAD
+
+fn store_operation e(m.Module):mut s(p.Program) type(t.Type) -> Access
+	match type
+		t.Type.Int bits _
+			match bits
+				8 -> ret Access c.I64_STORE8 false
+				16 -> ret Access c.I64_STORE16 false
+				32 -> ret Access c.I64_STORE32 false
+				_ -> ret Access c.I64_STORE false
+		t.Type.Float bits -> ret Access (c.F32_STORE if bits == 32 else c.F64_STORE) false
+		_ -> pass
+	match (m.size_of e:mut s type)
+		1 -> ret Access c.I32_STORE8 false
+		2 -> ret Access c.I32_STORE16 false
+		8 -> ret Access c.I64_STORE true
+		_ -> ret Access c.I32_STORE false
+
+fn store_by code(c.Code):mut how(Access) offset(int)
+	if how.isWide
+		c.op code:mut c.I64_EXTEND_U
+	c.memory code:mut how.operation offset
+
+fn:pub load e(m.Module):mut s(p.Program) type(t.Type) offset(int)
+	operation load_operation e:mut s type
+	c.memory e.w.code:mut operation offset
+
+fn:pub store e(m.Module):mut s(p.Program) type(t.Type) offset(int)
+	how store_operation e:mut s type
+	store_by e.w.code:mut how offset
+
+// The same in the code of another function.
+fn:pub load_into e(m.Module):mut s(p.Program) code(c.Code):mut type(t.Type) offset(int)
+	operation load_operation e:mut s type
+	c.memory code:mut operation offset
+
+fn:pub store_into e(m.Module):mut s(p.Program) code(c.Code):mut type(t.Type) offset(int)
+	how store_operation e:mut s type
+	store_by code:mut how offset
+
+fn:pub load_place e(m.Module):mut s(p.Program):mut place(mid.Place) type(t.Type)
+	match (own_local e place)
+		some at -> get e:mut at
+		none
+			offset address e:mut s:mut place
+			load e:mut s type offset
+
+// Values.
+
+fn:pub value e(m.Module):mut s(p.Program):mut arg(mid.Operand)
+	type type_of e arg
+	match arg.kind
+		mid.OperandKind.Const known -> constant e:mut known type
+		mid.OperandKind.StrRef text
+			at img.str_of e.image:mut text
+			small e:mut at
+		mid.OperandKind.Static data
+			at img.static_of e.image:mut s.statics data
+			small e:mut at
+		mid.OperandKind.Str _, mid.OperandKind.Unit -> _ lost "{d.show s.defs type} is not one number"
+		_
+			if :place mid.place_of arg
+				load_place e:mut s:mut place type
+
+fn:pub constant e(m.Module):mut known(t.Scalar) type(t.Type)
+	match type
+		t.Type.Int _ _ -> c.whole e.w.code:mut (whole_of known)
+		t.Type.Float bits
+			number match known
+				t.Scalar.Int number -> wide.to_float number
+				t.Scalar.Float number -> number
+				_ -> 0.0
+			c.fraction e.w.code:mut number bits
+		_ -> small e:mut (whole_of known)
+
+fn whole_of known(t.Scalar) -> int
+	match known
+		t.Scalar.Int number -> ret wide.low_int number
+		t.Scalar.Bool answer -> ret 1 if answer else 0
+		_ -> ret 0
+
+fn:pub hold_operand e(m.Module):mut s(p.Program):mut arg(mid.Operand) -> Spot
+	if :place mid.place_of arg
+		ret hold e:mut s:mut place
+	match arg.kind
+		mid.OperandKind.Str text
+			base local e:mut c.Kind.I32
+			at img.str_of e.image:mut text
+			small e:mut at
+			put_in e:mut base
+			ret Spot base 0 true
+		_ -> ret Spot (lost "a value without a place") 0
+
+// The answer is computed between these two and goes where the variable is.
+fn:pub goal_of e(m.Module):mut s(p.Program):mut dest(mid.Place) -> Goal
+	type mono e dest.type
+	if (m.kind_of e:mut s type).is_none
+		_ lost "{d.show s.defs type} is not one number"
+	how store_operation e:mut s type
+	match (own_local e dest)
+		some at -> ret Goal at 0 how
+		none -> ret Goal -1 (address e:mut s:mut dest) how
+
+fn:pub reach e(m.Module):mut goal(Goal)
+	if goal.local >= 0
+		put_in e:mut goal.local
+	else
+		store_by e.w.code:mut goal.how goal.offset
+
+// An answer that is known already.
+fn:pub give_small e(m.Module):mut s(p.Program):mut dest(mid.Place) value(int)
+	goal goal_of e:mut s:mut dest
+	small e:mut value
+	reach e:mut goal
+
+fn:pub give_whole e(m.Module):mut s(p.Program):mut dest(mid.Place) value(int)
+	goal goal_of e:mut s:mut dest
+	c.whole e.w.code:mut value
+	reach e:mut goal
+
+fn:pub put e(m.Module):mut s(p.Program):mut to(Spot) arg(mid.Operand)
+	type type_of e arg
+	size m.size_of e:mut s type
+	if size == 0
+		ret
+	if (m.kind_of e:mut s type).is_some
+		get e:mut to.base
+		value e:mut s:mut arg
+		store e:mut s type to.offset
+		ret
+	from hold_operand e:mut s:mut arg
+	copy_over e:mut to from size
+	let_go e:mut from
+
+struct:copy Part
+	at(int)
+	load(int)
+	store(int)
+
+fn parts_of size(int) -> list<Part>
+	parts(list<Part>) []
+	at 0
+	for (step, load, store) in [(8, c.I64_LOAD, c.I64_STORE), (4, c.I64_LOAD32_U, c.I64_STORE32), (2, c.I64_LOAD16_U, c.I64_STORE16), (1, c.I64_LOAD8_U, c.I64_STORE8)]
+		while at + step <= size
+			parts add (Part at load store)
+			at += step
+	ret parts
+
+fn:pub copy_over e(m.Module):mut to(Spot) from(Spot) size(int)
+	if size == 0 or (to.base == from.base and to.offset == from.offset)
+		ret
+	if size > MOST_WORDS
+		for one in [to, from]
+			get e:mut one.base
+			add_offset e:mut one.offset
+		small e:mut size
+		c.copy_memory e.w.code:mut
+		ret
+	parts parts_of size
+	// All is taken first: the two may lie across each other.
+	taken(list<int>) []
+	for part in parts
+		one local e:mut c.Kind.I64
+		get e:mut from.base
+		c.memory e.w.code:mut part.load (from.offset + part.at)
+		put_in e:mut one
+		taken add one
+	for at, part in parts
+		get e:mut to.base
+		get e:mut (table.at taken at)
+		c.memory e.w.code:mut part.store (to.offset + part.at)
+	for one in taken
+		c.release e.w.code:mut c.Kind.I64 one
+
+// Release.
+
+fn:pub release e(m.Module):mut s(p.Program):mut spot(Spot) type(t.Type)
+	if !(solve.needs_drop s.facts:mut s.defs type)
+		ret
+	match type
+		t.Type.Fn _ _
+			get e:mut spot.base
+			c.memory e.w.code:mut c.I32_LOAD (spot.offset + 16)
+			c.open e.w.code:mut c.IF
+			get e:mut spot.base
+			c.memory e.w.code:mut c.I32_LOAD (spot.offset + 8)
+			get e:mut spot.base
+			c.memory e.w.code:mut c.I32_LOAD (spot.offset + 16)
+			call_release e:mut
+			c.close e.w.code:mut
+		t.Type.Dyn _ _
+			get e:mut spot.base
+			c.memory e.w.code:mut c.I32_LOAD spot.offset
+			get e:mut spot.base
+			c.memory e.w.code:mut c.I32_LOAD (spot.offset + 8)
+			c.memory e.w.code:mut c.I32_LOAD 0
+			call_release e:mut
+		_
+			get e:mut spot.base
+			add_offset e:mut spot.offset
+			to m.glue e:mut s:mut g.Glue.Drop type
+			c.call e.w.code:mut to
+
+fn call_release e(m.Module):mut
+	type m.type_of e:mut (m.Shape [c.Kind.I32] [])
+	c.call_by e.w.code:mut type
+
+// Traps.
+
+// The place that a trap names: the one of the caller in a function that speaks for it.
+fn:pub push_place e(m.Module):mut span(diag.Span)
+	own m.place_of e:mut span
+	if e.w.place < 0
+		small e:mut own
+		ret
+	get e:mut e.w.place
+	small e:mut own
+	get e:mut e.w.place
+	op e:mut c.SELECT
+
+fn:pub halt e(m.Module):mut reason(str) span(diag.Span)
+	which m.reason_of e:mut reason
+	small e:mut which
+	push_place e:mut span
+	call_host e:mut "halt" [c.Kind.I32, c.Kind.I32] []
+	op e:mut c.UNREACHABLE
+
+fn:pub halt_if e(m.Module):mut reason(str) span(diag.Span)
+	c.open e.w.code:mut c.IF
+	halt e:mut reason span
+	c.close e.w.code:mut
+
+// Generators.
+
+// The function gives the word back here and goes on from the same place when it is called next.
+fn:pub pause e(m.Module):mut s(p.Program):mut dest(mid.Place) given(option<ref mid.Operand>)
+	if :arg given
+		to local e:mut c.Kind.I32
+		get e:mut 0
+		c.memory e.w.code:mut c.I32_LOAD h.GEN_SLOT
+		put_in e:mut to
+		put e:mut s:mut (Spot to 0) arg
+		c.release e.w.code:mut c.Kind.I32 to
+	at 0
+	match e.w.steps:mut
+		some steps
+			steps.at += 1
+			at = steps.at
+		none -> at = lost "a pause outside of a generator"
+	get e:mut 0
+	small e:mut at
+	c.memory e.w.code:mut c.I32_STORE h.GEN_STATE
+	c.back_out e.w.code:mut
+	goal goal_of e:mut s:mut dest
+	get e:mut 0
+	c.memory e.w.code:mut c.I32_LOAD h.GEN_LEFT
+	reach e:mut goal

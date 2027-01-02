@@ -8,7 +8,9 @@ const root = join(import.meta.dir, "..");
 const wanted = process.argv.slice(2);
 // These are about Windows itself: its console, its sound, its linker.
 const onlyWindows = new Set(["audio.test.ts", "build.test.ts", "console.test.ts", "interpreter.test.ts", "run-exe.test.ts"]);
+// In one order on every machine: Linux gives the names in any, and then the shares overlap and some files are in none.
 const files = readdirSync(join(root, "test"))
+  .toSorted()
   .filter((file) => file.endsWith(".test.ts") && (process.platform === "win32" || !onlyWindows.has(file)))
   .filter((file) => wanted.length === 0 || wanted.some((part) => file.includes(part)));
 if (files.length === 0) {

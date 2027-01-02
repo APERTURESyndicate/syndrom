@@ -5,8 +5,9 @@ import { closestName } from "../sema/closest-name.ts";
 import type { Variant } from "../sema/defs.ts";
 import type { Hir, Local } from "../sema/hir.ts";
 import { isOption } from "../sema/solve.ts";
-import { boolType, intRange, intType, isAdt, neverType, showType, unitType, type Limit, type Type } from "../sema/types.ts";
+import { boolType, intRange, intType, isAdt, isExact, neverType, showBorder, showType, unitType, type Limit, type Type } from "../sema/types.ts";
 import { blockOf, failQuietly, leave, readLocal } from "./cx.ts";
+import { exactValueOf } from "./limits.ts";
 import { Matches } from "./match.ts";
 
 const library = "std/cli";
@@ -385,20 +386,23 @@ const choicesOf = ({ limit, variants }: Item): string[] => limit?.values ?? vari
 function wishOf({ inner, limit }: Item, choices: string[]): { wish: string; bounds: string } {
   if (choices.length > 0) return { wish: "one of:", bounds: choices.join(", ") };
   if (inner === boolType) return { wish: "true or false", bounds: "" };
-  if (inner.kind === "float") return { wish: "a number", bounds: boundsOf(limit) };
+  if (inner.kind === "float" || (limit && isExact(inner))) return { wish: "a number", bounds: boundsOf(limit) };
+  if (limit?.isLength) return { wish: "a text", bounds: `${boundsOf(limit)} characters long` };
   if (inner.kind !== "int") return { wish: "", bounds: "" };
   return { wish: "an integer", bounds: boundsOf(limit ?? (inner === intType ? undefined : intRange(inner))) };
 }
 
 function boundsOf(limit: Pick<Limit, "min" | "max"> | undefined): string {
   const { min, max } = limit ?? {};
-  if (min !== undefined && max !== undefined) return `from ${min} to ${max}`;
-  if (min !== undefined) return `at least ${min}`;
-  return max === undefined ? "" : `at most ${max}`;
+  if (min !== undefined && max !== undefined) return `from ${showBorder(min)} to ${showBorder(max)}`;
+  if (min !== undefined) return `at least ${showBorder(min)}`;
+  return max === undefined ? "" : `at most ${showBorder(max)}`;
 }
 
 function textOfValue(value: Hir): string {
   if (value.kind === "str") return JSON.stringify(value.text);
   if (value.kind === "float") return Number.isInteger(value.value) ? value.value.toFixed(1) : String(value.value);
+  const exact = exactValueOf(value);
+  if (exact) return showBorder(exact);
   return value.kind === "int" || value.kind === "bool" ? String(value.value) : "";
 }

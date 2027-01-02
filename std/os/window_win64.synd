@@ -21,13 +21,34 @@ extern "c" "user32.dll"
 	fn SetWindowLongPtrW window(ptr<u8>) which(i32) value(int) -> int
 	fn GetWindowLongPtrW window(ptr<u8>) which(i32) -> int
 	fn LoadCursorW program(ptr<u8>) name(int) -> ptr<u8>
+	fn MsgWaitForMultipleObjectsEx count(u32) all(ptr<ptr<u8>>) ms(u32) what(u32) how(u32) -> u32
+	fn GetCursorPos to(ptr<i32>) -> i32
+	fn WindowFromPoint point(int) -> ptr<u8>
 	fn SetCapture window(ptr<u8>) -> ptr<u8>
 	fn ReleaseCapture -> i32
+	fn GetFocus -> ptr<u8>
+	fn ClipCursor area(ptr<i32>) -> i32
+	fn ClientToScreen window(ptr<u8>) point(ptr<i32>) -> i32
+	fn SetCursorPos x(i32) y(i32) -> i32
+	fn SetCursor cursor(ptr<u8>) -> ptr<u8>
+	fn GetSystemMetrics which(i32) -> i32
+	fn RegisterRawInputDevices all(ptr<int>) count(u32) size(u32) -> i32
+	fn GetRawInputData input(int) what(u32) to(ptr<u8>) size(ptr<u32>) head(u32) -> u32
+	fn OpenClipboard window(ptr<u8>) -> i32
+	fn CloseClipboard -> i32
+	fn EmptyClipboard -> i32
+	fn GetClipboardData format(u32) -> ptr<u8>
+	fn SetClipboardData format(u32) data(ptr<u8>) -> ptr<u8>
 
 extern "c" "kernel32.dll"
 	fn GetModuleHandleW name(ptr<u16>) -> ptr<u8>
 	fn GetLastError -> u32
 	fn GetCurrentThreadId -> u32
+	fn GlobalAlloc flags(u32) size(int) -> ptr<u8>
+	fn GlobalLock memory(ptr<u8>) -> ptr<u8>
+	fn GlobalUnlock memory(ptr<u8>) -> i32
+	fn GlobalFree memory(ptr<u8>) -> ptr<u8>
+	fn GlobalSize memory(ptr<u8>) -> int
 
 fn:inline _os_thread_number -> int
 	ret _cast<int, u32> GetCurrentThreadId
@@ -101,6 +122,7 @@ impl _GpuWindow
 	fn _leave self:mut
 		if !self._is_open
 			ret
+		self._let_mouse
 		handle self.handle
 		self.handle = _null<u8>
 		SetWindowLongPtrW handle _OS_WINDOW_DATA 0
@@ -200,8 +222,43 @@ impl _GpuWindow
 			ReleaseCapture
 
 	fn _mouse self:mut point(int)
-		self.mouseX = _to_f32 (_low_word point)
-		self.mouseY = _to_f32 (_low_word (_shr<int> point 16))
+		self._point (_to_f32 (_low_word point)) (_to_f32 (_low_word (_shr<int> point 16)))
+
+	// What the mouse says itself, before the system makes it faster or stops it at the edge of the screen (RAWINPUT).
+	fn _raw self:mut input(int)
+		data(array<int, 6>)
+		size(array<u32, 1>)
+		_store size._first 48
+		got GetRawInputData input 0x10000003 (_ptr_cast<u8, int> data._first) size._first 24
+		words _ptr_cast<i32, int> data._first
+		if got != 48 or (_load words) != 0
+			ret
+		flags _and<int> (_load (_at data._first 3)) 3
+		x _cast<int, i32> (_load (_at words 9))
+		y _cast<int, i32> (_load (_at words 10))
+		if (_and<int> flags 1) == 0
+			self._shift (_to_f32 x) (_to_f32 y)
+			ret
+		// Places from 0 to 65535 over the screen or over all of them.
+		if self.rawX >= 0
+			across(i32) 0
+			if flags == 3
+				across = 78
+			wide _cast<int, i32> (GetSystemMetrics across)
+			high _cast<int, i32> (GetSystemMetrics (across + 1))
+			self._shift ((_to_f32 ((x - self.rawX) * wide)) / 65536.0) ((_to_f32 ((y - self.rawY) * high)) / 65536.0)
+		self.rawX = x
+		self.rawY = y
+
+	// Nothing but the pixel in the middle of the window is left for the pointer.
+	fn _confine self:ref
+		area(array<i32, 4>)
+		_store area._first (_cast<i32, int> (self.width / 2))
+		_store (_at area._first 1) (_cast<i32, int> (self.height / 2))
+		ClientToScreen self.handle area._first
+		_store (_at area._first 2) ((_load area._first) + 1)
+		_store (_at area._first 3) ((_load (_at area._first 1)) + 1)
+		ClipCursor area._first
 
 	fn _char self:mut word(int)
 		if word >= 0xD800 and word < 0xDC00
@@ -223,12 +280,30 @@ impl _GpuWindow
 
 	// Returns whether nothing is left to do for the system.
 	fn _hear self:mut message(int) first(int) second(int) -> bool
+		// It is sized, gets the keyboard, loses it or has to be painted.
+		if message == 0x0005 or message == 0x0007 or message == 0x0008 or message == 0x000F
+			self.isStale = true
 		if message == 0x0010
 			self.isLeaving = true
 			self._tell _GPU_CLOSE 0 0.0 0.0
 			ret true
 		if message == 0x0005
 			self._size first
+			if self.isCaught and !self.isHidden
+				self._confine
+			ret true
+		// The window has gone to another place.
+		if message == 0x0003 and self.isCaught and !self.isHidden
+			self._confine
+		if message == 0x00FF
+			self._raw second
+			ret false
+		// Over the picture the pointer is not seen.
+		if message == 0x0020 and self.isCaught and (_and<int> second 0xFFFF) == 1
+			SetCursor (_null<u8>)
+			ret true
+		if message == _OS_WINDOW_SHIFT
+			self._shift (_to_f32 first) (_to_f32 second)
 			ret true
 		if message == 0x0014
 			ret true
@@ -248,6 +323,8 @@ impl _GpuWindow
 		if message == 0x0106
 			ret true
 		if message == 0x0200
+			if self.isCaught
+				ret true
 			self._mouse second
 			self._tell _GPU_MOUSE_MOVE 0 self.mouseX self.mouseY
 			ret true
@@ -284,6 +361,39 @@ fn _os_window_hears window(ptr<u8>) message(u32) first(int) second(int) -> int
 			ret 0
 	ret DefWindowProcW window message first second
 
+// Whether the mouse is over this window and not over another one or the desktop.
+fn _os_mouse_is_in window(ptr<u8>) -> bool
+	point(array<i32, 2>)
+	if (GetCursorPos point._first) == 0
+		ret true
+	ret _is_same (WindowFromPoint (_load (_ptr_cast<int, i32> point._first))) window
+
+// The mouse belongs to the window: it is heard by its moves alone, and its pointer is neither seen nor goes anywhere.
+// False while another window has the keyboard.
+fn _os_mouse_catch window(_GpuWindow):mut -> bool
+	if !(_is_same GetFocus window.handle)
+		ret false
+	about(array<int, 2>)
+	// A mouse is the page 1 and the number 2 there.
+	_store about._first 0x20001
+	_store (_at about._first 1) (_bit_cast<int, ptr<u8>> window.handle)
+	if (RegisterRawInputDevices about._first 1 16) == 0
+		ret false
+	point(array<i32, 2>)
+	GetCursorPos point._first
+	window.homeX = _cast<int, i32> (_load point._first)
+	window.homeY = _cast<int, i32> (_load (_at point._first 1))
+	window._confine
+	SetCursor (_null<u8>)
+	ret true
+
+fn _os_mouse_let window(_GpuWindow):mut
+	about(array<int, 2>)
+	_store about._first (0x20001 + 0x100000000)
+	RegisterRawInputDevices about._first 1 16
+	ClipCursor (_null<i32>)
+	SetCursorPos (_cast<i32, int> window.homeX) (_cast<i32, int> window.homeY)
+
 // Hands the messages that have come over to the windows of this thread.
 fn _os_window_pump
 	message(array<int, 6>)
@@ -293,8 +403,15 @@ fn _os_window_pump
 			TranslateMessage message._first
 		DispatchMessageW message._first
 
+// Sleeps until a message comes, but not longer than this.
+fn _os_window_wait ms(int)
+	// Any message, also one that came before and has not been taken.
+	MsgWaitForMultipleObjectsEx 0 (_null<ptr<u8>>) (_to_u32 ms) 0x04FF 4
+
 // A bit that the system leaves empty: it marks the keys of tests.
 _OS_WINDOW_SENT:const 0x2000000
+// A message of our own: the mouse has moved so far.
+_OS_WINDOW_SHIFT:const 0x8001
 
 // For tests: the same messages that the system sends. They come to the window in their turn.
 fn _os_window_post window(_GpuWindow):ref message(int) first(int) second(int)
@@ -308,6 +425,9 @@ fn _os_window_send_key window(_GpuWindow):ref code(int) isDown(bool)
 
 fn _os_window_send_mouse window(_GpuWindow):ref x(int) y(int)
 	_os_window_post window 0x0200 0 (_os_window_point x y)
+
+fn _os_window_send_shift window(_GpuWindow):ref x(int) y(int)
+	_os_window_post window _OS_WINDOW_SHIFT x y
 
 fn _os_window_send_button window(_GpuWindow):ref number(int) isDown(bool) x(int) y(int)
 	message 0x0201 + number * 3
@@ -335,3 +455,45 @@ fn _os_window_send_close window(_GpuWindow):ref
 
 fn _os_window_point x(int) y(int) -> int
 	ret _or<int> (_shl<int> (_and<int> y 0xFFFF) 16) (_and<int> x 0xFFFF)
+
+// UTF-16 with a zero at the end.
+_OS_CLIP_TEXT(u32):const 13
+
+// The text in the clipboard, or an empty one. Lines there end with two characters, here with one.
+fn _os_clipboard window(ptr<u8>) -> str
+	if (OpenClipboard window) == 0
+		ret ""
+	text ""
+	memory GetClipboardData _OS_CLIP_TEXT
+	if !(_is_null memory)
+		from _ptr_cast<u16, u8> (GlobalLock memory)
+		if !(_is_null from)
+			// The zero may be missing in what other programs put there.
+			most (GlobalSize memory) / 2
+			size 0
+			while size < most and (_load (_at from size)) != 0
+				size += 1
+			text = _os_narrow from size
+			GlobalUnlock memory
+	CloseClipboard
+	ret text replace "\r\n" "\n"
+
+fn _os_set_clipboard window(ptr<u8>) text(str):ref -> bool
+	lines (text replace "\r\n" "\n") replace "\n" "\r\n"
+	wide _os_wide lines
+	size wide.items.len * 2
+	memory GlobalAlloc 2 size
+	if _is_null memory
+		ret false
+	_copy_mem (_ptr_cast<u16, u8> (GlobalLock memory)) wide.items.data wide.items.len
+	GlobalUnlock memory
+	if (OpenClipboard window) == 0
+		GlobalFree memory
+		ret false
+	EmptyClipboard
+	isDone !(_is_null (SetClipboardData _OS_CLIP_TEXT memory))
+	// From now on the memory belongs to the system.
+	if !isDone
+		GlobalFree memory
+	CloseClipboard
+	ret isDone

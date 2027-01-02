@@ -3,6 +3,7 @@ use diag
 use table
 use wide
 use interp/freeze
+use interp/instances
 use interp/memory as ram
 use interp/run
 use llvm/layout as lay
@@ -13,28 +14,32 @@ use sema/types as t
 use sir/store
 
 fn wrong span(diag.Span) message(str):own -> diag.Wrong
-	ret diag.wrong "E4001" span message:own
+	ret diag.wrong "E4001" span message
 
 // Gives a literal, or a place inside the program where the value lies. The variables of the expression are those of the
 // body that is being checked.
 fn:pub evaluate s(p.Program):mut it(hir.Hir) module(int) -> result<hir.Hir, diag.Wrong>
 	if (t.is_error it.type) or (t.is_never it.type)
 		ret ok (hir.copy it)
+	// The machine prepares a function once, so later nobody would notice that its body was needed.
+	isOfProgram uses_program s.defs it
+	if isOfProgram
+		s.again.reaches += 1
 	// A field that could not be read has no size, and an impl may lack a function; the mistake is told already.
-	if (s.defs.hasGaps or (!s.diags.is_empty and (has_broken_fields s.defs))) and (uses_program s.defs it)
+	if (s.defs.hasGaps or (!s.diags.is_empty and (has_broken_fields s.defs))) and isOfProgram
 		ret err (diag.quiet it.span)
 	reject_open_types:pass s it
 	body closed_body:pass s it
 	source store.source_of "evaluation at build time" module it.type it.span
 	mistakes s.sirDiags.len
-	sir store.lower_body:pass s:mut (shared body:own) source:own
-	match (run.run s:mut sir:own):own
+	sir store.lower_body:pass s:mut (shared body) source
+	match (run.run s:mut sir):own
 		ok at
 			// What the functions do wrong is reported with them.
 			if s.sirDiags.len > mistakes
 				ret ok (hir.make hir.HirKind.Unit (it.type clone) it.span)
 			ret read s:mut at it.type it.span
-		err why -> ret err (explain s why:own it.span)
+		err why -> ret err (explain s why it.span)
 
 fn has_broken_fields defs(d.Defs) -> bool
 	for adt:ref in defs.adts
@@ -82,7 +87,7 @@ fn place_beside s(p.Program) at(option<diag.Span>) span(diag.Span) -> str
 		some place
 			if place.file == span.file and place.line == span.line
 				ret ""
-			ret " ({s.files.names.(place.file) or ""}:{place.line}:{place.col})"
+			ret " ({s.files.names get place.file or ""}:{place.line}:{place.col})"
 		none -> ret ""
 
 // The expression with everything that it takes from outside.
@@ -97,7 +102,7 @@ fn closed_body s(p.Program) it(hir.Hir) -> result<hir.Body, diag.Wrong>
 			some value -> lets add (hir.make (hir.HirKind.Let id (some (value clone))) t.Type.Unit span)
 			none -> ret err (wrong span "`{local.name}` is only known when the program runs, but a value is needed at build time here")
 	value hir.make (hir.HirKind.Block lets (some (shared (hir.copy it)))) (it.type clone) it.span
-	ret ok (hir.Body [] (shared value:own) (s.cx.locals clone) frames)
+	ret ok (hir.Body [] (shared value) (s.cx.locals clone) frames)
 
 fn:pub read s(p.Program):mut from(int) type(t.Type) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	match type
@@ -116,15 +121,79 @@ fn:pub read s(p.Program):mut from(int) type(t.Type) span(diag.Span) -> result<hi
 		_ -> pass
 	if (t.is_str type)
 		ret ok (hir.make (hir.HirKind.Str (ram.text_of s.machine.memory:mut from)) (type clone) span)
-	// The result makes way for the next computation, so what stays has a place of its own.
 	layout lay.of s.machine.layouts:mut s.defs type
+	if (t.is_exact type)
+		// As the literal of it, so that bounds know the number.
+		fields(list<hir.Hir>) []
+		for offset in (layout.variants get_clone 0 or [])
+			fields add (read:pass s:mut (from + offset) t.int_type span)
+		ret ok (hir.make (hir.HirKind.Make 0 fields) (type clone) span)
+	// The result makes way for the next computation, so what stays has a place of its own.
 	at ram.alloc s.machine.memory:mut layout.size layout.align
 	ram.copy s.machine.memory:mut at from layout.size
 	match (freeze.freeze s:mut at type 1):own
 		ok number
 			base hir.make (hir.HirKind.Static number) (t.ref_of (type clone) false) span
-			ret ok (hir.make (hir.HirKind.Deref (shared base:own)) (type clone) span)
+			ret ok (hir.make (hir.HirKind.Deref (shared base)) (type clone) span)
 		err bad -> ret err (no_static s bad span)
+
+// A constant for `fn:shader`, written out in full: a card cannot look into the memory of the program. Its `float` is
+// `f32` there, like any fractional number of a shader.
+fn:pub spell s(p.Program):mut it(hir.Hir) -> result<hir.Hir, diag.Wrong>
+	match it.kind
+		hir.HirKind.Deref base
+			match base.kind
+				hir.HirKind.Static number
+					at instances.static_at s:mut number
+					match (spell_at:pass s:mut at it.type it.span)
+						some made -> ret ok made
+						none -> ret ok (hir.copy it)
+				_ -> pass
+		_ -> pass
+	ret short it
+
+fn short it(hir.Hir) -> result<hir.Hir, diag.Wrong>
+	match it.kind
+		hir.HirKind.Float number
+			small(float) number to_f32
+			if !(small is_finite)
+				ret err (diag.wrong "E6001" it.span "this constant is infinite, not a number or too large for `f32`, and a shader has no such numbers")
+			ret ok (hir.make (hir.HirKind.Float small) (t.Type.Float 32) it.span)
+		_ -> ret ok (hir.copy it)
+
+fn spell_at s(p.Program):mut at(int) type(t.Type) span(diag.Span) -> result<option<hir.Hir>, diag.Wrong>
+	if (t.is_number type) or (t.is_bool type)
+		ret ok (some (short:pass (read:pass s:mut at type span)))
+	defs s.defs clone
+	match type
+		t.Type.Array item size
+			match size
+				t.Type.Count count -> ret spell_row s:mut at item count type span
+				_ -> ret ok none
+		_ -> pass
+	adt d.adt_of defs type or ret ok none
+	if adt.isEnum
+		ret ok none
+	layout lay.of s.machine.layouts:mut s.defs type
+	offsets(list<int>) layout.variants get_clone 0 or []
+	if (t.is_adt type t.Lang.List)
+		from ram.int_at s.machine.memory:mut (at + (offsets get 0 or 0))
+		count ram.int_at s.machine.memory:mut (at + (offsets get 1 or 0))
+		ret spell_row s:mut from (t.arg_at type 0) count type span
+	// The insides of a type of the library say nothing to a shader, other than those of vectors and colors.
+	if adt.isStd and (d.module_at defs adt.module).path != "std/math"
+		ret ok none
+	fields(list<hir.Hir>) []
+	for index, part:ref in (d.variant_types defs type 0)
+		fields add (spell_at:pass s:mut (at + (offsets get index or 0)) part span or ret ok none)
+	ret ok (some (hir.make (hir.HirKind.Make 0 fields) (type clone) span))
+
+fn spell_row s(p.Program):mut from(int) item(t.Type) count(int) type(t.Type) span(diag.Span) -> result<option<hir.Hir>, diag.Wrong>
+	size lay.size_of s.machine.layouts:mut s.defs item
+	fields(list<hir.Hir>) []
+	for index in 0..(count - 1)
+		fields add (spell_at:pass s:mut (from + index * size) item span or ret ok none)
+	ret ok (some (hir.make (hir.HirKind.Make 0 fields) (type clone) span))
 
 fn no_static s(p.Program) type(t.Type) span(diag.Span) -> diag.Wrong
 	ret wrong span "a value of type `{d.show s.defs type}` cannot be computed at build time: the program stores numbers, strings, lists and structs of them"

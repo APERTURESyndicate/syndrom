@@ -28,6 +28,7 @@ Edits are accepted as a whole text and in pieces. Positions are counted in UTF-1
 
 - **Which program.** A file is checked together with its program: the entry of the project from the nearest `project.synx`; without a project, the nearest `main.synd` above, if it really uses this file; otherwise the file on its own. The open text takes priority over the file on disk for everyone who refers to it.
 - **When.** A check starts 200 ms after the last edit. First names, types and ownership in the open files, then ownership in the rest, in pieces of 15 ms so that a question does not wait. A small program (up to 100 ms) is rechecked before every answer, a large one answers from the last state, and positions are carried over to the new text.
+- **Only what has changed.** After an edit inside the body of a function only this body is checked. What names mean in the others is carried over from the state before, in the lines where they stand now (`self/lsp/carry.synd`). An edit that other functions can see, such as a parameter or a field, is a check of the whole program.
 - **Quick fixes** are worked out from what has been said of the file and the text as it is now (`self/fix.synd`), so a text that cannot be read has them too, and one that no longer fits its message has none.
 - **Unfinished text.** If a file does not parse, the lines with errors are replaced by `pass` and names are learned from the rest; if that does not work either, the last good state stays. For `completion` and `signatureHelp` one function under the cursor is checked with a question in place of the line being typed, without changing anything in the program.
 - **Where names are known from.** The type check itself records what each name means (`self/sema/notes.synd`), only for the editor; nothing changes for ordinary commands.
@@ -44,17 +45,17 @@ Edits are accepted as a whole text and in pieces. Positions are counted in UTF-1
 
 `bun tools/lsp-speed.ts [synd] [edits]` edits `self/check/calls.synd` inside the whole compiler and prints times and memory.
 
-200 edits in a row, release, an ordinary Windows desktop (2026-12):
+200 edits in a row inside the body of one function, release, an ordinary Windows desktop (2027-01):
 
 | What | Median | 90 % | Worst |
 |---|---|---|---|
-| the first check | 1107 ms | | |
-| edit → errors, including the pause of 200 ms | 840 ms | 1033 ms | 1271 ms |
-| `hover` | 32 ms | 45 ms | 72 ms |
-| `completion` | 11 ms | 17 ms | 20 ms |
-| `signatureHelp` | 15 ms | 15 ms | 15 ms |
+| the first check | 962 ms | | |
+| edit → errors, including the pause of 200 ms | 501 ms | 525 ms | 557 ms |
+| `hover` | 31 ms | 32 ms | 33 ms |
+| `completion` | 12 ms | 18 ms | 19 ms |
+| `signatureHelp` | 14 ms | 15 ms | 15 ms |
 | `definition` | 16 ms | 16 ms | 17 ms |
 
-Memory: 547 MB after the twentieth edit, 622 MB after the hundredth and the same after the two hundredth.
+Memory stays between 940 and 980 MB from the twentieth edit to the two hundredth.
 
-The check of names and types is not interrupted: a question that comes in the middle of it waits for its end (on the whole compiler, a little over a second). When the processor is busy with other programs, the tails are longer: 90 % of edits take 1453 ms, the worst 2467 ms, with the same median.
+After an edit that other functions can see the whole program is checked, and the errors come after about a second. The check of names and types is not interrupted: a question that comes in the middle of it waits for its end.

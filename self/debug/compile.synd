@@ -5,6 +5,7 @@ use std/json
 use args as cli_args
 use check/analyze
 use diag
+use driver/bytes
 use driver/library as lib
 use driver/link
 use driver/load
@@ -15,19 +16,21 @@ use llvm/output as made
 use parts
 use system as sys
 use table
+use wasm/program as wasm
 
 struct:json Order
 	file(str)
 	// Empty for this one.
 	system(str)
 	// `check`, `program`, `tests`, `profiled`, `lib` (its name in C is that of the file), or `hot` and `module`: a program
-	// that waits for its modules, and one of them.
+	// that waits for its modules, and one of them. `wasm` and `wasm-tests`: the module that is made without LLVM, in `ir`.
 	what(str)
 	isRelease(bool)
 	// Whether a trap says which calls have led to it.
 	isTraced(bool)
 	// Whether the program is for a debugger.
 	isDebug(bool)
+	isNamed(bool)
 	// Where the program and its text for LLVM go; empty when nobody wants them.
 	out(str)
 	ir(str)
@@ -68,7 +71,7 @@ fn site_of file(str) isHot(bool) system(sys.System) -> load.Site
 	if root.is_empty
 		root = "."
 	nothing(map<str, load.Package>)
-	ret load.Site root:own (shared nothing:own) (system clone) isHot
+	ret load.Site root (shared nothing) (system clone) isHot
 
 fn emit all(parts.Parts) it(parts.Checked):mut what(str) system(sys.System) library(lib.Library) answer(Answer):mut -> result<made.Output, trouble.Trouble>
 	match what
@@ -83,31 +86,56 @@ fn emit all(parts.Parts) it(parts.Checked):mut what(str) system(sys.System) libr
 			ret ok (build.module clone)
 		_ -> ret all.emit it:mut system
 
+// The module of a program, or that of its tests, each of them under the name `test` with its number.
+fn write_module it(parts.Checked):mut order(Order) -> result<unit, trouble.Trouble>
+	starts(list<wasm.Start>) []
+	if order.what == "wasm"
+		if :sir it.start
+			starts add (wasm.Start "main" (sir clone))
+	else
+		for at, one:ref in it.tests
+			if !one.isBench
+				starts add (wasm.Start "test{starts.len}" ((table.at it.testSirs at) clone))
+	match (wasm.make_module it.state:mut starts):own
+		ok built -> ret trouble.kept (bytes.write_file:safe order.ir (built.bytes clone))
+		err why -> ret err (trouble.Trouble.Mistakes [((why.diag clone) take)] (it.state.files clone))
+
 fn follow order(Order) answer(Answer):mut -> result<unit, trouble.Trouble>
 	system systems.host
 	if !order.system.is_empty
 		match (systems.find_system order.system):own
-			ok known -> system = known:own
-			err why -> ret err (trouble.refused why:own)
+			ok known -> system = known
+			err why -> ret err (trouble.refused why)
 	library trouble.kept:pass (lib.open:safe)
 	trouble.kept:pass (lib.fill_runtime:safe library system:mut)
 	loader load.new_loader (shared (library clone))
-	why analyze.Purpose (order.what == "tests") (order.what == "profiled") (order.what == "hot" or order.what == "module") order.isTraced order.isDebug
+	why analyze.Purpose (order.what == "tests" or order.what == "wasm-tests") (order.what == "profiled") (order.what == "hot" or order.what == "module") order.isTraced order.isDebug
+	why.isNamed = order.isNamed
 	site site_of order.file why.isHot system
 	if order.what == "lib"
 		match (cli_args.library_out order.file none system false):own
 			ok known -> site.lib = some (known.lib clone)
-			err said -> ret err (trouble.refused said:own)
+			err said -> ret err (trouble.refused said)
 	match load.load loader:mut order.file site
 		ok loaded
 			all parts.real
-			checked all.check:pass loaded:own system why
+			checked all.check:pass loaded system why
 			answer.warnings = found_in checked.state.warnings checked.state.files
 			answer.tests = checked.tests clone
 			for one:ref in checked.state.profilePlaces
 				answer.places add (Place (one.name clone) one.isFn ((table.at checked.state.files.names one.span.file) clone) one.span.line)
 			if order.what == "check"
 				ret ok unit
+			if order.what == "wasm-file"
+				file all.make_quick:pass checked:mut system
+				if !order.ir.is_empty
+					ret trouble.kept (bytes.write_file:safe order.ir (file.bytes clone))
+				trouble.kept:pass (bytes.write_file:safe order.out (file.bytes clone))
+				match file.host
+					some host -> ret trouble.kept (link.write_host:safe library order.out host file.imports)
+					none -> ret ok unit
+			if order.what starts "wasm"
+				ret write_module checked:mut order
 			output emit:pass all checked:mut order.what system library answer:mut
 			match output.lib
 				some it
@@ -120,7 +148,7 @@ fn follow order(Order) answer(Answer):mut -> result<unit, trouble.Trouble>
 				ret ok unit
 			trouble.kept:pass (fs.mkdir:safe (fs.parent order.out))
 			ret link.link library output order.out (link.plain_options system order.isRelease)
-		err diags -> ret err (trouble.Trouble.Mistakes diags:own (loader.files clone))
+		err diags -> ret err (trouble.Trouble.Mistakes diags (loader.files clone))
 
 fn:pub:safe answer_to text(str) -> str
 	order Order:from_json:pass text

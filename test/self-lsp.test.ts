@@ -241,7 +241,7 @@ describe("errors", () => {
 const TWO = {
   "project.synx": "project\n  name two\n  version \"1.0.0\"\n  entry \"main.synd\"\n",
   "main.synd": 'use hero\n\nmain\n\tone hero.new_hero "Лира"\n\tprint "{one.power} {hero.cheer one}"\n',
-  "hero.synd": '// The one who goes first.\nstruct:pub Hero\n\tname(str):pub\n\t// How much strength they have.\n\tpower(int):pub\n\nfn:pub new_hero name(str) -> Hero\n\tret Hero (name clone) 7\n\nfn:pub cheer who(Hero) -> str\n\tret "{who.name}: {who.power}"\n',
+  "hero.synd": '// The one who goes first.\nstruct:pub Hero\n\tname(str)\n\t// How much strength they have.\n\tpower(int)\n\nfn:pub new_hero name(str) -> Hero\n\tret Hero (name clone) 7\n\nfn:pub cheer who(Hero) -> str\n\tret "{who.name}: {who.power}"\n',
 };
 
 describe("a program of several files", () => {
@@ -270,6 +270,20 @@ describe("a program of several files", () => {
     client.notify("textDocument/didClose", { textDocument: { uri: at("main.synd") } });
     await client.until(() => client.shown.get(at("hero.synd"))?.length === 0, "an empty list after closing");
     await client.stop();
+  }, caseTimeoutMs);
+
+  test("a function of a mod and `before` are renamed together", async () => {
+    const source = "use before\n\n// Twice as fast.\nfn:export ‸growth country(int) -> int\n\tret (before.‸growth country) * 2\n\nfn:export third x(int) -> int\n\tret growth x\n";
+    const { client, uri, text, places, shown } = await opened(source);
+    expect(shown).toEqual([]);
+    for (const place of places) {
+      const found = await client.at<Location[]>("references", uri, place, { context: { includeDeclaration: true } });
+      expect(found.map(({ range }) => range.start.line)).toEqual([3, 4, 7]);
+      const { changes } = await client.at<{ changes: Record<string, { range: Range }[]> }>("rename", uri, place, { newName: "rise" });
+      expect(Object.values(changes).flat().map(({ range }) => cut(text, range))).toEqual(["growth", "growth", "growth"]);
+      expect((await client.at<Location>("definition", uri, place)).range.start.line).toBe(3);
+    }
+    expect(await client.at<object>("completion", uri, places[1] as Place)).toEqual(expect.arrayContaining([expect.objectContaining({ label: "growth" }), expect.objectContaining({ label: "third" })]));
   }, caseTimeoutMs);
 
   test("references and rename go through both files", async () => {
@@ -475,6 +489,24 @@ describe("typing", () => {
     await client.stop();
   }, caseTimeoutMs);
 
+  test("completion: an element has its own parts", async () => {
+    const source = "struct Hero\n\thp(int)\n\tname(str)\n\nimpl Hero\n\tfn:pub hurt self:mut by(int)\n\t\tself.hp -= by\n\nmain\n\theroes [Hero 5 \"Ann\"]\n\tspare 7\n\tprint \"{heroes} {spare}\"\n\tfor i in 0..<heroes.len\n\t\t";
+    const { client, uri } = await opened(`${source}pass\n`);
+    let version = 1;
+    const ask = async (line: string): Promise<string[]> => {
+      client.change(uri, `${source}${line}\n`, ++version);
+      return labels(await client.at<Offer[]>("completion", uri, placeOf(source + line, source.length + line.length)));
+    };
+    const parts = await ask("heroes.(i).");
+    expect(parts.slice(0, 3)).toEqual(["hp", "name", "clone"]);
+    expect(parts).toContain("hurt");
+    expect(parts).not.toContain("is_some");
+    expect((await ask("heroes.(i) ")).slice(0, 2)).toEqual(["hp", "name"]);
+    expect((await ask("heroes.(spare).")).slice(0, 2)).toEqual(["hp", "name"]);
+    expect(await ask("(heroes get spare).")).toContain("is_some");
+    await client.stop();
+  }, caseTimeoutMs);
+
   test("completion, definition and renaming of functions of one's own type", async () => {
     const source =
       "struct Vec\n\tx(int)\n\nimpl Vec\n\tfn + self other(Vec) -> Vec\n\t\tret Vec (self.x + other.x)\n\n\tfn ‸long self -> int\n\t\tret self.x\n\n\tfn start -> Vec\n\t\tret Vec 0\n\n\tfn ‸get self:ref at(int) -> int\n\t\tret self.x + at\n\nmain\n\ta Vec.start + (Vec 5)\n\tprint a.‸long a.(1)\n";
@@ -494,6 +526,26 @@ describe("typing", () => {
     expect(parts).not.toContain("+");
     expect(parts).not.toContain("start");
     expect(await ask("Vec.", 3)).toContain("start");
+    await client.stop();
+  }, caseTimeoutMs);
+
+  test("a second name of a type: hover, definition, renaming, completion", async () => {
+    const source =
+      "struct Vec\n\tx(int)\n\nenum Move\n\tGo\n\tWait\n\nimpl Vec\n\tfn start -> Vec\n\t\tret Vec 0\n\n// A place on the map.\ntype ‸Spot Vec\ntype Step Move\n\nfn far at(‸Spot) -> int\n\tret at.x\n\nmain\n\tprint (far Spot.start)\n\tprint Step.Go\n";
+    const { client, uri, places } = await opened(source);
+    const plain = source.replaceAll("‸", "");
+    expect(await client.at<{ range: unknown }>("definition", uri, places[1] as Place)).toMatchObject({ range: { start: places[0] } });
+    const hover = JSON.stringify(await client.at("hover", uri, places[1] as Place));
+    for (const part of ["type Spot Vec", "A place on the map."]) expect(hover).toContain(part);
+    expect(JSON.stringify(await client.at("rename", uri, places[0] as Place, { newName: "Place" })).match(/"Place"/g)).toHaveLength(3);
+    const ask = async (line: string, version: number): Promise<string[]> => {
+      const { text, places: here } = marked(`${plain}\t${line}‸\n`);
+      client.change(uri, text, version);
+      return labels(await client.at<Offer[]>("completion", uri, here[0] as Place));
+    };
+    expect(await ask("Spot.", 2)).toContain("start");
+    expect((await ask("Step.", 3)).slice(0, 2)).toEqual(["Go", "Wait"]);
+    expect(await ask("name(", 4)).toContain("Spot");
     await client.stop();
   }, caseTimeoutMs);
 
@@ -696,6 +748,50 @@ test("a big program: a question right after a line that needs a new part of the 
     expect(await client.diagnostics(uri, version)).toBeDefined();
   }
   expect(await client.stop()).toBe(0);
+}, 150_000);
+
+// The server works on a big program all the time here, and nothing comes after the second file that would wake it.
+test("a file that is opened in the middle of another check is checked without another message", async () => {
+  const [big, small] = ["self/main.synd", "conformance/run/answer-in-parens.synd"].map((file) => join(root, file)) as [string, string];
+  const [program, text] = await Promise.all([Bun.file(big).text(), Bun.file(small).text()]);
+  await Promise.all(
+    [0, 200, 600, 1200, "after the answer"].map(async (moment) => {
+      const client = await started();
+      client.open(uriOf(big), program);
+      if (typeof moment === "number") await Bun.sleep(moment);
+      else await client.diagnostics(uriOf(big), 1);
+      client.open(uriOf(small), text);
+      await client.until(() => client.versions.get(uriOf(small)) === 1, `the check of the second file, ${moment}`, 60_000);
+      expect(client.shown.get(uriOf(small))).toEqual([]);
+      expect(await client.stop()).toBe(0);
+    }),
+  );
+}, 150_000);
+
+// The open files are a smaller program too, and its answer would leave out what the rest of the project says.
+test("files that are opened one after another belong to the whole project, and not to a smaller program", async () => {
+  const files = ["check/calls", "driver/load", "lsp/desk", "parse/parser", "sema/solve"].map((name) => join(root, "self", `${name}.synd`));
+  const parser = files[3]!;
+  const whole = join(root, "self/main.synd");
+  const texts = new Map(await Promise.all([whole, ...files].map(async (file) => [file, await Bun.file(file).text()] as const)));
+  const source = texts.get(parser)!;
+  const at = placeOf(source, source.indexOf("tok.Sign.Elif"));
+  const namesAfter = async (order: string[], pause: number): Promise<string[]> => {
+    const client = await started();
+    for (const file of order) {
+      client.open(uriOf(file), texts.get(file)!);
+      if (pause > 0) await Bun.sleep(pause);
+    }
+    // An editor asks as soon as it has opened a file, before anything is checked.
+    await Promise.all(order.map((file) => client.ask("textDocument/semanticTokens/full", { textDocument: { uri: uriOf(file) } })));
+    await client.until(() => order.every((file) => client.versions.get(uriOf(file)) === 1), "the checks of all files", 60_000);
+    const found = await client.at<Location[]>("references", uriOf(parser), at, { context: { includeDeclaration: true } });
+    expect(await client.stop()).toBe(0);
+    return found.map(({ uri, range }) => `${uri} ${range.start.line}:${range.start.character}`).sort();
+  };
+  const [want, ...got] = await Promise.all([namesAfter([whole, parser], 0), ...[0, 40, 300].map((pause) => namesAfter(files, pause))]);
+  expect(want?.some((one) => one.includes("/debug/tokens.synd"))).toBe(true);
+  for (const one of got) expect(one).toEqual(want!);
 }, 150_000);
 
 type Action = { title: string; kind: string; edit: { changes: Record<string, { range: Range; newText: string }[]> } };

@@ -73,6 +73,9 @@ fn:cold _wrong_key key(str):ref place(u32) type(str):ref -> Error
 fn:cold _wrong_limit key(str):ref place(u32) limit(str):ref -> Error
 	ret _under key place (_wrong "the value is outside {limit}")
 
+fn:cold _wrong_length key(str):ref place(u32) limit(str):ref -> Error
+	ret _under key place (_wrong "the length is outside {limit}")
+
 fn:cold _wrong_variant name(str):ref type(str):ref -> Error
 	ret _wrong "`{type}` has no variant `{_shown_key name}`"
 
@@ -90,16 +93,16 @@ fn:cold _end_error wrong(Error):take text(str):ref -> Error
 	line 0
 	parts message split "\u{1}"
 	if parts.len == 2
-		line = int.parse:safe (parts.1 or "") or 0
+		line = int.parse:safe (parts get 1 or "") or 0
 		if text.len > 0
 			line = 1 + (_count_lines text (line min text.len))
-		message = "{parts.0 or ""} (line {line})"
+		message = "{parts get 0 or ""} (line {line})"
 	ret Error (wrong.code clone) message none
 
 // The same for a value that nobody has read as text: it has no lines.
 fn:cold _bare_error wrong(Error):take -> Error
 	parts wrong.message split "\u{1}"
-	ret _end_error (Error (wrong.code clone) "{parts.0 or ""}" none) ""
+	ret _end_error (Error (wrong.code clone) "{parts get 0 or ""}" none) ""
 
 fn _count_lines text(str):ref size(int) -> int
 	count 0
@@ -250,6 +253,30 @@ impl _Data for decimal
 
 	fn:safe _to_json self:ref out(str):mut
 		if self.units.abs < 1000000000000000
+			self.fmt out:mut
+		else
+			_json_put_text out:mut self.to_str
+
+// The same for an exact number with a fraction.
+impl _Data for Fx
+	fn:safe _from_data value(SynxValue):take -> Fx
+		kind _kind_of value
+		made(result<Fx, Error>) match value:own
+			SynxValue.Integer number -> _parse_fx number.to_str
+			SynxValue.Float number -> _parse_fx number.to_str
+			SynxValue.Text text -> _parse_fx text
+			_ -> fail _wrong_kind "an exact number" kind
+		match made:own
+			ok number -> ret number
+			err wrong -> fail _wrong wrong.message
+
+	fn:safe _to_data self:ref -> SynxValue
+		if self._is_short
+			ret SynxValue.Float self.to_float
+		ret SynxValue.Text self.to_str
+
+	fn:safe _to_json self:ref out(str):mut
+		if self._is_short
 			self.fmt out:mut
 		else
 			_json_put_text out:mut self.to_str
@@ -423,6 +450,41 @@ impl<T:_Data> _Data for buf<T>
 	fn:safe _to_json self:ref out(str):mut
 		self.items._to_json:pass out:mut
 
+// A grid is written as the list of its rows.
+impl<T:_Data> _Data for Grid<T>
+	fn:safe _from_data value(SynxValue):take -> Grid<T>
+		rows _items_from<list<list<T>>>:pass value
+		high rows.len
+		cells _list_new<T> 0
+		wide 0
+		for at, row in rows:own
+			if at == 0
+				wide = row.len
+			if row.len != wide
+				fail _under "{at}" 0 (_wrong "a grid has rows of one length: {wide} is expected, and there are {row.len}")
+			cells add row
+		ret _grid_of cells wide high
+
+	fn:safe _to_data self:ref -> SynxValue
+		made _list_new<SynxValue> self.height
+		for y in 0..(self.height - 1)
+			row _list_new<SynxValue> self.width
+			for x in 0..(self.width - 1)
+				row._push ((_ref (_at self.cells.data (_cell_at x y self.width)))._to_data:pass)
+			made._push (SynxValue.List row)
+		ret SynxValue.List made
+
+	fn:safe _to_json self:ref out(str):mut
+		out._put_byte 91
+		for y in 0..(self.height - 1)
+			out add ("[" if y == 0 else ",[")
+			for x in 0..(self.width - 1)
+				if x > 0
+					out._put_byte 44
+				(_ref (_at self.cells.data (_cell_at x y self.width)))._to_json:pass out:mut
+			out._put_byte 93
+		out._put_byte 93
+
 impl<T:_Data> _Data for map<str, T>
 	fn:safe _from_data value(SynxValue):take -> map<str, T>
 		left _open_record:pass value
@@ -434,7 +496,7 @@ impl<T:_Data> _Data for map<str, T>
 					match one:own
 						field key part place _
 							name key clone
-							made set name:own (_in_field<T>:pass key place part)
+							made set name (_in_field<T>:pass key place part)
 
 	fn:safe _to_data self:ref -> SynxValue
 		all(fields<SynxValue>) fields.new
@@ -491,6 +553,12 @@ impl<T:_Json> _Json for list<T>
 impl<T:_Synx> _Synx for list<T>
 	pass
 
+impl<T:_Json> _Json for Grid<T>
+	pass
+
+impl<T:_Synx> _Synx for Grid<T>
+	pass
+
 impl<T:_Json, N> _Json for array<T, N>
 	pass
 
@@ -537,6 +605,12 @@ impl _Json for decimal
 	pass
 
 impl _Synx for decimal
+	pass
+
+impl _Json for Fx
+	pass
+
+impl _Synx for Fx
 	pass
 
 impl _Json for bool
@@ -598,6 +672,75 @@ fn:pub:safe load_synxl<T:Synx> path(str):ref -> list<T>
 
 fn:pub:safe save_synx<T:Synx> path(str):ref value(T):ref
 	save_synx:pass path (to_synx:pass value)
+
+// Writes a value into a file: the end of its name says whether as SYNX or as JSON, `save "best.synx" best`. The old file
+// stays whole until the new one is ready. `Best:load "best.synx"` reads the value back.
+fn:pub:safe save<T:Synx+Json> path(str):ref value(T):ref
+	if _is_json_file:pass path "save"
+		_save_json:pass path value
+	else
+		_save_synx:pass path value
+
+fn:pub:safe save<T:Synx> path(str):ref value(T):ref
+	if _is_json_file:pass path "save"
+		fail _no_format path "json"
+	_save_synx:pass path value
+
+fn:pub:safe save<T:Json> path(str):ref value(T):ref
+	if !(_is_json_file:pass path "save")
+		fail _no_format path "synx"
+	_save_json:pass path value
+
+fn:safe _save_synx<T:Synx> path(str):ref value(T):ref
+	text _synx_file_text:pass (to_synx:pass value)
+	_os_fs_put:pass path text.data text.len
+
+fn:safe _save_json<T:Json> path(str):ref value(T):ref
+	text to_json:pass value
+	_os_fs_put:pass path text.data text.len
+
+// `Best:load path`.
+fn:safe:cut _load_file<T:Synx+Json> path(str):ref -> T
+	if _is_json_file:pass path "load"
+		ret _load_json<T>:pass path
+	ret _load_synx<T>:pass path
+
+fn:safe:cut _load_file<T:Synx> path(str):ref -> T
+	if _is_json_file:pass path "load"
+		fail _no_format path "json"
+	ret _load_synx<T>:pass path
+
+fn:safe:cut _load_file<T:Json> path(str):ref -> T
+	if !(_is_json_file:pass path "load")
+		fail _no_format path "synx"
+	ret _load_json<T>:pass path
+
+fn:safe:cut _load_synx<T:Synx> path(str):ref -> T
+	ret load_synx<T>:pass path
+
+fn:safe:cut _load_json<T:Json> path(str):ref -> T
+	ret _synx_at<T>:pass path (_read_json<T>:safe (read_file:pass path))
+
+// Which of the two formats the end of the name stands for.
+fn:safe _is_json_file path(str):ref word(str) -> bool
+	if _ends_with path ".json"
+		ret true
+	if _ends_with path ".synx"
+		ret false
+	fail Error.Custom "{path}: `{word}` works with `.synx` and `.json` files"
+
+// Letters of both sizes: `BEST.JSON` is one of them too.
+fn _ends_with path(str):ref end(str):ref -> bool
+	from path.len - end.len
+	if from < 0
+		ret false
+	for at in 0..(end.len - 1)
+		if (_or (path._byte (from + at)) 0x20) != (end._byte at)
+			ret false
+	ret true
+
+fn:cold _no_format path(str):ref marker(str) -> Error
+	ret Error.Custom "{path}: the type of the value has no mark `:{marker}`, which a `.{marker}` file needs"
 
 fn:pub:safe save_synxb<T:Synx> path(str):ref value(T):ref
 	save_synxb:pass path (to_synx:pass value)

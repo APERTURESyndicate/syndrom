@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { exe } from "../tools/self-check.ts";
 import { runInHiddenConsole } from "./hidden-console.ts";
-import { isWindows } from "./host.ts";
+import { isMac, isWindows } from "./host.ts";
 import { removeFolder } from "./remove.ts";
 
 const root = join(import.meta.dir, "..");
@@ -99,6 +99,12 @@ describe.each(compilers)("the projects of the %s compiler", (_, command) => {
     "%s: no warnings, formatted, tests pass",
     (template) => {
       const cwd = project(template);
+      // A game and a window are only for the page there.
+      if (isMac && ["game", "window"].includes(template)) {
+        expect(ask(command, ["check"], cwd)).toMatchObject({ exit: 1, stderr: expect.stringContaining("error[E6001]: the module std/gpu does not work on macos-arm64 yet") });
+        expect(ask(command, ["build", "--target", "wasm"], cwd)).toMatchObject({ exit: 0, stderr: "" });
+        return;
+      }
       expect(ask(command, ["check", "--deny-warnings"], cwd)).toEqual({ exit: 0, stdout: "", stderr: "" });
       expect(ask(command, ["fmt", "--check"], cwd)).toEqual({ exit: 0, stdout: "", stderr: "" });
       const tested = ask(command, ["test"], cwd);

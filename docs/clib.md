@@ -87,7 +87,7 @@ size_t length;
 if (find_name(7, &name, &length)) score_free(name);
 ```
 
-What the types of C cannot rule out is checked at the call: a text that is not UTF-8, `NULL` with a length that is not zero, a number out of its limit. In a function `:safe` it is an error like any other. Everywhere else it is a trap.
+What the types of C cannot rule out is checked at the call: a text that is not UTF-8, `NULL` with a length that is not zero, a number or a length out of its limit. In a function `:safe` it is an error like any other. Everywhere else it is a trap.
 
 **A trap ends the whole program**, as it does in Syndrom: the message and the place go to stderr, and the exit code is 101. Give a function `:safe` if its arguments come from outside, and check there what may be wrong. A stack overflow inside a library is a crash without a message: the stack belongs to the program around it.
 

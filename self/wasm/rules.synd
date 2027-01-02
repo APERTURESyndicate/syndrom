@@ -1,0 +1,168 @@
+// The rules of a game as a module made without LLVM: the same border as in runtime/wasm/rt.ll with the lines `;rules`. They
+// ask for nothing but the functions of the game. A trap leaves its text for `$said`, and printed lines go to `log`.
+use diag
+use driver/game_glue
+use sema/defs as d
+use sema/program as p
+use wasm/border
+use wasm/code as c
+use wasm/module as m
+
+// At the beginning of the memory: how much of the text of a trap is there, how much is printed and waits, and both texts.
+SAID_SIZE:const 1024
+OUT_SIZE:const 1032
+SAID:const 1040
+MOST_SAID:const 4096
+OUT:const 5136
+MOST_OUT:const 65536
+NEWLINE:const 10
+
+// Begins the module: what stands in place of the page, and what the game calls.
+fn:pub open e(m.Module):mut s(p.Program):mut -> list<m.Entry>
+	e.stackStart = OUT + MOST_OUT
+	log -1
+	match s.defs.gameLog
+		some id -> log = m.fn_instance e:mut s:mut id []
+		none -> pass
+	code c.new_code 1
+	c.op code:mut c.UNREACHABLE
+	e.own set "$leave" (border.add e:mut (m.add_ref e:mut "leave" [c.Kind.I32] []) code)
+	flush -1
+	if log >= 0
+		flush = make_flush e:mut log
+	e.own set "$write" (make_write e:mut log flush)
+	own(list<m.Entry>) []
+	for name in ["take", "free"]
+		own add (given e:mut s:mut "${name}" (d.lang_fn s.defs "_game_{name}") flush)
+	entries [m.Entry "$said" (make_said e:mut)]
+	entries add own
+	for one in (s.defs.gameExports clone)
+		name (d.fn_at s.defs one.fn_id).name clone
+		entries add (given e:mut s:mut name one.around flush)
+	ret entries
+
+fn given e(m.Module):mut s(p.Program):mut name(str) callee(int) flush(int) -> m.Entry
+	match (p.sir_of s:mut callee):own
+		ok sir -> ret m.Entry (name clone) (border.door e:mut s:mut name sir flush)
+		err why
+			e.wrong = some why
+			ret m.Entry (name clone) 0
+
+// What of the game the rules use is known when all else is written. The answer is a mistake, if there is one.
+fn:pub close e(m.Module):mut s(p.Program):mut -> option<str>
+	if (m.is_used e s:mut (d.lang_fn s.defs "_fake_put"))
+		ret some "`fake` is for `test` alone: here it can be reached from a function `:export`, and the game gives its own functions"
+	taken(list<d.GameFn>) []
+	for one:own in (s.defs.gameFns clone)
+		if (m.is_used e s:mut one.fn_id)
+			taken add one
+	e.about = game_glue.describe_rules s.defs s.files taken
+	border.close e:mut s
+	ret none
+
+// The address in the lower half, the number of bytes in the upper one.
+fn make_said e(m.Module):mut -> int
+	code c.new_code 0
+	c.small code:mut 0
+	c.memory code:mut c.I64_LOAD SAID_SIZE
+	c.with_whole code:mut 32 c.I64_SHL
+	c.with_whole code:mut SAID c.I64_OR
+	ret border.add e:mut (m.add_ref e:mut "said" [] [c.Kind.I64]) code
+
+fn make_flush e(m.Module):mut log(int) -> int
+	code c.new_code 0
+	size c.local code:mut c.Kind.I64
+	c.small code:mut 0
+	c.memory code:mut c.I64_LOAD OUT_SIZE
+	c.keep code:mut size
+	c.op code:mut c.I64_EQZ
+	c.open code:mut c.IF
+	c.op code:mut c.RETURN
+	c.close code:mut
+	c.small code:mut 0
+	c.whole code:mut 0
+	c.memory code:mut c.I64_STORE OUT_SIZE
+	c.small code:mut OUT
+	c.get code:mut size
+	c.call code:mut log
+	ret border.add e:mut (m.add_ref e:mut "flush" [] []) code
+
+fn load code(c.Code):mut size(int) at(int)
+	c.small code:mut 0
+	c.memory code:mut c.I64_LOAD size
+	c.op code:mut c.I32_WRAP
+	c.put code:mut at
+
+// Puts the text after what is there already.
+fn append code(c.Code):mut size(int) text(int) at(int)
+	c.get code:mut at
+	c.with_small code:mut text c.I32_ADD
+	c.get code:mut 1
+	c.get code:mut 2
+	c.copy_memory code:mut
+	c.small code:mut 0
+	c.get code:mut at
+	c.get code:mut 2
+	c.ops code:mut [c.I32_ADD, c.I64_EXTEND_U]
+	c.memory code:mut c.I64_STORE size
+
+fn answer code(c.Code):mut
+	c.get code:mut 2
+	c.op code:mut c.RETURN
+	c.close code:mut
+
+// Which of the two, the address and the size. Like a terminal, the game gets a line as soon as it is whole.
+fn make_write e(m.Module):mut log(int) flush(int) -> int
+	code c.new_code 3
+	at c.local code:mut c.Kind.I32
+	c.get code:mut 0
+	c.with_small code:mut 2 c.I32_EQ
+	c.open code:mut c.IF
+	load code:mut SAID_SIZE at
+	// What does not fit any more is left out.
+	c.get code:mut 2
+	c.small code:mut MOST_SAID
+	c.get code:mut at
+	c.op code:mut c.I32_SUB
+	c.keep code:mut 0
+	c.get code:mut 2
+	c.get code:mut 0
+	c.ops code:mut [c.I32_LT_U, c.SELECT]
+	c.put code:mut 2
+	append code:mut SAID_SIZE SAID at
+	answer code:mut
+	if log >= 0
+		c.get code:mut 2
+		c.op code:mut c.I32_EQZ
+		c.open code:mut c.IF
+		answer code:mut
+		load code:mut OUT_SIZE at
+		c.get code:mut at
+		c.get code:mut 2
+		c.op code:mut c.I32_ADD
+		c.with_small code:mut MOST_OUT c.I32_GT_U
+		c.open code:mut c.IF
+		c.call code:mut flush
+		c.small code:mut 0
+		c.put code:mut at
+		c.close code:mut
+		c.get code:mut 2
+		c.with_small code:mut MOST_OUT c.I32_GT_U
+		c.open code:mut c.IF
+		c.get code:mut 1
+		c.get code:mut 2
+		c.op code:mut c.I64_EXTEND_U
+		c.call code:mut log
+		answer code:mut
+		append code:mut OUT_SIZE OUT at
+		c.get code:mut 1
+		c.get code:mut 2
+		c.op code:mut c.I32_ADD
+		c.with_small code:mut 1 c.I32_SUB
+		c.memory code:mut c.I32_LOAD8_U 0
+		c.with_small code:mut NEWLINE c.I32_EQ
+		c.open code:mut c.IF
+		c.call code:mut flush
+		c.close code:mut
+	c.get code:mut 2
+	ret border.add e:mut (m.add_ref e:mut "write" [c.Kind.I32, c.Kind.I32, c.Kind.I32] [c.Kind.I32]) code

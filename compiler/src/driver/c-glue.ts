@@ -39,11 +39,14 @@ function namer(isTaken: (name: string) => boolean): (name: string) => string {
 }
 
 // The comment right above a declaration, line by line.
-function noteAbove({ file, line }: Span): string[] {
+// What goes into a comment may not end it, and for C# not only `\n` ends a line.
+export const oneLine = (text: string): string => text.replace(/[\u0000-\u001F\u007F\u0085\u2028\u2029]/g, " ");
+
+export function noteAbove({ file, line }: Span): string[] {
   const lines = readSource(file).split(/\r?\n/);
   let from = line - 1;
   while (from > 0 && /^\s*\/\/(?!\?| lint:)/.test(lines[from - 1] ?? "")) from--;
-  return lines.slice(from, line - 1).map((one) => one.replace(/^\s*\/\/ ?/, "").trimEnd());
+  return lines.slice(from, line - 1).map((one) => oneLine(one.replace(/^\s*\/\/ ?/, "")).trimEnd());
 }
 
 // The strict bounds of a parameter that is called `own` there; the paths have the names that the fields have there.
@@ -62,7 +65,7 @@ function boundsThere({ type }: LibFn["params"][number], own: string, limit: Limi
 }
 
 // The same with what the types of the parameters do not say.
-const noteOf = ({ fn }: LibFn, bounds: Bound[]): string[] => [...noteAbove(fn.span), ...bounds.map(({ path, limit }) => `\`${path.join(".")}\` is within ${showLimit(limit)}.`)];
+const noteOf = ({ fn }: LibFn, bounds: Bound[]): string[] => [...noteAbove(fn.span), ...bounds.map(({ path, limit }) => `${limit.isLength ? "The length of " : ""}\`${path.join(".")}\` is within ${showLimit(limit)}.`)];
 
 function allStructs(fns: LibFn[]): Adt[] {
   return [...new Set(fns.flatMap(({ fn }) => structsOf(fn)))];
@@ -192,7 +195,7 @@ const borderOf = (value: Limit["min"]): string => (value === undefined ? "None" 
 function limitInPython({ path, limit }: Bound): string {
   const shown = quoted(showLimit(limit));
   if (limit.values) return `_Among([${limit.values.map(quoted).join(", ")}], ${shown})`;
-  return `_Limit([${path.slice(1).map(quoted).join(", ")}], ${borderOf(limit.min)}, ${borderOf(limit.max)}, ${shown})`;
+  return `_L${limit.isLength ? "ength" : "imit"}([${path.slice(1).map(quoted).join(", ")}], ${borderOf(limit.min)}, ${borderOf(limit.max)}, ${shown})`;
 }
 
 function functionInPython(shape: LibFn): string {

@@ -1,0 +1,204 @@
+// `save "best.synx" best` and `Best:load "best.synx"`: the end of the name says the format. When it stands in the
+// program, the format and what the type lacks for it are checked while the program is built.
+use diag
+use table
+use parse/ast
+use sema/defs as d
+use sema/hir
+use sema/notes
+use sema/program as p
+use sema/types as t
+use check/calls
+use check/cx
+use check/plugins
+
+fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
+	ret diag.wrong code span message
+
+// `User:from data`, `User:from_json text`, `User:from_bytes data` and `User:load path`.
+fn:pub is_read_marker name(str) -> bool
+	ret name == "from" or name == "from_json" or name == "from_bytes" or name == "load"
+
+// One call: `save` or `load`, how it is written and where.
+struct Use
+	word(str)
+	name(str)
+	span(diag.Span)
+
+// Their type comes from where they stand, and there is none here.
+fn is_typeless it(ast.Expr) -> bool
+	match it.kind
+		ast.ExprKind.None -> ret true
+		ast.ExprKind.Lambda _ -> ret true
+		ast.ExprKind.Angle _ -> ret true
+		ast.ExprKind.Member _ -> ret true
+		ast.ExprKind.Leave _ _ -> ret true
+		_ -> ret false
+
+// From the last dot in the name of the file; nothing when only the running program knows it.
+fn end_of path(hir.Hir) it(ast.Expr) -> option<str>
+	text ""
+	isWhole true
+	match path.kind
+		hir.HirKind.Str found -> text = found clone
+		_
+			match it.kind
+				ast.ExprKind.Str parts _
+					if parts.is_empty
+						ret none
+					isWhole = parts.len == 1
+					match (table.at parts (parts.len - 1))
+						ast.StrPart.Text found _ _ -> text = found clone
+						_ -> ret none
+				_ -> ret none
+	folders (text replace "\\" "/") split "/"
+	names (table.at folders (folders.len - 1)) split "."
+	if names.len > 1
+		ret some ".{(table.at names (names.len - 1)).lower}"
+	if isWhole or folders.len > 1
+		ret some ""
+	ret none
+
+// A text or a list is no document of SYNX: there everything has a name.
+fn is_nameless type(t.Type) -> bool
+	match type
+		t.Type.Adt _ _ _ -> ret (t.is_str type) or (t.is_adt type t.Lang.List) or (t.is_adt type t.Lang.Set) or (t.is_adt type t.Lang.Grid)
+		t.Type.Param _ -> ret false
+		_ -> ret true
+
+fn fits s(p.Program):mut type(t.Type) format(str) -> bool
+	ret (cx.has s:mut type "_{format}") and (cx.has s:mut type "_data")
+
+// What other files are written and read with.
+fn other_way word(str) end(str) -> str
+	isSave word == "save"
+	match end
+		".synxb" -> ret ": `save_synxb` writes those" if isSave else ": `load_synxb` reads those"
+		".synxl" -> ret ": `append_synxl` writes those" if isSave else ": `load_synxl` reads those"
+		_ -> pass
+	if [".txt", ".md", ".log", ".csv"] has end
+		ret ": `write_file` writes plain text" if isSave else ": `read_file` reads plain text"
+	ret ""
+
+fn format_of use_(Use) end(str) span(diag.Span) -> result<str, diag.Wrong>
+	if end == ".synx" or end == ".json"
+		ret ok ("synx" if end == ".synx" else "json")
+	does "`{use_.name}` {"writes" if use_.word == "save" else "reads"} `.synx` and `.json` files"
+	if end == ""
+		ret err (wrong "E2101" span "{does}, and this name ends with neither")
+	ret err (wrong "E2101" span "{does}, not `{end}`{other_way use_.word end}")
+
+// `format`: empty when it is not known.
+fn lacks_format s(p.Program):mut use_(Use) type(t.Type) format(str) -> diag.Wrong
+	kind ""
+	contract "Synx+Json"
+	marker "synx"
+	if format != ""
+		kind = "`.{format}` "
+		contract = "Synx" if format == "synx" else "Json"
+		marker = format clone
+	what "`{use_.name}`: type `{cx.show s type}` cannot be {"written to" if use_.word == "save" else "read from"} a {kind}file"
+	if (t.is_param type)
+		ret wrong "E2101" use_.span "{what}{calls.bound_advice s type contract}"
+	match (calls.unmarked s.defs type marker)
+		some own
+			word "enum" if own.isEnum else "struct"
+			marks ""
+			for one in ["synx", "json"]
+				if format == "" or format == one or own.markers has one
+					marks add ":{one}"
+			ret wrong "E2101" use_.span "{what}: mark the type as `{word}{marks} {own.name}`"
+		none -> ret wrong "E2101" use_.span what
+
+// The format of the file, when it is known while the program is built.
+fn checked_format s(p.Program):mut use_(Use) type(t.Type) path(hir.Hir) it(ast.Expr) -> result<str, diag.Wrong>
+	match (end_of path it)
+		some end
+			format format_of:pass use_ end it.span
+			if format == "synx" and (is_nameless type)
+				ret err (wrong "E2101" use_.span "a `.synx` file holds fields with names, and this is `{cx.show s type}`: take a `.json` file, or a struct with such a field")
+			if !(fits s:mut type format)
+				ret err (lacks_format s:mut use_ type format)
+			ret ok format
+		none
+			if !(fits s:mut type "synx") and !(fits s:mut type "json")
+				ret err (lacks_format s:mut use_ type "")
+			ret ok ""
+
+// An argument with its value already read.
+fn typed s(p.Program):mut arg(ast.Arg) -> result<calls.CallArg, diag.Wrong>
+	given calls.split_mark arg
+	given.it = some (p.expr:pass s:mut given.value none)
+	ret ok given
+
+fn type_of arg(calls.CallArg) -> option<t.Type>
+	match arg.it
+		some it -> ret some (t.deref_type it.type)
+		none -> ret none
+
+// `save path value`; `save picture path` is the method of that name.
+fn:pub saved s(p.Program):mut fns(list<shared<d.Fn>>) args(list<ast.Arg>) isSafe(bool) want(option<t.Type>) nameSpan(diag.Span) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	notes.add s.notes:mut nameSpan (notes.What.Fn (table.at fns 0).id)
+	all(list<calls.CallArg>) []
+	for arg:ref in args
+		if (is_typeless arg.value)
+			all add (calls.split_mark arg)
+		else
+			all add (typed:pass s:mut arg)
+	site calls.plain_site "save" [] span
+	site.isSafe = isSafe
+	site.want = want clone
+	first(option<t.Type>) none
+	if !all.is_empty and (table.at all 0).tag.is_none
+		first = type_of (table.at all 0)
+	type first or t.Type.Unit
+	if !(t.is_str type) and (calls.has_method s:mut type "save")
+		path(ref calls.CallArg) table.at all 0
+		mark ""
+		match path.mark
+			some one -> mark = one.name clone
+			none -> pass
+		match path.it
+			some it -> site.receiver = some (calls.Receiver (hir.copy it) mark)
+			none -> pass
+		site.args = calls.split_marks args.(1..(args.len - 1))
+		site.nameSpan = some nameSpan
+		ret plugins.call_method s:mut site span
+	if all.len != 2 or (table.at all 0).tag.is_some or (table.at all 1).tag.is_some
+		ret err (wrong "E2101" span "`save` takes the name of a file and a value: `save \"best.synx\" best`")
+	chosen fns clone
+	if (t.is_str type)
+		path(ref calls.CallArg) table.at all 0
+		given (type_of (table.at all 1)) or t.Type.Unit
+		if (t.is_error given)
+			ret err (diag.quiet span)
+		match path.it
+			some it
+				if (table.at all 1).it.is_some
+					format checked_format:pass s:mut (Use "save" "save" span) given (cx.strip (hir.copy it)) path.value
+					if format != ""
+						chosen = [(d.fn_of s.defs (d.lang_fn s.defs "_save_{format}"))]
+			none -> pass
+	site.args = all
+	ret calls.call_fns s:mut chosen site
+
+// `Best:load path`; `name` is how the call is written.
+fn:pub loaded s(p.Program):mut type(t.Type) name(str) args(list<ast.Arg>) isSafe(bool) span(diag.Span) -> result<hir.Hir, diag.Wrong>
+	if args.len != 1 or (table.at args 0).tag.is_some
+		ret err (wrong "E2101" span "`{name}` takes the name of a file: `{name} \"best.synx\"`")
+	arg typed:pass s:mut (table.at args 0)
+	format ""
+	match arg.it
+		some it -> format = checked_format:pass s:mut (Use "load" (name clone) span) type (cx.strip (hir.copy it)) arg.value
+		none -> pass
+	fns(list<shared<d.Fn>>) []
+	if format != ""
+		fns add (d.fn_of s.defs (d.lang_fn s.defs "_load_{format}"))
+	else
+		match (d.def_at s.defs (s.defs.prelude get_clone "_load_file" or -1)).kind
+			d.DefKind.Fns set_ -> fns = calls.fns_of s set_
+			_ -> pass
+	site calls.plain_site name [arg] span
+	site.explicit = some [(type clone)]
+	site.isSafe = isSafe
+	ret calls.call_fns s:mut fns site

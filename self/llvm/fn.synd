@@ -22,6 +22,7 @@ use sir/glue as g
 use sir/scopes
 use sir/sir as mid
 use sir/stops
+use sir/quiet
 use sir/twice
 
 // A parameter that comes in registers is put into its variable first of all. Without `ll`: one that is copied from where
@@ -44,12 +45,18 @@ fn:pub emit_fn e(m.Emitter):mut s(p.Program):mut it(m.Instance)
 	match sir.decl
 		some id -> e.code.isGen = (d.fn_at s.defs id).isGen
 		none -> pass
+	isOpen s.defs.isDebug and isOwn
+	e.code.isOpen = isOpen
 	match e.debug:mut
 		some known
-			if isOwn
+			if isOpen or s.defs.isNamed
 				e.code.info = debug.fn_of known:mut s.files it.to.symbol (m.title_of sir it.to) sir.span (is_short sir)
 				e.code.line = sir.span.line
 				e.code.body = debug.body_of known:mut s.files e.code.info sir.span
+				// LLVM throws all the names away when a call has no place. What the compiler has made itself stands in no line.
+				if !isOpen
+					e.code.place = ", !dbg !DILocation(line: {sir.span.line}, scope: {e.code.body})"
+			if isOpen
 				e.code.named = scopes.find_scopes sir
 				// A debugger reads variables from memory.
 				for id, local:ref in sir.locals
@@ -60,16 +67,19 @@ fn:pub emit_fn e(m.Emitter):mut s(p.Program):mut it(m.Instance)
 				e.code.isMeeting = false
 		none -> pass
 	isMain it.to.symbol == "@syn_main"
-	takes open_frame e:mut s:mut sir
+	silent quiet.quiet_of e.quiets:mut s.defs sir it.isQuiet
+	// Every line is in the program once for a debugger.
+	copies twice.no_copies
+	if !isOpen
+		copies = twice.write_twice s:mut e.quiets:mut sir e.code.subst silent
+	e.code.hollow = quiet.hollow_in e.quiets:mut s:mut sir silent e.slots e.code.subst
+	for _ in copies.locals
+		e.code.passing.brief add false
+	takes open_frame e:mut s:mut sir copies.locals
 	once flow.calls_once sir
 	known(shared<list<bool>>) shared []
 	if it.isSoft
 		known = m.clean_of e:mut s:mut sir
-	// Every line is in the program once for a debugger.
-	terms(map<int, mid.Term>)
-	copies twice.Twice [] terms
-	if e.code.info.is_empty
-		copies = twice.write_twice s:mut sir e.code.subst
 	count copies.origin.len
 	if count == 0
 		count = sir.blocks.len
@@ -77,17 +87,17 @@ fn:pub emit_fn e(m.Emitter):mut s(p.Program):mut it(m.Instance)
 	order(list<int>) []
 	for number in 0..(count - 1)
 		order add number
-	if !e.code.info.is_empty
+	if isOpen
 		order = scopes.run_order sir
 	for number in order
-		at copies.origin.(number) or number
+		at copies.origin get number or number
 		block table.at sir.blocks at
 		term copies.terms get number or block.term
-		e.code.isApart = once.(at) or false
+		e.code.isApart = once get at or false
 		e.code.lines add "b{number}:\n"
 		e.code.reached = 0
 		e.code.seen = e.code.named.starts get_clone number or []
-		match from.(number)
+		match from get number
 			some before -> go_to e:mut s sir before
 			none -> pass
 		e.code.lastCall = none
@@ -97,13 +107,14 @@ fn:pub emit_fn e(m.Emitter):mut s(p.Program):mut it(m.Instance)
 		e.code.unwind = none
 		if it.isSoft
 			e.code.unwind = m.way_out term
-		e.code.isClean = it.isSoft and (known.(at) or true)
-		for stmt:ref in block.stmts
-			statement e:mut s:mut sir stmt
-			if !e.code.info.is_empty
-				scopes.see_after sir e.code.seen:mut stmt
-			if e.code.isClean and !known.is_empty and (clean.changes s:mut sir stmt)
-				e.code.isClean = false
+		e.code.isClean = it.isSoft and (known get at or true)
+		match copies.written get number
+			some written
+				for index, stmt:ref in written.stmts
+					written_statement e:mut s:mut sir stmt silent at (table.at written.from index) known
+			none
+				for index, stmt:ref in block.stmts
+					written_statement e:mut s:mut sir stmt silent at index known
 		terminator e:mut s:mut sir term isMain
 	if e.code.isMeeting
 		v.start_block e:mut "end"
@@ -111,6 +122,7 @@ fn:pub emit_fn e(m.Emitter):mut s(p.Program):mut it(m.Instance)
 	if e.code.isGen
 		gens.close e:mut
 	kind 0
+	split ""
 	if sir.isClosure
 		kind = 1
 	match sir.decl
@@ -119,7 +131,11 @@ fn:pub emit_fn e(m.Emitter):mut s(p.Program):mut it(m.Instance)
 			if (d.has_marker markers "cold")
 				kind = 2
 			elif (d.has_marker markers "inline")
-				kind = 1
+				// The library only asks for it, and in a program `:inline` is a promise.
+				if markers.isStd
+					kind = 1
+				else
+					split = " alwaysinline"
 		none -> pass
 	linkage "internal "
 	if isMain
@@ -128,7 +144,6 @@ fn:pub emit_fn e(m.Emitter):mut s(p.Program):mut it(m.Instance)
 		// A debugger names the functions of the library too, and without lines only what other objects see has a name.
 		linkage = "hidden "
 	gives m.return_type (v.layout_of e:mut s it.to.signature.gives)
-	split ""
 	if e.code.isGen
 		kind = 0
 		split = " presplitcoroutine"
@@ -146,8 +161,19 @@ fn:pub emit_fn e(m.Emitter):mut s(p.Program):mut it(m.Instance)
 	head add "}}"
 	title it.to.title clone
 	if sir.span.line > 0
-		title add " at {m.show_place s.files sir.span}"
+		title add " at {diag.show_place s.files sir.span}"
 	e.parts add (m.Part head marks it.to.node title opened)
+
+// `index`: where the statement stands in the block of the function, or -1. `known`: by blocks, whether a trap may leave them.
+fn written_statement e(m.Emitter):mut s(p.Program):mut sir(mid.SirFn) stmt(mid.SirStmt) silent(quiet.Quiet) block(int) index(int) known(list<bool>)
+	spot -1
+	if index >= 0
+		spot = quiet.spot_of block index
+	statement e:mut s:mut sir stmt silent spot
+	if e.code.isOpen
+		scopes.see_after sir e.code.seen:mut stmt
+	if e.code.isClean and !known.is_empty and (clean.changes s:mut sir stmt)
+		e.code.isClean = false
 
 // A closure that has all of it in one line.
 fn is_short sir(mid.SirFn) -> bool
@@ -161,7 +187,7 @@ fn is_short sir(mid.SirFn) -> bool
 // For a debugger, by blocks a place from which control comes there.
 fn ways_in e(m.Emitter) sir(mid.SirFn) -> map<int, diag.Span>
 	from(map<int, diag.Span>)
-	if !e.code.info.is_empty
+	if e.code.isOpen
 		for block:ref in sir.blocks
 			for to in mid.next_of block.term
 				if !(from has to)
@@ -184,10 +210,10 @@ fn go_to e(m.Emitter):mut s(p.Program) sir(mid.SirFn) span(diag.Span) isEnd(bool
 fn scope_of e(m.Emitter):mut s(p.Program) sir(mid.SirFn) local(int) -> str
 	if local < 0
 		ret e.code.info clone
-	match e.code.opened.(local)
+	match e.code.opened get local
 		some known -> ret known clone
 		none -> pass
-	outer scope_of e:mut s sir (e.code.named.outer.(local) or -1)
+	outer scope_of e:mut s sir (e.code.named.outer get local or -1)
 	made ""
 	match e.debug:mut
 		some info -> made = debug.scope_of info:mut s.files e.code.to.symbol local outer (table.at sir.locals local).span
@@ -200,7 +226,7 @@ fn declare_all e(m.Emitter):mut s(p.Program) sir(mid.SirFn)
 	first 0
 	if sir.isClosure
 		first = 1
-		match e.code.types.(1)
+		match e.code.types get 1
 			some env
 				match env
 					t.Type.Ref to _ -> declare_captures e:mut s sir (t.copy to)
@@ -277,14 +303,18 @@ fn is_meeting e(m.Emitter):mut s(p.Program) it(m.Instance) sir(mid.SirFn) -> boo
 		some pieces -> ret pieces.len == 2
 		none -> ret false
 
-// Gives every variable its place; what comes back is how the parameters are declared.
-fn open_frame e(m.Emitter):mut s(p.Program):mut sir(mid.SirFn) -> str
+// Gives every variable its place; what comes back is how the parameters are declared. `more`: the variables of the copies.
+fn open_frame e(m.Emitter):mut s(p.Program):mut sir(mid.SirFn) more(list<mid.SirLocal>) -> str
 	takes(list<str>) []
 	entries(list<Entry>) []
 	if e.code.isGen
 		gens.open e:mut
-	for id, local:ref in sir.locals
-		type v.mono e local.type
+	types(list<t.Type>) []
+	for local:ref in sir.locals
+		types add (v.mono e local.type)
+	for local:ref in more
+		types add (v.mono e local.type)
+	for id, type:own in types:own
 		layout v.layout_of e:mut s type
 		isParam id > 0 and id <= sir.paramCount
 		if layout.size > 0 and layout.pieces.is_none and (isParam or id == 0)
@@ -295,21 +325,21 @@ fn open_frame e(m.Emitter):mut s(p.Program):mut sir(mid.SirFn) -> str
 				role = ""
 			takes add "ptr {role}noalias nonnull align {layout.align} dereferenceable({layout.size}) {name}"
 			if e.code.isGen and id > 0
-				entries add (Entry "" name:own (v.Address "%l{id}" id layout.align))
+				entries add (Entry "" name (v.Address "%l{id}" id layout.align))
 				name = "%l{id}"
 				e.code.allocas add "  {name} = alloca [{layout.size} x i8], align {layout.align}\n"
-			e.code.places add name:own
-			e.code.types add type:own
+			e.code.places add name
+			e.code.types add type
 			next
 		name "%l{id}"
 		if e.code.passing.stops has id
-			e.code.places add name:own
-			e.code.types add type:own
+			e.code.places add name
+			e.code.types add type
 			next
 		if (table.at e.code.passing.brief id) and layout.scalar.is_some
 			e.code.values set (name clone) ""
-			e.code.places add name:own
-			e.code.types add type:own
+			e.code.places add name
+			e.code.types add type
 			next
 		kind(str) layout.scalar clone or "[{layout.size} x i8]"
 		e.code.allocas add "  {name} = alloca {kind}, align {layout.align}\n"
@@ -323,8 +353,8 @@ fn open_frame e(m.Emitter):mut s(p.Program):mut sir(mid.SirFn) -> str
 						takes add "{piece.ll} {attributes}%a{id}.{at}"
 						entries add (Entry (piece.ll clone) "%a{id}.{at}" (v.Address (name clone) piece.offset layout.align))
 				none -> pass
-		e.code.places add name:own
-		e.code.types add type:own
+		e.code.places add name
+		e.code.types add type
 	if e.code.to.signature.isTracked
 		takes add "ptr %place"
 	for entry:ref in entries
@@ -333,7 +363,7 @@ fn open_frame e(m.Emitter):mut s(p.Program):mut sir(mid.SirFn) -> str
 			v.copy_memory e:mut s to (v.at_base (entry.value clone) entry.to.align) ((table.at e.code.types entry.to.offset) clone)
 		else
 			v.store e:mut entry.ll entry.value entry.to
-	if !e.code.info.is_empty
+	if e.code.isOpen
 		declare_all e:mut s sir
 	if e.code.isTraced
 		e.code.allocas add "  %path = alloca [24 x i8], align 8\n"
@@ -367,7 +397,8 @@ fn attributes_of e(m.Emitter):mut s(p.Program):mut type(t.Type) -> str
 
 // Statements.
 
-fn statement e(m.Emitter):mut s(p.Program):mut sir(mid.SirFn) stmt(mid.SirStmt)
+// `spot`: its place in the function, as `silent` knows it.
+fn statement e(m.Emitter):mut s(p.Program):mut sir(mid.SirFn) stmt(mid.SirStmt) silent(quiet.Quiet) spot(int)
 	e.code.spot = some stmt.span
 	match stmt.kind
 		mid.StmtKind.Dead _ -> pass
@@ -384,21 +415,25 @@ fn statement e(m.Emitter):mut s(p.Program):mut sir(mid.SirFn) stmt(mid.SirStmt)
 				ret unit
 			to v.place_address e:mut s:mut dest
 			assign e:mut s:mut to (v.mono e dest.type) value stmt.span
-		mid.StmtKind.Call dest callee typeArgs args_ isWhole isTail
+		mid.StmtKind.Call dest callee typeArgs args_ hold isTail
+			if silent.errors has spot
+				to v.place_address e:mut s:mut dest
+				empty_error e:mut s:mut to (v.mono e dest.type)
+				ret unit
 			isSoft (v.can_leave e) or (e.code.isClean and isTail)
 			if e.code.isOwn
 				m.expect_no_exit e:mut s.defs callee stmt.span
-			found m.callee_of e:mut s:mut callee (v.mono_all e typeArgs) isSoft
+			found m.callee_of e:mut s:mut callee (v.mono_all e typeArgs) isSoft (silent.calls has spot)
 			isFirm s.defs.hasGuard and !isSoft and (is_open found)
-			sites open_call e:mut (node_of found) isWhole isSoft isFirm
+			sites open_call e:mut (node_of found) hold isSoft isFirm
 			match (operation_of found)
 				some name -> intrinsics.emit e:mut s:mut name (types_of found) stmt
 				none -> calls.call e:mut s:mut found args_ dest stmt.span
 			close_call e:mut sites
-		mid.StmtKind.Invoke dest callee args_ isWhole
+		mid.StmtKind.Invoke dest callee args_ hold
 			node cuts.value_node e.cuts:mut (t.deref_type (v.type_of e callee))
 			isSoft v.can_leave e
-			sites open_call e:mut node isWhole isSoft (s.defs.hasGuard and !isSoft)
+			sites open_call e:mut node hold isSoft (s.defs.hasGuard and !isSoft)
 			calls.invoke e:mut s:mut callee args_ dest
 			close_call e:mut sites
 		mid.StmtKind.Drop place flag -> drop_place e:mut s:mut place flag
@@ -438,15 +473,16 @@ fn node_of callee(m.Callee) -> int
 		m.Callee.Virtual _ node _ -> ret node
 		_ -> ret -1
 
-// The marks around a call by their numbers, if there are any.
+// The marks around a call by their numbers, if there are any, and what the first one adds.
 struct:copy Sites
 	whole(option<int>)
 	firm(option<int>)
+	by(int)
 
-// Marks in front of a call that has to end before the task can be cancelled, and of one in which a trap has to end the
-// program.
-fn open_call e(m.Emitter):mut node(int) isWhole(bool) isSoft(bool) isFirm(bool) -> Sites
-	sites Sites none none
+// Marks in front of a call during which the task cannot be cancelled, and of one in which a trap has to end the program.
+// `exit` looks only at the low half of the word that counts the former, so those of a `defer` go to the high half.
+fn open_call e(m.Emitter):mut node(int) hold(mid.Hold) isSoft(bool) isFirm(bool) -> Sites
+	sites Sites none none 1
 	e.code.lastCall = none
 	e.code.isLastSoft = isSoft
 	if node >= 0
@@ -456,12 +492,14 @@ fn open_call e(m.Emitter):mut node(int) isWhole(bool) isSoft(bool) isFirm(bool) 
 	e.code.lastCall = some node
 	if isSoft
 		cuts.add_risk e.cuts:mut e.code.to.node node
-	if isWhole
-		site cuts.add_site e.cuts:mut node
-		mark_line e:mut site (m.MarkKind.Whole 1)
-		sites.whole = some site
-	else
+	if hold != mid.Hold.Whole
 		cuts.add_call e.cuts:mut e.code.to.node node
+	if hold != mid.Hold.Free
+		if hold == mid.Hold.Deferred
+			sites.by = 4294967296
+		site cuts.add_site e.cuts:mut node
+		mark_line e:mut site (m.MarkKind.Whole sites.by)
+		sites.whole = some site
 	if isFirm
 		site cuts.add_site e.cuts:mut node
 		mark_line e:mut site (m.MarkKind.Firm 1)
@@ -473,7 +511,7 @@ fn close_call e(m.Emitter):mut sites(Sites)
 		some at -> mark_line e:mut at (m.MarkKind.Firm -1)
 		none -> pass
 	match sites.whole
-		some at -> mark_line e:mut at (m.MarkKind.Whole -1)
+		some at -> mark_line e:mut at (m.MarkKind.Whole -sites.by)
 		none -> pass
 
 fn digit isSet(bool) -> int
@@ -497,6 +535,9 @@ fn mark_line e(m.Emitter):mut site(int) kind(m.MarkKind)
 fn drop_place e(m.Emitter):mut s(p.Program):mut place(mid.Place) flag(option<int>)
 	type v.mono e place.type
 	if !(solve.needs_drop s.facts:mut s.defs type)
+		ret unit
+	// Of a result only the value is left to release.
+	if (flow.has e.code.hollow place.local) and !((t.is_result type) and (solve.needs_drop s.facts:mut s.defs (t.arg_at type 0)))
 		ret unit
 	after v.label e:mut
 	match flag
@@ -582,6 +623,15 @@ fn make e(m.Emitter):mut s(p.Program):mut dest(v.Address) type(t.Type) variant(i
 			elif (t.is_adt type t.Lang.Result)
 				assume_full e:mut (v.further dest offset)
 		lay.Tag.None -> pass
+
+// An error without a word, for those who do not look at it.
+fn empty_error e(m.Emitter):mut s(p.Program):mut dest(v.Address) type(t.Type)
+	text d.lang_type s.defs "str" []
+	for at in [0, 1]
+		offset lay.offset_of e.layouts:mut s.defs type 0 at
+		v.put e:mut s:mut (v.further dest offset) (mid.Operand (text clone) (mid.OperandKind.Str ""))
+	offset lay.offset_of e.layouts:mut s.defs type 0 2
+	v.store e:mut "ptr" "null" (v.further dest offset)
 
 // Whoever has got an error asks first whether it is one: LLVM is told that it is, or it reckons with both answers.
 fn assume_full e(m.Emitter):mut address(v.Address)

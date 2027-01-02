@@ -1,17 +1,17 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { complaint, defaultOut, helpFor, libraryOut, readArgs, UsageError, version, type Command, type Common } from "./args.ts";
 import { completionScript } from "./completions.ts";
 import { DiagError, diagToJson, distinct, renderDiag, type Diag } from "./diag.ts";
 import { apart, applied, fixesOf, type Fix } from "./fix.ts";
 import { Frames } from "./frame.ts";
 import { bind, findHeader, moduleName } from "./driver/bind.ts";
-import { buildExe, buildProfiled } from "./driver/build.ts";
+import { buildExe, buildProfiled, buildQuick } from "./driver/build.ts";
 import { awaited, passOn } from "./driver/child.ts";
 import { buildHot, runHot } from "./driver/hot.ts";
-import { checkProgram, compileProgram, sourceFiles, type Checked, type Warn } from "./driver/compile.ts";
+import { checkProgram, compileGame, compileProgram, sourceFiles, type Checked, type Warn } from "./driver/compile.ts";
 import { Coverage, coverageLines, lcovText } from "./driver/coverage.ts";
 import { inspect, showAnswer } from "./driver/inspect.ts";
 import type { Site } from "./driver/load.ts";
@@ -27,7 +27,7 @@ import { listPath, runFmt } from "./fmt/command.ts";
 import { lintPaths } from "./lint/command.ts";
 import { runRepl } from "./driver/repl.ts";
 import { runTests, type TestResult } from "./driver/test.ts";
-import { add, fetchLocked, install, lock, remove, update } from "./packages/commands.ts";
+import { add, allow, fetchLocked, install, lock, remove, showRightsOf, update } from "./packages/commands.ts";
 import { login, logout, publish } from "./packages/publish.ts";
 import { cleanPackages, listPackages, openPackages } from "./packages/shelf.ts";
 import { hostSystem } from "./system.ts";
@@ -55,7 +55,7 @@ async function findTarget(file: string | undefined): Promise<Target> {
     const project = readProject(root);
     const entry = relative(process.cwd(), join(root, project.entry)) || project.entry;
     if (!existsSync(entry)) throw new Refusal(`project.synx names the entry ${project.entry}, but there is no such file`);
-    return { file: entry, root, packages: project.packages, system: project.system, project };
+    return { file: entry, root, packages: project.packages, guests: project.guests, system: project.system, project };
   }
   const source = statSync(file, { throwIfNoEntry: false });
   if (!source) throw new Refusal(`there is no file ${file}`);
@@ -64,7 +64,7 @@ async function findTarget(file: string | undefined): Promise<Target> {
   if (root === undefined) return { file };
   await fetchLocked(root);
   const project = readProject(root);
-  return { file, root, packages: project.packages, system: project.system, project };
+  return { file, root, packages: project.packages, guests: project.guests, system: project.system, project };
 }
 
 // One file has many paths: other letter case, `..`, a hard link.
@@ -274,8 +274,12 @@ async function inOwnFolder(target: Target, work: (exe: string, dir: string, isIn
 
 function expectHost({ system = hostSystem }: Target): void {
   if (system === hostSystem) return;
+  if (system.files === "rules") throw new Refusal("rules are run by their game: `synd test` tries them here, and `synd build` makes the file for the game");
   throw new Refusal(`project.synx names the target ${system.name}, but this machine is ${hostSystem.name}: such a program can be built but not run`);
 }
+
+// Rules are tested on this machine, where other functions stand in for those of the game.
+const inTests = (target: Target): Target => (target.system?.files === "rules" ? { ...target, system: hostSystem, isRules: true } : target);
 
 function runProgram(target: Target, command: Command & { kind: "run" }, warnings: Warnings): Promise<number> {
   return inOwnFolder(target, async (exe, _, isInterrupted) => {
@@ -310,10 +314,14 @@ function profileProgram(target: Target, command: Command & { kind: "profile" }, 
   });
 }
 
-// Files of the project itself with such blocks in them, wherever they lie.
-function filesWith(root: string, block: RegExp): string[] {
-  const own = listPath(root, [".synd"]).filter((file) => block.test(readFileSync(file, "utf8")));
-  return own.filter((file) => findProjectRoot(dirname(file)) === resolve(root)).map((file) => relative(process.cwd(), file));
+// Files of the project itself with such blocks in them, wherever they lie. Only the word is looked for: a mistake in the
+// rest of the line has to be told, not to leave the whole file out without a word.
+const filesWith = (root: string, block: RegExp): string[] => filesOf(root, root).filter((file) => block.test(readFileSync(file, "utf8")));
+
+// The files in a folder of a project, without those of a project inside of it.
+function filesOf(root: string, folder: string): string[] {
+  const own = listPath(folder, [".synd"]).filter((file) => findProjectRoot(dirname(file)) === resolve(root));
+  return own.map((file) => relative(process.cwd(), file));
 }
 
 // The entry, and without a file in the command everything in the folder `tests` of the project.
@@ -337,7 +345,8 @@ async function runBlocks(target: Target, command: { file?: string }, block: RegE
   for (const file of others) if (!read.has(resolve(file))) await one(file);
 }
 
-async function benchAll(target: Target, command: Command & { kind: "bench" }, warnings: Warnings): Promise<number> {
+async function benchAll(given: Target, command: Command & { kind: "bench" }, warnings: Warnings): Promise<number> {
+  const target = inTests(given);
   expectHost(target);
   const frames = new Frames();
   let width = 0;
@@ -350,7 +359,7 @@ async function benchAll(target: Target, command: Command & { kind: "bench" }, wa
     failed++;
     console.log(`FAIL ${title}\n     ${file}:${line}\n${(output + frames.underTrap(output)).replace(/^/gm, "     ")}`);
   };
-  await runBlocks(target, command, /^bench "/m, async (file, onFile) => {
+  await runBlocks(target, command, /^bench\b/m, async (file, onFile) => {
     // The names are lined up, so all of those of the file are needed before the first result.
     const onBenches = (titles: string[]): void => void (width = Math.max(width, ...titles.map((title) => [...title].length)));
     await runTests(file, { ...target, ...command, release: true, isBench: true, warn: warnings.add, onResult, onBenches, onFile }, known);
@@ -360,25 +369,32 @@ async function benchAll(target: Target, command: Command & { kind: "bench" }, wa
   return failed > 0 || (count === 0 && command.filter) ? 1 : 0;
 }
 
-async function testAll(target: Target, command: Command & { kind: "test" }, warnings: Warnings): Promise<number> {
+async function testAll(given: Target, command: Command & { kind: "test" }, warnings: Warnings): Promise<number> {
+  const target = inTests(given);
   expectHost(target);
   const frames = new Frames();
   const onResult = ({ title, file, line, isOk, ms, output }: TestResult): void => {
     console.log(`${isOk ? "ok  " : "FAIL"} ${title} (${ms.toFixed(0)} ms)`);
-    if (!isOk) console.log(`     ${file}:${line}\n${(output + frames.underTrap(output)).replace(/^/gm, "     ")}`);
+    if (isOk && (!command.showsOutput || output === "")) return;
+    const said = (output + frames.underTrap(output)).replace(/^/gm, "     ");
+    console.log(isOk ? said : `     ${file}:${line}\n${said}`);
   };
   const known = new Set<string>();
   const results: TestResult[] = [];
+  let unchanged = 0;
+  const onUnchanged = (count: number): void => void (unchanged += count);
   const coverage = command.coverage ? new Coverage() : undefined;
-  await runBlocks(target, command, /^test(?::isolated)? "/m, async (file, onFile) => {
-    results.push(...(await runTests(file, { ...target, ...command, coverage, warn: warnings.add, onResult, onFile }, known)));
+  await runBlocks(target, command, /^test\b/m, async (file, onFile) => {
+    results.push(...(await runTests(file, { ...target, ...command, coverage, warn: warnings.add, onResult, onUnchanged, onFile }, known)));
     warnings.expectNone();
   });
   const failed = results.filter((result) => !result.isOk).length;
-  if (results.length === 0) console.log(command.filter ? `there are no tests with \`${command.filter}\` in their name` : "there are no tests");
-  else console.log(`\npassed: ${results.length - failed}, failed: ${failed}`);
+  const isEmpty = results.length + unchanged === 0;
+  if (isEmpty) console.log(command.filter ? `there are no tests with \`${command.filter}\` in their name` : "there are no tests");
+  else if (results.length > 0) console.log(`\npassed: ${results.length - failed}, failed: ${failed}`);
+  if (unchanged > 0) console.log(unchanged === 1 ? "1 test has not changed" : `${unchanged} tests have not changed`);
   if (coverage) showCoverage(coverage, target, command.coverage === "lcov");
-  return failed > 0 || (results.length === 0 && command.filter) ? 1 : 0;
+  return failed > 0 || (isEmpty && command.filter) ? 1 : 0;
 }
 
 // The files of the program itself: not those of the library and not those of packages.
@@ -392,6 +408,28 @@ function showCoverage(coverage: Coverage, target: Target, isLcov: boolean): void
   mkdirSync(dirname(out), { recursive: true });
   writeFileSync(out, lcovText(files));
   say(`written to ${relative(process.cwd(), resolve(out)).replaceAll("\\", "/")}`);
+}
+
+// The entry, and without a file in the command also the files next to it that nothing has led to. Those of the folder
+// `tests` are for `synd test`.
+function checkProject(target: Target, command: { file?: string }, warnings: Warnings): void {
+  const read = new Set<string>();
+  const one = (file: string): void => {
+    const checked = check({ ...target, file, onFile: (name) => void read.add(resolve(name)) }, warnings);
+    for (const { name, span } of checked.entry.ast.inspects) {
+      const answers = inspect(checked, { name, line: span.line });
+      if (answers.length === 0) say(`${span.file}:${span.line}: there is no variable \`${name}\``);
+      for (const found of answers) say(showAnswer(found));
+    }
+  };
+  one(target.file);
+  if (!target.project || command.file !== undefined) return;
+  const { root } = target.project;
+  const tests = join(resolve(root), "tests") + sep;
+  for (const file of filesOf(root, dirname(resolve(target.file)))) {
+    const path = resolve(file);
+    if (!read.has(path) && !path.startsWith(tests)) one(file);
+  }
 }
 
 function answer(target: Target, name: string): number {
@@ -473,13 +511,14 @@ async function doc({ subject, out }: Command & { kind: "doc" }): Promise<number>
   return writePage(title, documentProgram(program.modules), out);
 }
 
-type PackageCommand = Command & { kind: "lock" | "add" | "remove" | "install" | "update" | "publish" };
+type PackageCommand = Command & { kind: "lock" | "add" | "allow" | "remove" | "install" | "update" | "publish" };
 
 async function changePackages(command: PackageCommand, warnings: Warnings): Promise<number> {
   const root = findProjectRoot(process.cwd());
   if (root === undefined) throw new Refusal("there is no project.synx here or above");
   if (command.kind === "lock") await lock(root);
   else if (command.kind === "add") await add(root, command);
+  else if (command.kind === "allow") await allow(root, command.name, command.rights);
   else if (command.kind === "remove") await remove(root, command.name);
   else if (command.kind === "install") await install(root);
   else if (command.kind === "update") await update(root, command.name, command.isDryRun);
@@ -488,7 +527,7 @@ async function changePackages(command: PackageCommand, warnings: Warnings): Prom
     await publish(root, command.isDryRun, () => {
       const project = readProject(root);
       const file = relative(process.cwd(), join(root, project.entry)) || project.entry;
-      const { program } = check({ file, root, packages: project.packages, system: project.system, project }, warnings);
+      const { program } = check({ file, root, packages: project.packages, guests: project.guests, system: project.system, project }, warnings);
       warnings.expectNone();
       return program.modules.flatMap((module) => [...(module.embedded ?? [])]);
     });
@@ -530,9 +569,12 @@ async function execute(command: Command): Promise<number> {
   }
   if (command.kind === "packages") {
     if (command.action === "open") return openPackages();
-    return command.action === "clean" ? cleanPackages(command.isDryRun) : listPackages();
+    if (command.action === "clean") return cleanPackages(command.isDryRun);
+    const root = findProjectRoot(process.cwd());
+    if (root !== undefined) showRightsOf(root);
+    return listPackages();
   }
-  if (command.kind === "lock" || command.kind === "add" || command.kind === "remove" || command.kind === "install" || command.kind === "update" || command.kind === "publish") {
+  if (command.kind === "lock" || command.kind === "add" || command.kind === "allow" || command.kind === "remove" || command.kind === "install" || command.kind === "update" || command.kind === "publish") {
     return changePackages(command, warnings);
   }
   if (command.kind === "lint") return lint(command, warnings);
@@ -541,12 +583,7 @@ async function execute(command: Command): Promise<number> {
     case "check": {
       if (command.name !== undefined) return answer(target, command.name);
       if (command.isWatch) return watch(target, command);
-      const checked = check(target, warnings);
-      for (const { name, span } of checked.entry.ast.inspects) {
-        const answers = inspect(checked, { name, line: span.line });
-        if (answers.length === 0) say(`${span.file}:${span.line}: there is no variable \`${name}\``);
-        for (const one of answers) say(showAnswer(one));
-      }
+      checkProject(target, command, warnings);
       warnings.expectNone();
       return 0;
     }
@@ -554,6 +591,13 @@ async function execute(command: Command): Promise<number> {
       const { ll } = compileProgram(target.file, warnings.add, { ...target, ...(command.system && { system: command.system }) });
       warnings.expectNone();
       process.stdout.write(ll);
+      return 0;
+    }
+    case "rust": {
+      const text = compileGame(target.file, warnings.add, target);
+      warnings.expectNone();
+      if (command.out === undefined) process.stdout.write(text);
+      else writeFileSync(command.out, text);
       return 0;
     }
     case "run":
@@ -576,11 +620,20 @@ async function execute(command: Command): Promise<number> {
       }
       const usualOut = defaultOut(source, system);
       const ending = system.family === "windows" ? ".dll" : ".so";
-      const out = command.out ?? (command.hot === "module" ? `${usualOut.slice(0, usualOut.length - system.exe.length)}${ending}` : usualOut);
+      const named = command.out ?? (command.hot === "module" ? `${usualOut.slice(0, usualOut.length - system.exe.length)}${ending}` : usualOut);
+      // Whoever names the page means the page, and the module goes beside it.
+      const out = system.name === "wasm" ? named.replace(/\.html$/, ".wasm") : named;
       expectOtherFile(out, target.file);
       const { isDebug, test } = command;
       if (isDebug && system.family === "wasm") throw new Refusal(`--debug does not work with the target ${system.name}: debuggers read programs for Windows, Linux and macOS`);
+      if (command.isQuick) {
+        if (!["wasm", "wasm-rules"].includes(system.name)) throw new Refusal(`--quick works with the targets wasm and wasm-rules, not with ${system.name}: add --target wasm`);
+        await buildQuick(target.file, out, { ...target, system, warn: warnings.add, onChecked: () => warnings.expectNone() });
+        return 0;
+      }
       const release = command.release || (!isDebug && (target.project?.isRelease ?? false));
+      // The code of the release, with names and lines for a profiler.
+      const isNamed = isDebug && release;
       const { project } = target;
       if (command.hot) {
         const module = command.hot === "module" ? { program: basename(usualOut) } : {};
@@ -591,7 +644,9 @@ async function execute(command: Command): Promise<number> {
       // The icon and the version are those of the program of the project, not of another file in it.
       const isEntry = project !== undefined && realOf(target.file) === realOf(join(project.root, project.entry));
       const stamped = isEntry && system.family === "windows" ? { resources: windowsResources(project, basename(out)) } : {};
-      await buildExe(target.file, out, { ...target, ...plugin, ...stamped, system, release, isDebug, ...(test !== undefined && { test }), warn: warnings.add, onChecked: () => warnings.expectNone() });
+      // Under a debugger people read what the program prints.
+      const terminal = project?.console ?? ((isDebug && !isNamed) || "auto");
+      await buildExe(target.file, out, { ...target, ...plugin, ...stamped, system, release, isDebug: isDebug && !isNamed, isNamed, console: terminal, ...(test !== undefined && { test }), warn: warnings.add, onChecked: () => warnings.expectNone() });
       return 0;
     }
   }
@@ -604,8 +659,8 @@ async function session(): Promise<number> {
   const root = findProjectRoot(process.cwd());
   if (root === undefined) return runRepl({ root: process.cwd() });
   await fetchLocked(root);
-  const { packages, system } = readProject(root);
-  return runRepl({ root, packages, system });
+  const { packages, guests, system } = readProject(root);
+  return runRepl({ root, packages, guests, system });
 }
 
 async function main(args: string[]): Promise<number> {

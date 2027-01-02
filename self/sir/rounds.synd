@@ -1,0 +1,859 @@
+// What the rounds of a loop that counts have in common: the numbers in it that grow or fall evenly, the lists that it leaves
+// in their places, and where in them it asks for items.
+use table
+use wide
+use parse/ast
+use sema/defs as d
+use sema/program as p
+use sema/solve
+use sema/types as t
+use sir/flow
+use sir/sir as mid
+
+// A whole number that grows or falls evenly with the number of the round.
+struct:pub Even
+	kind(EvenKind)
+	// Whether it grows (1), falls (-1) or stays (0), as far as one knows.
+	slope(option<int>)
+	isSteady(bool)
+
+// Others are named by their numbers in `Evens`.
+enum:pub EvenKind
+	Round
+	// A variable that the loop does not change.
+	Leaf local(int)
+	Number value(int)
+	// How many items the list has.
+	Size home(int)
+	Math op(ast.BinaryOp) left(int) right(int)
+
+// A list, an array or a block of numbers that the loop leaves in its place.
+struct:pub Home
+	owner(mid.Place)
+	type(t.Type)
+	item(t.Type)
+
+// Each of them is here once: the same number means the same thing.
+struct:pub Evens
+	all(list<Even>)
+	homes(list<Home>)
+	numbers(map<EvenKind, int>):private
+
+// Where the numbers of the rounds end: at `last + add`, the greatest one that a round begins with. `at`: the block with the
+// test.
+struct:pub:copy Bound
+	last(int)
+	add(int)
+	step(int)
+	isAsked(bool)
+	at(int)
+
+// A call that asks for an item or puts one into its place. `last`: the place of the last one, when it is for several.
+struct:pub:copy Asked
+	block(int)
+	index(int)
+	home(int)
+	at(int)
+	last(int)
+	isHead(bool)
+
+// What has to be true in every round: `left < right`, or `left >= right`.
+struct:pub:copy Fact
+	left(int)
+	isLess(bool)
+	right(int)
+
+struct:pub Round
+	counter(int)
+	bound(Bound)
+	evens(Evens)
+	asked(list<Asked>)
+	// The calls that only tell how long a list is, with the list.
+	sizes(list<tuple<int, int, int>>)
+	// The additions and the like whose result is known for every round.
+	sums(list<tuple<int, int, int>>)
+	// What tests on the way have to say in every round for the copy to go the usual way, and by blocks where that leads.
+	facts(list<Fact>)
+	ways(map<int, int>)
+
+struct:copy Tested
+	op(ast.BinaryOp)
+	left(int)
+	right(int)
+
+// A test at the end of a block that may end the loop.
+struct:copy Ending
+	tested(Tested)
+	at(int)
+	isHead(bool)
+	goesOn(bool)
+
+struct Loop
+	head(int)
+	end(int)
+	blocks(list<int>)
+	part(flow.Bits)
+	// The variables that a round changes at all, and those that may change through a reference or in parts.
+	all(flow.Bits)
+	wild(flow.Bits)
+	// The variables that are one and the same number all the time, like the step of `for i in 0..n step 4`.
+	fixed(map<int, int>)
+
+struct Walk
+	evens(Evens)
+	known(map<int, int>)
+	refs(map<int, mid.Place>)
+	asked(list<Asked>)
+	// What is asked in some of the rounds only.
+	maybe(list<Asked>)
+	sizes(list<tuple<int, int, int>>)
+	sums(list<tuple<int, int, int>>)
+
+// The blocks on some of the ways from one block to the next that all of them go through.
+struct Meeting
+	at(int)
+	between(list<int>)
+
+_HOLDERS:const ["std/core/list", "std/core/array"]
+
+// The number of the round itself in `Evens`.
+ROUND:pub:const 0
+
+// Longer steps are no steps from item to item.
+_FAR:const 65536
+
+// Nothing when the loop is not one that counts, or when it asks for nothing at such numbers.
+fn:pub find_round s(p.Program):mut sir(mid.SirFn) subst(t.Subst) head(int) blocks(list<int>) -> option<Round>
+	end end_of sir head blocks
+	if end < 0
+		ret none
+	part flow.bits sir.blocks.len
+	for at in blocks
+		flow.put part:mut at
+	all flow.bits sir.locals.len
+	wild flow.bits sir.locals.len
+	fixed(map<int, int>)
+	loop_ Loop head end (blocks clone) part all wild fixed
+	fill sir loop_:mut
+	find_fixed sir loop_:mut
+	for counter in (counters_of sir loop_)
+		match (walk s:mut sir subst loop_ counter):own
+			some round -> ret some round
+			none -> pass
+	ret none
+
+// Where every whole round ends; -1 when the rounds end in several places.
+fn end_of sir(mid.SirFn) head(int) blocks(list<int>) -> int
+	end -1
+	for at in blocks
+		if (mid.next_of (table.at sir.blocks at).term) has head
+			if end >= 0
+				ret -1
+			end = at
+	ret end
+
+fn fill sir(mid.SirFn) one(Loop):mut
+	for at in one.blocks
+		for stmt:ref in (table.at sir.blocks at).stmts
+			match (flow.dest_of stmt)
+				some dest
+					flow.put one.all:mut dest.local
+					if !dest.proj.is_empty
+						flow.put one.wild:mut dest.local
+				none -> pass
+	// Whoever has a reference may use it at any time.
+	for block:ref in sir.blocks
+		for stmt:ref in block.stmts
+			match stmt.kind
+				mid.StmtKind.Assign _ value
+					match value
+						mid.Rvalue.Ref place isMut
+							if isMut and !(has_deref place)
+								flow.put one.wild:mut place.local
+						_ -> pass
+				_ -> pass
+
+fn find_fixed sir(mid.SirFn) one(Loop):mut
+	again flow.bits sir.locals.len
+	// A parameter has a value before the first line.
+	for local in 1..sir.paramCount
+		flow.put again:mut local
+	for block:ref in sir.blocks
+		for stmt:ref in block.stmts
+			match (flow.dest_of stmt)
+				some dest
+					value(option<int>) none
+					if dest.proj.is_empty and (is_int dest.type) and !(flow.has again dest.local)
+						match stmt.kind
+							mid.StmtKind.Assign _ given
+								match given
+									mid.Rvalue.Use arg -> value = const_of arg
+									_ -> pass
+							_ -> pass
+					match value
+						some number -> one.fixed set dest.local number
+						none -> one.fixed del dest.local
+					flow.put again:mut dest.local
+				none -> pass
+	for local in 0..(sir.locals.len - 1)
+		if (flow.has one.wild local)
+			one.fixed del local
+
+fn const_of arg(mid.Operand) -> option<int>
+	match arg.kind
+		mid.OperandKind.Const value
+			match value
+				t.Scalar.Int whole -> ret wide.to_int whole
+				_ -> ret none
+		_ -> ret none
+
+fn has_deref place(mid.Place) -> bool
+	for step:ref in place.proj
+		match step
+			mid.Proj.Deref _ -> ret true
+			_ -> pass
+	ret false
+
+fn is_int type(t.Type) -> bool
+	match type
+		t.Type.Int bits isSigned -> ret bits == 64 and isSigned
+		_ -> ret false
+
+// The variables that every round makes greater by the same number, as far as one can see at once.
+fn counters_of sir(mid.SirFn) one(Loop) -> list<int>
+	sums flow.bits sir.locals.len
+	counters(list<int>) []
+	for at in one.blocks
+		for stmt:ref in (table.at sir.blocks at).stmts
+			match stmt.kind
+				mid.StmtKind.Assign dest value
+					if !dest.proj.is_empty or !(is_int dest.type)
+						next
+					match value
+						mid.Rvalue.Math op _ right _
+							if op == ast.BinaryOp.Add and (is_fixed one right)
+								flow.put sums:mut dest.local
+						mid.Rvalue.Use arg
+							match (mid.place_of arg)
+								some from
+									if from.proj.is_empty and (flow.has sums from.local) and !(flow.has one.wild dest.local) and !(counters has dest.local)
+										counters add dest.local
+								none -> pass
+						_ -> pass
+				_ -> pass
+	ret counters
+
+fn is_fixed one(Loop) arg(mid.Operand) -> bool
+	match arg.kind
+		mid.OperandKind.Const _ -> ret true
+		_ -> pass
+	match (mid.place_of arg)
+		some place -> ret one.fixed has place.local
+		none -> ret false
+
+// Goes once through a round and finds the questions that can be asked before the loop, and the sums on the way to them.
+fn walk s(p.Program):mut sir(mid.SirFn) subst(t.Subst) one(Loop) counter(int) -> option<Round>
+	numbers(map<EvenKind, int>)
+	known(map<int, int>)
+	refs(map<int, mid.Place>)
+	w Walk (Evens [] [] numbers) known refs [] [] [] []
+	w.known set counter (even_of w.evens:mut EvenKind.Round (some 1) false)
+	tests(list<Ending>) []
+	facts(list<Fact>) []
+	ways(map<int, int>)
+	at one.head
+	loop
+		isHead at == one.head
+		tested visit w:mut s:mut sir subst one at false
+		if at == one.end
+			break
+		match (table.at sir.blocks at).term.kind
+			mid.TermKind.If _ then otherwise
+				match tested
+					some said
+						goesOn flow.has one.part then
+						isEnd goesOn != (flow.has one.part otherwise)
+						if isEnd
+							tests add (Ending said at isHead goesOn)
+						if !(isHead and isEnd)
+							match (fact_of w.evens said)
+								some found
+									to otherwise
+									if found.1
+										to = then
+									if (flow.has one.part to) and to != one.head
+										facts add found.0
+										ways set at to
+										at = to
+										next
+								none -> pass
+					none -> pass
+			_ -> pass
+		match (meeting_of sir one at):own
+			some meeting
+				// What is changed on some of the ways only is not known any more.
+				for between in meeting.between
+					for stmt:ref in (table.at sir.blocks between).stmts
+						match (flow.dest_of stmt)
+							some dest
+								w.known del dest.local
+								w.refs del dest.local
+							none -> pass
+				knownBefore w.known clone
+				refsBefore w.refs clone
+				for between in meeting.between
+					_ visit w:mut s:mut sir subst one between true
+					w.known = knownBefore clone
+					w.refs = refsBefore clone
+				at = meeting.at
+			none -> ret none
+	step 0
+	match w.known get counter
+		some after -> step = ahead_of w.evens after or 0
+		none -> pass
+	if step <= 0 or step > _FAR
+		ret none
+	bound(option<Bound>) none
+	for tested in tests
+		if bound.is_none
+			bound = bound_of w.evens tested step
+	match bound
+		some limit
+			chosen chosen_of w limit
+			if chosen.is_empty
+				ret none
+			match w:own
+				Walk evens _ _ _ _ sizes sums -> ret some (Round counter limit evens chosen sizes sums facts ways)
+		none -> ret none
+
+fn chosen_of w(Walk) bound(Bound) -> list<Asked>
+	chosen(list<Asked>) []
+	usual [ROUND]
+	for one in w.asked
+		// A block with the test that ends the loop is also run when the rounds are over.
+		if !one.isHead or bound.isAsked
+			chosen add one
+			usual add one.at
+	// The question is asked before the first round: it had better be one that has to be answered anyway.
+	for one in w.maybe
+		if usual has one.at
+			chosen add one
+	ret chosen
+
+// Goes through a block and gives the test at its end, as far as it is one of such numbers.
+fn visit w(Walk):mut s(p.Program):mut sir(mid.SirFn) subst(t.Subst) one(Loop) at(int) isMaybe(bool) -> option<Tested>
+	block table.at sir.blocks at
+	cond -1
+	match block.term.kind
+		mid.TermKind.If arg _ _
+			match (mid.place_of arg)
+				some place -> cond = place.local
+				none -> pass
+		_ -> pass
+	tested(option<Tested>) none
+	for index, stmt:ref in block.stmts
+		match (flow.dest_of stmt)
+			some dest
+				if cond == dest.local
+					tested = test_in w:mut one stmt
+				match (look w:mut s:mut sir subst one stmt at index isMaybe)
+					some value -> w.known set dest.local value
+					none -> w.known del dest.local
+				match (lent_in stmt)
+					some place -> w.refs set dest.local (place clone)
+					none -> w.refs del dest.local
+			none -> pass
+	ret tested
+
+fn test_in w(Walk):mut one(Loop) stmt(mid.SirStmt) -> option<Tested>
+	match stmt.kind
+		mid.StmtKind.Assign _ value
+			match value
+				mid.Rvalue.Compare op left right
+					a number_in w:mut one left
+					b number_in w:mut one right
+					match a
+						some first
+							match b
+								some second -> ret some (Tested op first second)
+								none -> pass
+						none -> pass
+				_ -> pass
+		_ -> pass
+	ret none
+
+// What the statement puts into a whole variable when that is a reference.
+fn lent_in stmt(mid.SirStmt) -> option<ref mid.Place>:ref<stmt>
+	match stmt.kind
+		mid.StmtKind.Assign dest value
+			if dest.proj.is_empty
+				match value
+					mid.Rvalue.Ref place _ -> ret some place
+					_ -> pass
+		_ -> pass
+	ret none
+
+// The number that the statement gives, and what it asks for is noted.
+fn look w(Walk):mut s(p.Program):mut sir(mid.SirFn) subst(t.Subst) one(Loop) stmt(mid.SirStmt) at(int) index(int) isMaybe(bool) -> option<int>
+	match stmt.kind
+		mid.StmtKind.Call dest callee _ args _ _
+			it d.fn_of s.defs callee
+			seat seat_of s.defs callee
+			if seat < 0 and !(it.name == "len" and (is_holder s.defs it))
+				ret none
+			home(option<int>) none
+			match args get (seat max 0)
+				some self -> home = home_of w:mut s.defs sir one self
+				none -> pass
+			if seat < 0
+				match home
+					some number
+						if dest.proj.is_empty
+							w.sizes add (at, index, number)
+						ret some (size_in w.evens:mut number)
+					none -> ret none
+			place(option<int>) none
+			match args get (seat + 1)
+				some arg -> place = number_in w:mut one arg
+				none -> pass
+			if !dest.proj.is_empty
+				ret none
+			match home
+				some number
+					match place
+						some value
+							if it.name == "set_at"
+								item t.substitute (table.at w.evens.homes number).item subst
+								if (solve.needs_drop s.facts:mut s.defs item)
+									ret none
+							lanes lanes_of s.defs stmt
+							last value
+							if lanes != 1
+								more number_of w.evens:mut (lanes - 1)
+								last = math_of w.evens:mut ast.BinaryOp.Add (some value) (some more) or value
+							asked Asked at index number value last (at == one.head)
+							if isMaybe
+								w.maybe add asked
+							else
+								w.asked add asked
+						none -> pass
+				none -> pass
+			ret none
+		mid.StmtKind.Assign dest value
+			if !dest.proj.is_empty
+				ret none
+			match value
+				mid.Rvalue.Use arg -> ret number_in w:mut one arg
+				mid.Rvalue.Math op left right isProved
+					if !(is_int dest.type)
+						ret none
+					a number_in w:mut one left
+					b number_in w:mut one right
+					made math_of w.evens:mut op a b
+					match made
+						some number
+							if !isProved
+								w.sums add (at, index, number)
+						none -> pass
+					ret made
+				_ -> ret none
+		_ -> ret none
+
+fn number_in w(Walk):mut one(Loop) arg(mid.Operand) -> option<int>
+	if !(is_int arg.type)
+		ret none
+	match arg.kind
+		mid.OperandKind.Const value
+			match value
+				t.Scalar.Int whole
+					match (wide.to_int whole)
+						some number -> ret some (number_of w.evens:mut number)
+						none -> ret none
+				_ -> ret none
+		_ -> pass
+	match (mid.place_of arg)
+		some place
+			if !place.proj.is_empty or (flow.has one.wild place.local)
+				ret none
+			match w.known get place.local
+				some known -> ret some known
+				none -> pass
+			if (flow.has one.all place.local)
+				ret none
+			match one.fixed get place.local
+				some value -> ret some (number_of w.evens:mut value)
+				none -> pass
+			ret some (even_of w.evens:mut (EvenKind.Leaf place.local) (some 0) true)
+		none -> ret none
+
+// Numbers.
+
+fn even_of evens(Evens):mut kind(EvenKind):own slope(option<int>) isSteady(bool) -> int
+	match evens.numbers get kind
+		some known -> ret known
+		none -> pass
+	number evens.all.len
+	evens.numbers set (kind clone) number
+	evens.all add (Even kind slope isSteady)
+	ret number
+
+fn:pub number_of evens(Evens):mut value(int) -> int
+	ret even_of evens:mut (EvenKind.Number value) (some 0) true
+
+fn:pub size_in evens(Evens):mut home(int) -> int
+	ret even_of evens:mut (EvenKind.Size home) (some 0) true
+
+// How much is added to the number of the round.
+fn ahead_of evens(Evens) number(int) -> option<int>
+	match (table.at evens.all number).kind
+		EvenKind.Math op left right
+			if op == ast.BinaryOp.Add and left == ROUND
+				ret value_of evens right
+		_ -> pass
+	ret none
+
+fn:pub value_of evens(Evens) number(int) -> option<int>
+	match (table.at evens.all number).kind
+		EvenKind.Number value -> ret some value
+		_ -> ret none
+
+fn math_of evens(Evens):mut op(ast.BinaryOp) a(option<int>) b(option<int>) -> option<int>
+	if op != ast.BinaryOp.Add and op != ast.BinaryOp.Sub and op != ast.BinaryOp.Mul
+		ret none
+	left a or -1
+	right b or -1
+	if left < 0 or right < 0
+		ret none
+	isLeft (table.at evens.all left).isSteady
+	isRight (table.at evens.all right).isSteady
+	if op == ast.BinaryOp.Mul and !isLeft and !isRight
+		ret none
+	slope(option<int>) some 0
+	if !(isLeft and isRight)
+		slope = slope_of evens op left right isLeft
+	ret some (even_of evens:mut (EvenKind.Math op left right) slope (isLeft and isRight))
+
+fn slope_of evens(Evens) op(ast.BinaryOp) left(int) right(int) isLeftSteady(bool) -> option<int>
+	first (table.at evens.all left).slope
+	second (table.at evens.all right).slope
+	if op == ast.BinaryOp.Mul
+		moving first
+		factor value_of evens right
+		if isLeftSteady
+			moving = second
+			factor = value_of evens left
+		match moving
+			some slope
+				match factor
+					some value
+						if value > 0
+							ret some slope
+						if value < 0
+							ret some -slope
+						ret some 0
+					none -> ret none
+			none -> ret none
+	match first
+		some a
+			match second
+				some b
+					other b
+					if op == ast.BinaryOp.Sub
+						other = -b
+					if a * other < 0
+						ret none
+					if a != 0
+						ret some a
+					ret some other
+				none -> ret none
+		none -> ret none
+
+// What a test at the end of a block says about the number of the round: until when the rounds go on.
+fn bound_of evens(Evens) end(Ending) step(int) -> option<Bound>
+	op end.tested.op
+	last end.tested.right
+	if !(table.at evens.all last).isSteady
+		ret none
+	// `for i in a..b` ends after the round with the last number.
+	if op == ast.BinaryOp.Eq and !end.goesOn and end.tested.left == ROUND and step == 1
+		ret some (Bound last 0 step true end.at)
+	// `for i in a..b step 4` ends when less than a step is left.
+	if op == ast.BinaryOp.Lt and !end.goesOn
+		match (table.at evens.all end.tested.left).kind
+			EvenKind.Math sign left right
+				if sign == ast.BinaryOp.Sub and right == ROUND and (table.at evens.all left).isSteady and (value_of evens last) == (some step)
+					ret some (Bound left 0 step true end.at)
+			_ -> pass
+	if !end.isHead or !end.goesOn or (op != ast.BinaryOp.Lt and op != ast.BinaryOp.Le)
+		ret none
+	// `while i < n`, `while i + 3 < n`
+	ahead 0
+	if end.tested.left != ROUND
+		ahead = ahead_of evens end.tested.left or -1
+	if ahead < 0 or ahead > _FAR
+		ret none
+	if op == ast.BinaryOp.Lt
+		ahead += 1
+	ret some (Bound last -ahead step false end.at)
+
+// A test whether something lies within a list: as a rule the answer is the same in every round. With it, whether that is
+// `true`.
+fn fact_of evens(Evens) tested(Tested) -> option<tuple<Fact, bool>>
+	isLess tested.op == ast.BinaryOp.Lt
+	if !isLess and tested.op != ast.BinaryOp.Ge
+		ret none
+	if (value_of evens tested.right) == (some 0)
+		ret some ((Fact tested.left false tested.right), !isLess)
+	match (table.at evens.all tested.right).kind
+		EvenKind.Size _ -> ret some ((Fact tested.left true tested.right), isLess)
+		_ -> ret none
+
+// The next block that every way from this one to the end of the round goes through, and those that lie on some of the ways
+// to it.
+fn meeting_of sir(mid.SirFn) one(Loop) from(int) -> option<Meeting>
+	nearest(option<Meeting>) none
+	for at in (reach sir one from -1)
+		between reach sir one from at
+		if at != one.end and (between has one.end)
+			next
+		isNearer true
+		match nearest
+			some known -> isNearer = between.len < known.between.len
+			none -> pass
+		if isNearer
+			nearest = some (Meeting at between)
+	ret nearest
+
+// The blocks that can be reached in the same round without going through one of them.
+fn reach sir(mid.SirFn) one(Loop) from(int) without(int) -> list<int>
+	seen(list<int>) []
+	isSeen flow.bits sir.blocks.len
+	queue inner_of sir one from
+	loop
+		match queue.pop
+			some at
+				if at == without or (flow.has isSeen at)
+					next
+				flow.put isSeen:mut at
+				seen add at
+				queue add (inner_of sir one at)
+			none -> ret seen
+
+fn inner_of sir(mid.SirFn) one(Loop) at(int) -> list<int>
+	inner(list<int>) []
+	if at == one.end
+		ret inner
+	for to in (mid.next_of (table.at sir.blocks at).term)
+		if (flow.has one.part to) and to != one.head
+			inner add to
+	ret inner
+
+// Lists.
+
+fn is_holder defs(d.Defs) it(d.Fn) -> bool
+	if !it.isStd
+		ret false
+	ret _HOLDERS has (d.module_at defs it.module).path
+
+// What asks for an item or for its place, and what puts one there.
+fn is_asker_name name(str) -> bool
+	ret name == "get" or name == "get_mut" or name == "set_at" or (is_place_name name)
+
+fn is_place_name name(str) -> bool
+	ret ["_list_slot", "_array_slot", "_buf_slot", "_list_item", "_array_item", "_buf_item"] has name
+
+// Which argument is the list; -1 when the call asks for no item. The place in the list is the next argument.
+fn:pub seat_of defs(d.Defs) callee(int) -> int
+	it d.fn_of defs callee
+	// What takes the lanes of a vector from a list and what puts them there.
+	if (is_of_vectors defs it)
+		if it.name == "load"
+			ret 0
+		if it.name == "save"
+			ret 1
+		ret -1
+	if (is_asker_name it.name) and (is_holder defs it)
+		ret 0
+	ret -1
+
+fn is_of_vectors defs(d.Defs) it(d.Fn) -> bool
+	ret it.isStd and (d.module_at defs it.module).path == "std/simd"
+
+fn:pub is_wide defs(d.Defs) stmt(mid.SirStmt) -> bool
+	match stmt.kind
+		mid.StmtKind.Call _ callee _ _ _ _ -> ret (is_of_vectors defs (d.fn_of defs callee)) and (seat_of defs callee) >= 0
+		_ -> ret false
+
+fn:pub is_saved defs(d.Defs) callee(int) -> bool
+	ret (seat_of defs callee) == 1
+
+// For how many items one after another the call is.
+fn lanes_of defs(d.Defs) stmt(mid.SirStmt) -> int
+	if !(is_wide defs stmt)
+		ret 1
+	match stmt.kind
+		mid.StmtKind.Call dest callee _ args _ _
+			vector dest.type clone
+			if (is_saved defs callee)
+				vector = (table.at args 0).type clone
+			match (d.part_type defs vector 0 0)
+				t.Type.Array _ count
+					match (t.copy count)
+						t.Type.Count many -> ret many
+						_ -> pass
+				_ -> pass
+		_ -> pass
+	ret 1
+
+// `xs.(i) = x`: a wrong place ends the program.
+fn:pub is_place defs(d.Defs) stmt(mid.SirStmt) -> bool
+	match stmt.kind
+		mid.StmtKind.Call _ callee _ _ _ _
+			it d.fn_of defs callee
+			ret (is_place_name it.name) and (is_holder defs it)
+		_ -> ret false
+
+// What the reference leads to, as far as it is a list and the same one in every round.
+fn home_of w(Walk):mut defs(d.Defs) sir(mid.SirFn) one(Loop) self(mid.Operand) -> option<int>
+	match (mid.place_of self)
+		some from
+			match self.type
+				t.Type.Ref to _
+					item(option<t.Type>) none
+					match to
+						t.Type.Array each _ -> item = some (t.copy each)
+						t.Type.Adt _ lang args
+							if lang == t.Lang.List or lang == t.Lang.Buf
+								item = args get_clone 0
+						_ -> pass
+					if item.is_none
+						ret none
+					owner mid.deref_place from (t.copy to)
+					if from.proj.is_empty
+						match w.refs get from.local
+							some known -> owner = known clone
+							none -> pass
+					if (flow.has one.all owner.local) or !(is_plain defs sir owner) or (is_touched defs sir one owner)
+						ret none
+					for at, home:ref in w.evens.homes
+						if (is_same_place home.owner owner)
+							ret some at
+					w.evens.homes add (Home owner (t.copy to) (item or t.Type.Error))
+					ret some (w.evens.homes.len - 1)
+				_ -> ret none
+		none -> ret none
+
+fn is_same_place a(mid.Place) b(mid.Place) -> bool
+	if a.local != b.local or a.proj.len != b.proj.len
+		ret false
+	for at, step:ref in a.proj
+		if !(is_same_step step (table.at b.proj at))
+			ret false
+	ret true
+
+fn is_same_step a(mid.Proj) b(mid.Proj) -> bool
+	match a
+		mid.Proj.Field variant index _
+			match b
+				mid.Proj.Field otherVariant other _ -> ret variant == otherVariant and index == other
+				_ -> ret false
+		mid.Proj.Deref _
+			match b
+				mid.Proj.Deref _ -> ret true
+				_ -> ret false
+		_ -> ret false
+
+// Whether the place can be reached at any time: a part of a value that may be of another kind is there only sometimes.
+fn is_plain defs(d.Defs) sir(mid.SirFn) place(mid.Place) -> bool
+	type (table.at sir.locals place.local).type clone
+	for step:ref in place.proj
+		match step
+			mid.Proj.Item _ _ -> ret false
+			mid.Proj.Field _ _ inner
+				match type
+					t.Type.Adt id _ _
+						if (d.adt_at defs id).isEnum
+							ret false
+					_ -> pass
+				type = inner clone
+			mid.Proj.Deref inner
+				if !(t.is_ref type) and !(t.is_adt type t.Lang.Box)
+					ret false
+				type = inner clone
+	ret true
+
+// Whether the loop may do something to the list itself, not only to its items.
+fn is_touched defs(d.Defs) sir(mid.SirFn) one(Loop) owner(mid.Place) -> bool
+	// References that are only made to ask for an item or to change one.
+	lent flow.bits sir.locals.len
+	for at in one.blocks
+		for stmt:ref in (table.at sir.blocks at).stmts
+			match stmt.kind
+				mid.StmtKind.Call _ callee _ args _ _
+					seat seat_of defs callee
+					if seat >= 0
+						match (mid.place_of (table.at args seat))
+							some place -> flow.put lent:mut place.local
+							none -> pass
+				_ -> pass
+	for at in one.blocks
+		for stmt:ref in (table.at sir.blocks at).stmts
+			if (touches defs stmt owner lent)
+				ret true
+	ret false
+
+fn touches defs(d.Defs) stmt(mid.SirStmt) owner(mid.Place) lent(flow.Bits) -> bool
+	seat -1
+	match stmt.kind
+		mid.StmtKind.Call _ callee _ _ _ _ -> seat = seat_of defs callee
+		_ -> pass
+	for at, arg in (mid.operands_of stmt)
+		if at == seat or (t.is_number arg.type) or (t.is_bool arg.type)
+			next
+		match (mid.place_of arg)
+			some place
+				// Whoever only looks at the list leaves it as it is.
+				isMut t.is_mut_ref arg.type
+				if isMut and place.proj.is_empty and (flow.has lent place.local)
+					ret true
+				if (meets place owner) and (isMut or (is_taken arg))
+					ret true
+			none -> pass
+	match (flow.dest_of stmt)
+		some dest
+			if (meets dest owner)
+				ret true
+		none -> pass
+	match stmt.kind
+		mid.StmtKind.Drop place _ -> ret meets place owner
+		mid.StmtKind.Forget local -> ret local == owner.local
+		mid.StmtKind.Dead local -> ret local == owner.local
+		mid.StmtKind.Assign dest value
+			match value
+				mid.Rvalue.Ref place isMut -> ret isMut and (meets place owner) and !(dest.proj.is_empty and (flow.has lent dest.local))
+				_ -> ret false
+		_ -> ret false
+
+// Whether the operand takes the value away from its place.
+fn is_taken arg(mid.Operand) -> bool
+	match arg.kind
+		mid.OperandKind.Copy _ -> ret false
+		_ -> ret !(t.is_ref arg.type)
+
+// Whether one of them is a part of the other.
+fn meets place(mid.Place) owner(mid.Place) -> bool
+	if place.local != owner.local
+		ret false
+	for at, step:ref in place.proj
+		match owner.proj get at
+			some other
+				if (is_same_step step other)
+					next
+				match step
+					mid.Proj.Field _ _ _
+						match other
+							mid.Proj.Field _ _ _ -> ret false
+							_ -> ret true
+					_ -> ret true
+			none -> ret true
+	ret true

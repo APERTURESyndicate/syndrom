@@ -4,6 +4,11 @@ fn:inline:track _array_slot<T, N> items(array<T, N>):mut at(int) -> T:mut<items>
 		_trap_index at (_count<N>)
 	ret _ref_mut (_at items._first at)
 
+fn:inline:track _array_item<T, N> items(array<T, N>):ref at(int) -> T:ref<items>
+	if at < 0 or at >= _count<N>
+		_trap_index at (_count<N>)
+	ret _ref (_at items._first at)
+
 // A field or a variable of `array<Cell, 64>` that is left out: the zero value of `Cell`, as many times as it takes.
 fn _array_filled<T:Clone, N> first(T):take -> array<T, N>
 	data _alloc<T> _count<N>
@@ -40,6 +45,10 @@ impl<T, N> array<T, N>
 	fn:pub reverse self:mut
 		_reverse self._first (_count<N>)
 
+	// Items from one place to another, both included, without a copy: the array cannot change while the view is in use.
+	fn:pub:late:inline view self:ref from(int) to(int) -> option<view<T>>:ref<self>
+		ret _view_of self._first (_count<N>) from to
+
 impl<T:Copy, N> array<T, N>
 	fn:pub:inline get self:ref at(int) -> option<T>
 		if at < 0 or at >= _count<N>
@@ -58,6 +67,14 @@ impl<T:Clone, N> array<T, N>
 			ret none
 		item _ref (_at self._first at)
 		ret some (item clone)
+
+	// Puts the same value into every place.
+	fn:pub fill self:mut value(T):ref
+		at 0
+		while at < _count<N>
+			place _ref_mut (_at self._first at)
+			place = value clone
+			at += 1
 
 	fn:pub to_list self:ref -> list<T>
 		size _count<N>
@@ -117,13 +134,19 @@ impl<T:Display, N> Display for array<T, N>
 
 // A block of plain values in a row: bytes of a file, samples, vertices.
 struct:pub buf<T>
-	items(list<T>)
+	items(list<T>):private
 
 fn _buf_new<T:Copy> size(int) -> buf<T>
 	ret buf<T> (_list_new<T> size)
 
 fn:inline _buf_put<T:Copy> into(buf<T>):mut item(T):take
 	into.items._push item
+
+fn:inline:track _buf_item<T> from(buf<T>):ref at(int) -> T:ref<from>
+	ret _list_item from.items at
+
+fn:inline:track _buf_slot<T> from(buf<T>):mut at(int) -> T:mut<from>
+	ret _list_slot from.items:mut at
 
 impl<T:Copy> Clone for buf<T>
 	fn clone self:ref -> buf<T>
@@ -172,6 +195,18 @@ impl<T:Copy> buf<T>
 	fn:pub clear self:mut
 		self.items clear
 
+	// Room for so many more items without asking for memory again.
+	fn:pub:late reserve self:mut more(int)
+		self.items reserve more
+
+	// Keeps the first items, so many of them, and the room for the others; a shorter block stays as it is.
+	fn:pub:late truncate self:mut size(int)
+		self.items truncate size
+
+	// Items from one place to another, both included, without a copy: the block cannot change while the view is in use.
+	fn:pub:late:inline view self:ref from(int) to(int) -> option<view<T>>:ref<self>
+		ret _view_of self.items.data self.items.len from to
+
 	// Cuts the block or fills it up with the value.
 	fn:pub:track resize self:mut size(int) value(T)
 		if size < 0
@@ -205,7 +240,7 @@ impl<T:Copy> buf<T>
 
 impl list<u8>
 	fn:pub to_buf self:own -> buf<u8>
-		ret buf<u8> self:own
+		ret buf<u8> self
 
 impl str
 	// The bytes of the text in UTF-8.
@@ -223,6 +258,12 @@ impl buf<u8>
 			fail Error.Decode "the bytes are not UTF-8 text"
 		ret _str_of self.items.data size
 
+// Whether eight bytes are four characters of two bytes each, none of them spelled longer than needed.
+fn:inline _are_pairs word(u64) -> bool
+	if (_and word 0xC0E0C0E0C0E0C0E0) != 0x80C080C080C080C0
+		ret false
+	ret (_and (_wrap_add (_and word 0x001E001E001E001E) 0x7FFF7FFF7FFF7FFF) 0x8000800080008000) == 0x8000800080008000
+
 // How many bytes from the start are valid UTF-8.
 fn _utf8_until data(ptr<u8>) size(int) -> int
 	at 0
@@ -230,9 +271,22 @@ fn _utf8_until data(ptr<u8>) size(int) -> int
 		first _load (_at data at)
 		if first < 0x80
 			at += 1
-			// Most texts are ASCII for long stretches: eight bytes at a time.
-			while size - at >= 8 and (_and (_load64 (_at data at)) _TOPS) == 0
+			// Most texts are ASCII for long stretches: eight bytes at a time, then right to the first one that is not.
+			while size - at >= 8
+				others _and (_load64 (_at data at)) _TOPS
+				if others != 0
+					at += (_trailing_zeros others) / 8
+					break
 				at += 8
+			next
+		if first >= 0xC2 and first < 0xE0
+			// Most letters of Europe take two bytes, and they come by words: four letters at a time.
+			if size - at >= 8 and (_are_pairs (_load64 (_at data at)))
+				at += 8
+				next
+			if size - at < 2 or (_and (_load (_at data (at + 1))) 0xC0) != 0x80
+				ret at
+			at += 2
 			next
 		width _width first
 		if first < 0xC2 or first > 0xF4 or at + width > size
@@ -250,8 +304,8 @@ fn _utf8_until data(ptr<u8>) size(int) -> int
 	ret at
 
 struct:pub:copy range
-	from(int):pub
-	to(int):pub
+	from(int)
+	to(int)
 
 impl Display for range
 	fn fmt self:ref out(str):mut
@@ -279,6 +333,124 @@ impl range
 	fn:pub reverse self -> _Backwards
 		ret _Backwards self.from self.to (self.from <= self.to)
 
+	// What a list has, without making one: `(1..5) map fn n => n * n`.
+	fn:pub:late is_empty self -> bool
+		ret self.to < self.from
+
+	fn:pub:late first self -> option<int>
+		if self.to < self.from
+			ret none
+		ret some self.from
+
+	fn:pub:late last self -> option<int>
+		if self.to < self.from
+			ret none
+		ret some self.to
+
+	fn:pub:late smallest self -> option<int>
+		ret self.first
+
+	fn:pub:late largest self -> option<int>
+		ret self.last
+
+	fn:pub:late get self at(int) -> option<int>
+		if at < 0 or self.to < self.from or (_cast<u64, int> at) > (_cast<u64, int> (_wrap_sub self.to self.from))
+			ret none
+		ret some (self.from + at)
+
+	fn:pub:late:cut map<U> self change(func<int, U>) -> list<U>
+		made _list_new<U> self.len
+		for item in self
+			made._push (change item)
+		ret made
+
+	fn:pub:late:cut filter self keep(func<int, bool>) -> list<int>
+		made(list<int>) []
+		for item in self
+			if keep item
+				made._push item
+		ret made
+
+	// The first number that is like that.
+	fn:pub:late:cut find self check(func<int, bool>) -> option<int>
+		for item in self
+			if check item
+				ret some item
+		ret none
+
+	// Whether some number is like that; `false` for an empty range.
+	fn:pub:late:cut any self check(func<int, bool>) -> bool
+		for item in self
+			if check item
+				ret true
+		ret false
+
+	// Whether every number is like that; `true` for an empty range.
+	fn:pub:late:cut all self check(func<int, bool>) -> bool
+		for item in self
+			if !(check item)
+				ret false
+		ret true
+
+	fn:pub:late:cut fold<A> self start(A):own step(func<A, int, A>) -> A
+		total start
+		for item in self
+			total = step total item
+		ret total
+
+	// All that `key` gives, added up: `(1..3) sum_by fn n => prices.(n)`.
+	fn:pub:late:cut:track sum_by<K:_Sum> self key(func<int, K>) -> K
+		total K._nothing
+		for item in self
+			total = total._plus (key item)
+		ret total
+
+	fn:pub:late:track sum self -> int
+		if self.to < self.from
+			ret 0
+		size self.len
+		// An odd number of them has one in the middle, and an even one falls into pairs that are all alike.
+		if size % 2 == 1
+			ret (self.from + size / 2) * size
+		ret (self.from + self.to) * (size / 2)
+
+	// The mean value; none when there are no numbers.
+	fn:pub:late average self -> option<float>
+		if self.to < self.from
+			ret none
+		ret some ((_cast<float, int> self.from) / 2.0 + (_cast<float, int> self.to) / 2.0)
+
+	fn:pub:late count self item(int) -> int
+		ret _from_bool (self has item)
+
+	fn:pub:late take self count(int) -> range
+		if count <= 0
+			ret 1..0
+		if self.to < self.from or (_cast<u64, int> (count - 1)) >= (_cast<u64, int> (_wrap_sub self.to self.from))
+			ret self
+		ret self.from..(self.from + count - 1)
+
+	fn:pub:late skip self count(int) -> range
+		if count <= 0 or self.to < self.from
+			ret self
+		if (_cast<u64, int> count) > (_cast<u64, int> (_wrap_sub self.to self.from))
+			ret 1..0
+		ret (self.from + count)..self.to
+
+	// The numbers from the last one to the first, in a list.
+	fn:pub:late reversed self -> list<int>
+		made self.to_list
+		made reverse
+		ret made
+
+	fn:pub:late join self separator(str):ref -> str
+		out _str_new 16
+		for item in self
+			if item > self.from
+				out add separator
+			item.fmt out:mut
+		ret out
+
 struct:copy _Backwards
 	last(int)
 	at(int)
@@ -297,7 +469,7 @@ impl _Backwards
 
 // A span of time in nanoseconds.
 struct:pub:copy duration
-	ns(int)
+	ns(int):private
 
 impl Ord for duration
 	fn cmp self:ref other(duration):ref -> int
@@ -339,7 +511,7 @@ impl Display for duration
 
 // A value with several owners: it is freed together with the last of them and never changes.
 struct:pub shared<T>
-	data(ptr<_Shared<T>>)
+	data(ptr<_Shared<T>>):private
 
 struct _Shared<T>
 	count(int)
@@ -395,7 +567,7 @@ fn _shared_let_go<T> data(ptr<_Shared<T>>)
 		_free data 1
 
 struct:pub weak<T>
-	data(ptr<_Shared<T>>)
+	data(ptr<_Shared<T>>):private
 
 impl<T> weak<T>
 	// The value, if somebody still owns it.

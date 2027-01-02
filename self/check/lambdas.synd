@@ -14,7 +14,7 @@ use check/results
 use check/values
 
 fn wrong code(str) span(diag.Span) message(str):own -> diag.Wrong
-	ret diag.wrong code span message:own
+	ret diag.wrong code span message
 
 fn is_mut_ref type(t.Type) -> bool
 	match type
@@ -34,12 +34,28 @@ fn:pub invoke s(p.Program):mut callee(hir.Hir):own type(t.Type) given(list<ast.A
 			rechecks(list<hir.Hir>) []
 			values_(list<hir.Hir>) []
 			for at, one:ref in given
-				values_ add (argument:pass s:mut one (table.at params at) at rechecks:mut)
-			from cx.look s:mut callee:own
-			ret calls.checked_after s:mut (hir.make (hir.HirKind.Invoke (shared from:own) values_:own) (t.copy gives) span) rechecks:own
+				values_ add (argument:pass s:mut callee name one (table.at params at) at rechecks:mut)
+			from cx.look s:mut callee
+			ret calls.checked_after s:mut (hir.make (hir.HirKind.Invoke (shared from) values_) (t.copy gives) span) rechecks
 		_ -> ret err (diag.quiet span)
 
-fn argument s(p.Program):mut one(ast.Arg) want(t.Type) at(int) rechecks(list<hir.Hir>):mut -> result<hir.Hir, diag.Wrong>
+// `w.act w:mut`: the function lies in what it is about to change, and could be replaced there while it runs.
+fn expect_apart s(p.Program) callee(hir.Hir) given(hir.Hir) name(str) span(diag.Span) -> result<unit, diag.Wrong>
+	owner cx.place_text s (cx.strip (hir.copy given))
+	if owner == "…"
+		ret ok
+	lies cx.strip (hir.copy callee)
+	if (is_inside s lies owner)
+		text cx.place_text s lies
+		ret err (wrong "E3002" span "`{text}` is a part of `{owner}`, which the call may change: take a copy of the function first, `{name} ({text} clone)`, and call `{name}`")
+	ret ok
+
+fn is_inside s(p.Program) place(hir.Hir) owner(str) -> bool
+	match place.kind
+		hir.HirKind.Field base _ _ -> ret (cx.place_text s base) == owner or (is_inside s base owner)
+		_ -> ret false
+
+fn argument s(p.Program):mut callee(hir.Hir) name(str) one(ast.Arg) want(t.Type) at(int) rechecks(list<hir.Hir>):mut -> result<hir.Hir, diag.Wrong>
 	arg calls.split_mark one
 	it p.expr:pass s:mut arg.value (some (t.deref_type want))
 	what "argument {at + 1}"
@@ -49,16 +65,19 @@ fn argument s(p.Program):mut one(ast.Arg) want(t.Type) at(int) rechecks(list<hir
 		none -> pass
 	if isMut
 		it = cx.room_in s:mut it (t.deref_type want)
+		match arg.mark
+			some mark -> expect_apart:pass s callee it name mark.span
+			none -> pass
 		place cx.strip (hir.copy it)
 		if want == (t.ref_of (place.type clone) true)
 			match (limits.limit_of s place)
 				// The type of a function says nothing about limits.
-				some limit -> ret calls.lend s:mut place:own limit rechecks:mut
+				some limit -> ret calls.lend s:mut place limit rechecks:mut false
 				none -> pass
-		it = cx.borrow:pass s:mut it:own true
+		it = cx.borrow:pass s:mut it true
 	elif (is_mut_ref want)
 		ret err (wrong "E1101" it.span "{what} is changed by the function: it needs the `:mut` marker")
-	ret cx.fit s:mut it:own want what
+	ret cx.fit s:mut it want what
 
 fn owner_of name(str) gives(t.Type) -> p.Owner
 	owner p.plain_owner name
@@ -79,7 +98,7 @@ fn closure s(p.Program) frame(int) inside(Inside):own gives(t.Type):own span(dia
 	for id in inside.params
 		types add (cx.local_type s id)
 	match inside:own
-		Inside params body _ -> ret hir.make (hir.HirKind.Closure frame params:own (shared body:own)) (t.fn_type types:own gives:own) span
+		Inside params body _ -> ret hir.make (hir.HirKind.Closure frame params (shared body)) (t.fn_type types gives) span
 
 // A named function where a value of a function type is wanted.
 fn:pub fn_value s(p.Program):mut all(list<shared<d.Fn>>) want(t.Type) name(str) span(diag.Span) -> result<hir.Hir, diag.Wrong>
@@ -104,10 +123,10 @@ fn:pub fn_value s(p.Program):mut all(list<shared<d.Fn>>) want(t.Type) name(str) 
 						ret ok (hir.make (hir.HirKind.FnValue only.id []) (want clone) span)
 			aside cx.enter_frame s:mut (owner_of name gives) [] none
 			got(result<Inside, diag.Wrong>) called_with s:mut all params gives name span
-			frame cx.leave_frame s:mut aside:own
+			frame cx.leave_frame s:mut aside
 			inside got:pass
 			result_ inside.body.type clone
-			made closure s frame inside:own result_:own span
+			made closure s frame inside result_ span
 			// A parameter keeps the type that was asked for.
 			ret ok made
 		_ -> ret err (diag.quiet span)
@@ -122,15 +141,15 @@ fn called_with s(p.Program):mut all(list<shared<d.Fn>>) types(list<t.Type>) give
 		isOwn !(t.is_ref type) and !(cx.is_copy s:mut type)
 		it cx.read_local s:mut id span
 		if isOwn
-			given add (calls.marked it:own "own")
+			given add (calls.marked it "own")
 		elif (t.is_mut_ref type)
-			given add (calls.marked it:own "mut")
+			given add (calls.marked it "mut")
 		else
-			given add (calls.given it:own)
-	call calls.call_fns:pass s:mut all (calls.plain_site name given:own span)
+			given add (calls.given it)
+	call calls.call_fns:pass s:mut all (calls.plain_site name given span)
 	if !(t.is_error gives)
-		call = cx.fit:pass s:mut call:own gives "the result of `{name}`"
-	ret ok (Inside params:own call:own none)
+		call = cx.fit:pass s:mut call gives "the result of `{name}`"
+	ret ok (Inside params call none)
 
 fn is_mode name(str) -> bool
 	ret name == "ref" or name == "mut" or name == "own"
@@ -149,6 +168,7 @@ fn asked_of s(p.Program):mut captures(list<ast.Capture>) -> result<list<p.Asked>
 		if id == cx.BROKEN
 			ret err (diag.quiet name.span)
 		if id < 0
+			cx.asks_variable s:mut name.name true
 			ret err (cx.fail_unknown s:mut name.name name.span "unknown name `{name.name}` in `capture`")
 		if !(is_mode one.marker.name)
 			ret err (wrong "E1101" one.marker.span "a capture is `:ref`, `:mut` or `:own`")
@@ -159,8 +179,8 @@ fn asked_of s(p.Program):mut captures(list<ast.Capture>) -> result<list<p.Asked>
 		cx.note_local s:mut id name.span
 		made p.Asked id (mode_of one.marker.name) name.span
 		match again
-			some at -> table.put asked:mut at made:own
-			none -> asked add made:own
+			some at -> table.put asked:mut at made
+			none -> asked add made
 	ret ok asked
 
 fn:pub lambda s(p.Program):mut it(ast.Lambda) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
@@ -190,20 +210,20 @@ fn:pub lambda s(p.Program):mut it(ast.Lambda) want(option<t.Type>) span(diag.Spa
 	if it.isSafe
 		whole safe_ret:pass s written gives isBlock span
 		okType = t.arg_at whole 0
-		gives = some whole:own
+		gives = some whole
 	else
 		if written.is_some
-			gives = written:own
+			gives = written
 		okType = (gives clone) or t.Type.Unit
 	owner owner_of "lambda" ((gives clone) or t.Type.Unit)
-	owner.okType = okType:own
+	owner.okType = okType
 	owner.isSafe = it.isSafe
 	if isBlock
 		owner.isValue = false
 		owner.isOpen = gives.is_none
-	aside cx.enter_frame s:mut owner:own (asked clone) none
+	aside cx.enter_frame s:mut owner (asked clone) none
 	got(result<Inside, diag.Wrong>) lambda_inside s:mut it asked wishes gives span
-	frame cx.leave_frame s:mut aside:own
+	frame cx.leave_frame s:mut aside
 	inside got:pass
 	if gives.is_none
 		gives = inside.said clone
@@ -212,7 +232,7 @@ fn:pub lambda s(p.Program):mut it(ast.Lambda) want(option<t.Type>) span(diag.Spa
 		result_ = t.Type.Unit
 	if (t.is_ref result_)
 		ret err (wrong "E3002" span "the lambda returns a reference: return a copy with `… clone`")
-	ret ok (closure s frame inside:own result_:own span)
+	ret ok (closure s frame inside result_ span)
 
 // What `fn:safe` gives: whoever takes it has to expect a `result`, or the lambda says itself what it gives.
 fn safe_ret s(p.Program) written(option<t.Type>) known(option<t.Type>) isBlock(bool) span(diag.Span) -> result<t.Type, diag.Wrong>
@@ -243,14 +263,14 @@ fn lambda_inside s(p.Program):mut it(ast.Lambda) asked(list<p.Asked>) wishes(opt
 		params add (lambda_param:pass s:mut param wish prologue:mut)
 	body lambda_body:pass s:mut it.body gives span
 	if prologue.len > 0
-		body = cx.block_of prologue:own (some body:own) span
+		body = cx.block_of prologue (some body) span
 	said(option<t.Type>) none
 	match it.body
 		ast.LambdaBody.Code _
 			if gives.is_none
 				said = some (s.cx.owner.gives clone)
 		_ -> pass
-	ret ok (Inside params:own body:own said:own)
+	ret ok (Inside params body said)
 
 fn lambda_body s(p.Program):mut body(ast.LambdaBody) gives(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
 	match body
@@ -269,19 +289,19 @@ fn lambda_body s(p.Program):mut body(ast.LambdaBody) gives(option<t.Type>) span(
 						good(option<hir.Hir>) none
 						if isSafe
 							good = some (hir.make (hir.HirKind.Make 0 [(cx.unit_at span)]) (type clone) span)
-						ret ok (cx.block_of [found:own] good:own span)
+						ret ok (cx.block_of [found] good span)
 					if isSafe
 						found calls.value_for:pass s:mut it okType "the result of the lambda" none
-						ret ok (hir.make (hir.HirKind.Make 0 [found:own]) (type clone) span)
+						ret ok (hir.make (hir.HirKind.Make 0 [found]) (type clone) span)
 					ret calls.value_for s:mut it type "the result of the lambda" none
 				none
 					found p.expr:pass s:mut it none
-					ret cx.settle s:mut found:own
+					ret cx.settle s:mut found
 
 // The block under a lambda is read apart from its line, see `ast.Bodies`.
 fn statements_at s(p.Program) token(int) -> shared<list<ast.Stmt>>
 	tree table.at s.trees s.cx.types.module
-	match tree.bodies.known.(token)
+	match tree.bodies.known get token
 		some stmts -> ret stmts clone
 		none -> ret shared []
 
@@ -300,9 +320,9 @@ fn lambda_param s(p.Program):mut param(ast.Param) want(option<t.Type>) prologue(
 		passed = t.ref_of (type clone) false
 	wanted (want clone) or t.Type.Error
 	if want.is_none or wanted == passed or (values.is_unclear wanted)
-		ret cx.declare s:mut param.name passed:own cx.plain
+		ret cx.declare s:mut param.name passed cx.plain
 	if wanted == type and mark == ""
-		ret cx.declare s:mut param.name type:own cx.plain
+		ret cx.declare s:mut param.name type cx.plain
 	isCopied false
 	match wanted
 		t.Type.Ref to _ -> isCopied = (t.copy to) == type and (cx.is_copy s:mut type)
@@ -320,10 +340,10 @@ fn lambda_param s(p.Program):mut param(ast.Param) want(option<t.Type>) prologue(
 			name(ref str) param.name.name
 			ret err (wrong "E2101" param.type.span "parameter `{name}({cx.show s (t.deref_type wanted)}){mode}` is expected, found `{name}({cx.show s type}){mark}`")
 		ret err (wrong "E2101" param.type.span "parameter `{param.name.name}`: expected `{cx.show s (t.deref_type wanted)}`, found `{cx.show s type}`")
-	outer cx.hidden s:mut param.name.name wanted:own param.span
+	outer cx.hidden s:mut param.name.name wanted param.span
 	init cx.take:pass s:mut (cx.strip (cx.read_local s:mut outer param.span))
-	inner cx.declare:pass s:mut param.name type:own cx.plain
-	prologue add (cx.let_of inner init:own param.span)
+	inner cx.declare:pass s:mut param.name type cx.plain
+	prologue add (cx.let_of inner init param.span)
 	ret ok outer
 
 // `fn n => n * 2`: the parameter is what the function that takes the lambda says; what is copied by itself comes as a value.
@@ -337,16 +357,16 @@ fn bare_param s(p.Program):mut param(ast.Param) want(option<t.Type>) prologue(li
 			if !isMut
 				type t.copy to
 				if cx.is_copy s:mut type
-					inside = some type:own
+					inside = some type
 		_ -> pass
 	match inside
 		some type
-			outer cx.hidden s:mut param.name.name wanted:own param.span
+			outer cx.hidden s:mut param.name.name wanted param.span
 			init cx.take:pass s:mut (cx.strip (cx.read_local s:mut outer param.span))
 			inner cx.declare:pass s:mut param.name (type clone) cx.plain
-			prologue add (cx.let_of inner init:own param.span)
+			prologue add (cx.let_of inner init param.span)
 			ret ok outer
-		none -> ret cx.declare s:mut param.name wanted:own cx.plain
+		none -> ret cx.declare s:mut param.name wanted cx.plain
 
 // `<x.age >= 18>`: a function of the element `x`, whose fields are visible by their names.
 fn:pub angle s(p.Program):mut inside(ast.Expr) want(option<t.Type>) span(diag.Span) -> result<hir.Hir, diag.Wrong>
@@ -365,8 +385,8 @@ fn:pub angle s(p.Program):mut inside(ast.Expr) want(option<t.Type>) span(diag.Sp
 	match param:own
 		some type
 			aside cx.enter_frame s:mut (owner_of "the filter" t.Type.Bool) [] none
-			got(result<Inside, diag.Wrong>) condition_of s:mut inside type:own what span
-			frame cx.leave_frame s:mut aside:own
+			got(result<Inside, diag.Wrong>) condition_of s:mut inside type what span
+			frame cx.leave_frame s:mut aside
 			ret ok (closure s frame got:pass t.Type.Bool span)
 		_ -> ret err (wrong "E1101" span "a condition in `<…>` only goes after `filter`, `find` and similar operations")
 
@@ -389,35 +409,35 @@ fn:pub member s(p.Program):mut it(ast.Expr) inside(ast.Expr) want(option<t.Type>
 	match param:own
 		some type
 			aside cx.enter_frame s:mut (owner_of "`{text}`" (known clone or t.Type.Unit)) [] none
-			got(result<Inside, diag.Wrong>) part_of s:mut inside type:own known text span
-			frame cx.leave_frame s:mut aside:own
+			got(result<Inside, diag.Wrong>) part_of s:mut inside type known text span
+			frame cx.leave_frame s:mut aside
 			found got:pass
 			if (t.is_ref found.body.type)
 				ret err (wrong "E3002" span "`{text}` gives a reference: write a lambda that returns a copy with `… clone`")
-			gives known:own or (found.body.type clone)
-			ret ok (closure s frame found:own gives:own span)
+			gives known or (found.body.type clone)
+			ret ok (closure s frame found gives span)
 		_ -> ret err (calls.no_member it)
 
 fn part_of s(p.Program):mut it(ast.Expr) type(t.Type):own known(option<t.Type>) text(str) span(diag.Span) -> result<Inside, diag.Wrong>
-	element cx.hidden s:mut "" type:own span
+	element cx.hidden s:mut "" type span
 	cx.put_name s:mut "" element
 	body p.expr:pass s:mut it known
 	place cx.strip (hir.copy body)
 	isKept (cx.is_place place) and !(cx.is_temp place) and !(cx.is_copy s:mut place.type)
 	if isKept and (cx.has s:mut place.type "clone")
-		body = calls.clone_of:pass s:mut place:own span
+		body = calls.clone_of:pass s:mut place span
 	match known
 		some gives
 			if (t.is_unit gives)
-				body = cx.block_of [body:own] none span
+				body = cx.block_of [body] none span
 			else
-				body = cx.fit:pass s:mut body:own gives "`{text}`"
-		none -> body = cx.settle:pass s:mut body:own
-	ret ok (Inside [element] body:own none)
+				body = cx.fit:pass s:mut body gives "`{text}`"
+		none -> body = cx.settle:pass s:mut body
+	ret ok (Inside [element] body none)
 
 fn condition_of s(p.Program):mut it(ast.Expr) type(t.Type):own what(str) span(diag.Span) -> result<Inside, diag.Wrong>
-	element cx.hidden s:mut "x" type:own span
+	element cx.hidden s:mut "x" type span
 	cx.put_name s:mut "x" element
 	s.cx.element = some element
 	body values.condition:pass s:mut it what
-	ret ok (Inside [element] body:own none)
+	ret ok (Inside [element] body none)

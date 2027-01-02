@@ -1,0 +1,110 @@
+// `test:instant`: waiting takes no time, the clock is the same in every run, and the tasks take turns in many orders.
+use std/fs
+use std/time
+
+fn answer_after ms(int) -> int
+	sleep ms
+	ret ms
+
+test:instant "waiting takes no time and the clock knows about it"
+	watch time.start
+	sleep 90_000_000
+	assert watch.elapsed_ms == 90_000_000.0
+	assert watch.elapsed.to_str == "90000s"
+	assert "{time.now}" == "2000-01-02T01:00:00Z"
+	assert time.unix == 946_774_800
+
+test:instant "what computes takes no time at all"
+	watch time.start
+	sum 0
+	for i in 0..100_000
+		sum += i
+	assert sum == 5_000_050_000
+	assert watch.elapsed_ms == 0.0
+
+test:instant "a time limit is exact"
+	watch time.start
+	assert (await (task answer_after 1999) timeout 2_s) is_ok
+	assert watch.elapsed_ms == 1999.0
+	assert (await (task answer_after 2001) timeout 2_s) is_err
+	assert watch.elapsed_ms == 3999.0
+
+test:instant "every"
+	watch time.start
+	rounds:atomic 0
+	every 1_h
+		rounds += 1
+	sleep 24_h
+	sleep 1
+	assert rounds == 24
+	assert watch.elapsed_ms == 86_400_001.0
+
+test:instant "select"
+	empty chan<int> 1
+	watch time.start
+	isLate false
+	select
+		on empty.recv _
+			pass
+		on timeout 10_000
+			isLate = true
+	assert isLate
+	assert watch.elapsed_ms == 10_000.0
+
+// Whoever sleeps less wakes first in every order of the tasks.
+test:instant "the clock goes through the moments in turn"
+	woken chan<int> 10
+	for ms in [30, 10, 20]
+		task
+			sleep ms
+			drop (woken send ms)
+	seen(list<int>) []
+	for _ in 1..3
+		seen add (woken.recv or 0)
+	assert seen == [10, 20, 30]
+
+test:instant "a task begins at once, and whoever has started it goes on before the others"
+	steps chan<str> 10
+	task
+		sleep 0
+		drop (steps send "other")
+	task
+		drop (steps send "first")
+		sleep 1
+		drop (steps send "last")
+	drop (steps send "second")
+	assert (steps.recv or "") == "first"
+	assert (steps.recv or "") == "second"
+	assert (steps.recv or "") == "other"
+	assert (steps.recv or "") == "last"
+
+test:instant "parallel tasks take turns too"
+	sum:atomic 0
+	for i in 1..100
+		task:parallel
+			sleep 1
+			sum += i
+	sleep 2
+	assert sum == 5050
+	assert ([1, 2, 3, 4, 5] map_parallel (fn x(int) => x * x)) == [1, 4, 9, 16, 25]
+
+test:instant "values" ms(int)<0..1_000_000> n(int)<1..20>
+	watch time.start
+	for _ in 1..n
+		sleep ms
+	assert watch.elapsed_ms == (ms * n).to_float
+
+test:instant:isolated "files are as they always are"
+	watch time.start
+	write_file:safe "a.txt" "one"
+		on_fail wrong
+			assert "{wrong}" == ""
+	assert (read_file:safe "a.txt" or "") == "one"
+	assert (fs.remove:safe "a.txt") is_ok
+	assert watch.elapsed_ms == 0.0
+
+test "an ordinary test waits for real"
+	watch time.start
+	sleep 20
+	assert watch.elapsed_ms >= 19.0
+	assert (time.now).year > 2000

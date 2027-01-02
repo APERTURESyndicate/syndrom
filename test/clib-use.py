@@ -15,14 +15,17 @@ if len(sys.argv) > 2:
         s._lib.level(ctypes.c_int64(11))
     elif sys.argv[2] == "text":
         s._lib.say(b"\xff", ctypes.c_size_t(1))
+    elif sys.argv[2] == "length":
+        s._lib.sign("日本日本日本".encode(), ctypes.c_size_t(18))
     else:
         s._lib.say(None, ctypes.c_size_t(1))
     print("after")
     sys.exit(0)
 
-if sys.platform.startswith("linux"):
+for system, name in (("linux", "libuse.so"), ("darwin", "libuse.dylib")):
     # The program in C is a library there, for Python to start it.
-    assert ctypes.CDLL(sys.argv[1] + "/libuse.so").check() == 0
+    if sys.platform.startswith(system):
+        assert ctypes.CDLL(sys.argv[1] + "/" + name).check() == 0
 
 
 def fails(kind, text, function, *values):
@@ -63,6 +66,10 @@ fails(RuntimeError, "there is no name zero", s.name_of, 0)
 fails(RuntimeError, "the points are above each other", s.middle, s.Point(1, 1), s.Point(1, 2))
 fails(RuntimeError, "3 is odd", s.expect_even, 3)
 fails(ValueError, "`x` is out of <1..10>: 11", s.level, 11)
+assert s.sign("日本日本日") == 5 and s.mean([1, 2, 6]) == 3
+fails(ValueError, "the length of `name` is out of <1..5>: 0", s.sign, "")
+fails(ValueError, "the length of `items` is out of <1..3>: 4", s.mean, [1, 2, 3, 4])
+assert "The length of `name` is within <1..5>." in s.sign.__doc__
 fails(OverflowError, "`x` is a number from -128 to 127, not 200", s.i8s, 200, 0)
 fails(OverflowError, "`a`", s.add, 2**63, 0)
 fails(TypeError, "", s.add, 1.5, 0)

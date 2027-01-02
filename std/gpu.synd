@@ -2,6 +2,7 @@
 // that has begun with it. Sizes and places are in pixels, x goes right and y goes down.
 use std/image
 use std/math
+use std/_mesh
 use std/_shader
 
 // Kinds of quads; the shader in std/os/gpu_win64.synd and gpu_linux.synd knows them by these numbers.
@@ -19,6 +20,8 @@ _GPU_SIDE:const 16384
 // Names of keys and their numbers in Windows. The compiler reads this list as well: compiler/src/check/frames.ts.
 _GPU_KEYS:const """A=65 B=66 C=67 D=68 E=69 F=70 G=71 H=72 I=73 J=74 K=75 L=76 M=77 N=78 O=79 P=80 Q=81 R=82 S=83 T=84 U=85 V=86 W=87 X=88 Y=89 Z=90 0=48 1=49 2=50 3=51 4=52 5=53 6=54 7=55 8=56 9=57 F1=112 F2=113 F3=114 F4=115 F5=116 F6=117 F7=118 F8=119 F9=120 F10=121 F11=122 F12=123 Escape=27 Enter=13 Space=32 Tab=9 Backspace=8 Delete=46 Insert=45 Home=36 End=35 PageUp=33 PageDown=34 Left=37 Up=38 Right=39 Down=40 Shift=16 Ctrl=17 Alt=18 CapsLock=20 NumLock=144 ScrollLock=145 PrintScreen=44 Pause=19 Menu=93 Num0=96 Num1=97 Num2=98 Num3=99 Num4=100 Num5=101 Num6=102 Num7=103 Num8=104 Num9=105 NumMultiply=106 NumAdd=107 NumSubtract=109 NumDecimal=110 NumDivide=111 Semicolon=186 Equal=187 Comma=188 Minus=189 Period=190 Slash=191 Backquote=192 LeftBracket=219 Backslash=220 RightBracket=221 Quote=222"""
 _GPU_BUTTONS:const "left=0 right=1 middle=2 back=3 forward=4"
+_GPU_ALIGNS:const "left=0 center=1 right=2"
+_GPU_ANCHORS:const "top=0 middle=1 baseline=2 bottom=3"
 
 // One rectangle of the batch, as the card reads it: `_lay_out` in std/os/gpu_win64.synd and gpu_linux.synd.
 struct:copy:repr_c _GpuQuad
@@ -42,10 +45,10 @@ struct:copy:repr_c _GpuQuad
 
 // A part of a picture, in its pixels.
 struct:pub:copy Rect
-	x(f32):pub
-	y(f32):pub
-	width(f32):pub
-	height(f32):pub
+	x(f32)
+	y(f32)
+	width(f32)
+	height(f32)
 
 struct:copy _GpuArea
 	left(int)
@@ -53,7 +56,7 @@ struct:copy _GpuArea
 	right(int)
 	bottom(int)
 
-// From the world to the pixels of the picture: a turn with a zoom, then a shift.
+// From the places that the program names to the pixels of the picture: a turn with a zoom, then a shift.
 struct:copy _GpuCamera
 	cos(f32)
 	sin(f32)
@@ -73,6 +76,17 @@ struct:copy _GpuSign
 	glyph(int)
 	// In parts of the size.
 	advance(f32)
+
+// A corner of the polygon that is being drawn, in pixels.
+struct:copy _GpuCorner
+	at(vec2)
+	// Where it goes when both of its sides move inside by one pixel.
+	inside(vec2)
+	// Its neighbors in what is left to be cut into triangles.
+	before(int)
+	after(int)
+	// Whether the shape goes inside here: only such corners get into the triangles of others.
+	isBent(bool)
 
 struct:copy _GpuLetter
 	u0(f32)
@@ -97,6 +111,8 @@ struct:racy _Gpu
 	os(ptr<_OsGpu>)
 	age(int)
 	window(ptr<_GpuWindow>)
+	// The clipboard of a program with a hidden window, which is a test: it leaves the one of the person alone.
+	copied(str)
 	screen(ptr<_GpuScreen>)
 	// Whether the last frame has been shown and the next one has to wait for its turn.
 	isShown(bool)
@@ -104,6 +120,7 @@ struct:racy _Gpu
 	// The batch: quads that differ in nothing but themselves.
 	quads(ptr<_GpuQuad>)
 	count(int)
+	corners(list<_GpuCorner>)
 	isBound(bool)
 	isSmooth(bool)
 	// Ten addresses: the picture, the letters and what the shader asks for.
@@ -113,17 +130,22 @@ struct:racy _Gpu
 	clip(_GpuArea)
 	clips(list<_GpuArea>)
 	camera(_GpuCamera)
+	scene(_GpuScene)
 	// Letters that have been drawn once; null until there is text.
 	atlas(ptr<_OsPicture>)
 	atlasX(int)
 	atlasY(int)
 	atlasRow(int)
 	faces(list<_OsFace>)
+	// The height of capital letters by the number of the face, in parts of the size.
+	capitals(map<int, f32>)
 	signs(map<int, _GpuSign>)
 	letters(map<int, _GpuLetter>)
 	shaders(map<int, _OsShader>)
 	// What a color becomes when it is multiplied by its opacity: 256 colors for each of 256 opacities.
 	dimmed(buf<u8>)
+	// Pixels on their way to a texture: the same memory every time.
+	staging(buf<u8>)
 	handler(option<func<Error, unit>>)
 	// How many loops around us hear errors, and what they have not heard yet.
 	hearing(int)
@@ -132,7 +154,7 @@ struct:racy _Gpu
 fn _gpu_new -> _Gpu
 	views(array<int, 10>)
 	area _GpuArea 0 0 0 0
-	ret _Gpu 0 false (_null<_OsGpu>) 0 (_null<_GpuWindow>) (_null<_GpuScreen>) false (_null<_OsPicture>) (_alloc<_GpuQuad> _GPU_BATCH) 0 false true views (_null<u8>) (_buf_new<u8> 0) area [] (_GpuCamera 1.0 0.0 0.0 0.0 1.0) (_null<_OsPicture>) 0 0 0 [] (_map_new<int, _GpuSign> 0) (_map_new<int, _GpuLetter> 0) (_map_new<int, _OsShader> 0) (_buf_new<u8> 0) none 0 []
+	ret _Gpu 0 false (_null<_OsGpu>) 0 (_null<_GpuWindow>) "" (_null<_GpuScreen>) false (_null<_OsPicture>) (_alloc<_GpuQuad> _GPU_BATCH) 0 [] false true views (_null<u8>) (_buf_new<u8> 0) area [] _gpu_still _gpu_scene_new (_null<_OsPicture>) 0 0 0 [] (_map_new<int, f32> 0) (_map_new<int, _GpuSign> 0) (_map_new<int, _GpuLetter> 0) (_map_new<int, _OsShader> 0) (_buf_new<u8> 0) (_buf_new<u8> 0) none 0 []
 
 // What the program knows about its window and its card. There is one for the whole program, and only one thread has it.
 fn:track _gpu_root -> ptr<_Gpu>
@@ -188,7 +210,7 @@ impl _Gpu
 			some hear
 				hear (wrong clone)
 				if self.handler is_none
-					self.handler = some hear:own
+					self.handler = some hear
 			none -> _trap "gpu: {wrong}"
 
 	// Looks at what the card has said since the last time.
@@ -208,6 +230,7 @@ impl _Gpu
 	fn:track _restore self:mut
 		self.count = 0
 		self._let_views
+		self._forget_scene
 		self.isBound = false
 		self.shader = _null<u8>
 		if !(_is_null self.atlas)
@@ -238,6 +261,7 @@ impl _Gpu
 		swap self._os._new_swap:pass win.handle width height
 		picture self._os._new_picture:pass width height _OS_GPU_COLORS true false
 		self.screen = _new (_GpuScreen swap picture)
+		self._blacken
 		self._aim_at_screen
 
 	fn _drop_screen self:mut
@@ -252,14 +276,63 @@ impl _Gpu
 		else
 			self._aim (_addr (_ref self.screen).picture)
 
+	// What the program does not draw beside its own size is black until `clear` paints it.
+	fn _blacken self:mut
+		if !self._has_fit
+			ret
+		parts(array<f32, 4>)
+		_store (_at parts._first 3) 1.0
+		target _ref (_addr (_ref self.screen).picture)
+		self._os._clear target parts._first
+
+	// Whether the program draws in a size of its own.
+	fn _has_fit self:ref -> bool
+		ret !(_is_null self.window) and (_ref self.window).fitWidth > 0
+
+	// From the places that the program names to the pixels of the window: the whole of its size in the middle, as large as
+	// there is room for.
+	fn _lens self:ref -> _GpuCamera
+		if !self._has_fit
+			ret _gpu_still
+		win _ref self.window
+		wide _to_f32 win.width
+		high _to_f32 win.height
+		if !(_is_null self.screen)
+			wide = _to_f32 (_ref self.screen).picture.width
+			high = _to_f32 (_ref self.screen).picture.height
+		width _to_f32 win.fitWidth
+		height _to_f32 win.fitHeight
+		zoom (wide / width) min (high / height)
+		// From a whole pixel, so that straight lines stay sharp.
+		ret _GpuCamera zoom 0.0 (_floor ((wide - width * zoom) * 0.5 + 0.25)) (_floor ((high - height * zoom) * 0.5 + 0.25)) zoom
+
+	fn _is_fitted self:ref -> bool
+		ret self._has_fit and !(_is_null self.screen) and (_is_same self.target (_addr (_ref self.screen).picture))
+
+	// The same for the picture that is drawn into now: a canvas has pixels of its own.
+	fn _base self:ref -> _GpuCamera
+		if self._is_fitted
+			ret self._lens
+		ret _gpu_still
+
+	// How large the picture is for the program.
+	fn _room self:ref -> vec2
+		if self._is_fitted
+			ret vec2 (_to_f32 (_ref self.window).fitWidth) (_to_f32 (_ref self.window).fitHeight)
+		ret vec2 (_to_f32 (_ref self.target).width) (_to_f32 (_ref self.target).height)
+
 	// From here on everything is drawn into this picture, from its very corner.
 	fn _aim self:mut at(ptr<_OsPicture>)
+		self._close_scene
+		self.scene.eye.isOn = false
 		self._flush
 		self.isBound = false
 		self.target = at
 		self.clips clear
-		self.camera = _GpuCamera 1.0 0.0 0.0 0.0 1.0
-		if !(_is_null at)
+		self.camera = self._base
+		if self._is_fitted
+			self.clip = self.camera._area (vec2 0.0 0.0) self._room
+		elif !(_is_null at)
 			self.clip = _GpuArea 0 0 (_ref at).width (_ref at).height
 
 	// The picture of the window has to be of its size.
@@ -274,13 +347,14 @@ impl _Gpu
 			ok _ -> pass
 			err wrong
 				self._look
-				self._fail wrong:own
+				self._fail wrong
 		self._aim_at_screen
 
 	fn:safe _resize self:mut width(int) height(int)
 		picture self._os._new_picture:pass width height _OS_GPU_COLORS true false
 		screen _ref_mut self.screen
-		screen.picture = picture:own
+		screen.picture = picture
+		self._blacken
 		screen.swap._resize:pass width height
 
 	// The batch.
@@ -302,6 +376,7 @@ impl _Gpu
 
 	// Draws what has been gathered.
 	fn _flush self:mut
+		self._draw_gathered
 		if self.count == 0
 			ret
 		count self.count
@@ -323,6 +398,8 @@ impl _Gpu
 		self._os._draw_quads quads count views isSharp shader params size
 
 	fn:inline _put self:mut quad(_GpuQuad)
+		if self.scene.isOpen
+			self._show_scene
 		if self.count == _GPU_BATCH
 			self._flush
 		_store (_at self.quads self.count) quad
@@ -347,6 +424,7 @@ impl _Gpu
 		if area.left == self.clip.left and area.top == self.clip.top and area.right == self.clip.right and area.bottom == self.clip.bottom
 			ret
 		self._flush
+		self.scene.isBound = false
 		self.clip = area
 		if self.isBound
 			self._os._scissor area.left area.top area.right area.bottom
@@ -364,17 +442,43 @@ impl _Gpu
 		at eye._place middle
 		ret _GpuQuad at.x at.y (cos * half.x) (sin * half.x) (-sin * half.y) (cos * half.y) uv.x uv.y uv.z uv.w shape.x shape.y shape.z shape.w tint kind
 
+fn:inline _gpu_still -> _GpuCamera
+	ret _GpuCamera 1.0 0.0 0.0 0.0 1.0
+
 impl _GpuCamera
 	fn:inline _place self at(vec2) -> vec2
 		ret vec2 (self.cos * at.x - self.sin * at.y + self.shiftX) (self.sin * at.x + self.cos * at.y + self.shiftY)
 
+	// The place that this pixel shows.
+	fn _find self pixel(vec2) -> vec2
+		x pixel.x - self.shiftX
+		y pixel.y - self.shiftY
+		if self.sin == 0.0 and self.cos > 0.0
+			ret vec2 (x / self.cos) (y / self.cos)
+		square self.zoom * self.zoom
+		ret vec2 ((self.cos * x + self.sin * y) / square) ((self.cos * y - self.sin * x) / square)
+
+	// What another camera sees, seen through this one, which does not turn.
+	fn _over self inner(_GpuCamera) -> _GpuCamera
+		k self.zoom
+		ret _GpuCamera (k * inner.cos) (k * inner.sin) (k * inner.shiftX + self.shiftX) (k * inner.shiftY + self.shiftY) (k * inner.zoom)
+
+	// The pixels that a rectangle takes when nothing is turned.
+	fn _area self at(vec2) size(vec2) -> _GpuArea
+		from self._place at
+		to self._place (at + size)
+		ret _GpuArea (_gpu_pixel from.x) (_gpu_pixel from.y) (_gpu_pixel to.x) (_gpu_pixel to.y)
+
 // Windows.
 
 struct:pub Window
-	core(ptr<_GpuWindow>)
+	core(ptr<_GpuWindow>):private
 
-// Opens a window with a picture of this size inside. `hidden`: nobody sees it, everything else works.
-fn:pub:safe:track window title(str):ref width(int) height(int) resizable(bool) true fullscreen(bool) false vsync(bool) true hidden(bool) false -> Window
+// Opens a window with a picture of this size inside. `hidden`: nobody sees it, everything else works. With `fit` the
+// program always draws in this size: in a window of another one the whole picture grows or shrinks, and what is left at
+// the sides has the color of `gpu.clear`. The mouse and everything else come in the same numbers. With `wait` the loop
+// sleeps until something happens: this is for programs in which nothing moves by itself. `gpu.redraw` wakes it up.
+fn:pub:safe:track window title(str):ref width(int) height(int) resizable(bool) true fullscreen(bool) false vsync(bool) true hidden(bool) false fit(bool) false wait(bool) false -> Window
 	if width < 1 or height < 1 or width > _GPU_SIDE or height > _GPU_SIDE
 		fail Error.Range "window {width}×{height}: sides are from 1 to {_GPU_SIDE}"
 	root _gpu_open:pass
@@ -383,6 +487,11 @@ fn:pub:safe:track window title(str):ref width(int) height(int) resizable(bool) t
 		fail Error.Custom "a window is already open: for now a program has one window"
 	core _os_window_new:pass title (_GpuWindowLook width height resizable fullscreen vsync hidden)
 	made Window core
+	one _ref_mut core
+	one.isWaiting = wait
+	if fit
+		one.fitWidth = width
+		one.fitHeight = height
 	gpu.window = core
 	gpu.isShown = false
 	gpu._make_screen:pass
@@ -409,17 +518,28 @@ impl Window
 		core _ref_mut self.core
 		core.isLeaving = false
 
+	// The size to draw in; with `fit` it is always the one that the window was asked for.
 	fn:pub width self:ref -> int
-		ret (_ref self.core).width
+		core _ref self.core
+		if core.fitWidth > 0
+			ret core.fitWidth
+		ret core.width
 
 	fn:pub height self:ref -> int
-		ret (_ref self.core).height
+		core _ref self.core
+		if core.fitWidth > 0
+			ret core.fitHeight
+		ret core.height
 
 	fn:pub size self:ref -> vec2
+		ret vec2 (_to_f32 self.width) (_to_f32 self.height)
+
+	// The size in pixels of the screen, whatever the program draws in: `gpu.read_pixels` gives so many of them.
+	fn:pub real_size self:ref -> vec2
 		core _ref self.core
 		ret vec2 (_to_f32 core.width) (_to_f32 core.height)
 
-	// The frame hears about the new size from `on resize`.
+	// The frame hears about the new size from `on resize`. It is in pixels of the screen, with `fit` too.
 	fn:pub:track set_size self:mut width(int) height(int)
 		if width < 1 or height < 1 or width > _GPU_SIDE or height > _GPU_SIDE
 			_trap "set_size: a side of the window is out of range"
@@ -461,11 +581,17 @@ impl Window
 	fn:pub:track send_key self:ref key(str):ref down(bool) true
 		_os_window_send_key (_ref self.core) (_gpu_key key) down
 
-	fn:pub send_mouse self:ref at(vec2)
-		_os_window_send_mouse (_ref self.core) (_gpu_pixel at.x) (_gpu_pixel at.y)
+	fn:pub:track send_mouse self:ref at(vec2)
+		to (_ref _gpu_root)._lens._place at
+		_os_window_send_mouse (_ref self.core) (_gpu_pixel to.x) (_gpu_pixel to.y)
+
+	// As the mouse itself says it: this is what a window that has captured it hears.
+	fn:pub send_mouse_move self:ref by(vec2)
+		_os_window_send_shift (_ref self.core) (_gpu_pixel by.x) (_gpu_pixel by.y)
 
 	fn:pub:track send_button self:ref button(str):ref at(vec2) down(bool) true
-		_os_window_send_button (_ref self.core) (_gpu_button button) down (_gpu_pixel at.x) (_gpu_pixel at.y)
+		to (_ref _gpu_root)._lens._place at
+		_os_window_send_button (_ref self.core) (_gpu_button button) down (_gpu_pixel to.x) (_gpu_pixel to.y)
 
 	fn:pub send_wheel self:ref steps(f32)
 		_os_window_send_wheel (_ref self.core) steps
@@ -484,6 +610,7 @@ fn:pub:track present win(Window):ref
 	shown _ref win.core
 	if !shown._is_open or shown.isMinimized
 		ret
+	gpu._show_scene
 	gpu._flush
 	screen _ref_mut gpu.screen
 	isVsync shown.isVsync
@@ -561,9 +688,58 @@ fn:pub:track mouse -> vec2
 	win _gpu_window
 	if _is_null win
 		ret vec2 0.0 0.0
+	pixel vec2 (_ref win).mouseX (_ref win).mouseY
 	if (_ref win)._is_behind
-		ret vec2 (_ref win).heardX (_ref win).heardY
-	ret vec2 (_ref win).mouseX (_ref win).mouseY
+		pixel = vec2 (_ref win).heardX (_ref win).heardY
+	ret (_ref _gpu_root)._lens._find pixel
+
+// How far the mouse has gone since the last frame, to the right and down. A captured one counts its own steps, each about
+// a pixel, and has no edge of the screen to stop at; otherwise these are pixels of the picture, as in `gpu.mouse`.
+fn:pub:track mouse_move -> vec2
+	win _gpu_window
+	if _is_null win
+		ret vec2 0.0 0.0
+	moved vec2 (_ref win).movedX (_ref win).movedY
+	if (_ref win).isCaught
+		ret moved
+	ret moved / (_ref _gpu_root)._lens.zoom
+
+// The mouse of a game that looks around with it: the pointer is hidden and stays in the window, and `gpu.mouse_move` says
+// where to turn. Escape or another window gives it back to the person, and the next click in this one takes it again;
+// `false` lets it go for good, for a menu.
+fn:pub:track capture_mouse isOn(bool)
+	win _gpu_window
+	if _is_null win
+		_trap "capture_mouse: open a window with gpu.window before it"
+	core _ref_mut win
+	if core.wantsMouse == isOn
+		ret
+	core.wantsMouse = isOn
+	core.isLet = false
+	if isOn
+		core._catch
+	else
+		core._let_mouse
+
+// Whether the window has the mouse now: when a person has taken it back, a game may want to stop.
+fn:pub:track is_mouse_captured -> bool
+	win _gpu_window
+	ret !(_is_null win) and (_ref win).isCaught
+
+// The text in the clipboard of the system, or an empty one. With a hidden window the program has a clipboard of its own.
+fn:pub:track clipboard -> str
+	gpu _ref _gpu_root
+	if _is_null gpu.window or (_ref gpu.window).isHidden
+		ret gpu.copied clone
+	ret _os_clipboard (_ref gpu.window).handle
+
+// Puts the text into the clipboard, so that a person can paste it anywhere.
+fn:pub:track set_clipboard text(str):ref
+	gpu _ref_mut _gpu_root
+	if _is_null gpu.window or (_ref gpu.window).isHidden
+		gpu.copied = text clone
+	else
+		drop (_os_set_clipboard (_ref gpu.window).handle text)
 
 // Drawing.
 
@@ -572,6 +748,10 @@ fn:pub:track clear paint(color)
 	gpu _ref_mut _gpu_ready
 	// What has been drawn so far is covered.
 	gpu.count = 0
+	gpu.scene.count = 0
+	gpu.scene.isOpen = false
+	gpu.scene.eye.isFresh = true
+	gpu._unbind
 	light paint to_linear
 	parts(array<f32, 4>)
 	_store parts._first (light.r * light.a)
@@ -620,6 +800,8 @@ fn:pub:track draw_sprite tex(Texture):ref at(vec2) size(vec2) (vec2 0.0 0.0) rot
 _GPU_SPRITE_KIND(u32):const 0
 _GPU_SHAPE_KIND(u32):const 1
 _GPU_LETTER_KIND(u32):const 2
+// A triangle: `x y`, `rightX rightY` and `downX downY` are its corners, `u0 v0 u1` how much is covered at each of them.
+_GPU_CORNERS_KIND(u32):const 3
 
 impl _Gpu
 	// A rectangle with round corners whose edges are smooth at any size and angle.
@@ -653,6 +835,208 @@ fn:pub:track draw_line from(vec2) to(vec2) paint(color) width(f32) 1.0
 	along to - from
 	gpu._shape ((from + to) * 0.5) (vec2 (along.length * 0.5) (width * 0.5)) (math._short (math.atan2 along.y along.x)) paint 0.0 0.0
 
+// A shape with these corners, in any direction around it. It may go inside as a star does, but its sides may not cross.
+// `outline` leaves only a border of this width, inside the shape.
+fn:pub:track draw_polygon points(list<vec2>):ref paint(color) outline(f32) 0.0
+	gpu _ref_mut _gpu_ready
+	area gpu._trace points
+	if area == 0.0
+		ret
+	gpu._use_plain
+	around(f32) 0.0
+	for at in 0..(gpu.corners.len - 1)
+		side (gpu._corner_after at).at - (gpu._corner at).at
+		around += side.length
+	width outline * gpu.camera.zoom
+	if width <= 0.0 or width * around >= area
+		gpu._band (-0.5) 0.0 0.5 1.0 paint
+		gpu._cut paint
+		ret
+	// A border thinner than a pixel is paler.
+	full (0.5 + width * 0.5) min 1.0
+	edge full - 0.5
+	gpu._band (-0.5) 0.0 edge full paint
+	if edge < width - edge
+		gpu._band edge full (width - edge) full paint
+	gpu._band (width - edge) full (width + 0.5) 0.0 paint
+
+// Twice the area of a triangle: above zero when it turns to the right, as y goes down.
+fn:inline _gpu_turned a(vec2) b(vec2) c(vec2) -> f32
+	ret (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
+
+// Closer than a hundredth of a pixel.
+fn _gpu_is_near a(vec2) b(vec2) -> bool
+	apart a - b
+	ret (apart dot apart) < 0.0001
+
+impl _Gpu
+	fn:inline _corner self:ref at(int) -> _GpuCorner
+		ret _load (_at self.corners.data at)
+
+	fn:inline _corner_after self:ref at(int) -> _GpuCorner
+		if at + 1 == self.corners.len
+			ret _load self.corners.data
+		ret _load (_at self.corners.data (at + 1))
+
+	// Puts the points down as corners that go to the right around the shape, none of them twice. Answers twice the area; zero
+	// is not a shape.
+	fn _trace self:mut points(list<vec2>):ref -> f32
+		self.corners clear
+		for point in points
+			at self.camera._place point
+			size self.corners.len
+			if size == 0 or !(_gpu_is_near at (self._corner (size - 1)).at)
+				self.corners._push (_GpuCorner at (vec2 0.0 0.0) 0 0 false)
+		while self.corners.len > 1 and (_gpu_is_near (self._corner 0).at (self._corner (self.corners.len - 1)).at)
+			self.corners.len -= 1
+		size self.corners.len
+		if size < 3
+			ret 0.0
+		area(f32) 0.0
+		first (self._corner 0).at
+		for at in 1..(size - 2)
+			area += _gpu_turned first (self._corner at).at (self._corner (at + 1)).at
+		if area < 0.0
+			self.corners reverse
+			area = -area
+		before (self._corner (size - 1)).at
+		for at in 0..(size - 1)
+			here (self._corner at).at
+			after (self._corner_after at).at
+			from (here - before).normalize
+			to (after - here).normalize
+			half vec2 ((from.y + to.y) * -0.5) ((from.x + to.x) * 0.5)
+			// At a sharp point the sides meet far away, so there is a limit.
+			inside half / ((half dot half) max 0.0625)
+			isBent (_gpu_turned before here after) <= 0.0
+			_store (_at self.corners.data at) (_GpuCorner here inside ((at + size - 1) % size) ((at + 1) % size) isBent)
+			before = here
+		ret area
+
+	fn:inline _triangle self:mut a(vec2) b(vec2) c(vec2) covers(vec3) paint(color)
+		self._put (_GpuQuad a.x a.y b.x b.y c.x c.y covers.x covers.y covers.z 0.0 0.0 0.0 0.0 0.0 paint _GPU_CORNERS_KIND)
+
+	// What lies between two distances from the sides; between the two covers the color changes evenly.
+	fn _band self:mut from(f32) coverFrom(f32) to(f32) coverTo(f32) paint(color)
+		for at in 0..(self.corners.len - 1)
+			a self._corner at
+			b self._corner_after at
+			nearA a.at + a.inside * from
+			nearB b.at + b.inside * from
+			farA a.at + a.inside * to
+			farB b.at + b.inside * to
+			self._triangle nearA nearB farA (vec3 coverFrom coverFrom coverTo) paint
+			self._triangle nearB farB farA (vec3 coverFrom coverTo coverTo) paint
+
+	// Fills the shape up to half a pixel from its sides: cuts off corner after corner.
+	fn _cut self:mut paint(color)
+		left self.corners.len
+		at 1
+		missed 0
+		while left >= 3
+			b self._corner at
+			a self._corner b.before
+			c self._corner b.after
+			// Sides that cross may leave no corner to cut; then any will do.
+			if left > 3 and missed < left and !(self._is_free a.at b.at c.at)
+				at = b.after
+				missed += 1
+				next
+			self._triangle (a.at + a.inside * 0.5) (b.at + b.inside * 0.5) (c.at + c.inside * 0.5) (vec3 1.0 1.0 1.0) paint
+			a.after = b.after
+			_store (_at self.corners.data b.before) a
+			c.before = b.before
+			_store (_at self.corners.data b.after) c
+			at = b.after
+			left -= 1
+			missed = 0
+
+	// Whether this corner turns outside and nothing of the shape gets into the triangle with its neighbors.
+	fn _is_free self:ref a(vec2) b(vec2) c(vec2) -> bool
+		if (_gpu_turned a b c) <= 0.0
+			ret false
+		for at in 0..(self.corners.len - 1)
+			one _ref (_at self.corners.data at)
+			p one.at
+			if one.isBent and p != a and p != b and p != c and (_gpu_turned a b p) >= 0.0 and (_gpu_turned b c p) >= 0.0 and (_gpu_turned c a p) >= 0.0
+				ret false
+		ret true
+
+_GPU_BUTTON_PAINT(color):const color 60 110 220 255
+
+// A button: a rectangle with the text in its middle that is lighter under the mouse. `if gpu.button "Play" at size` is all
+// that a program writes: the answer is `true` in the frame in which the left button of the mouse was let go over it after
+// it had been pressed over it too. Letters are as large as there is room for unless `text_size` says it. With
+// `enabled false` it is pale and answers nothing.
+fn:pub:track button text(str):ref at(vec2) size(vec2) paint(color) _GPU_BUTTON_PAINT text_paint(color) _gpu_white radius(f32) 8.0 text_size(f32) 0.0 font(str):ref _OS_FONT bold(bool) false enabled(bool) true -> bool
+	gpu _ref_mut _gpu_ready
+	if (_is_null gpu.screen) or !(_is_same gpu.target (_addr (_ref gpu.screen).picture))
+		_trap "button: it is drawn into the window, not into a canvas"
+	if !(size.x > 0.0 and size.y > 0.0)
+		ret false
+	back paint
+	front text_paint
+	isChosen false
+	if enabled
+		isChosen = gpu._take_click at size
+		back = _gpu_toward back front (gpu._glow at size)
+	else
+		back.a = back.a / 2
+		front.a = front.a / 2
+	gpu._use_plain
+	gpu._shape (at + size * 0.5) (size * 0.5) 0.0 back radius 0.0
+	letters text_size
+	if !(letters > 0.0)
+		letters = size.y * 0.45
+		room gpu._write text (vec2 0.0 0.0) front letters font bold false 0.0
+		if room.x > 0.0
+			letters *= ((size.x * 0.9 / room.x) min (size.y * 0.95 / room.y)) min 1.0
+	up gpu._rise text 1 letters font bold
+	gpu._write text (vec2 (at.x + size.x * 0.5) (at.y + size.y * 0.5 - up)) front letters font bold true 0.5
+	ret isChosen
+
+fn _gpu_toward from(color) to(color) part(f32) -> color
+	ret color (_gpu_byte from.r to.r part) (_gpu_byte from.g to.g part) (_gpu_byte from.b to.b part) from.a
+
+fn _gpu_byte from(u8) to(u8) part(f32) -> u8
+	first _to_f32 (_cast<int, u8> from)
+	last _to_f32 (_cast<int, u8> to)
+	ret _cast<u8, int> (_gpu_pixel (first + (last - first) * part))
+
+impl _Gpu
+	// Whether this pixel of the window shows a part of the rectangle.
+	fn _is_over self:ref at(vec2) size(vec2) x(f32) y(f32) -> bool
+		if x < (_to_f32 self.clip.left) or y < (_to_f32 self.clip.top) or x >= (_to_f32 self.clip.right) or y >= (_to_f32 self.clip.bottom)
+			ret false
+		place self.camera._find (vec2 x y)
+		ret place.x >= at.x and place.y >= at.y and place.x < at.x + size.x and place.y < at.y + size.y
+
+	// One click is for one button.
+	fn _take_click self:mut at(vec2) size(vec2) -> bool
+		count (_ref self.window).clicks.len
+		number 0
+		while number < count
+			click _load (_at (_ref self.window).clicks.data number)
+			if (self._is_over at size click.fromX click.fromY) and (self._is_over at size click.toX click.toY)
+				drop ((_ref_mut self.window).clicks._take_at number)
+				ret true
+			number += 1
+		ret false
+
+	// How far a button goes to the color of its text: more under the mouse, and still more when it is pressed.
+	fn _glow self:ref at(vec2) size(vec2) -> f32
+		win _ref self.window
+		if !(self._is_over at size win.mouseX win.mouseY)
+			ret 0.0
+		if win.isPressed
+			if self._is_over at size win.pressX win.pressY
+				ret 0.3
+			ret 0.0
+		// Something else is being dragged over it, or the mouse has left the window.
+		if win._holds_mouse or !(win.isHidden or (_os_mouse_is_in win.handle))
+			ret 0.0
+		ret 0.15
+
 // Everything drawn after this is seen from here: `at` comes to the middle of the picture. Lasts until the end of the
 // frame or `camera_off`.
 fn:pub:track camera at(vec2) zoom(f32) 1.0 rotation(f32) 0.0
@@ -661,32 +1045,30 @@ fn:pub:track camera at(vec2) zoom(f32) 1.0 rotation(f32) 0.0
 		_trap "camera: zoom has to be above zero"
 	cos (math._short (math.cos rotation)) * zoom
 	sin -(math._short (math.sin rotation)) * zoom
-	target _ref gpu.target
-	shiftX (_to_f32 target.width) * 0.5 - (cos * at.x - sin * at.y)
-	shiftY (_to_f32 target.height) * 0.5 - (sin * at.x + cos * at.y)
-	gpu.camera = _GpuCamera cos sin shiftX shiftY zoom
+	room gpu._room
+	shiftX room.x * 0.5 - (cos * at.x - sin * at.y)
+	shiftY room.y * 0.5 - (sin * at.x + cos * at.y)
+	gpu.camera = gpu._base._over (_GpuCamera cos sin shiftX shiftY zoom)
 
 fn:pub:track camera_off
 	gpu _ref_mut _gpu_ready
-	gpu.camera = _GpuCamera 1.0 0.0 0.0 0.0 1.0
+	gpu.camera = gpu._base
 
-// The place of the world that this pixel shows, by the camera that is on now.
+// The place of the world that this pixel shows, by the camera that is on now: `gpu.to_world gpu.mouse`.
 fn:pub:track to_world pixel(vec2) -> vec2
-	eye (_ref _gpu_ready).camera
-	x pixel.x - eye.shiftX
-	y pixel.y - eye.shiftY
-	square eye.zoom * eye.zoom
-	ret vec2 ((eye.cos * x + eye.sin * y) / square) ((eye.cos * y - eye.sin * x) / square)
+	gpu _ref _gpu_ready
+	ret gpu.camera._find (gpu._base._place pixel)
 
 // Until `pop_clip` nothing is drawn outside of this rectangle of pixels or of those around it. The camera does not move it.
 fn:pub:track push_clip at(vec2) size(vec2)
 	gpu _ref_mut _gpu_ready
 	old gpu.clip
 	gpu.clips._push old
-	left (_gpu_pixel at.x) max old.left
-	top (_gpu_pixel at.y) max old.top
-	right (_gpu_pixel (at.x + size.x)) min old.right
-	bottom (_gpu_pixel (at.y + size.y)) min old.bottom
+	area gpu._base._area at size
+	left area.left max old.left
+	top area.top max old.top
+	right area.right min old.right
+	bottom area.bottom min old.bottom
 	gpu._set_clip (_GpuArea left top (right max left) (bottom max top))
 
 fn _gpu_pixel at(f32) -> int
@@ -701,7 +1083,7 @@ fn:pub:track pop_clip
 // Pictures.
 
 struct:pub Texture
-	core(ptr<_GpuTexture>)
+	core(ptr<_GpuTexture>):private
 
 impl Drop for Texture
 	fn drop self:mut
@@ -727,6 +1109,61 @@ impl Texture
 	fn:pub is_lost self:ref -> bool
 		ret (_ref self.core).age != (_ref _gpu_root).age
 
+	// Puts other pixels into the same texture, as many as it has: for a picture that the program makes anew every frame.
+	fn:pub:track write self:mut pixels(buf<u8>):ref
+		self._write_bytes pixels.items
+
+	fn:pub:track write self:mut pixels(list<u8>):ref
+		self._write_bytes pixels
+
+	fn:pub:track write self:mut picture(image.Image):ref
+		if picture.width != self.width or picture.height != self.height
+			_trap "write: the texture is {self.width}×{self.height}, and the picture is {picture.width}×{picture.height}"
+		self._write_bytes (picture.pixels).items
+
+	// A frame of numbers of colors, one byte for a pixel, as old games draw it. A number without a color is transparent.
+	fn:pub:track write self:mut numbers(buf<u8>):ref palette(list<color>):ref
+		self._write_numbers numbers.items palette
+
+	fn:pub:track write self:mut numbers(list<u8>):ref palette(list<color>):ref
+		self._write_numbers numbers palette
+
+	fn:track _write_bytes self:mut pixels(list<u8>):ref
+		count self.width * self.height
+		if pixels.len != count * 4
+			_trap "write: {count * 4} bytes are needed, four per pixel, but there are {pixels.len}"
+		gpu _ref_mut _gpu_root
+		_copy_mem (gpu._stage count) pixels.data pixels.len
+		gpu._dim gpu.staging.items.data count
+		self._send
+
+	fn:track _write_numbers self:mut numbers(list<u8>):ref palette(list<color>):ref
+		count self.width * self.height
+		if numbers.len != count
+			_trap "write: {count} numbers of colors are needed, one per pixel, but there are {numbers.len}"
+		if palette.len > 256
+			_trap "write: a palette has up to 256 colors, and there are {palette.len}"
+		gpu _ref_mut _gpu_root
+		colors(array<u32, 256>)
+		_copy_mem (_ptr_cast<color, u32> colors._first) palette.data palette.len
+		gpu._dim (_ptr_cast<u8, u32> colors._first) palette.len
+		to _ptr_cast<u32, u8> (gpu._stage count)
+		at 0
+		while at < count
+			_store (_at to at) (_load (_at colors._first (_cast<int, u8> (_load (_at numbers.data at)))))
+			at += 1
+		self._send
+
+	fn:track _send self:mut
+		gpu _ref_mut _gpu_root
+		core _ref self.core
+		// Its device is gone; the error of that has been told already.
+		if core.age != gpu.age
+			ret
+		// What has been drawn with the old pixels goes out first.
+		gpu._flush
+		gpu._fill_picture (_ref (_addr core.picture)) gpu.staging.items.data (core.isSmooth and !core.isCanvas)
+
 fn:safe _gpu_check_size width(int) height(int)
 	if width < 1 or height < 1 or width > _GPU_SIDE or height > _GPU_SIDE
 		fail Error.Range "texture {width}×{height}: sides are from 1 to {_GPU_SIDE}"
@@ -745,11 +1182,13 @@ fn:safe:track _gpu_texture_of width(int) height(int) pixels(buf<u8>):take isSmoo
 	made _gpu_texture:pass width height isSmooth false
 	gpu _ref_mut _gpu_root
 	gpu._dim pixels.items.data (width * height)
-	picture _ref (_addr (_ref made.core).picture)
-	gpu._os._put_picture picture 0 0 width height pixels.items.data (width * 4)
-	if isSmooth and (width > 1 or height > 1)
-		gpu._os._make_mips picture
+	gpu._fill_picture (_ref (_addr (_ref made.core).picture)) pixels.items.data isSmooth
 	ret made
+
+// An empty one, for `write` to put pixels into.
+fn:pub:safe:track texture width(int) height(int) smooth(bool) true -> Texture
+	_gpu_check_size:pass width height
+	ret _gpu_texture_of:pass width height (buf<u8> (_zeros<u8> (width * height * 4))) smooth
 
 // A picture from pixels: red, green, blue and opacity, row after row from the top. `smooth false` keeps the pixels
 // square when they are drawn larger.
@@ -769,7 +1208,7 @@ fn:pub:safe:track load_texture path(str):ref smooth(bool) true -> Texture
 	match _os_image_read:safe bytes
 		ok decoded
 			match decoded:own
-				_OsImage width height pixels -> ret _gpu_texture_of:pass width height pixels:own smooth
+				_OsImage width height pixels -> ret _gpu_texture_of:pass width height pixels smooth
 		err wrong -> fail Error (wrong.code clone) "{path}: {wrong.message}" none
 
 // A picture that can be drawn into: `gpu.draw_to`. It is empty and transparent at first.
@@ -778,6 +1217,7 @@ fn:pub:safe:track canvas width(int) height(int) smooth(bool) true -> Texture
 	gpu _ref_mut _gpu_root
 	empty(array<f32, 4>)
 	gpu._os._clear (_ref (_addr (_ref made.core).picture)) empty._first
+	gpu._unbind
 	ret made
 
 // Everything that the function draws goes into the canvas. Its camera and clip are its own.
@@ -791,6 +1231,7 @@ fn:pub:cut:track draw_to to(Texture):ref body(func<unit>):ref
 	age gpu.age
 	old gpu.target
 	eye gpu.camera
+	scene gpu.scene.eye
 	clip gpu.clip
 	clips gpu.clips clone
 	// A picture that is drawn into cannot be shown at the same time.
@@ -802,10 +1243,21 @@ fn:pub:cut:track draw_to to(Texture):ref body(func<unit>):ref
 	gpu._aim old
 	gpu._let_views
 	gpu.camera = eye
+	gpu.scene.eye = scene
 	gpu.clip = clip
-	gpu.clips = clips:own
+	gpu.clips = clips
 
 impl _Gpu
+	fn _stage self:mut count(int) -> ptr<u8>
+		self.staging.items.len = 0
+		self.staging.items._reserve (count * 4)
+		ret self.staging.items.data
+
+	fn _fill_picture self:mut picture(_OsPicture):ref pixels(ptr<u8>) hasMips(bool)
+		self._os._put_picture picture 0 0 picture.width picture.height pixels (picture.width * 4)
+		if hasMips and (picture.width > 1 or picture.height > 1)
+			self._os._make_mips picture
+
 	// Multiplies colors by their opacity, as light.
 	fn _dim self:mut data(ptr<u8>) count(int)
 		at 0
@@ -847,6 +1299,7 @@ fn _gpu_brighten pixels(buf<u8>):mut
 
 fn:safe _gpu_read gpu(ptr<_Gpu>) picture(ptr<_OsPicture>) -> buf<u8>
 	one _ref_mut gpu
+	one._show_scene
 	one._flush
 	made one._os._read_picture:pass (_ref picture)
 	_gpu_brighten made:mut
@@ -870,16 +1323,16 @@ fn:pub:safe:track read_pixels tex(Texture):ref -> buf<u8>
 // Shaders: `fn:shader` becomes text of the language of the card, the compiler makes a value of this type out of it.
 
 struct:pub Shader
-	id(int)
-	text(str)
-	needsPicture(bool)
+	id(int):private
+	text(str):private
+	needsPicture(bool):private
 	// Registers of 16 bytes. The first one belongs to the library: which pictures are smooth, bit by bit, then how many
 	// times a compute shader runs.
-	params(buf<u8>)
-	views(list<ptr<u8>>)
+	params(buf<u8>):private
+	views(list<ptr<u8>>):private
 	// What a compute shader writes into.
-	targets(list<ptr<u8>>)
-	age(int)
+	targets(list<ptr<u8>>):private
+	age(int):private
 
 impl Drop for Shader
 	fn drop self:mut
@@ -963,10 +1416,10 @@ fn _gpu_put_target<T> it(Shader):mut into(Buffer<T>):ref
 
 // `fn:shader:compute` with its parameters: `gpu.dispatch` runs it.
 struct:pub Compute
-	shader(Shader)
+	shader(Shader):private
 
 fn _gpu_compute shader(Shader):take -> Compute
-	ret Compute shader:own
+	ret Compute shader
 
 impl _Gpu
 	// Returns false when the shader cannot be used; somebody has heard why.
@@ -977,9 +1430,9 @@ impl _Gpu
 			ret false
 		if !(self.shaders has shader.id)
 			match self._os._new_pixel_shader:safe shader.text
-				ok made -> _map_put self.shaders:mut shader.id made:own
+				ok made -> _map_put self.shaders:mut shader.id made
 				err wrong
-					self._fail wrong:own
+					self._fail wrong
 					ret false
 		code _null<u8>
 		match self.shaders get shader.id
@@ -1009,6 +1462,587 @@ impl _Gpu
 			at += 1
 		ret true
 
+// 3D. Solids are gathered as quads are, and go to a picture of their own with depth and smooth edges. It is laid over the
+// rest when something else is drawn or when the frame is over, so everything is in the order of the calls.
+
+// The nearest that the camera sees, in units of the scene.
+_GPU_NEAR(f32):const 0.05
+// Where there is no sun of the program.
+_GPU_SHADE(f32):const 0.3
+
+// Three rows that turn, stretch and move a shape, and its looks: `_lay_solids` in std/os/gpu_win64.synd and gpu_linux.synd.
+struct:copy:repr_c _GpuSolid
+	x(vec4)
+	y(vec4)
+	z(vec4)
+	tint(color)
+	// How large a picture is on the sides of a cube or on a plane; zero is the whole side.
+	tile(f32)
+	rest(vec2)
+
+struct:copy _GpuEye
+	isOn(bool)
+	// Nothing has been drawn through it yet, and what was drawn through others does not hide anything.
+	isFresh(bool)
+	at(vec3)
+	right(vec3)
+	up(vec3)
+	ahead(vec3)
+	// What one step to the side and up at the distance of one takes of a half of the picture.
+	wide(f32)
+	high(f32)
+
+fn _gpu_no_eye -> _GpuEye
+	zero vec3 0.0 0.0 0.0
+	ret _GpuEye false true zero zero zero zero 1.0 1.0
+
+struct:racy _GpuScene
+	eye(_GpuEye)
+	// The last one that the window was seen through: what a click means is asked before the next picture is drawn.
+	seen(_GpuEye)
+	// Where the sun is, its light and how bright it is where the sun does not reach.
+	sun(vec3)
+	light(vec3)
+	shade(f32)
+	// Whether something has been drawn that the picture does not have yet.
+	isOpen(bool)
+	// Whether the card is ready to draw solids, and nobody has disturbed it since.
+	isBound(bool)
+	stage(ptr<_OsStage>)
+	// A white pixel for those without a picture.
+	blank(ptr<_OsPicture>)
+	// Cube, plane and sphere.
+	usual(ptr<_OsBuffer>)
+	// Solids that differ in nothing but themselves: the same corners and the same picture.
+	solids(ptr<_GpuSolid>)
+	count(int)
+	corners(ptr<_OsBuffer>)
+	first(int)
+	size(int)
+	view(ptr<u8>)
+	isSmooth(bool)
+
+fn _gpu_scene_new -> _GpuScene
+	// From above, a little from the right and the front: three sides of a cube differ.
+	above (vec3 0.4 1.0 0.7).normalize
+	ret _GpuScene _gpu_no_eye _gpu_no_eye above (vec3 1.0 1.0 1.0) _GPU_SHADE false false (_null<_OsStage>) (_null<_OsPicture>) (_null<_OsBuffer>) (_null<_GpuSolid>) 0 (_null<_OsBuffer>) 0 0 (_null<u8>) true
+
+fn _gpu_free_one<T> at(ptr<T>)
+	if !(_is_null at)
+		_drop_at at
+		_free at 1
+
+// Looks at `target` from the place `at`: everything in 3D after this is seen from there. y grows upward. `fov` is how much
+// is seen from the top to the bottom, in degrees. Lasts until the end of the frame. What is drawn through the next camera
+// lies over what was drawn before.
+fn:pub:track camera at(vec3) target(vec3) fov(f32) 60.0
+	gpu _ref_mut _gpu_ready
+	if !(fov >= 1.0 and fov <= 170.0)
+		_trap "camera: `fov` is an angle in degrees, from 1 to 170, and not {fov}"
+	ahead (target - at).normalize
+	if !(ahead.length > 0.5)
+		_trap "camera: it stands where it looks: `at` and `target` are the same place"
+	right ahead.cross (vec3 0.0 1.0 0.0)
+	if right.length < 0.0001
+		// Straight down or up: the top of the picture is then the far side, where -z is.
+		right = vec3 1.0 0.0 0.0
+	right = right.normalize
+	high math._short (1.0 / (math.tan (fov * 0.5 * math.pi / 180.0)))
+	room gpu._room
+	gpu._look_by (_GpuEye true true at right (right.cross ahead) ahead (high * room.y / (room.x max 1.0)) high)
+
+// The light of the sun for everything after it, until the next one. `at` is where the sun is in the sky: only the
+// direction matters. `shade` is how bright the sides are that it does not reach, from 0.0 to 1.0; with 1.0 every color is
+// as it was given.
+fn:pub:track sun at(vec3) paint(color) _gpu_white shade(f32) _GPU_SHADE
+	gpu _ref_mut _gpu_root
+	gpu._draw_gathered
+	gpu.scene.isBound = false
+	way at.normalize
+	if !(way.length > 0.5)
+		_trap "sun: it has to be somewhere in the sky, and not at 0, 0, 0"
+	light paint to_linear
+	gpu.scene.sun = way
+	gpu.scene.light = vec3 light.r light.g light.b
+	gpu.scene.shade = (shade max 0.0) min 1.0
+
+// A cube, or a box when `size` has three numbers. `at` is its middle. `rotation` turns it around the axes x, y and z, in
+// radians. A texture instead of a color lies on every side; with `tile` it is that large and repeats.
+fn:pub:track draw_cube at(vec3) size(f32) paint(color) rotation(vec3) _gpu_zero
+	gpu _ref_mut (_gpu_sees "draw_cube")
+	gpu._use_blank
+	gpu._put_solid 0 _mesh._MESH_CUBE (_gpu_solid at (vec3 size size size) rotation paint 0.0)
+
+fn:pub:track draw_cube at(vec3) size(vec3) paint(color) rotation(vec3) _gpu_zero
+	gpu _ref_mut (_gpu_sees "draw_cube")
+	gpu._use_blank
+	gpu._put_solid 0 _mesh._MESH_CUBE (_gpu_solid at size rotation paint 0.0)
+
+fn:pub:track draw_cube at(vec3) size(f32) tex(Texture):ref rotation(vec3) _gpu_zero tint(color) _gpu_white tile(f32) 0.0
+	gpu _ref_mut (_gpu_sees "draw_cube")
+	if gpu._use_skin tex
+		gpu._put_solid 0 _mesh._MESH_CUBE (_gpu_solid at (vec3 size size size) rotation tint tile)
+
+fn:pub:track draw_cube at(vec3) size(vec3) tex(Texture):ref rotation(vec3) _gpu_zero tint(color) _gpu_white tile(f32) 0.0
+	gpu _ref_mut (_gpu_sees "draw_cube")
+	if gpu._use_skin tex
+		gpu._put_solid 0 _mesh._MESH_CUBE (_gpu_solid at size rotation tint tile)
+
+// A flat piece of ground that looks up; `size` is how far it goes along x and z.
+fn:pub:track draw_plane at(vec3) size(vec2) paint(color) rotation(vec3) _gpu_zero
+	gpu _ref_mut (_gpu_sees "draw_plane")
+	gpu._use_blank
+	gpu._put_solid _mesh._MESH_CUBE _mesh._MESH_PLANE (_gpu_solid at (vec3 size.x 1.0 size.y) rotation paint 0.0)
+
+fn:pub:track draw_plane at(vec3) size(vec2) tex(Texture):ref rotation(vec3) _gpu_zero tint(color) _gpu_white tile(f32) 0.0
+	gpu _ref_mut (_gpu_sees "draw_plane")
+	if gpu._use_skin tex
+		gpu._put_solid _mesh._MESH_CUBE _mesh._MESH_PLANE (_gpu_solid at (vec3 size.x 1.0 size.y) rotation tint tile)
+
+fn:pub:track draw_sphere middle(vec3) radius(f32) paint(color)
+	gpu _ref_mut (_gpu_sees "draw_sphere")
+	gpu._use_blank
+	gpu._put_sphere (_gpu_solid middle (vec3 radius radius radius) _gpu_zero paint 0.0)
+
+// The texture goes around it as a map of the world does.
+fn:pub:track draw_sphere middle(vec3) radius(f32) tex(Texture):ref rotation(vec3) _gpu_zero tint(color) _gpu_white
+	gpu _ref_mut (_gpu_sees "draw_sphere")
+	if gpu._use_skin tex
+		gpu._put_sphere (_gpu_solid middle (vec3 radius radius radius) rotation tint 0.0)
+
+// `at` is where the zero of its own places comes, `scale` is how many times it grows.
+fn:pub:track draw_mesh it(Mesh):ref at(vec3) scale(f32) 1.0 rotation(vec3) _gpu_zero tint(color) _gpu_white
+	gpu _ref_mut (_gpu_sees "draw_mesh")
+	gpu._put_mesh (_ref it.core) (_gpu_solid at (vec3 scale scale scale) rotation tint 0.0)
+
+// The same with this texture on all of it.
+fn:pub:track draw_mesh it(Mesh):ref at(vec3) tex(Texture):ref scale(f32) 1.0 rotation(vec3) _gpu_zero tint(color) _gpu_white
+	gpu _ref_mut (_gpu_sees "draw_mesh")
+	core _ref it.core
+	if core.age != gpu.age or core.count == 0 or !(gpu._use_skin tex)
+		ret
+	gpu._put_corners (_addr core.corners) 0 core.count (_gpu_solid at (vec3 scale scale scale) rotation tint 0.0)
+
+fn _gpu_zero -> vec3
+	ret vec3 0.0 0.0 0.0
+
+// For what needs a 3D camera.
+fn:track _gpu_sees what(str):ref -> ptr<_Gpu>
+	root _gpu_ready
+	if !(_ref root).scene.eye.isOn
+		_gpu_blind what
+	ret root
+
+// The camera that is on, and before the picture has one, as in an `on` block, that of the last picture.
+fn:track _gpu_eye what(str):ref -> _GpuEye
+	gpu _ref _gpu_ready
+	if gpu.scene.eye.isOn
+		ret gpu.scene.eye
+	if gpu.scene.seen.isOn
+		ret gpu.scene.seen
+	if !(_is_null gpu.window) and (_ref gpu.window).seen > 0
+		// Somebody has clicked before there was any picture.
+		eye _gpu_no_eye
+		eye.right = vec3 1.0 0.0 0.0
+		eye.up = vec3 0.0 1.0 0.0
+		eye.ahead = vec3 0.0 0.0 -1.0
+		ret eye
+	_gpu_blind what
+
+fn:cold:track _gpu_blind what(str):ref -> never
+	_trap "{what}: there is no 3D camera in this frame: write `gpu.camera (vec3 4.0 3.0 6.0) (vec3 0.0 0.0 0.0)` before it"
+
+impl _Gpu
+	fn _look_by self:mut eye(_GpuEye)
+		old self.scene.eye
+		if old.isOn and (_gpu_is_same_way old.at eye.at) and (_gpu_is_same_way old.ahead eye.ahead) and old.wide == eye.wide and old.high == eye.high
+			ret
+		self._close_scene
+		self.scene.eye = eye
+		if !(_is_null self.screen) and (_is_same self.target (_addr (_ref self.screen).picture))
+			self.scene.seen = eye
+
+	// The next solids have no picture.
+	fn _use_blank self:mut
+		scene _ref_mut (_addr self.scene)
+		if _is_null scene.blank
+			self._use_view (_null<u8>) true
+		else
+			self._use_view (_ref scene.blank).view true
+
+	// False when its device is gone; the error of that has been told already.
+	fn _use_skin self:mut tex(Texture):ref -> bool
+		core _ref tex.core
+		if core.age != self.age
+			ret false
+		self._use_view core.picture.view core.isSmooth
+		ret true
+
+	fn _use_view self:mut view(ptr<u8>) isSmooth(bool)
+		if (_is_same self.scene.view view) and self.scene.isSmooth == isSmooth
+			ret
+		self._draw_gathered
+		if !(_is_null view)
+			_os_gpu_hold view
+		_os_gpu_drop self.scene.view:mut
+		self.scene.view = view
+		self.scene.isSmooth = isSmooth
+
+	fn:track _put_solid self:mut first(int) size(int) solid(_GpuSolid)
+		if (_is_null self.scene.usual) and !self._set_stage
+			ret
+		self._put_corners self.scene.usual first size solid
+
+	fn:track _put_sphere self:mut solid(_GpuSolid)
+		rings _mesh._MESH_RINGS - 1
+		self._put_solid (_mesh._MESH_CUBE + _mesh._MESH_PLANE) (rings * _mesh._MESH_ROUND * 6) solid
+
+	fn:track _put_mesh self:mut core(_GpuMesh):ref solid(_GpuSolid)
+		if core.age != self.age or core.count == 0
+			ret
+		for part in core.parts
+			if part.picture < 0
+				self._use_blank
+				self._put_corners (_addr core.corners) part.first part.count solid
+			elif self._use_skin (_ref (_at core.skins.data part.picture))
+				self._put_corners (_addr core.corners) part.first part.count solid
+
+	fn:track _put_corners self:mut corners(ptr<_OsBuffer>) first(int) size(int) solid(_GpuSolid)
+		if !self.scene.isOpen and !self._open_scene
+			ret
+		scene _ref_mut (_addr self.scene)
+		if scene.count == _GPU_BATCH or scene.count > 0 and (scene.first != first or scene.size != size or !(_is_same scene.corners corners))
+			self._draw_gathered
+		scene.corners = corners
+		scene.first = first
+		scene.size = size
+		_store (_at scene.solids scene.count) solid
+		scene.count += 1
+
+	// What every scene is drawn with; false when the card cannot, and somebody has heard why.
+	fn:track _set_stage self:mut -> bool
+		match self._make_stage:safe
+			ok _ -> ret true
+			err wrong
+				self._fail wrong
+				ret false
+
+	fn:safe _make_stage self:mut
+		blank self._os._new_picture:pass 1 1 _OS_GPU_COLORS false false
+		white(array<u32, 1>)
+		_store white._first 0xFFFFFFFF
+		self._os._put_picture blank 0 0 1 1 (_ptr_cast<u8, u32> white._first) 4
+		shapes _mesh._usual_shapes
+		usual self._os._new_corners:pass (_ptr_cast<u8, _mesh._Corner> shapes.corners.data) (shapes.corners.len * _OS_GPU_CORNER)
+		stage self._os._new_stage:pass
+		hadView !(_is_null self.scene.view)
+		self.scene.blank = _new blank
+		self.scene.usual = _new usual
+		self.scene.stage = _new stage
+		if _is_null self.scene.solids
+			self.scene.solids = _alloc<_GpuSolid> _GPU_BATCH
+		self._unbind
+		if !hadView
+			self._use_blank
+
+	// A new picture over the one of now. Through the same camera it goes on with the depth that is there.
+	fn:track _open_scene self:mut -> bool
+		if (_is_null self.scene.stage) and !self._set_stage
+			ret false
+		target _ref_mut self.target
+		if _is_null target.layer
+			match self._os._new_layer:safe target.width target.height
+				ok made -> target.layer = _new made
+				err wrong
+					self._fail wrong
+					ret false
+			self.scene.eye.isFresh = true
+		// What has been drawn before lies under it.
+		self._flush
+		self._unbind
+		isFresh self.scene.eye.isFresh
+		self._os._clear_layer (_ref target.layer) isFresh
+		self.scene.eye.isFresh = false
+		self.scene.isOpen = true
+		ret true
+
+	// The card has been used for something else.
+	fn _unbind self:mut
+		self.isBound = false
+		self.scene.isBound = false
+
+	fn _draw_gathered self:mut
+		count self.scene.count
+		if count == 0
+			ret
+		self.scene.count = 0
+		stage _ref self.scene.stage
+		if !self.scene.isBound
+			rows(array<f32, 24>)
+			self._fill_rows rows._first
+			area self._base._area (vec2 0.0 0.0) self._room
+			layer _ref (_ref self.target).layer
+			self._os._begin_solids stage layer rows._first area.left area.top (area.right - area.left) (area.bottom - area.top)
+			clip self.clip
+			self._os._scissor clip.left clip.top clip.right clip.bottom
+			self.scene.isBound = true
+		solids _ptr_cast<u8, _GpuSolid> self.scene.solids
+		corners _ref self.scene.corners
+		first self.scene.first
+		size self.scene.size
+		view self.scene.view
+		isSmooth self.scene.isSmooth
+		self._os._draw_solids stage corners first size solids count view isSmooth
+
+	// What the shader of solids knows: `Scene` in std/os/gpu_win64.synd and gpu_linux.synd.
+	fn _fill_rows self:ref to(ptr<f32>)
+		eye self.scene.eye
+		_gpu_put_four to 0 eye.at _GPU_NEAR
+		_gpu_put_four to 1 (eye.right * eye.wide) 0.0
+		_gpu_put_four to 2 (eye.up * eye.high) 0.0
+		_gpu_put_four to 3 eye.ahead 0.0
+		_gpu_put_four to 4 self.scene.sun self.scene.shade
+		_gpu_put_four to 5 self.scene.light 0.0
+
+	// Lays what the camera has seen over the picture.
+	fn _show_scene self:mut
+		if !self.scene.isOpen
+			ret
+		self._draw_gathered
+		self.scene.isOpen = false
+		target _ref self.target
+		layer _ref target.layer
+		self._os._finish_layer layer
+		views(array<int, 10>)
+		_store views._first (_bit_cast<int, ptr<u8>> layer.picture.view)
+		half vec2 ((_to_f32 target.width) * 0.5) ((_to_f32 target.height) * 0.5)
+		quad(array<_GpuQuad, 1>) [_GpuQuad half.x half.y half.x 0.0 0.0 half.y 0.0 0.0 1.0 1.0 0.0 0.0 0.0 0.0 _gpu_white _GPU_SPRITE_KIND]
+		self._os._begin_quads target
+		self._os._scissor 0 0 target.width target.height
+		self._os._draw_quads (_ptr_cast<u8, _GpuQuad> quad._first) 1 (_ptr_cast<ptr<u8>, int> views._first) true (_null<u8>) (_null<u8>) 0
+		self._unbind
+
+	// The same, and nothing of it hides what comes later.
+	fn _close_scene self:mut
+		self._show_scene
+		self.scene.eye.isFresh = true
+
+	// Everything of it went away together with the card.
+	fn _forget_scene self:mut
+		self.scene.count = 0
+		self.scene.isOpen = false
+		self.scene.isBound = false
+		self.scene.eye.isFresh = true
+		_os_gpu_drop self.scene.view:mut
+		_gpu_free_one self.scene.blank
+		_gpu_free_one self.scene.usual
+		_gpu_free_one self.scene.stage
+		self.scene.blank = _null<_OsPicture>
+		self.scene.usual = _null<_OsBuffer>
+		self.scene.stage = _null<_OsStage>
+
+fn _gpu_is_same_way a(vec3) b(vec3) -> bool
+	ret a.x == b.x and a.y == b.y and a.z == b.z
+
+fn _gpu_put_four to(ptr<f32>) row(int) three(vec3) last(f32)
+	place _at to (row * 4)
+	_store place three.x
+	_store (_at place 1) three.y
+	_store (_at place 2) three.z
+	_store (_at place 3) last
+
+// Where the three axes of a thing look after it has been turned around z, then x, then y.
+struct:copy _GpuAxes
+	x(vec3)
+	y(vec3)
+	z(vec3)
+
+fn _gpu_axes rotation(vec3) -> _GpuAxes
+	if rotation.x == 0.0 and rotation.y == 0.0 and rotation.z == 0.0
+		ret _GpuAxes (vec3 1.0 0.0 0.0) (vec3 0.0 1.0 0.0) (vec3 0.0 0.0 1.0)
+	cx math._short (math.cos rotation.x)
+	sx math._short (math.sin rotation.x)
+	cy math._short (math.cos rotation.y)
+	sy math._short (math.sin rotation.y)
+	cz math._short (math.cos rotation.z)
+	sz math._short (math.sin rotation.z)
+	ret _GpuAxes (vec3 (cy * cz + sy * sx * sz) (cx * sz) (cy * sx * sz - sy * cz)) (vec3 (sy * sx * cz - cy * sz) (cx * cz) (sy * sz + cy * sx * cz)) (vec3 (sy * cx) (-sx) (cy * cx))
+
+fn _gpu_solid at(vec3) size(vec3) rotation(vec3) tint(color) tile(f32) -> _GpuSolid
+	axes _gpu_axes rotation
+	x axes.x * size.x
+	y axes.y * size.y
+	z axes.z * size.z
+	ret _GpuSolid (vec4 x.x y.x z.x at.x) (vec4 x.y y.y z.y at.y) (vec4 x.z y.z z.z at.z) tint tile (vec2 0.0 0.0)
+
+// Shapes of the program and of files.
+
+struct:racy _GpuMesh
+	corners(_OsBuffer)
+	count(int)
+	parts(list<_mesh._Part>)
+	skins(list<Texture>)
+	low(vec3)
+	high(vec3)
+	age(int)
+
+// A shape in the memory of the card: `gpu.draw_mesh` draws it.
+struct:pub Mesh
+	core(ptr<_GpuMesh>):private
+
+impl Drop for Mesh
+	fn drop self:mut
+		gpu _ref_mut _gpu_root
+		if _is_same gpu.scene.corners (_addr (_ref self.core).corners)
+			gpu._draw_gathered
+			gpu.scene.corners = _null<_OsBuffer>
+		_drop_at self.core
+		_free self.core 1
+
+impl Mesh
+	// How much room it takes along every axis: `scale (1.0 / duck.size.y)` makes it one unit high.
+	fn:pub size self:ref -> vec3
+		core _ref self.core
+		ret core.high - core.low
+
+	// The middle of it, in its own places.
+	fn:pub middle self:ref -> vec3
+		core _ref self.core
+		ret (core.low + core.high) * 0.5
+
+	// Whether it went away together with the card: it has to be made again.
+	fn:pub is_lost self:ref -> bool
+		ret (_ref self.core).age != (_ref _gpu_root).age
+
+// A shape of triangles. Every three points are one, or every three numbers in `triangles`, which are numbers of points
+// from zero. `uv`, `colors` and `normals` have one for every point; `uv` is the place in a texture, from 0.0 to 1.0. Without
+// normals every triangle is flat in the light, and with `smooth true` the edges between them are not seen.
+fn:pub:safe:track mesh points(list<vec3>):ref triangles(list<int>):ref [] uv(list<vec2>):ref [] colors(list<color>):ref [] normals(list<vec3>):ref [] smooth(bool) false -> Mesh
+	ret _gpu_mesh_of:pass (_mesh._shape_of:pass points triangles uv colors normals smooth)
+
+// A model from a file, .obj or .glb, with its colors and textures.
+fn:pub:safe:track load_mesh path(str):ref -> Mesh
+	name path lower
+	isObj name ends ".obj"
+	if !isObj and !(name ends ".glb")
+		fail Error.Decode "{path}: a model is an .obj or a .glb file: export it as .glb"
+	bytes _os_read_file:pass path
+	folder _mesh._folder_of path
+	match _gpu_read_mesh:safe bytes folder isObj
+		ok made -> ret made
+		err wrong -> fail Error (wrong.code clone) "{path}: {wrong.message}" none
+
+fn:safe:track _gpu_read_mesh bytes(buf<u8>):ref folder(str):ref isObj(bool) -> Mesh
+	if isObj
+		ret _gpu_mesh_of:pass (_mesh._read_obj:pass bytes folder)
+	ret _gpu_mesh_of:pass (_mesh._read_glb:pass bytes folder)
+
+fn:safe:track _gpu_mesh_of shape(_mesh._Shape):take -> Mesh
+	root _gpu_open:pass
+	gpu _ref_mut root
+	skins(list<Texture>) []
+	for one:ref in shape.pictures
+		match _os_image_read:pass one.bytes
+			_OsImage width height pixels -> skins add (_gpu_texture_of:pass width height pixels one.isSmooth)
+	corners _os_no_buffer
+	low _gpu_zero
+	high _gpu_zero
+	if shape.corners.len > 0
+		corners = gpu._os._new_corners:pass (_ptr_cast<u8, _mesh._Corner> shape.corners.data) (shape.corners.len * _OS_GPU_CORNER)
+		low = (_ref shape.corners.data).at
+		high = low
+		for one:ref in shape.corners
+			low = vec3 (low.x min one.at.x) (low.y min one.at.y) (low.z min one.at.z)
+			high = vec3 (high.x max one.at.x) (high.y max one.at.y) (high.z max one.at.z)
+	parts shape.parts clone
+	ret Mesh (_new (_GpuMesh corners shape.corners.len parts skins low high gpu.age))
+
+// Rays.
+
+// A straight line from `from` on, into the scene; the length of `way` is one.
+struct:pub:copy Ray
+	from(vec3)
+	way(vec3)
+
+// What is seen in this pixel lies on this line: `gpu.ray gpu.mouse`. Goes by the 3D camera of this frame, and in an `on` block
+// by that of the last picture.
+fn:pub:track ray pixel(vec2) -> Ray
+	eye _gpu_eye "ray"
+	gpu _ref _gpu_root
+	room gpu._room
+	x (pixel.x / room.x * 2.0 - 1.0) / eye.wide
+	y (1.0 - pixel.y / room.y * 2.0) / eye.high
+	ret Ray eye.at (eye.ahead + eye.right * x + eye.up * y).normalize
+
+// The pixel where this place of the scene is seen, also when something hides it; `none` when it is behind the camera. For
+// a name over the head of a hero.
+fn:pub:track to_screen place(vec3) -> option<vec2>
+	eye _gpu_eye "to_screen"
+	gpu _ref _gpu_root
+	room gpu._room
+	way place - eye.at
+	far way.dot eye.ahead
+	if far < _GPU_NEAR
+		ret none
+	x (way.dot eye.right) * eye.wide / far
+	y (way.dot eye.up) * eye.high / far
+	ret some (vec2 ((x + 1.0) * 0.5 * room.x) ((1.0 - y) * 0.5 * room.y))
+
+impl Ray
+	// Where it first meets this cube, which is given as to `gpu.draw_cube`. From inside of it that is where it leaves.
+	fn:pub hit_cube self at(vec3) size(f32) rotation(vec3) _gpu_zero -> option<vec3>
+		ret self._hit_box at (vec3 size size size) rotation
+
+	fn:pub hit_cube self at(vec3) size(vec3) rotation(vec3) _gpu_zero -> option<vec3>
+		ret self._hit_box at size rotation
+
+	fn _hit_box self at(vec3) size(vec3) rotation(vec3) -> option<vec3>
+		axes _gpu_axes rotation
+		off self.from - at
+		near -math.inf
+		far math.inf
+		_gpu_cut near:mut far:mut (off.dot axes.x) (self.way.dot axes.x) ((size.x abs) * 0.5)
+		_gpu_cut near:mut far:mut (off.dot axes.y) (self.way.dot axes.y) ((size.y abs) * 0.5)
+		_gpu_cut near:mut far:mut (off.dot axes.z) (self.way.dot axes.z) ((size.z abs) * 0.5)
+		if far < near or far < 0.0
+			ret none
+		if near < 0.0
+			near = far
+		ret some (self.from + self.way * near)
+
+	fn:pub hit_sphere self middle(vec3) radius(f32) -> option<vec3>
+		off self.from - middle
+		half(float) off.dot self.way
+		rest(float) (off.dot off) - radius * radius
+		under half * half - rest
+		if under < 0.0
+			ret none
+		step math.sqrt under
+		far -half - step
+		if far < 0.0
+			far = step - half
+		if far < 0.0
+			ret none
+		ret some (self.from + self.way * far)
+
+	// Where it meets the level ground at this height: what the mouse points at.
+	fn:pub hit_ground self height(f32) 0.0 -> option<vec3>
+		far(float) (height - self.from.y) / self.way.y
+		if !(far >= 0.0) or far == math.inf
+			ret none
+		ret some (self.from + self.way * far)
+
+// Leaves the part of the line between two sides of a box.
+fn _gpu_cut near(float):mut far(float):mut from(f32) way(f32) half(f32)
+	if way == 0.0
+		if (from abs) > half
+			far = -math.inf
+		ret
+	a(float) (-half - from) / way
+	b(float) (half - from) / way
+	near = near max (a min b)
+	far = far min (a max b)
+
 // Buffers and computing.
 
 struct:racy _GpuItems
@@ -1018,7 +2052,7 @@ struct:racy _GpuItems
 
 // Values in a row in the memory of the card: numbers, vectors and structures `:repr_c` of them.
 struct:pub Buffer<T>
-	core(ptr<_GpuItems>)
+	core(ptr<_GpuItems>):private
 
 impl<T> Drop for Buffer<T>
 	fn drop self:mut
@@ -1094,7 +2128,7 @@ fn:pub:track dispatch work(Compute):ref count(int)
 	if count == 0 or shader.age != gpu.age or (_is_null gpu.os)
 		ret
 	gpu._flush
-	gpu.isBound = false
+	gpu._unbind
 	if !(gpu._has_compute shader)
 		ret
 	views(array<int, 8>)
@@ -1122,9 +2156,9 @@ impl _Gpu
 		if self.shaders has shader.id
 			ret true
 		match self._os._new_compute_shader:safe shader.text
-			ok made -> _map_put self.shaders:mut shader.id made:own
+			ok made -> _map_put self.shaders:mut shader.id made
 			err wrong
-				self._fail wrong:own
+				self._fail wrong
 				ret false
 		ret true
 
@@ -1134,15 +2168,34 @@ impl _Gpu
 fn:pub has_font name(str):ref -> bool
 	ret _os_face_exists name
 
-// The upper left corner of the text comes to `at`; `size` is the height of the font in pixels.
-fn:pub:track draw_text text(str):ref at(vec2) paint(color) size(f32) 16.0 font(str):ref _OS_FONT bold(bool) false
+fn:track _gpu_align name(str):ref -> int
+	number _gpu_number _GPU_ALIGNS name
+	if number < 0
+		_trap "draw_text: there is no align {name}; there are: left, center, right"
+	ret number
+
+fn:track _gpu_anchor name(str):ref -> int
+	number _gpu_number _GPU_ANCHORS name
+	if number < 0
+		_trap "draw_text: there is no anchor {name}; there are: top, middle, baseline, bottom"
+	ret number
+
+// `size` is the height of the font in pixels. The upper left corner of the text comes to `at`; `align` says which side of
+// every line stands there instead, "left", "center" or "right", and `anchor` which height: "top", "bottom", "middle", the
+// middle of capital letters, or "baseline", the line that the letters of the first row stand on.
+fn:pub:track draw_text text(str):ref at(vec2) paint(color) size(f32) 16.0 font(str):ref _OS_FONT bold(bool) false align(str):ref "left" anchor(str):ref "top"
 	gpu _ref_mut _gpu_ready
-	gpu._write text at paint size font bold true
+	side (_to_f32 (_gpu_align align)) * 0.5
+	level _gpu_anchor anchor
+	up(f32) 0.0
+	if level != 0 and size > 0.0
+		up = gpu._rise text level size font bold
+	gpu._write text (vec2 at.x (at.y - up)) paint size font bold true side
 
 // How much room the same text takes.
 fn:pub:track measure_text text(str):ref size(f32) 16.0 font(str):ref _OS_FONT bold(bool) false -> vec2
 	gpu _ref_mut _gpu_root
-	ret gpu._write text (vec2 0.0 0.0) (_gpu_white) size font bold false
+	ret gpu._write text (vec2 0.0 0.0) (_gpu_white) size font bold false 0.0
 
 impl _Gpu
 	fn _face self:mut name(str):ref isBold(bool) -> int
@@ -1154,9 +2207,9 @@ impl _Gpu
 			at += 1
 		face _os_face_new name isBold
 		lack _os_face_lack face
-		self.faces._push face:own
+		self.faces._push face
 		match lack:own
-			some wrong -> self._fail wrong:own
+			some wrong -> self._fail wrong
 			none -> pass
 		ret at
 
@@ -1232,7 +2285,56 @@ impl _Gpu
 		_map_put self.letters:mut key made
 		ret made
 
-	fn _write self:mut text(str):ref at(vec2) paint(color) size(f32) font(str):ref isBold(bool) isDrawn(bool) -> vec2
+	// How far below the upper edge of the text the height that `anchor` asks for is.
+	fn _rise self:mut text(str):ref level(int) size(f32) font(str):ref isBold(bool) -> f32
+		face self._face font isBold
+		part size / (_to_f32 _OS_FACE_UNITS)
+		one _ref (_at self.faces.data face)
+		ascent (_to_f32 one.ascent) * part
+		if level == 2
+			ret ascent
+		height (_to_f32 (one.ascent + one.descent + one.gap)) * part
+		more 0
+		for at in 0..(text.len - 1)
+			if (text._byte at) == 10
+				more += 1
+		if level == 3
+			ret height * (_to_f32 (more + 1))
+		ret ascent + (height * (_to_f32 more) - (self._capital face) * size) * 0.5
+
+	// The height of a capital letter in parts of the size, as its picture shows it.
+	fn _capital self:mut face(int) -> f32
+		match self.capitals get face
+			some known -> ret known
+			none -> pass
+		one _ref_mut (_at self.faces.data face)
+		made (_to_f32 one.ascent) / (_to_f32 _OS_FACE_UNITS) * 0.75
+		glyph one._find 72
+		if glyph >= 0
+			seen one._draw glyph 256
+			if seen.height > 0
+				made = (_to_f32 seen.top) / 256.0
+		_map_put self.capitals:mut face made
+		ret made
+
+	// How wide the line that begins at this byte is.
+	fn _line self:mut text(str):ref from(int) face(int) size(f32) -> f32
+		wide(f32) 0.0
+		at from
+		while at < text.len
+			place _at text.data at
+			code _code_at place
+			if code == 10
+				break
+			at += _width (_load place)
+			if code == 9
+				wide += (self._sign face 32).advance * size * 4.0
+			elif code >= 32
+				wide += (self._sign face code).advance * size
+		ret wide
+
+	// `side` is the part of every line that goes to the left of `at`.
+	fn _write self:mut text(str):ref at(vec2) paint(color) size(f32) font(str):ref isBold(bool) isDrawn(bool) side(f32) -> vec2
 		if !(size > 0.0) or text.len == 0
 			ret vec2 0.0 0.0
 		face self._face font isBold
@@ -1245,6 +2347,8 @@ impl _Gpu
 		pen(f32) 0.0
 		top(f32) 0.0
 		from 0
+		if side > 0.0
+			pen = -(self._line text 0 face size) * side
 		while from < text.len
 			place _at text.data from
 			code _code_at place
@@ -1252,6 +2356,8 @@ impl _Gpu
 			if code == 10
 				wide = wide max pen
 				pen = 0.0
+				if side > 0.0
+					pen = -(self._line text from face size) * side
 				top += height
 				next
 			if code < 32 and code != 9
@@ -1273,7 +2379,7 @@ impl _Gpu
 		match found:own
 			ok made -> letter = made
 			err wrong
-				self._fail wrong:own
+				self._fail wrong
 				ret
 		if letter.width == 0.0
 			ret
@@ -1315,6 +2421,8 @@ fn:track _gpu_loop_new hears(bool) -> _GpuLoop
 		_trap "frame: open a window with gpu.window before the loop"
 	if hears
 		gpu.hearing += 1
+	win _ref_mut gpu.window
+	win.due = 2
 	ret _GpuLoop (_os_now - 16666667) 0 hears (_GpuEvent 0 0 0.0 0.0)
 
 impl Drop for _GpuLoop
@@ -1331,6 +2439,8 @@ fn:cut:track _gpu_turn run(_GpuLoop):mut -> int
 	if !(_is_null gpu.os)
 		gpu._flush
 		gpu._look
+	if !(_is_null gpu.window)
+		(_ref_mut gpu.window)._stand
 	loop
 		if _is_null gpu.window
 			ret 0
@@ -1341,11 +2451,21 @@ fn:cut:track _gpu_turn run(_GpuLoop):mut -> int
 		if (_ref gpu.window).isMinimized
 			_pause 20000000 place
 		else
+			if (_ref gpu.window).isWaiting
+				_gpu_doze gpu:mut place
+				if _is_null gpu.window
+					ret 0
 			_gpu_await gpu:mut run.last place
+		if !(_is_null gpu.window)
+			(_ref_mut gpu.window).clicks clear
 		_os_window_pump
 		if _is_null gpu.window or !(_ref gpu.window)._is_open
 			ret 0
-		win _ref gpu.window
+		win _ref_mut gpu.window
+		win._catch
+		if win.seen < win.events.len
+			// This frame hears it, and the next one shows what it has changed.
+			win.due = win.due max 1
 		now _os_now
 		if !win.isMinimized
 			gpu._fit
@@ -1357,6 +2477,47 @@ fn:cut:track _gpu_turn run(_GpuLoop):mut -> int
 		run.last = now
 		if win.seen < win.events.len or gpu.errors.len > 0
 			ret 2
+
+// With `wait`: sleeps until there is something to draw.
+fn:cut _gpu_doze gpu(_Gpu):mut place(ptr<u8>)
+	loop
+		win _ref_mut gpu.window
+		if !win._is_open or win.isLeaving or win.isMinimized
+			ret
+		hasMouse !win.isHidden and (_os_mouse_is_in win.handle)
+		isHeard win.seen < win.events.len or win.isStale or hasMouse != win.hasMouse or gpu.errors.len > 0
+		win.isStale = false
+		win.hasMouse = hasMouse
+		// What a frame has changed after it was drawn, as with `if gpu.button`, is seen in one more frame.
+		if isHeard
+			win.due = 2
+		elif win._holds_mouse or win._holds_key or _os_now >= win.wakeAt
+			win.due = win.due max 1
+		if win.due > 0
+			win.due -= 1
+			win.wakeAt = _GPU_NEVER
+			ret
+		// Now and then it looks where the mouse is: nobody says that it has left.
+		rest ((win.wakeAt - _os_now) / 1000000 + 1) min 100
+		if _has_tasks
+			_pause ((rest min 10) * 1000000) place
+		else
+			_out_flush
+			_os_window_wait rest
+		_os_window_pump
+		if _is_null gpu.window
+			ret
+
+fn _gpu_wake_at time(int)
+	gpu _ref _gpu_root
+	if !(_is_null gpu.window)
+		win _ref_mut gpu.window
+		win.wakeAt = win.wakeAt min time
+
+// Asks a window with `wait` for one more frame, now or later, as `gpu.redraw after 1_s`: when something moves, when a
+// clock goes on or when another task has got something to show. Other windows draw all the time and need no asking.
+fn:pub:track redraw after(duration) 0_ms
+	_gpu_wake_at (_os_now + (after.ns min (_GPU_NEVER / 2)))
 
 // The monitor says when the next picture is due; where it does not, sixty a second are enough. Other tasks go on.
 fn:cut _gpu_await gpu(_Gpu):mut last(int) place(ptr<u8>)
@@ -1388,6 +2549,17 @@ fn _gpu_loop_dt run(_GpuLoop):ref -> f32
 
 // The next thing that has happened; false when there is nothing more.
 fn _gpu_hear run(_GpuLoop):mut -> bool
+	if !(_gpu_next run:mut)
+		ret false
+	_gpu_note run.event true
+	ret true
+
+fn _gpu_note event(_GpuEvent) isOurs(bool)
+	gpu _ref_mut _gpu_root
+	if !(_is_null gpu.window)
+		(_ref_mut gpu.window)._note event isOurs
+
+fn _gpu_next run(_GpuLoop):mut -> bool
 	gpu _ref_mut _gpu_root
 	if _is_null gpu.window
 		ret false
@@ -1402,10 +2574,12 @@ fn:inline _gpu_event_is run(_GpuLoop):ref kind(int) code(int) -> bool
 	ret run.event.kind == kind and (code < 0 or run.event.code == code)
 
 fn _gpu_event_x run(_GpuLoop):ref -> f32
-	ret run.event.x
+	ret ((_ref _gpu_root)._lens._find (vec2 run.event.x run.event.y)).x
 
 fn _gpu_event_y run(_GpuLoop):ref -> f32
-	ret run.event.y
+	if run.event.kind == _GPU_MOUSE_WHEEL
+		ret run.event.y
+	ret ((_ref _gpu_root)._lens._find (vec2 run.event.x run.event.y)).y
 
 fn _gpu_event_width run(_GpuLoop):ref -> int
 	ret _cast<int, f32> run.event.x
@@ -1457,4 +2631,4 @@ fn _gpu_steps_dt steps(_GpuSteps):ref -> f32
 // with `frame` does the same for the time of that run.
 fn:pub:track:lasting on_error hear(func<Error, unit>):own
 	gpu _ref_mut _gpu_root
-	gpu.handler = some hear:own
+	gpu.handler = some hear

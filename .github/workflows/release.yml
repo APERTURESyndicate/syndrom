@@ -1,13 +1,18 @@
 name: release
 
-# Tries out what a draft release holds, on clean machines: the archive for Linux is made here, the signed setup for
-# Windows is already in the draft. Only the jobs `draft` and `attach` may write, and they run nothing of anyone else.
+# Tries out what a draft release holds, on clean machines: the archive for Linux is made here, and the one for macOS when it
+# is asked for; the signed setup for Windows is already in the draft. Only the jobs `draft` and `attach` may write, and they
+# run nothing of anyone else.
 on:
   workflow_dispatch:
     inputs:
       tag:
         description: The tag of the draft release, such as v1.0.0
         required: true
+      macos:
+        description: Also an archive for macOS
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -91,6 +96,70 @@ jobs:
           printf 'main\n\tprint "hello"\n' > hello.synd
           test "$("../$name/synd" run hello.synd)" = hello
 
+  # The programs inside are signed without a name, which is enough to start them. A signature of Apple is made later, on a
+  # Mac that has the certificate.
+  macos:
+    if: inputs.macos
+    needs: draft
+    runs-on: macos-15
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.10
+      - name: The tag is the version of the sources
+        run: test "$TAG" = "v$(bun -p 'require("./package.json").version')"
+      - name: LLVM 22.1.0
+        run: |
+          bash tools/macos-llvm.sh "$RUNNER_TEMP/llvm"
+          echo "SYNDROM_LLVM=$RUNNER_TEMP/llvm/bin" >> "$GITHUB_ENV"
+      - run: bun install --frozen-lockfile
+      - run: bun run build --llvm
+      - name: Pack
+        run: |
+          name="syndrom-${TAG#v}-macos-arm64"
+          for program in synd llvm/clang llvm/lld; do codesign --verify --strict "out/release/$name/$program"; done
+          # Without the files `._name`, into which tar of macOS puts what other systems do not know.
+          COPYFILE_DISABLE=1 tar -C out/release --no-xattrs --uid 0 --gid 0 -czf "$name.tar.gz" "$name"
+          shasum -a 256 "$name.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos
+          path: "*-macos-arm64.tar.gz"
+          if-no-files-found: error
+
+  try-macos:
+    needs: macos
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos
+      - name: The way of the guide, where neither Xcode nor Homebrew can be seen
+        run: |
+          name="syndrom-${TAG#v}-macos-arm64"
+          folder="$RUNNER_TEMP/мои программы"
+          mkdir "$folder"
+          tar -xzf "$name.tar.gz" -C "$folder"
+          alone() { sandbox-exec -p '(version 1)(allow default)(deny file-read* (subpath "/Applications") (subpath "/Library/Developer") (subpath "/opt/homebrew") (subpath "/usr/local"))' "$@"; }
+          alone "$folder/$name/synd" --version
+          mkdir try && cd try
+          printf 'main\n\tprint "hello"\n' > hello.synd
+          test "$(alone "$folder/$name/synd" run hello.synd)" = hello
+          alone "$folder/$name/synd" build --release hello.synd
+          test "$(out/hello)" = hello
+          # Packages need OpenSSL, and a Mac has none of its own: synd says what brings it.
+          alone "$folder/$name/synd" new game-of-life
+          cd game-of-life
+          (alone "$folder/$name/synd" add @syndrom/colors 2>&1 || true) | tee said.txt
+          grep -F 'brew install openssl@3' said.txt
+
   try-windows:
     needs: draft
     runs-on: windows-2025
@@ -142,7 +211,9 @@ jobs:
           if (([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -contains $folder) { 'still on PATH'; exit 1 }
 
   attach:
-    needs: [try-linux, try-windows]
+    needs: [try-linux, try-macos, try-windows]
+    # A job that was not asked for counts as skipped, and would take this one with it.
+    if: ${{ !cancelled() && needs.try-linux.result == 'success' && needs.try-windows.result == 'success' && (needs.try-macos.result == 'success' || !inputs.macos) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -154,7 +225,11 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: linux
+      - if: inputs.macos
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos
       - name: Into the draft, never into a release that is out
         run: |
           test "$(gh release view "$TAG" --json isDraft -q .isDraft)" = true
-          gh release upload "$TAG" "syndrom-${TAG#v}-linux-x64.tar.gz" --clobber
+          gh release upload "$TAG" syndrom-"${TAG#v}"-*.tar.gz --clobber

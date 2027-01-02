@@ -6,7 +6,7 @@ import { DiagError, renderDiag } from "../compiler/src/diag.ts";
 import { systems } from "../compiler/src/system.ts";
 import { parseExpect, saidByHost } from "./expect.ts";
 import { missingRun } from "./wasm-missing.ts";
-import { buildExe, buildTests, checkProgram } from "./synd.ts";
+import { buildExe, buildQuick, buildTests, checkProgram } from "./synd.ts";
 import type { WasmRun } from "./wasm-run.ts";
 
 // The same programs as in conformance.test.ts and std-modules.test.ts, built for WebAssembly and run in Bun.
@@ -39,8 +39,15 @@ async function run(js: string, tests: number[] = []): Promise<WasmRun[]> {
   return JSON.parse(stdout);
 }
 
+// As `synd build` does it: in its usual way, with --release and with --quick.
+type Way = "debug" | "release" | "quick";
+const ways: Way[] = ["debug", "release", "quick"];
+const build = (source: string, to: string, way: Way): Promise<void> => (way === "quick" ? buildQuick(source, to, { system }) : buildExe(source, to, { release: way === "release", system }));
+
 const explain = (error: unknown): string => (error instanceof DiagError ? error.diags.map(renderDiag).join("\n") : String(error));
 const isNotHere = (error: unknown): boolean => error instanceof DiagError && error.diags.every((diag) => diag.code === "E6001");
+
+const isForPage = (id: string): boolean => readFileSync(join(out, `${id}.js`), "utf8").includes('"isPage":true');
 
 const previousCwd = process.cwd();
 beforeAll(() => {
@@ -50,23 +57,27 @@ beforeAll(() => {
 });
 afterAll(() => process.chdir(previousCwd));
 
-// Folders, tasks, the network, processes: a page has none of them. Whatever is missing here must not get lost unseen.
+// Folders, tasks, the network, processes: a page has none of them. Whatever is missing here must not get lost unseen. What
+// draws and sounds needs a real page: page.test.ts.
 const without = {
-  std: "append-file audio db db-fake db-pool derive fs fs-tasks fs-watch gpu gpu-buffer gpu-errors gpu-loop gpu-shader http https i18n-locale io log net proc proc-tasks server server-trap synx ui ui-draw ui-edge ui-keys ui-look ui-text websocket zip",
+  std: "append-file audio db db-fake db-pool derive exact-tries file-bytes fs fs-tasks fs-watch gpu gpu-3d gpu-buffer gpu-button gpu-capture gpu-errors gpu-fit gpu-loop gpu-polygon gpu-shader gpu-wait gpu-write heap http https i18n-locale instant io lengths log net proc proc-tasks save server server-files server-forms server-trap synx ui ui-draw ui-edge ui-keys ui-look ui-text websocket zip",
 };
+// A test that makes its values is asked by the clock of the tasks whether it goes round again.
+const goesRound = (name: string): boolean => name === "exact-tries";
 
 test(
   "the programs from conformance/run work in WebAssembly",
   async () => {
     const wrong: string[] = [];
     const missing = new Set<string>();
-    const builds = sources("conformance/run").flatMap((name) => [false, true].map((release) => ({ name, release })));
-    await eachOf(builds, async ({ name, release }) => {
-      const id = `${name}-${release ? "release" : "debug"}`;
+    const builds = sources("conformance/run").flatMap((name) => ways.map((way) => ({ name, way })));
+    await eachOf(builds, async ({ name, way }) => {
+      const id = `${name}-${way}`;
       const source = `conformance/run/${name}.synd`;
-      if (release && read(source).startsWith("// only debug")) return;
+      if (way === "release" && read(source).startsWith("// only debug")) return;
       try {
-        await buildExe(source, join(out, `${id}.wasm`), { release, system });
+        await build(source, join(out, `${id}.wasm`), way);
+        if (isForPage(id)) return void missing.add(name);
         const wanted = parseExpect(read(`conformance/run/${name}.expect`));
         const [said] = await run(join(out, `${id}.js`));
         const reason = saidByHost(wanted.stderr);
@@ -86,12 +97,12 @@ test(
 
 type Program = Record<string, (...args: unknown[]) => unknown>;
 
-async function loadExports(options: Record<string, unknown> = {}): Promise<{ program: Program; said: string[]; memory: () => number }> {
+async function loadFrom(name: string, options: Record<string, unknown>): Promise<{ program: Program; said: string[]; memory: () => number }> {
   const said: string[] = [];
   const keep = (text: string): void => void said.push(text);
   let memory = (): number => 0;
-  const { load } = await import(pathToFileURL(join(out, "export.js")).href);
-  const wasm = await WebAssembly.compile(await Bun.file(join(out, "export.wasm")).arrayBuffer());
+  const { load } = await import(pathToFileURL(join(out, `${name}.js`)).href);
+  const wasm = await WebAssembly.compile(await Bun.file(join(out, `${name}.wasm`)).arrayBuffer());
   const real = WebAssembly.instantiate;
   WebAssembly.instantiate = (async (module: WebAssembly.Module, imports: WebAssembly.Imports) => {
     const instance = await real(module, imports);
@@ -110,14 +121,16 @@ async function loadExports(options: Record<string, unknown> = {}): Promise<{ pro
   }
 }
 
-describe.skipIf(part !== 0 || only !== undefined)("fn:export", () => {
-  beforeAll(() => buildExe("conformance/wasm/export.synd", join(out, "export.wasm"), { release: true, system }), 60_000);
+describe.skipIf(part !== 0 || only !== undefined).each(["release", "quick"] as const)("fn:export, %s", (way) => {
+  beforeAll(() => build("conformance/wasm/export.synd", join(out, `export-${way}.wasm`), way), 60_000);
+
+  const loadExports = (options: Record<string, unknown> = {}): ReturnType<typeof loadFrom> => loadFrom(`export-${way}`, options);
 
   test("`exit` inside a function ends the program on the spot, inside `main` after cleanup", async () => {
-    await buildExe("conformance/wasm/exit.synd", join(out, "exit.wasm"), { release: true, system });
-    const { load, ProgramExit } = await import(pathToFileURL(join(out, "exit.js")).href);
+    await build("conformance/wasm/exit.synd", join(out, `exit-${way}.wasm`), way);
+    const { load, ProgramExit } = await import(pathToFileURL(join(out, `exit-${way}.js`)).href);
     let said = "";
-    const start = (): Promise<Program> => load({ wasm: readFileSync(join(out, "exit.wasm")), stdout: (text: string) => void (said += text) });
+    const start = (): Promise<Program> => load({ wasm: readFileSync(join(out, `exit-${way}.wasm`)), stdout: (text: string) => void (said += text) });
     const code = (run: () => unknown): unknown => {
       try {
         return { gives: run() };
@@ -135,6 +148,22 @@ describe.skipIf(part !== 0 || only !== undefined)("fn:export", () => {
   });
 
   const call = (program: Program, name: string, ...args: unknown[]): unknown => program[name]?.(...args);
+
+  test("time goes on for the program while the clock of the browser stands", async () => {
+    const file = join(out, `clock-${way}.synd`);
+    writeFileSync(file, "use std/time\n\nfn:export stood -> int\n\tstood 0\n\tfor _ in 1..1000\n\t\tsw time.start\n\t\tif sw.elapsed_ms <= 0.0\n\t\t\tstood += 1\n\tret stood\n");
+    await build(file, join(out, `clock-${way}.wasm`), way);
+    const { program } = await loadFrom(`clock-${way}`, {});
+    const real = performance.now;
+    try {
+      for (const ms of [0, 7, 1234, 98_765, 86_400_000]) {
+        performance.now = () => ms;
+        expect([ms, call(program, "stood")]).toEqual([ms, 0]);
+      }
+    } finally {
+      performance.now = real;
+    }
+  });
 
   test("numbers, bool and type bounds", async () => {
     const { program: p } = await loadExports();
@@ -197,6 +226,14 @@ describe.skipIf(part !== 0 || only !== undefined)("fn:export", () => {
     expect(() => call(p, "tone_code", "red")).toThrow(/^trap: value out of <enum: dark, light>/);
   });
 
+  test("so is the bound of a length", async () => {
+    const { program: p } = await loadExports();
+    expect([call(p, "nick_size", "Алиса"), call(p, "few", [1, 2])]).toEqual([5, 2]);
+    expect(() => call(p, "nick_size", "")).toThrow(/^trap: length out of <1..5>/);
+    const { program: other } = await loadExports();
+    expect(() => call(other, "few", [1, 2, 3])).toThrow(/^trap: length out of <max:2>/);
+  });
+
   test("after a stop there is nothing more to call", async () => {
     const { program: p, said } = await loadExports();
     expect(() => call(p, "broken", 0)).toThrow(/^trap: division by zero at conformance\/wasm\/export\.synd:\d+:\d+$/);
@@ -209,13 +246,14 @@ describe.skipIf(part !== 0 || only !== undefined)("fn:export", () => {
 
   test("memory is taken again, it does not only grow", async () => {
     const { program: p, memory } = await loadExports();
-    call(p, "churn", 2000);
-    const before = memory();
-    for (let round = 0; round < 20; round++) {
+    const turn = (round: number): void => {
       call(p, "churn", 2000);
       call(p, "same", "x".repeat(50_000 + round * 777));
       call(p, "reversed", new Float64Array(1000 + round));
-    }
+    };
+    turn(0);
+    const before = memory();
+    for (let round = 0; round < 20; round++) turn(round);
     expect(memory()).toBeLessThanOrEqual(before + 1024 * 1024);
   });
 
@@ -241,20 +279,20 @@ describe.skipIf(part !== 0 || only !== undefined)("fn:export", () => {
   });
 
   test("without `main`: on wasm the functions remain, and by itself the program does not build", async () => {
-    const file = join(out, "only.synd");
+    const [file, to] = [join(out, `only-${way}.synd`), join(out, `only-${way}.wasm`)];
     writeFileSync(file, "fn:export one -> int\n\tret 1\n");
-    await buildExe(file, join(out, "only.wasm"), { release: false, system });
-    const { load } = await import(pathToFileURL(join(out, "only.js")).href);
+    await build(file, to, way);
+    const { load } = await import(pathToFileURL(join(out, `only-${way}.js`)).href);
     expect(Object.keys(await load())).toEqual(["one"]);
-    expect(readFileSync(join(out, "only.d.ts"), "utf8")).not.toContain("main()");
+    expect(readFileSync(join(out, `only-${way}.d.ts`), "utf8")).not.toContain("main()");
     const own = await buildExe(file, join(out, "only.exe"), { release: false }).then(() => "", explain);
     expect(own).toContain("`:export` functions are called by JavaScript: build it with --target wasm");
     writeFileSync(file, "fn:export one x(char)\n\tpass\n");
-    expect(await buildExe(file, join(out, "only.wasm"), { release: false, system }).then(() => "", explain)).toMatch(/^\S+: error\[E2001\]: unknown type `char`[^\n]*$/);
+    expect(await build(file, to, way).then(() => "", explain)).toMatch(/^\S+: error\[E2001\]: unknown type `char`[^\n]*$/);
   });
 
   test("a page gives the program its files and gets what it writes", async () => {
-    const file = join(out, "files.synd");
+    const file = join(out, `files-${way}.synd`);
     writeFileSync(
       file,
       `struct:synx Save
@@ -273,8 +311,8 @@ main
 		err why -> print why
 `,
     );
-    await buildExe(file, join(out, "files.wasm"), { release: false, system });
-    const { load } = await import(pathToFileURL(join(out, "files.js")).href);
+    await build(file, join(out, `files-${way}.wasm`), way);
+    const { load } = await import(pathToFileURL(join(out, `files-${way}.js`)).href);
     const said: string[] = [];
     const files: Record<string, string | Uint8Array> = { "save.synx": "name Ann\ncoins 7\n", "notes.txt": new TextEncoder().encode("notes") };
     (await load({ files, stdout: (text: string) => void said.push(text) })).main();
@@ -313,6 +351,7 @@ test(
       const id = `${name}-${release ? "release" : "debug"}`;
       try {
         const tests = await buildTests(`conformance/std/${name}.synd`, join(out, `${id}.wasm`), { release, system });
+        if (isForPage(id) || goesRound(name)) return void missing.add(name);
         const runs = await run(join(out, `${id}.js`), tests.map((_, at) => at));
         runs.forEach((said, at) => {
           if (said.exit !== 0) wrong.push(`${id} \`${tests[at]?.title}\`: exit ${said.exit}\n${said.stdout.slice(-1000)}\n${said.stderr.slice(0, 1000)}`);
